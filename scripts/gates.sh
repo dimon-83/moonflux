@@ -322,6 +322,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p63-analytic.sh" scripts/e2e-p63-analytic.sh
   # std.aggregate window family: hopping, session and count windows
   step "e2e-p64-windows.sh" scripts/e2e-p64-windows.sh
+  # mbel 0.6.0 eKuiper-compatible pure builtins via expr transforms (+ date probe)
+  step "e2e-p65-mbel-builtins.sh" scripts/e2e-p65-mbel-builtins.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

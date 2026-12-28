@@ -170,6 +170,30 @@ fn probe_value(expr : String, numeric : Bool) -> String {
 }
 
 ///|
+/// The probe payload whose string values are a real calendar date. A
+/// date/time expression parses its input (`date(get(fromJSON(value),
+/// "ts"))`), so the field-name-shaped string probe cannot publish it —
+/// "ts" is not a date. This shape is a claim of the same kind as the
+/// other two: either shape holding is enough to publish, and an input
+/// that disagrees still fails closed per record at run time.
+fn probe_value_date(expr : String) -> String {
+  let keys = probe_keys(expr)
+  if keys.length() == 0 {
+    return "{}"
+  }
+  let mut out = "{"
+  let mut first = true
+  for k in keys {
+    if !first {
+      out = out + ","
+    }
+    first = false
+    out = out + "\"" + k + "\":\"2024-01-02\""
+  }
+  out + "}"
+}
+
+///|
 /// Runs the checked evaluation (mbel Compile mode: parse, type-check, name
 /// check, then evaluate) against one probe shape. `None` means the
 /// expression holds there; `Some(error)` carries the reason it does not.
@@ -224,7 +248,11 @@ pub fn compile_with(
   let as_text = probe_accepts(engine, expr, probe_value(expr, false))
   if as_text is Some(first_error) {
     match probe_accepts(engine, expr, probe_value(expr, true)) {
-      Some(_) => return Err(bounded("static check: \{first_error}"))
+      Some(_) =>
+        match probe_accepts(engine, expr, probe_value_date(expr)) {
+          Some(_) => return Err(bounded("static check: \{first_error}"))
+          None => ()
+        }
       None => ()
     }
   }

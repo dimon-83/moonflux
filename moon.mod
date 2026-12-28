@@ -13,5 +13,5 @@ license = "Apache-2.0"
 description = "moonflux — a MoonBit full-stack streaming platform (Fluvio-class capability, independently built)."
 
 import {
-  "dimon-83/mbel@0.5.5",
+  "dimon-83/mbel@0.6.0",
 }

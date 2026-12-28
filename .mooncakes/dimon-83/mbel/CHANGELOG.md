@@ -4,6 +4,52 @@ All notable changes to mbel are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versioning is SemVer
 (see AGENTS.md "Version management and releases").
 
+## [Unreleased]
+
+## [0.6.0] - 2026-12-28
+
+### Added
+
+- **eKuiper-compatible pure builtins.** The builtin pool now includes the
+  stateless/deterministic subset of eKuiper's SQL functions: math
+  (`acos … conv`, 2-arg `round`), strings/regex (`endswith`, `indexof`,
+  `length`, `substring`, `split_value`, `regexp_*`, `format`, …),
+  arrays/objects (`array_*`, `object_*`, `sequence`, `zip`, `erase`, …),
+  datetime (`format_time`, `date_calc`, `date_diff`, `day_*`, …),
+  hashing (`md5`, `sha1`, `sha256`, `sha384`, `sha512`, `crc32`), JSON
+  (`to_json`, `parse_json`, `json_path_*` with a JSONPath subset), and
+  conversion/codec helpers (`cast`, `encode`, `decode`, `compress`,
+  `decompress`, `trunc`, `chr`, `hex2dec`, `dec2hex`, `isnull`,
+  `coalesce`). Timestamps follow mbel's int64-nanosecond UTC model.
+  Same-name expr builtins keep expr semantics (`repeat` stays string
+  repeat; the eKuiper array form is `array_repeat`; `concat` overloads
+  arrays vs strings). Stateful/window/aggregate, clock/context,
+  `convert_tz` and `zstd` functions are documented cuts; see
+  `docs/eKuiper-functions.md`. Also exposes
+  `evaluator.compile_re2_pattern` (shared RE2 translator for the
+  regexp builtins) and `builtin.decode64_bytes`.
+- **Reusable Rust crate `mbel-wasmtime`.** `crates/mbel-wasmtime` embeds the
+  portable C-ABI wasm (`wasm/mbel-cabi.wasm`) and ABI manifest with
+  `include_bytes!`/`include_str!`, compiles once with wasmtime, and gives
+  each worker a `Store`/instance/scratch region with UTF-16 code-unit
+  lengths, per-call input rewrite and immediate output copy, automatic
+  scratch growth, raw JSON pass-through, MBEL `$code`/`$pos` error mapping,
+  `Limits`, optional fuel timeout with poison semantics, and LRU-bounded
+  sessions. Crate version, `engineVersion`, wasm SHA-256 and manifest are
+  cross-checked at startup. Includes a 31-case parity fixture generated from
+  the JS host artifact, ABI/hash gates, and CI coverage. The existing
+  `tools/bindings/rust-wasmtime` example now consumes the crate.
+
+### Documentation
+
+- **Single-Vm engine migration plan.** `docs/proposals/0004-single-vm-engine.md`
+  records the decision to converge on the bytecode Vm and retire Walk:
+  benchmark/memory evidence, the compatibility window for
+  `EngineMode`/`set_engine` and the wasm `"walk"` alias, and the phased
+  work (lock baseline, make Vm self-contained for manual-eval operators,
+  add bounded compile caching, flip the default, then delete Walk and its
+  parity matrix).
+
 ## [0.5.5] - 2026-12-06
 
 ### Fixed

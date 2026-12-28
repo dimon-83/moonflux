@@ -336,6 +336,38 @@ test "JSON field access publishes when the expression names its keys" {
 }
 
 ///|
+test "a date-shaped probe publishes calendar expressions over JSON fields" {
+  // the field-name string probe makes `date("ts")` fail: a field value is
+  // a date at run time, not the field's own name. The date probe is the
+  // third shape, and this expression must publish and transform.
+  assert_true(
+    compile_with("day(date(get(fromJSON(value), \"ts\")))", []) is Ok(_),
+  )
+  assert_true(
+    compile_with(
+      "format_time(date(get(fromJSON(value), \"ts\")), \"yyyy-MM-dd\")",
+      [],
+    )
+    is Ok(_),
+  )
+  let t = match
+    compile_with(
+      "format_time(date(get(fromJSON(value), \"ts\")), \"yyyy-MM-dd\")",
+      [],
+    ) {
+    Ok(t) => t
+    Err(e) => abort("compile_with: \{e}")
+  }
+  let out = match apply(t, rec("{\"ts\":\"2024-01-02\"}")) {
+    Ok(record) => @utf8.decode_lossy(record.value[0:record.value.length()])
+    Err(e) => abort("apply: \{e}")
+  }
+  assert_eq(out, "2024-01-02")
+  // a genuine literal error still fails every shape
+  assert_true(compile_with("date(\"nope\")", []) is Err(_))
+}
+
+///|
 test "the probe widens what publishes without losing a rejection" {
   // a literal that is not JSON is a publish-time error, probe or not
   assert_true(compile_with("fromJSON(\"nope\")", []) is Err(_))
