@@ -33,9 +33,22 @@ pub(all) struct CalloutSpec {
 }
 
 #derive(Eq, Show, @debug.Debug)
+pub(all) struct JoinSpec {
+  right : String
+  how : String
+  on : String?
+  window_ms : Int64
+  left_time_field : String?
+  right_time_field : String?
+  time_format : String
+  functions : String
+}
+
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct PipelineSpec {
   metadata_name : String
   source : SourceSpec
+  sources : Array[(String, SourceSpec)]
   transforms : Array[TransformSpec]
   topic : TopicSpec
   sink : SinkSpec
@@ -91,6 +104,7 @@ pub(all) enum TransformSpec {
   RegexTransform(String, Bool)
   CalloutTransform(CalloutSpec)
   RecordTransform(RecordSpec)
+  JoinTransform(JoinSpec)
 }
 
 // Type aliases

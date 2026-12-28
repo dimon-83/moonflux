@@ -440,6 +440,31 @@ pub(all) enum TransformSpec {
   /// an unnest, `item`. This is a host mbel node (trusted expression asset),
   /// not a WASM operator; expressions stay the single mbel surface.
   RecordTransform(RecordSpec)
+  /// A windowed two-input join: the left side is the pipeline's current
+  /// record stream, the right side is the named extra source. Output payload
+  /// is always {"left": <object|null>, "right": <object|null>}.
+  JoinTransform(JoinSpec)
+}
+
+///|
+/// Configuration of a `join` transform (M2). Time fields are per side and
+/// optional; without one the protocol record's timestamp is the event time.
+#derive(Debug, Eq, Show)
+pub(all) struct JoinSpec {
+  /// Name of an entry in spec.sources.
+  right : String
+  /// inner | left | right | full | cross
+  how : String
+  /// Boolean mbel expression over left.* and right.*; required unless cross.
+  on : String?
+  /// Event-time pairing window in milliseconds (absolute difference).
+  window_ms : Int64
+  left_time_field : String?
+  right_time_field : String?
+  /// epoch_ms | iso8601 (for time fields; default epoch_ms).
+  time_format : String
+  /// Optional function-set name for `on`.
+  functions : String
 }
 
 ///|
@@ -590,6 +615,9 @@ fn kafka_url_ok(url : String) -> Bool {
 pub(all) struct PipelineSpec {
   metadata_name : String
   source : SourceSpec
+  /// Named extra sources used as join inputs. The primary `source` is still
+  /// the left/streaming input; these are the right sides.
+  sources : Array[(String, SourceSpec)]
   transforms : Array[TransformSpec]
   topic : TopicSpec
   sink : SinkSpec
@@ -813,6 +841,218 @@ fn parse_record_spec(
 }
 
 ///|
+/// Parses one `join` transform. The right source name is checked by the
+/// compiler when the spec is applied — the schema here guarantees the shape
+/// (non-empty name, known join kind, positive window, on-expression where
+/// required) so no malformed join reaches a run.
+fn parse_join_spec(
+  t : Map[String, Json],
+  path : String,
+  errors : Array[SpecError],
+) -> JoinSpec? {
+  let mut valid = true
+  let right = match t.get("right") {
+    Some(String(s)) =>
+      if s.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.right",
+          code: "bad-value",
+          message: "right source name must not be empty",
+        })
+        valid = false
+        ""
+      } else {
+        s
+      }
+    _ => {
+      errors.push(SpecError::{
+        path: "\{path}.right",
+        code: "missing-field",
+        message: "join requires right (a name in spec.sources)",
+      })
+      valid = false
+      ""
+    }
+  }
+  let how = match t.get("how") {
+    Some(String(s)) =>
+      if s == "inner" ||
+        s == "left" ||
+        s == "right" ||
+        s == "full" ||
+        s == "cross" {
+        s
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.how",
+          code: "bad-value",
+          message: "how must be inner, left, right, full or cross",
+        })
+        valid = false
+        ""
+      }
+    _ => {
+      errors.push(SpecError::{
+        path: "\{path}.how",
+        code: "missing-field",
+        message: "join requires how (inner, left, right, full or cross)",
+      })
+      valid = false
+      ""
+    }
+  }
+  let on : String? = match t.get("on") {
+    None => {
+      if valid && how != "cross" {
+        errors.push(SpecError::{
+          path: "\{path}.on",
+          code: "missing-field",
+          message: "join requires on unless how is cross",
+        })
+        valid = false
+      }
+      None
+    }
+    Some(String(s)) =>
+      if s.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.on",
+          code: "bad-value",
+          message: "on must not be empty",
+        })
+        valid = false
+        None
+      } else {
+        Some(s)
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.on",
+        code: "bad-type",
+        message: "on must be a string expression",
+      })
+      valid = false
+      None
+    }
+  }
+  let window_ms = match t.get("window_ms") {
+    Some(Number(n, ..)) => {
+      let v = n.to_int64()
+      if v.to_double() != n || v <= 0L || v > 315576000000L {
+        errors.push(SpecError::{
+          path: "\{path}.window_ms",
+          code: "bad-value",
+          message: "window_ms must be a positive integer up to 10 years",
+        })
+        valid = false
+        0L
+      } else {
+        v
+      }
+    }
+    _ => {
+      errors.push(SpecError::{
+        path: "\{path}.window_ms",
+        code: "missing-field",
+        message: "join requires a positive window_ms",
+      })
+      valid = false
+      0L
+    }
+  }
+  let optional_field = fn(key : String) -> String? {
+    match t.get(key) {
+      None => None
+      Some(String(s)) =>
+        if s.length() == 0 {
+          errors.push(SpecError::{
+            path: "\{path}.\{key}",
+            code: "bad-value",
+            message: "\{key} must not be empty",
+          })
+          valid = false
+          None
+        } else {
+          Some(s)
+        }
+      Some(_) => {
+        errors.push(SpecError::{
+          path: "\{path}.\{key}",
+          code: "bad-type",
+          message: "\{key} must be a string",
+        })
+        valid = false
+        None
+      }
+    }
+  }
+  let left_time_field = optional_field("left_time_field")
+  let right_time_field = optional_field("right_time_field")
+  let time_format = match t.get("time_format") {
+    None => "epoch_ms"
+    Some(String(s)) =>
+      if s == "epoch_ms" || s == "iso8601" {
+        s
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.time_format",
+          code: "bad-value",
+          message: "time_format must be epoch_ms or iso8601",
+        })
+        valid = false
+        ""
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.time_format",
+        code: "bad-type",
+        message: "time_format must be a string",
+      })
+      valid = false
+      ""
+    }
+  }
+  let functions = match t.get("functions") {
+    None => ""
+    Some(String(s)) =>
+      if s.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.functions",
+          code: "bad-value",
+          message: "functions must name a function set",
+        })
+        valid = false
+        ""
+      } else {
+        s
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.functions",
+        code: "bad-type",
+        message: "functions must be a string (a function set name)",
+      })
+      valid = false
+      ""
+    }
+  }
+  if valid {
+    Some(JoinSpec::{
+      right,
+      how,
+      on,
+      window_ms,
+      left_time_field,
+      right_time_field,
+      time_format,
+      functions,
+    })
+  } else {
+    None
+  }
+}
+
+///|
 /// Parses and validates a PipelineSpec document. Returns every
 /// validation error found (empty list means success is impossible:
 /// an `Err` always carries at least one error).
@@ -882,7 +1122,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
         reject_unknown_keys(
           "$.spec",
           body,
-          ["source", "transforms", "topic", "sink", "state"],
+          ["source", "sources", "transforms", "topic", "sink", "state"],
           errors,
         )
         parse_body(body, errors)
@@ -897,11 +1137,12 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
       }
     }
     match (name, parsed_body) {
-      (Some(name), Some((source, transforms, topic, sink, state))) =>
+      (Some(name), Some((source, sources, transforms, topic, sink, state))) =>
         if errors.is_empty() {
           Ok(PipelineSpec::{
             metadata_name: name,
             source,
+            sources,
             transforms,
             topic,
             sink,
@@ -1161,191 +1402,209 @@ fn parse_state(
 }
 
 ///|
-fn parse_body(
-  body : Map[String, Json],
+/// Parses one source object (the primary `source` and each named extra
+/// `sources.<name>`). Kept as one rule so a source accepted for `source` is
+/// accepted for a join input too.
+fn parse_source_object(
+  src : Map[String, Json],
+  path : String,
   errors : Array[SpecError],
-) -> (SourceSpec, Array[TransformSpec], TopicSpec, SinkSpec, String?)? {
-  // source
-  let source : SourceSpec? = match body.get("source") {
-    Some(Object(src)) => {
-      reject_unknown_keys(
-        "$.spec.source",
-        src,
-        [
-          "type", "path", "url", "interval_ms", "name", "from", "group", "headers",
-          "ca",
-        ],
-        errors,
-      )
-      match (src.get("type"), src.get("path"), src.get("url")) {
-        (Some(String("file")), Some(String(path)), _) =>
-          if path.length() == 0 {
-            errors.push(SpecError::{
-              path: "$.spec.source.path",
-              code: "bad-value",
-              message: "path must not be empty",
-            })
-            None
-          } else {
-            Some(FileSource(path))
-          }
-        (Some(String("http")), _, Some(String(url))) => {
-          let ok_scheme = (url.has_prefix("http://") && url.length() > 7) ||
-            (url.has_prefix("https://") && url.length() > 8)
-          if !ok_scheme {
-            errors.push(SpecError::{
-              path: "$.spec.source.url",
-              code: "bad-value",
-              message: "url must start with http:// or https://",
-            })
-            None
-          } else {
-            let is_https = url.has_prefix("https://")
-            match
-              (
-                parse_http_interval(src, errors),
-                parse_http_headers(src, errors, "$.spec.source.headers"),
-                parse_http_ca(src, errors, "$.spec.source.ca"),
-              ) {
-              (Some(interval), Some(headers), Some(ca)) =>
-                // https without a trust anchor is refused HERE, where the
-                // operator can still see which key they typed — not later as an
-                // OpenSSL sentence from a handshake nobody can read. (The shim
-                // verifies with no anchors, so it would fail anyway; a named
-                // refusal is the same outcome with a usable cause.)
-                if is_https && ca.length() == 0 {
-                  errors.push(SpecError::{
-                    path: "$.spec.source.ca",
-                    code: "bad-value",
-                    message: "https sources need ca: the path to the CA bundle that signs the server",
-                  })
-                  None
-                } else {
-                  Some(HttpSource(url, interval, headers, ca))
-                }
-              _ => None
-            }
-          }
-        }
-        (Some(String("http")), _, _) => {
-          errors.push(SpecError::{
-            path: "$.spec.source.url",
-            code: "missing-field",
-            message: "http sources require a url",
-          })
-          None
-        }
-        (Some(String("stdin")), _, _) => Some(StdinSource)
-        (Some(String("topic")), _, _) =>
-          match (src.get("name"), src.get("from")) {
-            (Some(String(name)), from) =>
-              if !valid_topic_name(name) {
-                errors.push(SpecError::{
-                  path: "$.spec.source.name",
-                  code: "bad-name",
-                  message: "must be 1..128 of [a-z0-9._-] (ASCII)",
-                })
-                None
-              } else {
-                match normalize_topic_from(from, errors) {
-                  Some(from) => Some(TopicSource(name, from))
-                  None => None
-                }
-              }
-            (_, _) => {
+) -> SourceSpec? {
+  reject_unknown_keys(
+    "\{path}",
+    src,
+    [
+      "type", "path", "url", "interval_ms", "name", "from", "group", "headers", "ca",
+    ],
+    errors,
+  )
+  match (src.get("type"), src.get("path"), src.get("url")) {
+    (Some(String("file")), Some(String(path)), _) =>
+      if path.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.path",
+          code: "bad-value",
+          message: "path must not be empty",
+        })
+        None
+      } else {
+        Some(FileSource(path))
+      }
+    (Some(String("http")), _, Some(String(url))) => {
+      let ok_scheme = (url.has_prefix("http://") && url.length() > 7) ||
+        (url.has_prefix("https://") && url.length() > 8)
+      if !ok_scheme {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "url must start with http:// or https://",
+        })
+        None
+      } else {
+        let is_https = url.has_prefix("https://")
+        match
+          (
+            parse_http_interval(src, errors),
+            parse_http_headers(src, errors, "\{path}.headers"),
+            parse_http_ca(src, errors, "\{path}.ca"),
+          ) {
+          (Some(interval), Some(headers), Some(ca)) =>
+            // https without a trust anchor is refused HERE, where the
+            // operator can still see which key they typed — not later as an
+            // OpenSSL sentence from a handshake nobody can read. (The shim
+            // verifies with no anchors, so it would fail anyway; a named
+            // refusal is the same outcome with a usable cause.)
+            if is_https && ca.length() == 0 {
               errors.push(SpecError::{
-                path: "$.spec.source.name",
-                code: "missing-field",
-                message: "topic sources require a name (the topic to read)",
+                path: "\{path}.ca",
+                code: "bad-value",
+                message: "https sources need ca: the path to the CA bundle that signs the server",
               })
               None
+            } else {
+              Some(HttpSource(url, interval, headers, ca))
             }
-          }
-        (Some(String("group")), _, _) =>
-          match (src.get("name"), src.get("group")) {
-            (Some(String(name)), Some(String(group))) =>
-              if !valid_topic_name(name) {
-                errors.push(SpecError::{
-                  path: "$.spec.source.name",
-                  code: "bad-name",
-                  message: "must be 1..128 of [a-z0-9._-] (ASCII)",
-                })
-                None
-              } else if !valid_topic_name(group) {
-                errors.push(SpecError::{
-                  path: "$.spec.source.group",
-                  code: "bad-name",
-                  message: "must be 1..128 of [a-z0-9._-] (ASCII)",
-                })
-                None
-              } else {
-                Some(GroupSource(name, group))
-              }
-            (_, _) => {
-              errors.push(SpecError::{
-                path: "$.spec.source",
-                code: "missing-field",
-                message: "group sources require a name (the topic) and a group",
-              })
-              None
-            }
-          }
-        (Some(String("mqtt")), _, Some(String(url))) =>
-          if mqtt_url_ok(url) {
-            Some(MqttSource(url))
-          } else {
+          _ => None
+        }
+      }
+    }
+    (Some(String("http")), _, _) => {
+      errors.push(SpecError::{
+        path: "\{path}.url",
+        code: "missing-field",
+        message: "http sources require a url",
+      })
+      None
+    }
+    (Some(String("stdin")), _, _) => Some(StdinSource)
+    (Some(String("topic")), _, _) =>
+      match (src.get("name"), src.get("from")) {
+        (Some(String(name)), from) =>
+          if !valid_topic_name(name) {
             errors.push(SpecError::{
-              path: "$.spec.source.url",
-              code: "bad-value",
-              message: "mqtt urls look like mqtt://[user:pass@]host[:port]/topic",
+              path: "\{path}.name",
+              code: "bad-name",
+              message: "must be 1..128 of [a-z0-9._-] (ASCII)",
             })
             None
-          }
-        (Some(String("mqtt")), _, _) => {
-          errors.push(SpecError::{
-            path: "$.spec.source.url",
-            code: "missing-field",
-            message: "mqtt sources require a url",
-          })
-          None
-        }
-        (Some(String("kafka")), _, Some(String(url))) =>
-          if kafka_url_ok(url) {
-            Some(KafkaSource(url))
           } else {
-            errors.push(SpecError::{
-              path: "$.spec.source.url",
-              code: "bad-value",
-              message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>]",
-            })
-            None
+            match normalize_topic_from(from, errors) {
+              Some(from) => Some(TopicSource(name, from))
+              None => None
+            }
           }
-        (Some(String("kafka")), _, _) => {
+        (_, _) => {
           errors.push(SpecError::{
-            path: "$.spec.source.url",
+            path: "\{path}.name",
             code: "missing-field",
-            message: "kafka sources require a url",
-          })
-          None
-        }
-        (Some(String(other)), _, _) => {
-          errors.push(SpecError::{
-            path: "$.spec.source.type",
-            code: "bad-value",
-            message: "unknown source type \"\{other}\" (supported: file, http, stdin, mqtt, kafka)",
-          })
-          None
-        }
-        (_, _, _) => {
-          errors.push(SpecError::{
-            path: "$.spec.source",
-            code: "bad-type",
-            message: "type must be one of file/http/stdin with its required fields",
+            message: "topic sources require a name (the topic to read)",
           })
           None
         }
       }
+    (Some(String("group")), _, _) =>
+      match (src.get("name"), src.get("group")) {
+        (Some(String(name)), Some(String(group))) =>
+          if !valid_topic_name(name) {
+            errors.push(SpecError::{
+              path: "\{path}.name",
+              code: "bad-name",
+              message: "must be 1..128 of [a-z0-9._-] (ASCII)",
+            })
+            None
+          } else if !valid_topic_name(group) {
+            errors.push(SpecError::{
+              path: "\{path}.group",
+              code: "bad-name",
+              message: "must be 1..128 of [a-z0-9._-] (ASCII)",
+            })
+            None
+          } else {
+            Some(GroupSource(name, group))
+          }
+        (_, _) => {
+          errors.push(SpecError::{
+            path: "\{path}",
+            code: "missing-field",
+            message: "group sources require a name (the topic) and a group",
+          })
+          None
+        }
+      }
+    (Some(String("mqtt")), _, Some(String(url))) =>
+      if mqtt_url_ok(url) {
+        Some(MqttSource(url))
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "mqtt urls look like mqtt://[user:pass@]host[:port]/topic",
+        })
+        None
+      }
+    (Some(String("mqtt")), _, _) => {
+      errors.push(SpecError::{
+        path: "\{path}.url",
+        code: "missing-field",
+        message: "mqtt sources require a url",
+      })
+      None
     }
+    (Some(String("kafka")), _, Some(String(url))) =>
+      if kafka_url_ok(url) {
+        Some(KafkaSource(url))
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>]",
+        })
+        None
+      }
+    (Some(String("kafka")), _, _) => {
+      errors.push(SpecError::{
+        path: "\{path}.url",
+        code: "missing-field",
+        message: "kafka sources require a url",
+      })
+      None
+    }
+    (Some(String(other)), _, _) => {
+      errors.push(SpecError::{
+        path: "\{path}.type",
+        code: "bad-value",
+        message: "unknown source type \"\{other}\" (supported: file, http, stdin, mqtt, kafka)",
+      })
+      None
+    }
+    (_, _, _) => {
+      errors.push(SpecError::{
+        path: "\{path}",
+        code: "bad-type",
+        message: "type must be one of file/http/stdin with its required fields",
+      })
+      None
+    }
+  }
+}
+
+///|
+
+///|
+fn parse_body(
+  body : Map[String, Json],
+  errors : Array[SpecError],
+) -> (
+  SourceSpec,
+  Array[(String, SourceSpec)],
+  Array[TransformSpec],
+  TopicSpec,
+  SinkSpec,
+  String?,
+)? {
+  // source
+  let source : SourceSpec? = match body.get("source") {
+    Some(Object(src)) => parse_source_object(src, "$.spec.source", errors)
     _ => {
       errors.push(SpecError::{
         path: "$.spec.source",
@@ -1353,6 +1612,65 @@ fn parse_body(
         message: "required object",
       })
       None
+    }
+  }
+  // named extra sources for join inputs (optional); the primary source is
+  // still `source`. Names are the join's `right` handle, so they must be
+  // unique and non-empty; a duplicate would make one source unreachable.
+  let sources : Array[(String, SourceSpec)] = match body.get("sources") {
+    None => []
+    Some(Object(m)) => {
+      let out : Array[(String, SourceSpec)] = []
+      let names : Array[String] = []
+      for pair in m {
+        let (name, value) = pair
+        if name.length() == 0 {
+          errors.push(SpecError::{
+            path: "$.spec.sources",
+            code: "bad-value",
+            message: "source names must not be empty",
+          })
+        } else if names.contains(name) {
+          errors.push(SpecError::{
+            path: "$.spec.sources.\{name}",
+            code: "bad-value",
+            message: "duplicate source name",
+          })
+        } else {
+          names.push(name)
+          match value {
+            Object(src) =>
+              match parse_source_object(src, "$.spec.sources.\{name}", errors) {
+                Some(spec) =>
+                  match spec {
+                    TopicSource(_, _) | GroupSource(_, _) =>
+                      errors.push(SpecError::{
+                        path: "$.spec.sources.\{name}",
+                        code: "bad-value",
+                        message: "extra sources must be connector sources (topic/group are only the primary source)",
+                      })
+                    _ => out.push((name, spec))
+                  }
+                None => ()
+              }
+            _ =>
+              errors.push(SpecError::{
+                path: "$.spec.sources.\{name}",
+                code: "bad-type",
+                message: "source must be an object",
+              })
+          }
+        }
+      }
+      out
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "$.spec.sources",
+        code: "bad-type",
+        message: "sources must be an object of name -> source",
+      })
+      []
     }
   }
   // transforms (optional)
@@ -1369,7 +1687,8 @@ fn parse_body(
             [
               "type", "expr", "functions", "module", "config", "function", "pattern",
               "invert", "method", "url", "body", "headers", "mode", "cassette", "timeout_ms",
-              "filter", "project", "unnest", "key",
+              "filter", "project", "unnest", "key", "right", "how", "on", "window_ms",
+              "left_time_field", "right_time_field", "time_format",
             ],
             errors,
           )
@@ -1703,11 +2022,16 @@ fn parse_body(
                 Some(spec) => out.push(RecordTransform(spec))
                 None => ()
               }
+            Some(String("join")) =>
+              match parse_join_spec(t, path, errors) {
+                Some(spec) => out.push(JoinTransform(spec))
+                None => ()
+              }
             Some(String(other)) =>
               errors.push(SpecError::{
                 path: "\{path}.type",
                 code: "bad-value",
-                message: "unknown transform type \"\{other}\" (supported: expr, wasm, scalar, regex, callout, mbel-record)",
+                message: "unknown transform type \"\{other}\" (supported: expr, wasm, scalar, regex, callout, mbel-record, join)",
               })
             _ =>
               errors.push(SpecError::{
@@ -1733,6 +2057,27 @@ fn parse_body(
         message: "must be an array",
       })
       []
+    }
+  }
+  // A join's right handle must name one of the declared extra sources;
+  // catching it here keeps a typo from becoming a runtime miss.
+  for i, t in transforms {
+    if t is JoinTransform(j) {
+      let mut found = false
+      for _, pair in sources {
+        let (name, _) = pair
+        if name == j.right {
+          found = true
+          break
+        }
+      }
+      if !found {
+        errors.push(SpecError::{
+          path: "$.spec.transforms[\{i}].right",
+          code: "bad-value",
+          message: "join right source '\{j.right}' is not declared in spec.sources",
+        })
+      }
     }
   }
   // topic
@@ -1914,7 +2259,7 @@ fn parse_body(
     (Some(source), Some(topic), Some(sink)) => {
       let state = parse_state(body, topic, errors)
       check_topic_wiring(source, topic, sink, state, errors)
-      Some((source, transforms, topic, sink, state))
+      Some((source, sources, transforms, topic, sink, state))
     }
     (_, _, _) => None
   }

@@ -106,6 +106,9 @@ JSON
 | `spec.transforms[].expr` | mbel 表达式（可选 `functions`：按名引用函数集） |
 | `spec.transforms[].operator` | wasm 算子文件路径（配 `config`，原样透传给算子） |
 | `spec.transforms[].pattern` | `{"type":"regex","pattern":"…"}`：内核自带引擎的**匹配过滤器**（可选 `"invert":true` 取反）；模式在 **apply 期编译**，不支持的构造按名拒绝（子集与边界见 `core/regex` 与案例 14） |
+| `spec.sources.<name>` | 可选命名附加源（join 右输入），连接器源 file/http/stdin/mqtt/kafka；传 `sources: {name: {...}}` |
+| `spec.transforms[].type="mbel-record"` | 记录级 mbel：`filter`/`project`/`unnest`/`key`，可选 `functions`；上下文 `payload`/`meta`/`item` |
+| `spec.transforms[].type="join"` | 双输入窗口连接：`right`（sources 名）、`how`（inner/left/right/full/cross）、`on`、`window_ms`、可选 `left_time_field`/`right_time_field`/`time_format`/`functions`；输出 `{"left":…,"right":…}` |
 | `spec.topic.name` | 主题名（白名单校验，`core/spec::valid_topic_name`） |
 | `spec.sink.type` | `stdout` · `http`（配 `url`） |
 

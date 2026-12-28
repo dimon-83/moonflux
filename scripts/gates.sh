@@ -326,6 +326,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p65-mbel-builtins.sh" scripts/e2e-p65-mbel-builtins.sh
   # mbel-record: record-level filter/project/unnest/key expressions
   step "e2e-p66-record.sh" scripts/e2e-p66-record.sh
+  # join: multi-source windowed two-input join (inner/left/right/full/cross)
+  step "e2e-p67-join.sh" scripts/e2e-p67-join.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

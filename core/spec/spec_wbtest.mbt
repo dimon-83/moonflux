@@ -160,6 +160,91 @@ test "mbel-record rejects an empty node and bad field shapes" {
 }
 
 ///|
+test "join transform parses with a declared extra source" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"file\",\"path\":\"right.jsonl\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"left\",\"on\":\"left.payload.id == right.payload.id\",\"window_ms\":1000,\"left_time_field\":\"ts\",\"right_time_field\":\"ts\"}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Ok(spec) => {
+      assert_eq(spec.sources.length(), 1)
+      assert_true(
+        spec.sources[0].0 == "rights" &&
+        spec.sources[0].1 is FileSource("right.jsonl"),
+      )
+      match spec.transforms[0] {
+        JoinTransform(j) => {
+          assert_eq(j.right, "rights")
+          assert_eq(j.how, "left")
+          assert_eq(j.window_ms, 1000L)
+          assert_eq(j.left_time_field, Some("ts"))
+          assert_eq(j.right_time_field, Some("ts"))
+          assert_eq(j.time_format, "epoch_ms")
+        }
+        _ => abort("expected JoinTransform")
+      }
+    }
+    Err(errors) => abort("join spec rejected: \{errors}")
+  }
+}
+
+///|
+test "join rejects a missing right source, bad how and missing on" {
+  let base = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"file\",\"path\":\"right.jsonl\"}},\"transforms\":[%s],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  let bad_right = base.replace(
+    old="%s",
+    new="{\"type\":\"join\",\"right\":\"nope\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}",
+  )
+  match parse_spec(bad_right) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) { e.message.contains("not declared in spec.sources") }),
+      )
+    Ok(_) => abort("undeclared right source accepted")
+  }
+  let bad_how = base.replace(
+    old="%s",
+    new="{\"type\":\"join\",\"right\":\"rights\",\"how\":\"outer\",\"on\":\"true\",\"window_ms\":1000}",
+  )
+  match parse_spec(bad_how) {
+    Err(errors) => assert_eq(errors[0].code, "bad-value")
+    Ok(_) => abort("bad how accepted")
+  }
+  let missing_on = base.replace(
+    old="%s",
+    new="{\"type\":\"join\",\"right\":\"rights\",\"how\":\"left\",\"window_ms\":1000}",
+  )
+  match parse_spec(missing_on) {
+    Err(errors) =>
+      assert_true(errors.iter().any(fn(e) { e.code == "missing-field" }))
+    Ok(_) => abort("non-cross join without on accepted")
+  }
+  let cross = base.replace(
+    old="%s",
+    new="{\"type\":\"join\",\"right\":\"rights\",\"how\":\"cross\",\"window_ms\":1000}",
+  )
+  match parse_spec(cross) {
+    Ok(_) => ()
+    Err(errors) => abort("cross join without on rejected: \{errors}")
+  }
+}
+
+///|
+test "an extra source may not be a topic or group source" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"topic\",\"name\":\"t2\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) {
+          e.message.contains("extra sources must be connector sources")
+        }),
+      )
+    Ok(_) => abort("topic extra source accepted")
+  }
+}
+
+///|
 test "unknown fields rejected at every level" {
   let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\",\"bogus\":1},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"p\",\"extra\":true},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"},\"wat\":1},\"top\":2}"
   match parse_spec(text) {

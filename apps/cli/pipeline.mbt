@@ -726,7 +726,8 @@ fn group_source_loop(
       for entry in window.entries {
         pulled.push(entry.record)
       }
-      let out_records = match apply_nodes(chain, pulled, state, None) {
+      let out_records = match
+        apply_nodes(chain, pulled, state, None, None, false) {
         Ok(out) => out
         Err(e) => {
           consumer.close()
@@ -912,7 +913,8 @@ fn cluster_topic_source_loop(
     for entry in window.entries {
       pulled.push(entry.record)
     }
-    let out_records = match apply_nodes(chain, pulled, state, None) {
+    let out_records = match
+      apply_nodes(chain, pulled, state, None, None, false) {
       Ok(out) => out
       Err(e) => fail("transform: \{e}")
     }
@@ -1060,7 +1062,8 @@ fn topic_source_loop(
     // right: a run that never asked for continuity should not cause a key to
     // appear in the user's data.
     let progress = if resume { Some(next_cursor) } else { None }
-    let out_records = match apply_nodes(chain, pulled, state, progress) {
+    let out_records = match
+      apply_nodes(chain, pulled, state, progress, None, false) {
       Ok(out) => out
       Err(e) => fail("transform: \{e}")
     }
@@ -1135,6 +1138,52 @@ fn RetryState::recovered(self : RetryState, what : String) -> Unit {
   }
   self.failures = 0
   self.next_delay_ms = RETRY_BASE_MS
+}
+
+///|
+
+///|
+/// The connector source for an extra join input. Topic/group sources are the
+/// primary pipeline input only (their run loops own those offsets), so a
+/// spec.sources entry naming one is refused here with a reason.
+fn extra_source_of(
+  spec : @spec.SourceSpec,
+  now : Int64,
+) -> Result[@connectors.Source, String] {
+  match spec {
+    FileSource(path) => Ok(@connectors.file_source(path, now))
+    HttpSource(url, interval_ms, headers, ca) =>
+      Ok(@connectors.http_source(url, now, interval_ms, headers, ca))
+    StdinSource => Ok(@connectors.stdin_source(now))
+    MqttSource(url) => Ok(@connectors.mqtt_source(url))
+    KafkaSource(url) => Ok(@connectors.kafka_source(url))
+    TopicSource(_, _) | GroupSource(_, _) =>
+      Err(
+        "topic/group sources are only supported as the primary source; use file/http/stdin/mqtt/kafka for a join input",
+      )
+  }
+}
+
+///|
+fn flush_batch(
+  sink : @connectors.Sink,
+  records : Array[@protocol.Record],
+  retry : RetryState,
+) -> Bool {
+  let mut flushed = false
+  while !flushed {
+    if cli_term_requested() != 0 {
+      return false
+    }
+    match (sink.flush)(records) {
+      Ok(_) => {
+        retry.recovered("sink \{sink.name}")
+        flushed = true
+      }
+      Err(e) => retry.wait("sink \{sink.name}", e)
+    }
+  }
+  true
 }
 
 ///|
@@ -1489,103 +1538,125 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Ok(log) => log
     Err(e) => fail(e)
   }
+  let extra_sources : Array[(String, @connectors.Source)] = []
+  for _, pair in applied.spec.sources {
+    let (name, spec) = pair
+    match extra_source_of(spec, now) {
+      Ok(src) => extra_sources.push((name, src))
+      Err(e) => fail("source \{name}: \{e}")
+    }
+  }
+  let extra_done : Map[String, Bool] = {}
   let source_retry = RetryState::new()
   let sink_retry = RetryState::new()
+  let mut main_done = false
+  let mut has_join = false
+  for node in chain {
+    if node is Join(_, _, _) {
+      has_join = true
+    }
+  }
   while true {
     if cli_term_requested() != 0 {
       break
     }
-    let pull = match (source.pull)() {
-      Ok(pull) => {
-        source_retry.recovered("source \{source.name}")
-        pull
-      }
-      Err(e) => {
-        // a long-running source retries; a one-shot source's failure IS the
-        // job's failure (a file that is not there, a single http-get that 404s)
-        if source.retryable {
-          source_retry.wait("source \{source.name}", e)
-          continue
+    let rights : Map[String, Array[@protocol.Record]] = {}
+    let mut any_rights = false
+    for _, pair in extra_sources {
+      let (name, esrc) = pair
+      if !(extra_done.get(name) is Some(true)) {
+        match (esrc.pull)() {
+          Ok(Records(rs)) =>
+            if rs.length() > 0 {
+              rights[name] = rs
+              any_rights = true
+            }
+          Ok(Quiet) => ()
+          Ok(Exhausted) => extra_done[name] = true
+          Err(e) =>
+            if esrc.retryable {
+              warn("warning: source \{name}: \{e}; will retry\n")
+            } else {
+              fail("source \{name}: \{e}")
+            }
         }
-        fail("source \{source.name}: \{e}")
       }
     }
-    match pull {
-      Exhausted => break
-      Quiet => {
-        // idle is not death: say "alive" on a throttled heartbeat, or the run
-        // registry's liveness window reaps a healthy idle poller (decision 105)
-        match session {
-          Some(run) => run.idle(now_ms(), -1L)
-          None => ()
+    let mut main_records : Array[@protocol.Record] = []
+    if !main_done {
+      match (source.pull)() {
+        Ok(Records(rs)) => {
+          source_retry.recovered("source \{source.name}")
+          main_records = rs
         }
-        cli_sleep_ms(50)
+        Ok(Quiet) => ()
+        Ok(Exhausted) => main_done = true
+        Err(e) =>
+          if source.retryable {
+            source_retry.wait("source \{source.name}", e)
+          } else {
+            fail("source \{source.name}: \{e}")
+          }
       }
-      Records(records) =>
-        if records.length() == 0 {
-          // a pull with nothing in it is a quiet poll wearing a data
-          // shape: sleep like one, don't spin — and heartbeat like one too
-          match session {
-            Some(run) => run.idle(now_ms(), -1L)
-            None => ()
-          }
-          cli_sleep_ms(50)
-        } else {
-          let base = match log.append(records) {
-            Ok(base) => base
-            Err(e) => fail("append: \{e}")
-          }
-          // dynamic rules on the consumption path, then the sink.
-          // The chain runs over the WHOLE pulled batch: mbel nodes
-          // filter per record, and batch-shaped nodes (wasm operators,
-          // v2 scalar ceilings) get the batch they were designed for —
-          // a per-record loop used to hand a wasm operator envelopes
-          // of one record and made a per-batch ceiling unenforceable
-          // (P26 found both by writing the ceiling's gate).
-          let entries = match log.read(base, records.length()) {
-            Ok(entries) => entries
-            Err(e) => fail("read: \{e}")
-          }
-          let pulled : Array[@protocol.Record] = []
-          for entry in entries {
-            pulled.push(entry.record)
-          }
-          let out_records = match apply_nodes(chain, pulled, state, None) {
-            Ok(out) => out
-            Err(e) => fail("transform: \{e}")
-          }
-          // The SAME batch is retried until it goes out: a sink that drops a
-          // batch on the first error is a sink that silently loses alerts, and
-          // "the sink was down for a minute" is not a reason to lose one. The
-          // batch is already in the topic, so a restart would replay it — but
-          // the run does not need a restart to keep its promise.
-          let mut flushed = false
-          while !flushed {
-            // A STOP is a stop. Retrying a dead sink forever is deliberate (a
-            // dropped batch is a silently lost alert), but it must not make the
-            // run un-stoppable: without this check a `task stop` would have to be
-            // a SIGKILL, and the run would end `offline` instead of `stopped` —
-            // the very distinction P37-2 exists to keep. Ending here loses
-            // nothing: the batch is already in the source topic, so a restart
-            // replays it (the same argument the retry itself rests on).
-            if cli_term_requested() != 0 {
-              break
-            }
-            match (sink.flush)(out_records) {
-              Ok(_) => {
-                sink_retry.recovered("sink \{sink.name}")
-                flushed = true
-              }
-              Err(e) => sink_retry.wait("sink \{sink.name}", e)
-            }
-          }
-          // a source without offsets reports -1 as progress: the run table
-          // says "no offsets" rather than inventing a position
-          match session {
-            Some(run) => run.batch(-1L, now_ms())
-            None => ()
-          }
-        }
+    }
+    let mut all_extra_done = true
+    for _, pair in extra_sources {
+      let (name, _) = pair
+      if !(extra_done.get(name) is Some(true)) {
+        all_extra_done = false
+      }
+    }
+    if main_done && all_extra_done {
+      break
+    }
+    if main_records.length() == 0 && !any_rights {
+      match session {
+        Some(run) => run.idle(now_ms(), -1L)
+        None => ()
+      }
+      cli_sleep_ms(50)
+      continue
+    }
+    let pulled : Array[@protocol.Record] = []
+    if main_records.length() > 0 {
+      let base = match log.append(main_records) {
+        Ok(base) => base
+        Err(e) => fail("append: \{e}")
+      }
+      let entries = match log.read(base, main_records.length()) {
+        Ok(entries) => entries
+        Err(e) => fail("read: \{e}")
+      }
+      for entry in entries {
+        pulled.push(entry.record)
+      }
+    }
+    let out_records = match
+      apply_nodes(chain, pulled, state, None, Some(rights), false) {
+      Ok(out) => out
+      Err(e) => fail("transform: \{e}")
+    }
+    if out_records.length() > 0 {
+      if !flush_batch(sink, out_records, sink_retry) {
+        break
+      }
+    }
+    match session {
+      Some(run) => run.batch(-1L, now_ms())
+      None => ()
+    }
+  }
+  // Flush outer-join unmatched rows at the end of finite inputs (not on a
+  // signal: a stopped run must not invent rows for a window that did not end).
+  if has_join && cli_term_requested() == 0 {
+    let empty_rights : Map[String, Array[@protocol.Record]] = {}
+    let out_records = match
+      apply_nodes(chain, [], state, None, Some(empty_rights), true) {
+      Ok(out) => out
+      Err(e) => fail("transform: \{e}")
+    }
+    if out_records.length() > 0 {
+      let _ = flush_batch(sink, out_records, sink_retry)
     }
   }
   // the graceful ending. Two reasons reach here, and the run log records which:

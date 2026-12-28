@@ -2,6 +2,7 @@
 package "moonflux/apps/transform"
 
 import {
+  "dimon-83/mbel/ast",
   "dimon-83/mbel/engine",
   "moonbitlang/core/debug",
   "moonflux/core/protocol",
@@ -26,15 +27,51 @@ pub fn check_purity(String) -> Result[Unit, String]
 
 pub fn compile(String) -> Result[Transform, String]
 
+pub fn compile_join(String, String, String?, Int64, String?, String?, String, Array[RuleFunction]) -> Result[JoinTransform, String]
+
 pub fn compile_record(String?, Array[(String, String)], String?, String?, Array[RuleFunction]) -> Result[RecordTransform, String]
 
 pub fn compile_with(String, Array[RuleFunction]) -> Result[Transform, String]
+
+pub fn join_finish(JoinTransform, JoinState) -> Result[Array[@protocol.Record], String]
+
+pub fn join_ingest_both(JoinTransform, JoinState, Array[@protocol.Record], Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
+
+pub fn join_ingest_left(JoinTransform, JoinState, Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
+
+pub fn join_ingest_right(JoinTransform, JoinState, Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
+
+pub fn new_join_state() -> JoinState
 
 pub fn validate_functions(Array[RuleFunction]) -> Result[Unit, String]
 
 // Errors
 
 // Types and methods
+pub struct JoinRow {
+  ts : Int64
+  payload : @ast.Value
+  record : @protocol.Record
+  mut matched : Bool
+}
+
+pub struct JoinState {
+  mut left : Array[JoinRow]
+  mut right : Array[JoinRow]
+  mut watermark : Int64
+  mut has_watermark : Bool
+}
+
+pub struct JoinTransform {
+  right : String
+  how : String
+  on : Transform?
+  window_ms : Int64
+  left_time_field : String?
+  right_time_field : String?
+  time_format : String
+}
+
 pub struct RecordTransform {
   filter : Transform?
   unnest : Transform?

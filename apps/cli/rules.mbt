@@ -28,6 +28,8 @@ priv enum CompiledNode {
   Callout(Callout)
   /// A record-level mbel node (mbel-record): filter/project/unnest/key.
   Record(@transform.RecordTransform)
+  /// A windowed two-input join (M2): right source name, transform, state.
+  Join(String, @transform.JoinTransform, @transform.JoinState)
 }
 
 ///|
@@ -85,6 +87,7 @@ fn resolved_function_sets(
       // a callout is host-side IO: it references no function set
       @spec.CalloutTransform(_callout) => ""
       @spec.RecordTransform(spec) => spec.functions
+      @spec.JoinTransform(spec) => spec.functions
     }
     if name != "" {
       let mut seen = false
@@ -168,6 +171,26 @@ fn compile_node(
         ) {
         Ok(compiled) => Ok(Record(compiled))
         Err(e) => Err("mbel-record: \{e}")
+      }
+    }
+    JoinTransform(spec) => {
+      let functions = match resolve_rule_functions(store, spec.functions) {
+        Ok(functions) => functions
+        Err(e) => return Err(e)
+      }
+      match
+        @transform.compile_join(
+          spec.right,
+          spec.how,
+          spec.on,
+          spec.window_ms,
+          spec.left_time_field,
+          spec.right_time_field,
+          spec.time_format,
+          functions,
+        ) {
+        Ok(joined) => Ok(Join(spec.right, joined, @transform.new_join_state()))
+        Err(e) => Err("join: \{e}")
       }
     }
     CalloutTransform(c) =>
@@ -322,6 +345,8 @@ fn apply_nodes(
   records : Array[@protocol.Record],
   state : StateContext?,
   progress : Int64?,
+  join_rights : Map[String, Array[@protocol.Record]]?,
+  finish_joins : Bool,
 ) -> Result[Array[@protocol.Record], String] {
   // every stateful node's writes for this batch, committed in ONE append at
   // the end (P36): two appends would mean a crash could leave half a batch's
@@ -354,6 +379,42 @@ fn apply_nodes(
         }
         current = out
       }
+      Join(right, jt, js) =>
+        match join_rights {
+          None =>
+            return Err(
+              "a join node needs pipeline run with its right source: the fetch path has no second input",
+            )
+          Some(rights) =>
+            if finish_joins {
+              // Flush outer-unmatched buffers; any records produced by an
+              // earlier join's finish still pass through this join as left.
+              let left_out = match
+                @transform.join_ingest_left(jt, js, current) {
+                Ok(out) => out
+                Err(e) => return Err("join: \{e}")
+              }
+              let tail = match @transform.join_finish(jt, js) {
+                Ok(out) => out
+                Err(e) => return Err("join: \{e}")
+              }
+              current = left_out + tail
+            } else {
+              let input = match rights.get(right) {
+                Some(input) => input
+                None => []
+              }
+              // Both sides of the round are merged by event time, so a
+              // right batch with later timestamps does not make the round's
+              // left rows look late (deterministic left-before-right ties).
+              let out = match
+                @transform.join_ingest_both(jt, js, current, input) {
+                Ok(out) => out
+                Err(e) => return Err("join: \{e}")
+              }
+              current = out
+            }
+        }
       Stateful(instance) => {
         let ctx = match state {
           Some(ctx) => ctx

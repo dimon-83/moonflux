@@ -115,6 +115,11 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
           "mbel",
           "mbel-record: filter=\{match spec.filter { Some(e) => e; None => "-" }} project=\{spec.project.length()} unnest=\{match spec.unnest { Some(e) => e; None => "-" }} key=\{match spec.key { Some(e) => e; None => "-" }}",
         )
+      JoinTransform(spec) =>
+        (
+          "mbel",
+          "join: how=\{spec.how} right=\{spec.right} window_ms=\{spec.window_ms} on=\{match spec.on { Some(e) => e; None => "-" }}",
+        )
     }
     processes.push(Process::{
       name: "transform-\{i}",
