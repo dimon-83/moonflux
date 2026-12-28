@@ -678,13 +678,18 @@ fn group_source_loop(
     }
   }
   adopt_view(cursors, view, base)
-  let extra_sources = match
-    build_extra_feeds(applied, state, data_dir, Some(sc), link, true) {
+  let plane = RuntimePlane::{
+    data_dir,
+    control: Some(sc),
+    link,
+    cluster_data: true,
+  }
+  let extra_sources = match build_extra_feeds(applied, state, plane) {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
+  let delivery = BatchDelivery::new(chain, state, applied, sink, plane)
   let extra_done : Map[String, Bool] = {}
-  let sink_retry = RetryState::new()
   let commit_ms = 1000L
   let mut last_beat = now_ms()
   let mut idle = false
@@ -742,48 +747,17 @@ fn group_source_loop(
         let empty : Map[String, Array[@protocol.Record]] = {}
         empty
       }
-      let batch = match
-        apply_nodes(
-          chain,
-          pulled,
-          state,
-          Some(batch_rights),
-          false,
-          applied.pipeline,
-        ) {
-        Ok(batch) => batch
-        Err(e) => {
-          consumer.close()
-          fail("transform: \{e}")
-        }
-      }
-      let mut flushed = false
-      while !flushed {
-        if cli_term_requested() != 0 {
-          break
-        }
-        match (sink.flush)(batch.records) {
-          Ok(_) => {
-            sink_retry.recovered("sink \{sink.name}")
-            flushed = true
-          }
-          Err(e) => sink_retry.wait("sink \{sink.name}", e)
-        }
-      }
       consumer.close()
-      if !flushed {
+      let delivered = match
+        delivery.deliver(pulled, batch_rights, extra_sources, None, false) {
+        Ok(ok) => ok
+        Err(e) => fail(e)
+      }
+      if !delivered {
         // stopping: do NOT advance past work that was not delivered. State and
         // the group cursor are committed only after the sink flush succeeded.
         break
       }
-      for e in extra_cursor_entries(extra_sources, applied.pipeline) {
-        batch.staged.push(e)
-      }
-      match commit_state(state, batch.staged, None) {
-        Ok(_) => ()
-        Err(e) => fail("state: \{e}")
-      }
-      confirm_extra_feeds(extra_sources)
       cursor.committed = cursor.next
       cursor.next = window.scan_end
       read_any = true
@@ -796,36 +770,14 @@ fn group_source_loop(
     // batch above that consumed them) still go through the chain; an inner
     // join has nothing to pair them with, a right/full join keeps the row.
     if !rights_used && rights.length() > 0 {
-      let batch = match
-        apply_nodes(chain, [], state, Some(rights), false, applied.pipeline) {
-        Ok(batch) => batch
-        Err(e) => fail("transform: \{e}")
+      let delivered = match
+        delivery.deliver([], rights, extra_sources, None, false) {
+        Ok(ok) => ok
+        Err(e) => fail(e)
       }
-      let mut flushed = false
-      while !flushed {
-        if cli_term_requested() != 0 {
-          break
-        }
-        match (sink.flush)(batch.records) {
-          Ok(_) => {
-            sink_retry.recovered("sink \{sink.name}")
-            flushed = true
-          }
-          Err(e) => sink_retry.wait("sink \{sink.name}", e)
-        }
+      if delivered {
+        read_any = true
       }
-      if !flushed {
-        break
-      }
-      for e in extra_cursor_entries(extra_sources, applied.pipeline) {
-        batch.staged.push(e)
-      }
-      match commit_state(state, batch.staged, None) {
-        Ok(_) => ()
-        Err(e) => fail("state: \{e}")
-      }
-      confirm_extra_feeds(extra_sources)
-      read_any = true
     }
     let now = now_ms()
     if now - last_beat >= commit_ms {
@@ -985,13 +937,18 @@ fn cluster_topic_source_loop(
   } else {
     from_cursor
   }
-  let extra_sources = match
-    build_extra_feeds(applied, state, data_dir, Some(sc), link, true) {
+  let plane = RuntimePlane::{
+    data_dir,
+    control: Some(sc),
+    link,
+    cluster_data: true,
+  }
+  let extra_sources = match build_extra_feeds(applied, state, plane) {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
+  let delivery = BatchDelivery::new(chain, state, applied, sink, plane)
   let extra_done : Map[String, Bool] = {}
-  let sink_retry = RetryState::new()
   while cli_term_requested() == 0 {
     let rights = pull_extra_rights(extra_sources, extra_done)
     let window = match
@@ -1014,40 +971,19 @@ fn cluster_topic_source_loop(
         pulled.push(entry.record)
       }
     }
-    let batch = match
-      apply_nodes(chain, pulled, state, Some(rights), false, applied.pipeline) {
-      Ok(batch) => batch
-      Err(e) => fail("transform: \{e}")
+    let progress = if resume && has_window {
+      Some(window.scan_end)
+    } else {
+      None
     }
-    // The same batch is retried until it goes out (a dropped batch is a silently
-    // lost alert) — but a STOP is still a stop: without this check a run stuck on
-    // a dead sink could only be killed, and would end `offline` instead of
-    // `stopped` (P37-2). Ending here loses nothing: the source topic still holds
-    // the batch, and state is not committed until the flush succeeds.
-    let mut flushed = false
-    while !flushed {
-      if cli_term_requested() != 0 {
-        break
-      }
-      match (sink.flush)(batch.records) {
-        Ok(_) => {
-          sink_retry.recovered("sink \{sink.name}")
-          flushed = true
-        }
-        Err(e) => sink_retry.wait("sink \{sink.name}", e)
-      }
+    let delivered = match
+      delivery.deliver(pulled, rights, extra_sources, progress, false) {
+      Ok(ok) => ok
+      Err(e) => fail(e)
     }
-    if !flushed {
+    if !delivered {
       break
     }
-    for e in extra_cursor_entries(extra_sources, applied.pipeline) {
-      batch.staged.push(e)
-    }
-    match commit_state(state, batch.staged, None) {
-      Ok(_) => ()
-      Err(e) => fail("state: \{e}")
-    }
-    confirm_extra_feeds(extra_sources)
     if has_window {
       cursor = window.scan_end
     }
@@ -1132,38 +1068,19 @@ fn topic_source_loop(
       None => fail("--resume without a state context")
     }
   }
-  let extra_sources = match
-    build_extra_feeds(applied, state, data_dir, control, link, false) {
+  let plane = RuntimePlane::{ data_dir, control, link, cluster_data: false, }
+  let extra_sources = match build_extra_feeds(applied, state, plane) {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
+  let delivery = BatchDelivery::new(chain, state, applied, sink, plane)
   let extra_done : Map[String, Bool] = {}
   while true {
     if cli_term_requested() != 0 {
       break
     }
-    let rights : Map[String, Array[@protocol.Record]] = {}
-    let mut any_rights = false
-    for _, pair in extra_sources {
-      let (extra_name, feed) = pair
-      if !(extra_done.get(extra_name) is Some(true)) {
-        match (feed.pull)() {
-          Ok(Records(rs)) =>
-            if rs.length() > 0 {
-              rights[extra_name] = rs
-              any_rights = true
-            }
-          Ok(Quiet) => ()
-          Ok(Exhausted) => extra_done[extra_name] = true
-          Err(e) =>
-            if feed.retryable {
-              warn("warning: source \{extra_name}: \{e}; will retry\n")
-            } else {
-              fail("source \{extra_name}: \{e}")
-            }
-        }
-      }
-    }
+    let rights = pull_extra_rights(extra_sources, extra_done)
+    let any_rights = rights.length() > 0
     let end = log.high_watermark()
     let entries : Array[@log.LogEntry] = if cursor < end {
       match log.read(cursor, topic_source_window) {
@@ -1202,35 +1119,14 @@ fn topic_source_loop(
     // The progress marker is the RESUME feature's bookkeeping, so it exists
     // exactly when resume is in use and only when the main topic advanced.
     let progress = if resume && has_main { Some(next_cursor) } else { None }
-    let batch = match
-      apply_nodes(chain, pulled, state, Some(rights), false, applied.pipeline) {
-      Ok(batch) => batch
-      Err(e) => fail("transform: \{e}")
+    let delivered = match
+      delivery.deliver(pulled, rights, extra_sources, progress, false) {
+      Ok(ok) => ok
+      Err(e) => fail(e)
     }
-    if batch.dead_letters.length() > 0 {
-      let dlq = match applied.spec.dead_letter {
-        Some(topic) => topic
-        None => fail("internal: dead-letter records without spec.dead_letter")
-      }
-      match write_dead_letters(data_dir, dlq, batch.dead_letters) {
-        Ok(_) => ()
-        Err(e) => fail("dead_letter: \{e}")
-      }
+    if !delivered {
+      break
     }
-    if batch.records.length() > 0 {
-      match (sink.flush)(batch.records) {
-        Ok(_) => ()
-        Err(e) => fail("sink \{sink.name}: \{e}")
-      }
-    }
-    for e in extra_cursor_entries(extra_sources, applied.pipeline) {
-      batch.staged.push(e)
-    }
-    match commit_state(state, batch.staged, progress) {
-      Ok(_) => ()
-      Err(e) => fail("state: \{e}")
-    }
-    confirm_extra_feeds(extra_sources)
     if has_main {
       cursor = next_cursor
       match session {
@@ -1449,6 +1345,17 @@ fn extra_source_of(
 }
 
 ///|
+/// The runtime data plane a pipeline runs on: local data dir or cluster
+/// data plane. Source feeds and batch delivery take this instead of asking
+/// every loop to branch on the mode again.
+priv struct RuntimePlane {
+  data_dir : String
+  control : String?
+  link : PeerLink
+  cluster_data : Bool
+}
+
+///|
 priv struct TopicExtraCell {
   mut log : @log.SegmentedLog
   mut cursor : Int64
@@ -1478,16 +1385,16 @@ priv struct GroupExtraCell {
 }
 
 ///|
-/// One extra (right-side) input of a pipeline run: a connector, a local topic
-/// log, or (later) a group member, behind one pull contract. Topic feeds hold
-/// their pending cursor so the loop can commit it with the batch's state only
-/// after the sink flush succeeds; then confirm moves the in-memory cursor.
-priv struct ExtraFeed {
+/// One source feed of a pipeline run: a connector, a (local or cluster) topic,
+/// or a group member, behind one pull contract. A feed stages the state
+/// entries (cursor / progress) that belong to the batch and only confirms them
+/// after the sink flush + state commit succeeded.
+priv struct SourceFeed {
   name : String
   retryable : Bool
   pull : () -> Result[@connectors.SourcePull, String]
-  cell : TopicExtraCell?
-  group : GroupExtraCell?
+  staged : () -> Array[@operator.StateEntry]
+  confirm : () -> Unit
   close : () -> Unit
 }
 
@@ -1497,13 +1404,13 @@ fn extra_cursor_key(pipeline : String, name : String) -> String {
 }
 
 ///|
-fn connector_feed(name : String, src : @connectors.Source) -> ExtraFeed {
-  ExtraFeed::{
+fn connector_feed(name : String, src : @connectors.Source) -> SourceFeed {
+  SourceFeed::{
     name,
     retryable: src.retryable,
     pull: fn() { (src.pull)() },
-    cell: None,
-    group: None,
+    staged: fn() { [] },
+    confirm: fn() { () },
     close: fn() { () },
   }
 }
@@ -1718,10 +1625,10 @@ fn build_group_extra_feed(
   topic : String,
   group : String,
   pipeline : String,
-  control : String?,
-  link : PeerLink,
-) -> Result[ExtraFeed, String] {
-  let sc = match control {
+  plane : RuntimePlane,
+) -> Result[SourceFeed, String] {
+  let link = plane.link
+  let sc = match plane.control {
     Some(sc) => sc
     None =>
       return Err(
@@ -1768,12 +1675,12 @@ fn build_group_extra_feed(
     pending_cursor: None,
     pending_next: 0L,
   }
-  Ok(ExtraFeed::{
+  Ok(SourceFeed::{
     name,
     retryable: true,
     pull: fn() { group_extra_pull(cell) },
-    cell: None,
-    group: Some(cell),
+    staged: fn() { [] },
+    confirm: fn() { confirm_group_extra(cell) },
     close: fn() { close_group_extra(cell) },
   })
 }
@@ -1783,21 +1690,18 @@ fn build_extra_feed(
   name : String,
   spec : @spec.SourceSpec,
   state : StateContext?,
-  data_dir : String,
   pipeline : String,
   now : Int64,
-  control : String?,
-  link : PeerLink,
-  cluster_data : Bool,
-) -> Result[ExtraFeed, String] {
+  plane : RuntimePlane,
+) -> Result[SourceFeed, String] {
   match spec {
     TopicSource(topic, from) => {
-      if cluster_data {
+      if plane.cluster_data {
         return Err(
           "topic extra sources in cluster-data mode are not supported yet; use a connector or group extra source",
         )
       }
-      let log = match open_topic_log_shared(data_dir, topic) {
+      let log = match open_topic_log_shared(plane.data_dir, topic) {
         Ok(log) => log
         Err(e) => return Err("topic source \{topic}: \{e}")
       }
@@ -1832,7 +1736,7 @@ fn build_extra_feed(
         cursor: initial,
         pending: None,
         topic,
-        data_dir,
+        data_dir: plane.data_dir,
       }
       let pull = fn() {
         if cell.pending is Some(_) {
@@ -1862,17 +1766,36 @@ fn build_extra_feed(
         cell.pending = Some(entries[entries.length() - 1].offset + 1L)
         Ok(@connectors.Records(pulled))
       }
-      Ok(ExtraFeed::{
+      Ok(SourceFeed::{
         name,
         retryable: false,
         pull,
-        cell: Some(cell),
-        group: None,
+        staged: fn() {
+          let out : Array[@operator.StateEntry] = []
+          match cell.pending {
+            Some(next) =>
+              out.push(@operator.StateEntry::{
+                key: @utf8.encode(extra_cursor_key(pipeline, name)),
+                value: @utf8.encode(next.to_string()),
+              })
+            None => ()
+          }
+          out
+        },
+        confirm: fn() {
+          match cell.pending {
+            Some(next) => {
+              cell.cursor = next
+              cell.pending = None
+            }
+            None => ()
+          }
+        },
         close: fn() { () },
       })
     }
     GroupSource(topic, group) =>
-      build_group_extra_feed(name, topic, group, pipeline, control, link)
+      build_group_extra_feed(name, topic, group, pipeline, plane)
     _ => {
       let src = match extra_source_of(spec, now) {
         Ok(src) => src
@@ -1887,27 +1810,13 @@ fn build_extra_feed(
 fn build_extra_feeds(
   applied : Applied,
   state : StateContext?,
-  data_dir : String,
-  control : String?,
-  link : PeerLink,
-  cluster_data : Bool,
-) -> Result[Array[(String, ExtraFeed)], String] {
+  plane : RuntimePlane,
+) -> Result[Array[(String, SourceFeed)], String] {
   let now = @env.now().reinterpret_as_int64()
-  let out : Array[(String, ExtraFeed)] = []
+  let out : Array[(String, SourceFeed)] = []
   for _, pair in applied.spec.sources {
     let (name, spec) = pair
-    match
-      build_extra_feed(
-        name,
-        spec,
-        state,
-        data_dir,
-        applied.pipeline,
-        now,
-        control,
-        link,
-        cluster_data,
-      ) {
+    match build_extra_feed(name, spec, state, applied.pipeline, now, plane) {
       Ok(feed) => out.push((name, feed))
       Err(e) => return Err("source \{name}: \{e}")
     }
@@ -1916,53 +1825,29 @@ fn build_extra_feeds(
 }
 
 ///|
-fn extra_cursor_entries(
-  feeds : Array[(String, ExtraFeed)],
-  pipeline : String,
+fn stage_extra_entries(
+  feeds : Array[(String, SourceFeed)],
 ) -> Array[@operator.StateEntry] {
   let out : Array[@operator.StateEntry] = []
   for _, pair in feeds {
-    let (name, feed) = pair
-    match feed.cell {
-      Some(cell) =>
-        match cell.pending {
-          Some(next) =>
-            out.push(@operator.StateEntry::{
-              key: @utf8.encode(extra_cursor_key(pipeline, name)),
-              value: @utf8.encode(next.to_string()),
-            })
-          None => ()
-        }
-      None => ()
+    let (_, feed) = pair
+    for e in (feed.staged)() {
+      out.push(e)
     }
   }
   out
 }
 
 ///|
-fn confirm_extra_feeds(feeds : Array[(String, ExtraFeed)]) -> Unit {
+fn confirm_extra_feeds(feeds : Array[(String, SourceFeed)]) -> Unit {
   for _, pair in feeds {
     let (_, feed) = pair
-    match feed.cell {
-      Some(cell) =>
-        match cell.pending {
-          Some(next) => {
-            cell.cursor = next
-            cell.pending = None
-          }
-          None => ()
-        }
-      None => ()
-    }
-    match feed.group {
-      Some(cell) => confirm_group_extra(cell)
-      None => ()
-    }
+    (feed.confirm)()
   }
 }
 
 ///|
-fn close_extra_feeds(feeds : Array[(String, ExtraFeed)]) -> Unit {
+fn close_extra_feeds(feeds : Array[(String, SourceFeed)]) -> Unit {
   for _, pair in feeds {
     let (_, feed) = pair
     (feed.close)()
@@ -1974,7 +1859,7 @@ fn close_extra_feeds(feeds : Array[(String, ExtraFeed)]) -> Unit {
 /// right-side records. A retryable failure warns; a non-retryable one fails
 /// the run by name (same policy as the connector loop's source errors).
 fn pull_extra_rights(
-  feeds : Array[(String, ExtraFeed)],
+  feeds : Array[(String, SourceFeed)],
   done : Map[String, Bool],
 ) -> Map[String, Array[@protocol.Record]] {
   let rights : Map[String, Array[@protocol.Record]] = {}
@@ -2017,6 +1902,105 @@ fn flush_batch(
     }
   }
   true
+}
+
+///|
+/// Batch delivery is one place for the whole order that used to be copied into
+/// every source loop: apply the chain, write dead letters, flush the sink (stop
+/// aware), stage feed cursors, commit state, then confirm the feeds.
+priv struct BatchDelivery {
+  chain : Array[CompiledNode]
+  state : StateContext?
+  applied : Applied
+  sink : @connectors.Sink
+  plane : RuntimePlane
+  sink_retry : RetryState
+}
+
+///|
+fn BatchDelivery::new(
+  chain : Array[CompiledNode],
+  state : StateContext?,
+  applied : Applied,
+  sink : @connectors.Sink,
+  plane : RuntimePlane,
+) -> BatchDelivery {
+  BatchDelivery::{
+    chain,
+    state,
+    applied,
+    sink,
+    plane,
+    sink_retry: RetryState::new(),
+  }
+}
+
+///|
+/// Writes a batch's dead-letter records using the plane's topic writer. Phase 0
+/// keeps the local writer; cluster writing lands with the RuntimePlane writer
+/// abstraction.
+fn RuntimePlane::write_dead_letters(
+  self : RuntimePlane,
+  topic : String,
+  records : Array[@protocol.Record],
+) -> Result[Unit, String] {
+  if self.cluster_data {
+    return Err(
+      "dead-letter writing in cluster-data mode is not supported yet; it needs a cluster topic writer",
+    )
+  }
+  write_dead_letters(self.data_dir, topic, records)
+}
+
+///|
+/// Delivers one batch and commits its progress. `Ok(true)` means the batch was
+/// applied and committed; `Ok(false)` means the run was stopped while retrying
+/// the sink, so the caller must not advance any cursor.
+fn BatchDelivery::deliver(
+  self : BatchDelivery,
+  pulled : Array[@protocol.Record],
+  rights : Map[String, Array[@protocol.Record]],
+  feeds : Array[(String, SourceFeed)],
+  progress : Int64?,
+  finish : Bool,
+) -> Result[Bool, String] {
+  let batch = match
+    apply_nodes(
+      self.chain,
+      pulled,
+      self.state,
+      Some(rights),
+      finish,
+      self.applied.pipeline,
+    ) {
+    Ok(batch) => batch
+    Err(e) => return Err("transform: \{e}")
+  }
+  if batch.dead_letters.length() > 0 {
+    let dlq = match self.applied.spec.dead_letter {
+      Some(topic) => topic
+      None =>
+        return Err("internal: dead-letter records without spec.dead_letter")
+    }
+    match self.plane.write_dead_letters(dlq, batch.dead_letters) {
+      Ok(_) => ()
+      Err(e) => return Err("dead_letter: \{e}")
+    }
+  }
+  if batch.records.length() > 0 {
+    if !flush_batch(self.sink, batch.records, self.sink_retry) {
+      return Ok(false)
+    }
+  }
+  for e in stage_extra_entries(feeds) {
+    batch.staged.push(e)
+  }
+  match commit_state(self.state, batch.staged, progress) {
+    Ok(_) => ()
+    Err(e) => return Err("state: \{e}")
+  }
+  confirm_extra_feeds(feeds)
+  Ok(true)
 }
 
 ///|
@@ -2366,14 +2350,19 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Ok(log) => log
     Err(e) => fail(e)
   }
-  let extra_sources = match
-    build_extra_feeds(applied, state, data_dir, control, sink_link, false) {
+  let plane = RuntimePlane::{
+    data_dir,
+    control,
+    link: sink_link,
+    cluster_data: false,
+  }
+  let extra_sources = match build_extra_feeds(applied, state, plane) {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
+  let delivery = BatchDelivery::new(chain, state, applied, sink, plane)
   let extra_done : Map[String, Bool] = {}
   let source_retry = RetryState::new()
-  let sink_retry = RetryState::new()
   let mut main_done = false
   let mut has_join = false
   for node in chain {
@@ -2385,28 +2374,8 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     if cli_term_requested() != 0 {
       break
     }
-    let rights : Map[String, Array[@protocol.Record]] = {}
-    let mut any_rights = false
-    for _, pair in extra_sources {
-      let (name, feed) = pair
-      if !(extra_done.get(name) is Some(true)) {
-        match (feed.pull)() {
-          Ok(Records(rs)) =>
-            if rs.length() > 0 {
-              rights[name] = rs
-              any_rights = true
-            }
-          Ok(Quiet) => ()
-          Ok(Exhausted) => extra_done[name] = true
-          Err(e) =>
-            if feed.retryable {
-              warn("warning: source \{name}: \{e}; will retry\n")
-            } else {
-              fail("source \{name}: \{e}")
-            }
-        }
-      }
-    }
+    let rights = pull_extra_rights(extra_sources, extra_done)
+    let any_rights = rights.length() > 0
     let mut main_records : Array[@protocol.Record] = []
     if !main_done {
       match (source.pull)() {
@@ -2456,34 +2425,14 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         pulled.push(entry.record)
       }
     }
-    let batch = match
-      apply_nodes(chain, pulled, state, Some(rights), false, applied.pipeline) {
-      Ok(batch) => batch
-      Err(e) => fail("transform: \{e}")
+    let delivered = match
+      delivery.deliver(pulled, rights, extra_sources, None, false) {
+      Ok(ok) => ok
+      Err(e) => fail(e)
     }
-    if batch.dead_letters.length() > 0 {
-      let dlq = match applied.spec.dead_letter {
-        Some(topic) => topic
-        None => fail("internal: dead-letter records without spec.dead_letter")
-      }
-      match write_dead_letters(data_dir, dlq, batch.dead_letters) {
-        Ok(_) => ()
-        Err(e) => fail("dead_letter: \{e}")
-      }
+    if !delivered {
+      break
     }
-    if batch.records.length() > 0 {
-      if !flush_batch(sink, batch.records, sink_retry) {
-        break
-      }
-    }
-    for e in extra_cursor_entries(extra_sources, applied.pipeline) {
-      batch.staged.push(e)
-    }
-    match commit_state(state, batch.staged, None) {
-      Ok(_) => ()
-      Err(e) => fail("state: \{e}")
-    }
-    confirm_extra_feeds(extra_sources)
     match session {
       Some(run) => run.batch(-1L, now_ms())
       None => ()
@@ -2493,31 +2442,9 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   // signal: a stopped run must not invent rows for a window that did not end).
   if has_join && cli_term_requested() == 0 {
     let empty_rights : Map[String, Array[@protocol.Record]] = {}
-    let batch = match
-      apply_nodes(chain, [], state, Some(empty_rights), true, applied.pipeline) {
-      Ok(batch) => batch
-      Err(e) => fail("transform: \{e}")
-    }
-    if batch.dead_letters.length() > 0 {
-      let dlq = match applied.spec.dead_letter {
-        Some(topic) => topic
-        None => fail("internal: dead-letter records without spec.dead_letter")
-      }
-      match write_dead_letters(data_dir, dlq, batch.dead_letters) {
-        Ok(_) => ()
-        Err(e) => fail("dead_letter: \{e}")
-      }
-    }
-    let flushed = if batch.records.length() > 0 {
-      flush_batch(sink, batch.records, sink_retry)
-    } else {
-      true
-    }
-    if flushed {
-      match commit_state(state, batch.staged, None) {
-        Ok(_) => ()
-        Err(e) => fail("state: \{e}")
-      }
+    let _ = match delivery.deliver([], empty_rights, [], None, true) {
+      Ok(_) => ()
+      Err(e) => fail(e)
     }
   }
   close_extra_feeds(extra_sources)
