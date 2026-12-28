@@ -1,0 +1,4 @@
+{"device":"D-01","ts":1798358400000,"temp_c":81.5,"pressure_kpa":242.0}
+{"device":"D-02","ts":1798358405000,"temp_c":null,"pressure_kpa":238.5}
+{"device":"D-03","ts":1798358410000,"temp_c":76.0,"pressure_kpa":245.0}
+{"device":"D-04","ts":1798358420000,"temp_c":79.0,"pressure_kpa":240.0}

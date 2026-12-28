@@ -1,0 +1,3 @@
+{"id":"D-01","ts":1798358400000,"model":"PT-200","line":"line-a","rated_temp_c":85.0,"unit":"C"}
+{"id":"D-02","ts":1798358400000,"model":"PT-300","line":"line-b","rated_temp_c":80.0,"unit":"C"}
+{"id":"D-03","ts":1798358400000,"model":"PT-200","line":"line-a","rated_temp_c":85.0,"unit":"C"}

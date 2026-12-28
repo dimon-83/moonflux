@@ -149,10 +149,10 @@ eKuiper 的 [IIoT](https://ekuiper.org/docs/zh/v2.0/usecases/iiot.html) 与 [IoV
 
 | 切片 | 内容 | 门禁形态（脚本名按 next 号，落到 `scripts/gates.sh`） |
 | :--- | :--- | :--- |
-| S1 | 任务文档 `cron` + 纯函数 cron 解析/匹配（5 段 UTC）+ runner 触发（同分钟去重、重叠跳过、错过不补、失败不立即重启、stop 禁用）；`pipeline apply` 写入/往返 | `e2e-p77-cron.sh`：到点起、未到点不起、重叠跳过、坏表达式 apply 拒绝、`task stop` 后不再起；`cron` 纯函数 wbtest（边界/非法/cron 语法） |
-| S2 | 游标文件（原子写、损坏拒绝）+ HTTP `mode:"field"` + `{cursor}` 占位符（url/headers）+ 源记录取最大字段 + sink 成功后推进 | `e2e-p78-cron-cursor.sh`：两轮 `since` 只取增量、sink 失败游标不动、坏游标拒绝、占位符/配置不匹配 apply 拒绝 |
-| S3 | 文件 `mode:"offset"`（byte offset 续读）+ 轮换 `on_rotate` | `e2e-p79-file-cursor.sh`：追加文件第二轮只读新增、截短/换 inode 缺省拒绝、`restart` 重读 |
-| S4 | `group` 源 drain（到本轮 HW 提交退出）+ 任务文档与调度整合 | `e2e-p80-group-drain.sh`：两轮不发重复、停机期间到达记录下一轮读到、无新数据立即退出 |
+| S1 | 任务文档 `cron` + 纯函数 cron 解析/匹配（5 段 UTC）+ runner 触发（同分钟去重、重叠跳过、错过不补、失败不立即重启、stop 禁用）；`pipeline apply` 写入/往返 | `e2e-p79-cron.sh`：到点起、未到点不起、重叠跳过、坏表达式 apply 拒绝、`task stop` 后不再起；`cron` 纯函数 wbtest（边界/非法/cron 语法） |
+| S2 | 游标文件（原子写、损坏拒绝）+ HTTP `mode:"field"` + `{cursor}` 占位符（url/headers）+ 源记录取最大字段 + sink 成功后推进 | `e2e-p80-cron-cursor.sh`：两轮 `since` 只取增量、sink 失败游标不动、坏游标拒绝、占位符/配置不匹配 apply 拒绝 |
+| S3 | 文件 `mode:"offset"`（byte offset 续读）+ 轮换 `on_rotate` | `e2e-p81-file-cursor.sh`：追加文件第二轮只读新增、截短/换 inode 缺省拒绝、`restart` 重读 |
+| S4 | `group` 源 drain（到本轮 HW 提交退出）+ 任务文档与调度整合 | `e2e-p82-group-drain.sh`：两轮不发重复、停机期间到达记录下一轮读到、无新数据立即退出 |
 | S5（后续） | 集群游标归属（控制面元数据或状态主题）、Kafka/MQTT 游标模式 | 另立项 |
 
 验收口径沿用 AGENTS §6：内核不变（S1–S4 都在 `apps/cli` + 现有连接器/`core/spec` 的源级配置），`moon test` ≥2 后端、`scripts/gates.sh fast` 全绿、README 决策与 feature-matrix 同步（未实现期间矩阵不标 ✅）。

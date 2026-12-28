@@ -1,0 +1,77 @@
+{
+  "apiVersion": "moonflux.io/v1alpha1",
+  "kind": "Pipeline",
+  "metadata": {
+    "name": "industrial-line-load-aggregate-late"
+  },
+  "spec": {
+    "source": {
+      "type": "file",
+      "path": "examples/industrial/04-line-load-aggregate/late.jsonl"
+    },
+    "topic": {
+      "name": "industrial-line-meter-late"
+    },
+    "state": {
+      "topic": "industrial-line-load-state-late"
+    },
+    "transforms": [
+      {
+        "type": "wasm",
+        "module": "_build/wasm/debug/build/apps/operator-keyfield/operator-keyfield.wasm",
+        "config": {
+          "field": "line"
+        }
+      },
+      {
+        "type": "wasm",
+        "module": "_build/wasm/debug/build/apps/operator-aggregate/operator-aggregate.wasm",
+        "config": {
+          "window": "tumbling",
+          "time_field": "ts",
+          "time_format": "epoch_ms",
+          "window_ms": 600000,
+          "late": "reject",
+          "aggregates": [
+            {
+              "op": "count",
+              "as": "samples"
+            },
+            {
+              "op": "avg",
+              "field": "load_kw",
+              "as": "avg_load_kw"
+            },
+            {
+              "op": "max",
+              "field": "load_kw",
+              "as": "peak_load_kw"
+            },
+            {
+              "op": "min",
+              "field": "load_kw",
+              "as": "min_load_kw"
+            }
+          ]
+        }
+      },
+      {
+        "type": "mbel-record",
+        "filter": "payload.peak_load_kw > 55",
+        "project": {
+          "line": "payload.group",
+          "window_start": "payload.window_start",
+          "window_end": "payload.window_end",
+          "samples": "payload.samples",
+          "avg_load_kw": "payload.avg_load_kw",
+          "peak_load_kw": "payload.peak_load_kw",
+          "min_load_kw": "payload.min_load_kw",
+          "level": "payload.peak_load_kw >= 75 ? \"CRITICAL\" : \"HIGH\""
+        }
+      }
+    ],
+    "sink": {
+      "type": "stdout"
+    }
+  }
+}

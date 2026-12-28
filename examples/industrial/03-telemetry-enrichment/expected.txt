@@ -1,0 +1,4 @@
+{"device":"D-01","ts":1798358400000,"model":"PT-200","line":"line-a","unit":"C","temp_c":81.5,"pressure_kpa":242,"completion":"master"}
+{"device":"D-02","ts":1798358405000,"model":"PT-300","line":"line-b","unit":"C","temp_c":80,"pressure_kpa":238.5,"completion":"master"}
+{"device":"D-03","ts":1798358410000,"model":"PT-200","line":"line-a","unit":"C","temp_c":76,"pressure_kpa":245,"completion":"master"}
+{"device":"D-04","ts":1798358420000,"model":"UNKNOWN","line":"unassigned","unit":"C","temp_c":79,"pressure_kpa":240,"completion":"defaults"}

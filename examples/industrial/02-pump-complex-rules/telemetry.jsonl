@@ -1,0 +1,8 @@
+{"pump":"P-01","ts":1798358400000,"pressure_bar":8.5,"temperature_c":70.0,"vibration_mm":3.0,"flow_m3h":22.0,"running":true,"maintenance":false}
+{"pump":"P-01","ts":1798358460000,"pressure_bar":9.4,"temperature_c":82.0,"vibration_mm":3.1,"flow_m3h":21.0,"running":true,"maintenance":false}
+{"pump":"P-01","ts":1798358520000,"pressure_bar":11.3,"temperature_c":84.0,"vibration_mm":3.2,"flow_m3h":20.5,"running":true,"maintenance":false}
+{"pump":"P-01","ts":1798358580000,"pressure_bar":9.2,"temperature_c":78.0,"vibration_mm":5.2,"flow_m3h":19.0,"running":true,"maintenance":false}
+{"pump":"P-02","ts":1798358400000,"pressure_bar":7.2,"temperature_c":70.0,"vibration_mm":2.0,"flow_m3h":30.0,"running":true,"maintenance":false}
+{"pump":"P-02","ts":1798358460000,"pressure_bar":7.3,"temperature_c":79.5,"vibration_mm":2.1,"flow_m3h":30.0,"running":true,"maintenance":false}
+{"pump":"P-02","ts":1798358520000,"pressure_bar":9.2,"temperature_c":81.0,"vibration_mm":2.2,"flow_m3h":29.0,"running":true,"maintenance":true}
+{"pump":"P-02","ts":1798358580000,"pressure_bar":9.1,"temperature_c":82.0,"vibration_mm":2.3,"flow_m3h":28.0,"running":false,"maintenance":false}

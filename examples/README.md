@@ -7,6 +7,18 @@ are evidence, not illustration: `scripts/e2e-p29-examples.sh` (cases 01–08, 12
 15 legs, no network) and `scripts/e2e-p30-connector-examples.sh` (cases 09–11,
 6 legs against local test peers).
 
+## Industrial scenarios
+
+[`industrial/`](industrial/README.md) is a separate set of realistic industrial
+cases built only on existing capabilities — monitoring alert (consecutive COD
+exceedance + quality/recovery), complex rule (compound conditions + lag trend),
+data completion (device-master join + explicit defaults) and window aggregation
+(tumbling count/avg/max/min + HAVING + late-record refusal). Four frozen
+byte-exact cases plus one refusal leg, gated by
+`scripts/e2e-p78-industrial-scenarios.sh`. Image processing, AI inference,
+industrial-protocol acquisition and cron triggers are explicitly out of scope
+(see the suite README for what exists and what does not).
+
 | case | SDF original | shape | gate leg |
 | :--- | :--- | :--- | :--- |
 | [01-map-mask-ssn](sdf/01-map-mask-ssn/) | `primitives/map`, `dataflows/mask-user-pii`, `packages/mask-ssn` | function-set asset + expr rule | 1 |

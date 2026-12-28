@@ -1,0 +1,4 @@
+{"line":"L1","window_start":1798359000000,"window_end":1798359600000,"samples":3,"avg_load_kw":60,"peak_load_kw":62,"min_load_kw":58,"level":"HIGH"}
+{"line":"L1","window_start":1798359600000,"window_end":1798360200000,"samples":2,"avg_load_kw":56.5,"peak_load_kw":57,"min_load_kw":56,"level":"HIGH"}
+{"line":"L2","window_start":1798358400000,"window_end":1798359000000,"samples":2,"avg_load_kw":74,"peak_load_kw":76,"min_load_kw":72,"level":"CRITICAL"}
+{"line":"L2","window_start":1798359000000,"window_end":1798359600000,"samples":2,"avg_load_kw":57.5,"peak_load_kw":60,"min_load_kw":55,"level":"HIGH"}

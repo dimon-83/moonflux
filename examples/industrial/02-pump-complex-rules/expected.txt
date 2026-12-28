@@ -1,0 +1,4 @@
+{"pump":"P-01","ts":1798358460000,"severity":"WARN","condition":"HIGH_PRESSURE_TEMP","pressure_bar":9.4,"temperature_c":82,"vibration_mm":3.1,"prev_temp_c":70}
+{"pump":"P-01","ts":1798358520000,"severity":"CRITICAL","condition":"HIGH_PRESSURE_TEMP","pressure_bar":11.3,"temperature_c":84,"vibration_mm":3.2,"prev_temp_c":82}
+{"pump":"P-01","ts":1798358580000,"severity":"WARN","condition":"HIGH_PRESSURE_VIBRATION","pressure_bar":9.2,"temperature_c":78,"vibration_mm":5.2,"prev_temp_c":84}
+{"pump":"P-02","ts":1798358460000,"severity":"WARN","condition":"FAST_TEMP_RISE","pressure_bar":7.3,"temperature_c":79.5,"vibration_mm":2.1,"prev_temp_c":70}

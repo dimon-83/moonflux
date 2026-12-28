@@ -1,0 +1,41 @@
+{
+  "apiVersion": "moonflux.io/v1alpha1",
+  "kind": "Pipeline",
+  "metadata": { "name": "industrial-pump-complex-rules" },
+  "spec": {
+    "source": { "type": "file", "path": "examples/industrial/02-pump-complex-rules/telemetry.jsonl" },
+    "topic": { "name": "industrial-pump-telemetry" },
+    "state": { "topic": "industrial-pump-rule-state" },
+    "transforms": [
+      {
+        "type": "wasm",
+        "module": "_build/wasm/debug/build/apps/operator-keyfield/operator-keyfield.wasm",
+        "config": { "field": "pump" }
+      },
+      {
+        "type": "wasm",
+        "module": "_build/wasm/debug/build/apps/operator-analytic/operator-analytic.wasm",
+        "config": {
+          "columns": [
+            { "op": "lag", "field": "temperature_c", "offset": 1, "ignore_null": true, "as": "prev_temp" }
+          ]
+        }
+      },
+      {
+        "type": "mbel-record",
+        "filter": "payload.running == true && payload.maintenance == false && ((payload.pressure_bar >= 9.0 && (payload.temperature_c >= 80.0 || payload.vibration_mm >= 4.5)) || (payload.prev_temp != nil && payload.temperature_c - payload.prev_temp >= 8.0))",
+        "project": {
+          "pump": "payload.pump",
+          "ts": "payload.ts",
+          "severity": "payload.pressure_bar >= 11.0 || payload.temperature_c >= 95.0 ? \"CRITICAL\" : \"WARN\"",
+          "condition": "payload.pressure_bar >= 9.0 && payload.temperature_c >= 80.0 ? \"HIGH_PRESSURE_TEMP\" : (payload.prev_temp != nil && payload.temperature_c - payload.prev_temp >= 8.0) ? \"FAST_TEMP_RISE\" : \"HIGH_PRESSURE_VIBRATION\"",
+          "pressure_bar": "payload.pressure_bar",
+          "temperature_c": "payload.temperature_c",
+          "vibration_mm": "payload.vibration_mm",
+          "prev_temp_c": "payload.prev_temp"
+        }
+      }
+    ],
+    "sink": { "type": "stdout" }
+  }
+}

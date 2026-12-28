@@ -1,0 +1,38 @@
+{
+  "apiVersion": "moonflux.io/v1alpha1",
+  "kind": "Pipeline",
+  "metadata": { "name": "industrial-wastewater-cod-alert" },
+  "spec": {
+    "source": { "type": "file", "path": "examples/industrial/01-wastewater-cod-alert/samples.jsonl" },
+    "topic": { "name": "industrial-wastewater-cod-samples" },
+    "state": { "topic": "industrial-wastewater-cod-alert-state" },
+    "transforms": [
+      {
+        "type": "wasm",
+        "module": "_build/wasm/debug/build/apps/operator-keyfield/operator-keyfield.wasm",
+        "config": { "field": "point" }
+      },
+      {
+        "type": "wasm",
+        "module": "_build/wasm/debug/build/apps/operator-threshold-run/operator-threshold-run.wasm",
+        "config": {
+          "value_field": "cod",
+          "time_field": "ts",
+          "time_format": "epoch_ms",
+          "op": "gt",
+          "threshold": 300,
+          "bucket_ms": 300000,
+          "consecutive": 3,
+          "quality_field": "quality",
+          "good_quality": ["good"],
+          "event_firing": "COD_CONSECUTIVE_EXCEED",
+          "event_resolved": "COD_RECOVERED",
+          "firing_status": "FIRING",
+          "resolved_status": "RESOLVED",
+          "late": "reject"
+        }
+      }
+    ],
+    "sink": { "type": "stdout" }
+  }
+}

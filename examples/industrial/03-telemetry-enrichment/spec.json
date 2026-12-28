@@ -1,0 +1,39 @@
+{
+  "apiVersion": "moonflux.io/v1alpha1",
+  "kind": "Pipeline",
+  "metadata": { "name": "industrial-telemetry-enrichment" },
+  "spec": {
+    "source": { "type": "file", "path": "examples/industrial/03-telemetry-enrichment/telemetry.jsonl" },
+    "sources": {
+      "devices": { "type": "file", "path": "examples/industrial/03-telemetry-enrichment/devices.jsonl" }
+    },
+    "topic": { "name": "industrial-device-telemetry" },
+    "state": { "topic": "industrial-device-enrich-state" },
+    "transforms": [
+      {
+        "type": "join",
+        "right": "devices",
+        "how": "left",
+        "on": "left.payload.device == right.payload.id",
+        "window_ms": 60000,
+        "left_time_field": "ts",
+        "right_time_field": "ts",
+        "time_format": "epoch_ms"
+      },
+      {
+        "type": "mbel-record",
+        "project": {
+          "device": "payload.left.device",
+          "ts": "payload.left.ts",
+          "model": "payload.right == nil ? \"UNKNOWN\" : payload.right.model",
+          "line": "payload.right == nil ? \"unassigned\" : payload.right.line",
+          "unit": "payload.left.unit ?? (payload.right == nil ? \"C\" : payload.right.unit)",
+          "temp_c": "payload.left.temp_c ?? (payload.right == nil ? 25.0 : payload.right.rated_temp_c)",
+          "pressure_kpa": "payload.left.pressure_kpa",
+          "completion": "payload.right == nil ? \"defaults\" : \"master\""
+        }
+      }
+    ],
+    "sink": { "type": "stdout" }
+  }
+}
