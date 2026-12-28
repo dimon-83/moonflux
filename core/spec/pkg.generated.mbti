@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/core/spec"
 
 import {
@@ -21,6 +21,7 @@ pub fn valid_topic_name(String) -> Bool
 // Errors
 
 // Types and methods
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct CalloutSpec {
   method : String
   url : String
@@ -28,9 +29,10 @@ pub(all) struct CalloutSpec {
   headers : Array[(String, String)]
   mode : String
   cassette : String
-  timeout_ms : Int
-} derive(Eq, Show, @debug.Debug)
+  timeout_ms : Int32
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct PipelineSpec {
   metadata_name : String
   source : SourceSpec
@@ -38,16 +40,18 @@ pub(all) struct PipelineSpec {
   topic : TopicSpec
   sink : SinkSpec
   state : String?
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) enum SinkSpec {
   StdoutSink
   HttpSink(String, Array[(String, String)], String)
   MqttSink(String)
   KafkaSink(String)
   TopicSink(String)
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) enum SourceSpec {
   FileSource(String)
   HttpSource(String, Int64, Array[(String, String)], String)
@@ -56,25 +60,28 @@ pub(all) enum SourceSpec {
   KafkaSource(String)
   TopicSource(String, String)
   GroupSource(String, String)
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct SpecError {
   path : String
   code : String
   message : String
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct TopicSpec {
   name : String
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) enum TransformSpec {
   ExprTransform(String, String)
   WasmTransform(String, String)
   ScalarTransform(String)
   RegexTransform(String, Bool)
   CalloutTransform(CalloutSpec)
-} derive(Eq, Show, @debug.Debug)
+}
 
 // Type aliases
 

@@ -22,10 +22,10 @@ let ctx = @ast.ObjectVal([
 
 ```moonbit
 let j = @json.parse("{\"user\": {\"age\": 36}}") catch { _ => abort("bad json") }
-let ctx = @builtin.json_to_value(j) // ObjectVal[("user", ObjectVal[("age", NumVal 36.0)])]
+let ctx = @builtin.json_to_value(j) // ObjectVal[("user", ObjectVal[("age", IntVal 36)])]
 ```
 
-JSON 映射:`null` → `NullVal`,数字 → 浮点 `NumVal`,字符串/布尔/数组/对象 1:1 映射。JSON 数字是 double,因此上下文中超过 2^53 的整数会损失精度;精确整数来自整数字面量与整数运算(见[语言定义](language-definition.md)→ 类型)。
+JSON 映射:`null` → `NullVal`,**取整数值且在 ±(2^53 − 1) 内的数字 → `IntVal`**(精确;`5` 与 `5.0` 在 JSON 层不可区分,都映射为 `IntVal`),其余数字 → 浮点 `NumVal`,字符串/布尔/数组/对象 1:1 映射。达到或超过 2^53 的整数保持 `NumVal` 并损失精度——double 在那里会撞名(2^53 + 1 与 2^53 解析成同一个 double),边界因此拒绝背负它保证不了的精确性。int64 以内的精确大整数仍来自整数字面量与整数运算(见[语言定义](language-definition.md)→ 类型)。
 
 表达式内:
 
@@ -75,6 +75,26 @@ let b = @engine.new()
 
 Range 另有 1e6 元素硬上限。解析预算保护 MoonBit 固定 wasm 栈:过深嵌套(括号/一元链)、超大程序、超出 int64 的整数字面量都在解析期被拒绝。
 
+### 观察门禁执行
+
+上面那些失败消息是固定契约,不带计数。用它看门禁是否触发:
+
+```moonbit
+@engine.Engine::budget_stats(inst)        // [("depth", 2), ("nodes", 1)]
+@engine.Engine::reset_budget_stats(inst)  // 采集进监控指标后清零
+```
+
+每项是 `(原因, 次数)`,按首次触发顺序;`原因` 取 `nodes`、`nesting`、`depth`、`steps`、`memory`、`value_nesting`、`flatten_depth`。普通错误(语法、类型、未知名字)不计入。返回的是快照副本。
+
+门禁有两条边界需要明确写出来:
+
+- **宿主注册的回调不在预算内。** 用 `add_function`/`add_transform`/`add_binary_op` 注册的函数、转换、运算符在"不透明回调边界"后执行宿主代码,引擎无法核算其分配与 CPU;而**表达式定义的函数**(`add_expression_functions`)由引擎求值,因此受预算约束。另外 `0` 会完全关闭某一项——把 `set_limits` 暴露给不可信输入时要当心。
+- **`max_steps` 是分配预算,不是 CPU 预算。** 它在分配点(数组、对象、range、切片、过滤器)计费;纯计算型的长表达式不被它计量。
+
+### 回收引擎状态
+
+实例在两次求值之间保留的唯一状态是编译好的 `matches` 模式缓存(用 `Engine::clear_caches()` 清空)。该缓存有容量上限;但如果嵌入方喂入无界的动态 pattern,应自行定期清理。
+
 ## 配置选项:expr vs mbel
 
 expr 选项 | mbel 状态
@@ -85,7 +105,7 @@ expr 选项 | mbel 状态
 `expr.WithContext("ctx")` | 不可用(无用户函数上下文注入)
 `expr.ConstExpr("fib")` 编译期求值 | 部分:引擎自动对纯字面量子树做常量折叠(`evaluator.constant_fold`);无逐函数 opt-in 标记
 `expr.Patch(...)` AST 改写 | 不可用——见 [Patch](patch.md)
-`expr.Timezone(...)` / 时区对象 | 最小集:`now()`、`duration()`、`date()`(ISO)、`timezone()` = UTC;无 time.Time 对象与 tzdata(已文档化裁剪)
+`expr.Timezone(...)` / 时区对象 | 最小集:`now()`、`duration()`、`date()`(ISO)、`timezone()` = UTC + 固定偏移 IANA 子集(无夏令时的 +08:00/+09:00 时区);无 time.Time 对象,完整 tzdata(含夏令时)为已文档化裁剪
 `expr.Optimize`(12 pass) | 仅常量折叠;其余 optimizer pass 在路线图上
 `expr.MaxNodes` | `set_limits(max_nodes, ...)`(默认 10000)
 内存预算(1e6 单位) | `set_limits(..., max_steps)` 在分配点计费

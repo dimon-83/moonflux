@@ -1,0 +1,16 @@
+{
+  "id": "std.threshold-run",
+  "version": "1.0.0",
+  "abi": 3,
+  "category": "stateful",
+  "summary": "event-time bucket consecutive threshold with alert and recovery",
+  "package": "apps/operator-threshold-run",
+  "artifact": "operator-threshold-run.wasm",
+  "state": {
+    "keyed": true,
+    "encodingVersion": 1
+  },
+  "emits": "on-transition",
+  "deterministic": true,
+  "status": "stable"
+}

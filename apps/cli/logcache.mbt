@@ -46,7 +46,8 @@
 fn log_cache_limit() -> Int32 {
   match @env.get_env_var("MOONFLUX_LOG_CACHE") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) => n
         Err(_) => DEFAULT_LOG_CACHE_LIMIT
       }

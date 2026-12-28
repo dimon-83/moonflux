@@ -208,7 +208,7 @@ pub fn mf_editor_validate(spec_json : String) -> String {
         items.push(Json::object(item))
       }
       let root : Map[String, Json] = {}
-      root["ok"] = false.to_json()
+      root["ok"] = Json::boolean(false)
       root["errors"] = Json::array(items)
       json_bytes(root)
     }
@@ -224,9 +224,9 @@ pub fn mf_editor_validate(spec_json : String) -> String {
         processes.push(Json::object(item))
       }
       let root : Map[String, Json] = {}
-      root["ok"] = true.to_json()
+      root["ok"] = Json::boolean(true)
       root["pipeline"] = Json::string(topology.pipeline)
-      root["runnable"] = @pipeline.runnable(topology).to_json()
+      root["runnable"] = Json::boolean(@pipeline.runnable(topology))
       root["processes"] = Json::array(processes)
       json_bytes(root)
     }
@@ -432,7 +432,7 @@ pub fn mf_editor_build_function_set(form : String) -> String {
   set_map["name"] = Json::string(name)
   set_map["functions"] = Json::array(functions)
   let root : Map[String, Json] = {}
-  root["ok"] = true.to_json()
+  root["ok"] = Json::boolean(true)
   root["asset"] = Json::string(Json::object(set_map).stringify(indent=2))
   json_bytes(root)
 }
@@ -750,7 +750,7 @@ fn decode_function_set_created_reply(payload : Bytes) -> Map[String, Json]? {
 ///|
 fn json_error(message : String) -> String {
   let root : Map[String, Json] = {}
-  root["ok"] = false.to_json()
+  root["ok"] = Json::boolean(false)
   root["error"] = Json::string(message)
   json_bytes(root)
 }

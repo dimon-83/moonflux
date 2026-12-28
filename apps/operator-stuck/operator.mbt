@@ -298,7 +298,7 @@ fn row_of(cfg : StuckConfig, obj : Json) -> Result[Row?, String] {
 /// Every row in a record's value: a JSON array (a poll's reply) or one object.
 fn rows_of(cfg : StuckConfig, value : Bytes) -> Result[Array[Row], String] {
   let text = @utf8.decode_lossy(value[0:value.length()])
-  let parsed = match (try? @json.parse(text)) {
+  let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
     Ok(json) => json
     Err(e) => return Err("record value is not JSON: \{e}")
   }
@@ -367,7 +367,7 @@ fn parse_state(text : String) -> NodeState {
       None => continue
     }
     let (key, value) = pair
-    let num = try? @string.parse_double(value)
+    let num = Ok(@string.parse_double(value)) catch { e => Err(e) }
     match key {
       "n" => st.runs = num.unwrap_or(0.0).to_int64()
       "over_n" => st.over_notice = num.unwrap_or(0.0).to_int64()
@@ -529,12 +529,17 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
       }
       let states : Map[String, NodeState] = {}
       for entry in state_in {
-        let key = match (try? @utf8.decode(entry.key[0:entry.key.length()])) {
+        let key = match
+          (Ok(@utf8.decode(entry.key[0:entry.key.length()])) catch {
+            e => Err(e)
+          }) {
           Ok(text) => text
           Err(_) => return Err("state key is not UTF-8 text")
         }
         let value = match
-          (try? @utf8.decode(entry.value[0:entry.value.length()])) {
+          (Ok(@utf8.decode(entry.value[0:entry.value.length()])) catch {
+            e => Err(e)
+          }) {
           Ok(text) => text
           Err(_) => return Err("state value for \{key} is not UTF-8 text")
         }

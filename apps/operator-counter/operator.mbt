@@ -28,15 +28,17 @@ fn counter() -> @sdk.GuestStatefulOperator {
     process: fn(state, records) {
       let seen : Map[String, Int32] = {}
       for e in state {
-        let k = match (try? @utf8.decode(e.key[0:e.key.length()])) {
+        let k = match
+          (Ok(@utf8.decode(e.key[0:e.key.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("state key is not UTF-8 text")
         }
-        let v = match (try? @utf8.decode(e.value[0:e.value.length()])) {
+        let v = match
+          (Ok(@utf8.decode(e.value[0:e.value.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("state value is not UTF-8 text")
         }
-        seen[k] = match (try? @string.parse_int(v)) {
+        seen[k] = match (Ok(@string.parse_int(v)) catch { e => Err(e) }) {
           Ok(n) => n
           Err(_) => 0
         }
@@ -53,7 +55,8 @@ fn counter() -> @sdk.GuestStatefulOperator {
             "a counter needs a key on every record (produce --key or a key-setting operator)",
           )
         }
-        let k = match (try? @utf8.decode(r.key[0:r.key.length()])) {
+        let k = match
+          (Ok(@utf8.decode(r.key[0:r.key.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("record key is not UTF-8 text")
         }

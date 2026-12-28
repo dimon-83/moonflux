@@ -33,6 +33,21 @@ You can browse and install extra skills here:
 ## Tooling
 
 - `moon fmt` is used to format your code properly.
+  **Toolchain: match the pin.** The repo formats and compiles against the
+  toolchain in `.moonbit-version` (`0.10.19+97801ee1b` = moon CLI
+  `0.1.20261029`), which CI installs. Formatting with an older toolchain
+  leaves the tree unformatted; formatting with a newer one may introduce
+  migrations the pin does not cover. Before bumping the pin, run the
+  three-target suite against the new toolchain and land the bump together
+  with the full `moon info && moon fmt` output in one standalone commit.
+
+- The repo pins its MoonBit toolchain via `.moonbit-version`; the install
+  script takes that moonc-style version directly
+  (`curl ... | bash -s -- "$(cat .moonbit-version)"`). `mooncakes.io` builds
+  documentation with the **latest** toolchain, not the pin — so source must
+  keep compiling on latest even while the pin stays put. That is why the
+  `try?` syntax is gone (removed upstream in October 2026) and why test
+  packages must import core packages explicitly.
 
 - `moon ide` provides project navigation helpers like `peek-def`, `outline`, and
   `find-references`. See $moonbit-agent-guide for details.
@@ -84,6 +99,16 @@ You can browse and install extra skills here:
   assertions on evaluation results cannot see the type. Use explicit kind
   assertions (match `IntVal(_)` vs `NumVal(_)`, see `expr_test/typed_test.mbt`)
   whenever the int/float distinction matters (overflow, `/` vs `%`, `type()`).
+
+- **Test builtins through the standard dialect, not just legacy.** The legacy
+  lexer only produces `NumVal`, so a builtin that matches on `NumVal` works
+  there and silently misbehaves under `eval_expr`, where integer literals are
+  `IntVal`. That is how `sort` returned integer arrays unsorted and `get`
+  returned the fallback for every integer index — both passed the legacy-path
+  tests for as long as they existed. Any builtin that inspects value kinds or
+  orders values needs a case in `engine_test/typed_builtin_test.mbt` (standard
+  dialect, both engines, explicit kinds); legacy-path coverage alone is not
+  coverage.
 
 - **Budgets**: verify budget behavior per engine (node/token limits at parse,
   `max_depth` at eval on BOTH engines, step budget at allocation points) and
@@ -139,15 +164,23 @@ You can browse and install extra skills here:
 
 - `playground/` is a self-contained browser test page: `index.html` plus the
   built `mbel.wasm`. The wasm entry is the `playground/web` package, which
-  exports `eval_expr`, `eval_jexl`, `eval_checked` (each `(expr, env,
-  engine)` where `engine` is `"walk"` or `"vm"`), `eval_with_functions`
-  (`(code, env, funcs_json, mode, engine)` — `mode` is `"eval"`,
-  `"checked"` or `"legacy"`; the env doubles as the custom functions'
-  default bindings), `describe_functions` (`(funcs_json)` → resolved
-  signature list), `disassemble` and
-  `dump_ast` — all taking and returning native JS strings. `web.mbt` mirrors
-  `cmd/main`'s canonical serializer and env parsing (kept in sync by hand;
-  main packages cannot be imported).
+  exports 16 functions (see `playground/mbel.abi.json` for the manifest with
+  every signature): the stateless entries `eval_expr` / `eval_jexl` /
+  `eval_checked` (each `(expr, env, engine)` where `engine` is `"walk"` or
+  `"vm"`), `eval_with_limits` (per-call budgets),
+  `eval_with_functions` (`(code, env, funcs_json, mode, engine)` — `mode`
+  is `"eval"`, `"checked"` or `"legacy"`; the env doubles as the custom
+  functions' default bindings), `describe_functions` (`(funcs_json)` →
+  resolved signature list), the session lifecycle `create_session` /
+  `eval_session` / `describe_session` / `configure_session` /
+  `release_session`, the manifest introspection `describe_abi` /
+  `abi_layout`, and `dump_ast` / `disassemble`. Failures return the
+  `$error` envelope with `$code` (see the manifest's `errorCodes`) and
+  `$pos` where a position exists. `web.mbt` mirrors `cmd/main`'s canonical
+  serializer and env parsing (kept in sync by hand; main packages cannot
+  be imported); the manifest itself is generated from `mbel.abi.json` by
+  `tools/gen_abi_mbt.py` (`playground/web/manifest_generated.mbt` — do not
+  edit by hand).
 
 - Custom functions file (format v1: `{version, functions: [{name,
   params?, body, description?}], env?}`) is loaded by the page's 🧩
@@ -155,22 +188,42 @@ You can browse and install extra skills here:
   is a page-level example environment the engine ignores. Validation is
   authoritative on the wasm side (`parse_user_functions` + engine
   checks, atomic); the page persists the file in localStorage and
-  restores it on load — the wasm is stateless, so embedding hosts must
-  pass the JSON on every call. See docs/{en,zh}/functions.md →
-  "Expression-defined functions" and `playground/functions.example.json`.
+  restores it on load. For repeat calls against one function set prefer a
+  **session** (`create_session` once, then `eval_session` per call) — it
+  amortises registration; with 200 functions the stateless path costs
+  ~0.475 ms per call (~106× a session call). See
+  docs/{en,zh}/functions.md → "Expression-defined functions" and
+  `playground/functions.example.json`.
 
-- Rebuild and deploy the wasm (wasm-gc release):
+- Two artifacts ship, both described by `playground/mbel.abi.json` and
+  verified in CI by `tools/check_abi.mjs` (`--cabi` for the MVP one):
+  `playground/mbel.wasm` (wasm-gc, js-string builtins — JS hosts) and
+  `playground/mbel-cabi.wasm` (wasm MVP target — any host; strings cross
+  as UTF-16LE pointers, u32 char count at `ptr-4`). The C-ABI string
+  convention and the one real trap (the engine owns all linear memory and
+  bump-allocates over host-written scratch, so hosts must re-write input
+  strings before every call) are documented in `playground/mbel-cabi.md`;
+  runnable Python/Rust/Node embedders live in `tools/bindings/`, and
+  `docs/{en,zh}/wasm-embedding.md` is the embedder-facing page.
+
+- Rebuild and deploy both artifacts (release):
 
   ```
   moon build --target wasm-gc --release
   cp _build/wasm-gc/release/build/playground/web/web.wasm playground/mbel.wasm
+  moon build --target wasm --release
+  cp _build/wasm/release/build/playground/web/web.wasm playground/mbel-cabi.wasm
+  node tools/check_abi.mjs && node tools/check_abi.mjs --cabi
   ```
 
 - String interop relies on js-string builtins; keep the three sides in sync:
   `use-js-builtin-string: true` and the explicit `exports` list in
   `playground/web/moon.pkg`; the JS compile options
   `builtins: ["js-string"]` with `importedStringConstants: "_"` in the page
-  script; and the `__moonbit_time_unstable.now` stub (UInt64 nanoseconds)
+  script; and the `__moonbit_time_unstable.now` stub (UInt64 **Unix
+  milliseconds** — JS hosts must return a BigInt; the engine converts ms
+  to its internal nanosecond unit itself, so passing nanoseconds
+  overflows int64)
   the page provides because linking the builtin package pulls in moonrun's
   time FFI. A plain CLI build (`cmd/main`) is not browser-instantiable — it
   only exports `_start` and imports `__moonbit_fs_unstable.*`.
@@ -190,6 +243,31 @@ You can browse and install extra skills here:
   use conventional prefixes with the stage where relevant: `feat(stage4.4.x)`,
   `fix(...)`, `docs(...)`, `refactor(...)`. Docs/metadata may land directly
   on `main`; functional code does not.
+
+- **Gates.** Two independent gates enforce the above. The commit gate
+  (`.githooks/pre-commit`, installed per clone with
+  `git config core.hooksPath .githooks`) runs `moon check` plus `moon test`
+  on the default target; IT DOES NOTHING UNTIL `core.hooksPath` IS SET, and
+  a fresh clone has no gate. CI (`.github/workflows/ci.yml`) runs the full
+  three-target matrix on every push to `main` and every pull request, plus
+  the `abi` job (rebuilds and checks both wasm artifacts — js-string and
+  C-ABI — against the manifest and the time contract in
+  `tools/check_abi.mjs`) and the `notices` job (`tools/check_notices.mjs`:
+  Apache-2.0 LICENSE, both upstream MIT attributions, SPDX headers on
+  every file `THIRD_PARTY_NOTICES.md` lists as covered). Never
+  run `moon fmt` as part of a gate — the pinned toolchain's formatter
+  rewrites unrelated files.
+
+- Resource-gate observability: `Engine::budget_stats()` reports how often
+  each budget was hit (`nodes`, `nesting`, `depth`, `steps`, `memory`,
+  `value_nesting`, `flatten_depth`) and `reset_budget_stats()` clears the
+  counters. Budget *messages* are contract-locked and must not gain extra
+  text — expose new detail through the stats, never by editing the message.
+
+- An embedder that feeds unbounded dynamic `matches` patterns should call
+  `Engine::clear_caches()` on its own schedule; the pattern caches are
+  capacity-bounded (256 compiled / 64 failed) as a backstop, not as a
+  retention policy.
 
 - API changes (public signatures, new entry points) must: run `moon info`
   and review the `.mbti` diff before committing; update README and
@@ -227,10 +305,16 @@ You can browse and install extra skills here:
 - Release checklist (run on `main`):
   1. `moon test` green on native, wasm-gc and js.
   2. Bump `version` in `moon.mod` and add a `CHANGELOG.md` entry in the same
-     commit.
+     commit. The ABI manifest carries that same version: bump
+     `engineVersion` in `playground/mbel.abi.json`, regenerate with
+     `python3 tools/gen_abi_mbt.py`, rebuild both wasm artifacts, and
+     confirm `node tools/check_abi.mjs` plus `--cabi` still pass.
   3. `moon package` and inspect the publish zip.
-  4. Annotated tag `v<version>` on the bump commit.
-  5. `moon publish` — before the first registry publish, fill `repository`
+  4. Annotated tag `v<version>` on the bump commit, pushed to the remote.
+  5. GitHub Release for that tag (`gh release create v<version> --notes-file
+     …`, notes from the CHANGELOG section). A tag without a release is a hole
+     in the published history — 0.5.3 and 0.5.4 shipped without one.
+  6. `moon publish` — before the first registry publish, fill `repository`
      and `description` in `moon.mod`.
 
 - Agent rule: never bump `version`, add a tag, or publish unless the user

@@ -91,13 +91,47 @@ Other syntax:
   `from > to` → empty; works on arrays and strings (string slices are
   character-based in mbel; expr slices bytes — non-ASCII divergence
   documented).
-- `matches` regex: MoonBit core regex is literal-only (documented cut;
-  full regex is a roadmap item). `contains`/`startsWith`/`endsWith` are
-  operators, nil-safe (nil operand → false).
+- `matches` regex: the right operand is an RE2 pattern. It is translated
+  to the MoonBit core engine's dialect and compiled (cached per grammar),
+  so RE2 class shorthands (`\d \D \w \W \s \S`), `.` (any character
+  except newline; `(?s)` for dot-all), character classes including a
+  leading or trailing `-`, POSIX classes, inline flags (`(?i)`, `(?i:…)`,
+  `(?s)`), named groups in both Go spellings, hex escapes (`\xHH`,
+  `\x{H…}`), quoted literals (`\Q…\E`), and **Unicode classes**
+  (`\p{L}`, `\p{Lu}`, `\p{Greek}`, `\p{Han}`, `\p{Any}`, the
+  one-letter `\pL` form and the `\P{…}` negation, also inside a
+  character class) all behave as in RE2 — verified case-by-case against
+  Go's `regexp` (see tools/README.md); the Unicode ranges come from Go's
+  own `unicode` tables. A malformed pattern, or a construct with no core
+  equivalent, raises `invalid regex: …` naming the construct. Documented
+  cuts: `(?m)`, `\D`/`\W`/`\S` inside a character class, in-class
+  `\P{…}`, `(?U)`, and turning `(?i)` back off inside an active `(?i)`
+  scope.
+- `in` membership: on an **array** it compares elements with the same
+  equality as `==` (so `1 in [1.0]` is true, and
+  `9007199254740993 in [9007199254740992]` is false); on a **map or
+  object** it tests keys (`"foo" in {foo: 1}`); on a string it is
+  substring matching in the classic dialect (expr rejects string `in`, a
+  documented divergence). Compile mode type-checks the member like expr
+  (`1 in ["a"]` → `cannot use int as type string in array`,
+  `1 in {a: 1}` → `cannot use int as type string in map key`).
+  `contains`/`startsWith`/`endsWith` are
+  operators, nil-safe (nil operand → false). The full verified surface,
+  the cut list and the divergences are in [Regular expressions](regex.md).
 - `let x = expr; rest` and `a; b; c` sequences — `let` at precedence-0
   sites (top level, parens, arguments, if-branches); lexical scope,
   shadowing allowed (Eval mode); result of a sequence is its last
   expression; sequence/predicate code can read outer lets.
+- Time values: `now()`, `date()` and `duration()` all evaluate to int64
+  nanoseconds (Go's `UnixNano`/`Duration` unit), so time arithmetic is
+  exact int64 addition: `date("2024-01-01") + duration("24h") ==
+  date("2024-01-02")`. `date()` takes Go reference layouts (expr's seven
+  defaults, or one you pass) and applies a numeric offset when the string
+  carries one (`date("2024-01-01T00:00:00+08:00")`); `timezone()` resolves
+  UTC and a fixed-offset IANA subset (the no-DST +08:00/+09:00 zones),
+  where the location's offset is the default the wall-clock fields are
+  read in and a string offset overrides it; the full IANA database
+  (with DST) remains a documented cut.
 - `$env` — the whole context as a value (`len($env)`, `keys($env)`, member
   access all work; cannot be declared).
 
@@ -172,14 +206,31 @@ transforms are registered per engine instance (no reflection — see
 
 - Env is data only: no struct envs, no methods on values (reflection cut);
   method-call syntax parses but raises at lowering.
-- `type()` of floats returns `"number"` (legacy lock) instead of `"float"`.
+- `type()` of floats returns `"float"` in the standard dialect (expr's
+  name) and `"number"` in the classic dialect (JS name). `len()` likewise
+  counts code points in the standard dialect and UTF-16 code units in the
+  classic one — the front end lowers `len`/`type` to a dialect-specific
+  implementation (`expr/lower.mbt`).
 - String `in` (classic dialect) is substring semantics; the standard dialect
   rejects nothing statically there (Eval mode follows legacy substring
   behavior for strings — divergence documented in coverage matrix).
-- String slices are character-based; regex is literal-only; `upper`/`lower`
-  are ASCII-only; time is the minimal UTC/ISO subset; JSON numbers are
-  doubles (integers above 2^53 lose exactness in context data; literals
-  and `toJSON` of int64 are exact).
+- Array `in` is type-checked in Compile mode like expr: a member whose type
+  is not comparable to the element type is a compile error
+  (`1 in ["a"]` → `cannot use int as type string in array`). Numbers are
+  comparable across int/float, `nil` with anything, and a heterogeneous
+  array literal is typed as a plain array rather than rejected. Membership
+  uses the same equality as `==`, so `1 in [1.0]` is `true`. Map-key
+  membership is not supported (documented cut).
+- String slices are character-based; `matches` follows RE2 except for the
+  documented cuts (`(?m)`, `\D`/`\W`/`\S` inside a class, in-class `\P{…}`,
+  `(?U)`, `(?-i)` in an `(?i)` scope);
+  `upper`/`lower`
+  are ASCII-only; time is UTC plus a fixed-offset IANA subset
+  (`Asia/Shanghai` and the other no-DST +08:00/+09:00 zones), with
+  `now()`, `date()` and `duration()` all in int64 nanoseconds so that
+  time and duration arithmetic is exact int64 addition; JSON numbers
+  are doubles (integers above 2^53 lose exactness in context data;
+  literals and `toJSON` of int64 are exact).
 - `//` is a comment (expr parity), not floor division.
 - Bracket predicates `items[.expr]` are accepted (classic-dialect
   compatibility);

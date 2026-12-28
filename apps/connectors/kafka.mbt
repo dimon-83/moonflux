@@ -33,16 +33,18 @@
 ///|
 /// Where a kafka source starts reading. `Earliest`/`Latest` resolve
 /// through ListOffsets (timestamp -2 / -1); `At` is an explicit offset.
+#derive(Debug, Eq, Show)
 pub(all) enum KafkaFrom {
   Earliest
   Latest
   At(Int64)
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A parsed `kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>]`
 /// URL. The topic is the URL's path; the bootstrap address is host:port
 /// (default 9092).
+#derive(Debug)
 pub(all) struct KafkaUrl {
   host : String
   port : Int32
@@ -53,7 +55,7 @@ pub(all) struct KafkaUrl {
   /// container, the codec real brokers' producers use. Absent means
   /// uncompressed — the byte-identical default P20's gate pins.
   gzip : Bool
-} derive(Debug)
+}
 
 ///|
 pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
@@ -79,7 +81,7 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
   }
   let (host, port) = match authority.rev_split_once(":") {
     Some((host, port)) =>
-      match (try? @string.parse_int(port.to_owned())) {
+      match (Ok(@string.parse_int(port.to_owned())) catch { e => Err(e) }) {
         Ok(port) =>
           if port <= 0 || port > 65535 {
             return Err("bad port in kafka url: \{port}")
@@ -103,7 +105,8 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
         Some((key, value)) =>
           match key.to_owned() {
             "partition" =>
-              match (try? @string.parse_int(value.to_owned())) {
+              match
+                (Ok(@string.parse_int(value.to_owned())) catch { e => Err(e) }) {
                 Ok(n) =>
                   if n < 0 {
                     return Err("partition must not be negative in kafka url")
@@ -126,7 +129,7 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
                 "earliest" => from = Earliest
                 "latest" => from = Latest
                 other =>
-                  match (try? @string.parse_int(other)) {
+                  match (Ok(@string.parse_int(other)) catch { e => Err(e) }) {
                     Ok(n) =>
                       if n < 0 {
                         return Err("from offset must not be negative")
@@ -1237,7 +1240,7 @@ fn kafka_open_session(
   if leader != want {
     let (host, port) = match leader.rev_split_once(":") {
       Some((host, port)) =>
-        match (try? @string.parse_int(port.to_owned())) {
+        match (Ok(@string.parse_int(port.to_owned())) catch { e => Err(e) }) {
           Ok(port) => (host.to_owned(), port)
           Err(_) => (leader, 9092)
         }

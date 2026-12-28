@@ -1,22 +1,23 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/apps/operator-sdk"
 
 import {
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
   "moonflux/core/operator",
   "moonflux/core/protocol",
 }
 
 // Values
-pub fn abi_version() -> Int
+pub fn abi_version() -> Int32
 
-pub fn alloc_input(Int) -> Bytes
+pub fn alloc_input(Int32) -> Bytes
 
 pub fn buffered_output() -> Bytes
 
-pub fn config_int(Map[String, Json], String) -> Int?
+pub fn config_int(Map[String, @json.Json], String) -> Int32?
 
-pub fn config_string(Map[String, Json], String) -> String?
+pub fn config_string(Map[String, @json.Json], String) -> String?
 
 pub fn decode_input(Bytes) -> Result[Array[@protocol.Record], String]
 
@@ -30,27 +31,27 @@ pub fn last_error_bytes() -> Bytes
 
 pub fn last_error_text() -> String
 
-pub fn last_status() -> Int
+pub fn last_status() -> Int32
 
-pub fn output_len() -> Int
+pub fn output_len() -> Int32
 
-pub fn parse_config(Bytes) -> Result[Map[String, Json], String]
+pub fn parse_config(Bytes) -> Result[Map[String, @json.Json], String]
 
 pub fn parse_iso8601_ms(String) -> Result[Int64, String]
 
 pub fn passthrough() -> GuestOperator
 
-pub fn run_buffered(GuestOperator, Bytes) -> Int
+pub fn run_buffered(GuestOperator, Bytes) -> Int32
 
 pub fn run_call(GuestOperator, Bytes) -> Result[Bytes, String]
 
 pub fn run_scalar(Array[GuestScalarFn], Bytes) -> Bytes
 
-pub fn run_stateful(GuestStatefulOperator, Bytes) -> Int
+pub fn run_stateful(GuestStatefulOperator, Bytes) -> Int32
 
-pub fn scalar_abi_version() -> Int
+pub fn scalar_abi_version() -> Int32
 
-pub fn state_abi_version() -> Int
+pub fn state_abi_version() -> Int32
 
 pub fn uppercase() -> GuestOperator
 
@@ -75,19 +76,21 @@ pub(all) struct GuestStatefulOperator {
   process : (Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
 }
 
+#derive(Eq, @debug.Debug)
 pub(all) enum JsonScalar {
   ScalarText(String)
   ScalarNumber(Double)
   ScalarBool(Bool)
   ScalarNull
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ScalarKind {
   KStr
   KNum
   KBool
   KArr
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

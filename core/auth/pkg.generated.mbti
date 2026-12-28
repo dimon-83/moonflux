@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/core/auth"
 
 import {
@@ -12,42 +12,46 @@ pub fn authorize_topic(Identity, String, write~ : Bool) -> Result[Unit, String]
 
 pub fn constant_time_eq(String, String) -> Bool
 
-pub fn is_node_command(Int) -> Bool
+pub fn is_node_command(Int32) -> Bool
 
 pub fn parse_role(String) -> Result[Role, String]
 
-pub fn permit(Role, Int) -> Bool
+pub fn permit(Role, Int32) -> Bool
 
 pub fn role_name(Role) -> String
 
 // Errors
 
 // Types and methods
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct Credential {
   name : String
   token : String
   role : Role
   grants : Array[TopicGrant]
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct Identity {
   name : String
   role : Role
   grants : Array[TopicGrant]
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) enum Role {
   Root
   ReadWrite
   ReadOnly
   Node
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct TopicGrant {
   topic : String
   read : Bool
   write : Bool
-} derive(Eq, Show, @debug.Debug)
+}
 
 // Type aliases
 

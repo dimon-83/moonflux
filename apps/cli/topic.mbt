@@ -108,7 +108,8 @@ fn topic_delete(argv : Array[String]) -> Unit {
 ///|
 /// Parses a positive integer flag, with the flag's name in the error.
 fn parse_positive(text : String, flag : String) -> Int32 {
-  let value = match (try? @string.parse_int(text[0:text.length()])) {
+  let value = match
+    (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
     Ok(value) => value
     Err(_) => fail("--\{flag} must be an integer (got '\{text}')")
   }

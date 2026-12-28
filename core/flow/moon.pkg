@@ -1,0 +1,8 @@
+// core/flow: FlowSpec v1 (M1) parser/validator and rule -> operator compiler.
+// Pure computation; no IO, no clock, no third-party dependencies.
+
+import {
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "moonflux/core/spec",
+}

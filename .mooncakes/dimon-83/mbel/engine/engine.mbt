@@ -1,8 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2020 Tom Shawver
 // mbel — MoonBit Expression Language
-// jexl package: top-level API — Jexl class.
+// engine package: top-level API — the Jexl class.
 //
-// Ported from Jexl's lib/Jexl.js. An instance owns its element
+// Ported from Jexl's lib/Jexl.js (TomFrost/Jexl v2.3.0, MIT — see
+// THIRD_PARTY_NOTICES.md at the repository root for the upstream
+// copyright and license text). An instance owns its element
 // registry (operators can be added or removed per instance) and an
 // evaluator Grammar holding transform/function pools and op tables.
 // Because MoonBit is synchronous, eval and evalSync are the same
@@ -41,15 +44,24 @@ pub struct Engine {
   grammar : @evaluator.Grammar
   // Resource budgets, mirroring expr's MaxNodes / memory protections.
   // 0 disables a limit.
-  mut max_nodes : Int
-  mut max_depth : Int
-  mut max_steps : Int
+  mut max_nodes : Int32
+  mut max_depth : Int32
+  mut max_steps : Int32
   mut engine : EngineMode
   // Expression-defined user-function call depth (userfuncs.mbt):
   // incremented per user-function call on this instance so recursion
   // across any registration batch raises instead of overflowing the
   // host stack.
-  mut userfn_depth : Int
+  mut userfn_depth : Int32
+  // Exact arity of every registered user function (checked-mode P2):
+  // call sites in the main expression and in checked bodies are
+  // rejected when the argument count differs.
+  userfn_arities : Array[(String, Int32)]
+  // Resource-gate observability: how often each budget was hit, keyed by
+  // reason ("nodes", "nesting", "depth", "steps", "memory",
+  // "value_nesting"). Budget *messages* are contract-locked (AGENTS.md),
+  // so this is where the outcome of the gate is reported instead.
+  budget_stats : Array[(String, Int32)]
 }
 
 ///|
@@ -69,6 +81,8 @@ pub fn new() -> Engine {
     max_steps: @evaluator.default_max_steps(),
     engine: Walk,
     userfn_depth: 0,
+    userfn_arities: [],
+    budget_stats: [],
   }
 }
 
@@ -79,13 +93,113 @@ pub fn new() -> Engine {
 /// budget options.
 pub fn Engine::set_limits(
   self : Engine,
-  max_nodes : Int,
-  max_depth : Int,
-  max_steps : Int,
+  max_nodes : Int32,
+  max_depth : Int32,
+  max_steps : Int32,
 ) -> Unit {
   self.max_nodes = max_nodes
   self.max_depth = max_depth
   self.max_steps = max_steps
+}
+
+///|
+/// Reads the instance's current budgets as
+/// `(max_nodes, max_depth, max_steps)`. 0 means the guard is disabled.
+/// This is the read side of `set_limits`, so an embedder can report what
+/// an instance is actually running with instead of the compiled default.
+pub fn Engine::limits(self : Engine) -> (Int32, Int32, Int32) {
+  (self.max_nodes, self.max_depth, self.max_steps)
+}
+
+///|
+/// Drops the instance's cross-call caches (the compiled `matches`
+/// patterns). Nothing else is retained between evaluations, so this
+/// returns the instance to its initial memory footprint — an embedder
+/// fed unbounded dynamic patterns can call it periodically instead of
+/// relying on the cache's own capacity bound.
+pub fn Engine::clear_caches(self : Engine) -> Unit {
+  @evaluator.clear_regex_cache(self.grammar)
+}
+
+///|
+/// Maps a budget-error message to the counter it belongs to. Returns
+/// `None` for ordinary errors (syntax, type, unknown name), which are
+/// not resource-gate events. The messages themselves are contract-locked
+/// and must not change, so classification is by the documented wording.
+fn budget_reason(msg : String) -> String? {
+  if msg.contains("expression is too large") {
+    Some("nodes")
+  } else if msg.contains("expression is too deeply nested") {
+    Some("nesting")
+  } else if msg.contains("expression is too deep") {
+    Some("depth")
+  } else if msg.contains("memory budget exceeded") {
+    Some("memory")
+  } else if msg.contains("value nesting too deep") {
+    Some("value_nesting")
+  } else if msg.contains("max depth reached") {
+    Some("flatten_depth")
+  } else {
+    None
+  }
+}
+
+///|
+/// Records one resource-gate event. Called from the stage guards below,
+/// exactly once per failed evaluation stage.
+fn Engine::record_budget_violation(self : Engine, msg : String) -> Unit {
+  match budget_reason(msg) {
+    None => ()
+    Some(reason) => {
+      for i in 0..<self.budget_stats.length() {
+        let (r, n) = self.budget_stats[i]
+        if r == reason {
+          self.budget_stats[i] = (r, n + 1)
+          return
+        }
+      }
+      self.budget_stats.push((reason, 1))
+    }
+  }
+}
+
+///|
+/// Runs one evaluation stage, recording a resource-gate violation before
+/// re-raising. The error is turned into a value first so the grammar and
+/// the counters are never touched inside a handler (the toolchain rejects
+/// cleanup-and-rethrow in `catch`).
+fn[T] Engine::guard_budget(
+  self : Engine,
+  f : () -> T raise EngineError,
+) -> T raise EngineError {
+  let r : Result[T, String] = Ok(f()) catch {
+    EngineError::EngineErr(m) => Err(m)
+  }
+  match r {
+    Ok(v) => v
+    Err(m) => {
+      self.record_budget_violation(m)
+      raise EngineError::EngineErr(m)
+    }
+  }
+}
+
+///|
+/// Snapshot of how often each resource budget has been hit on this
+/// instance, as `(reason, count)` pairs in first-hit order. This is the
+/// gate's monitoring surface: budget messages are fixed strings, so
+/// without it a tripped limit is invisible to the embedder. `reason` is
+/// one of `nodes`, `nesting`, `depth`, `steps`, `memory`,
+/// `value_nesting`, `flatten_depth`.
+pub fn Engine::budget_stats(self : Engine) -> Array[(String, Int32)] {
+  self.budget_stats.copy()
+}
+
+///|
+/// Resets the resource-gate counters (e.g. after scraping them into
+/// metrics). Does not touch the budgets themselves.
+pub fn Engine::reset_budget_stats(self : Engine) -> Unit {
+  self.budget_stats.clear()
 }
 
 ///|
@@ -207,7 +321,7 @@ pub fn Engine::get_function(self : Engine, name : String) -> Fn? {
 pub fn Engine::add_binary_op(
   self : Engine,
   operator : String,
-  precedence : Int,
+  precedence : Int32,
   f : (@ast.Value, @ast.Value) -> @ast.Value,
 ) -> Unit {
   self.upsert_element(
@@ -236,7 +350,7 @@ pub fn Engine::add_binary_op(
 pub fn Engine::add_binary_op_manual(
   self : Engine,
   operator : String,
-  precedence : Int,
+  precedence : Int32,
   f : (@evaluator.Lazy, @evaluator.Lazy) -> @ast.Value raise @evaluator.EvalError,
 ) -> Unit {
   self.upsert_element(
@@ -289,7 +403,7 @@ pub fn Engine::create_expression(
   self : Engine,
   expr_str : String,
 ) -> Expression {
-  Expression::{ engine: self, expr_str, compiled: None, program: None }
+  Expression::{ engine: self, expr_str, compiled: None, program: None, }
 }
 
 ///|

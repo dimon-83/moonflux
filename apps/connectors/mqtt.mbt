@@ -25,13 +25,14 @@
 /// Credentials in the URL travel into the pipeline spec, which is
 /// persisted (`topology.json`): prefer a trusted network or broker-side
 /// ACLs, and know that a URL is not a secret store.
+#derive(Debug)
 pub(all) struct MqttUrl {
   host : String
   port : Int32
   topic : String
   user : String?
   password : String?
-} derive(Debug)
+}
 
 ///|
 pub fn parse_mqtt_url(url : String) -> Result[MqttUrl, String] {
@@ -63,7 +64,7 @@ pub fn parse_mqtt_url(url : String) -> Result[MqttUrl, String] {
   }
   let (host, port) = match hostport.rev_split_once(":") {
     Some((host, port)) =>
-      match (try? @string.parse_int(port.to_owned())) {
+      match (Ok(@string.parse_int(port.to_owned())) catch { e => Err(e) }) {
         Ok(port) =>
           if port <= 0 || port > 65535 {
             return Err("bad port in mqtt url: \{port}")

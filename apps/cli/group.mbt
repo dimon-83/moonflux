@@ -69,7 +69,8 @@ fn group_commit(argv : Array[String]) -> Unit {
   let topic = flags.require("topic")
   let partition = match flags.get("partition") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n >= 0 => n
         _ => fail("--partition expects a non-negative integer, got \{text}")
       }
@@ -77,7 +78,8 @@ fn group_commit(argv : Array[String]) -> Unit {
   }
   let offset = match flags.get("offset") {
     Some(text) =>
-      match (try? @string.parse_int64(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int64(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n >= 0L => n
         _ => fail("--offset expects a non-negative integer, got \{text}")
       }
@@ -85,7 +87,8 @@ fn group_commit(argv : Array[String]) -> Unit {
   }
   let epoch = match flags.get("epoch") {
     Some(text) =>
-      match (try? @string.parse_int64(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int64(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) => n
         _ => fail("--epoch expects an integer, got \{text}")
       }

@@ -121,15 +121,17 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
     process: fn(state_in, records) {
       let counts : Map[String, Int32] = {}
       for e in state_in {
-        let k = match (try? @utf8.decode(e.key[0:e.key.length()])) {
+        let k = match
+          (Ok(@utf8.decode(e.key[0:e.key.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("state key is not UTF-8 text")
         }
-        let v = match (try? @utf8.decode(e.value[0:e.value.length()])) {
+        let v = match
+          (Ok(@utf8.decode(e.value[0:e.value.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("state value is not UTF-8 text")
         }
-        counts[k] = match (try? @string.parse_int(v)) {
+        counts[k] = match (Ok(@string.parse_int(v)) catch { e => Err(e) }) {
           Ok(n) => n
           Err(_) => state.missing
         }
@@ -141,7 +143,8 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
             "a probe needs a key on every record (the word to look up)",
           )
         }
-        let word = match (try? @utf8.decode(r.key[0:r.key.length()])) {
+        let word = match
+          (Ok(@utf8.decode(r.key[0:r.key.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("record key is not UTF-8 text")
         }

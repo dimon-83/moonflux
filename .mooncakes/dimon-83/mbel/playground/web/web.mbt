@@ -21,15 +21,24 @@ fn with_env(
   f : (@engine.Engine, @ast.Value) -> @ast.Value raise @engine.EngineError,
 ) -> String {
   let ctx = json_to_value(@json.parse(env)) catch {
-    _ => return error_out("env is not valid JSON")
+    _ => return code_out("env is not valid JSON", "ENV_JSON")
   }
+  let inst = make_instance(engine)
+  let v = f(inst, ctx) catch { @engine.EngineErr(msg) => return error_out(msg) }
+  canon(v)
+}
+
+///|
+/// A fresh instance with the dialect demo transforms registered and the
+/// execution engine selected. Shared by the stateless entries and by
+/// session creation so both paths see the same baseline.
+fn make_instance(engine : String) -> @engine.Engine {
   let inst = @engine.new()
   register_demo_transforms(inst)
   if engine == "vm" {
     @engine.Engine::set_engine(inst, Vm)
   }
-  let v = f(inst, ctx) catch { @engine.EngineErr(msg) => return error_out(msg) }
-  canon(v)
+  inst
 }
 
 ///|
@@ -119,11 +128,6 @@ pub fn dump_ast(source : String) -> String {
 }
 
 ///|
-fn error_out(msg : String) -> String {
-  "{\"$error\":" + canon_str(msg) + "}"
-}
-
-///|
 /// Parses a JSON object string into an engine context Value. JSON
 /// null maps to NullVal, numbers to NumVal (parsed doubles), objects
 /// to ObjectVal in insertion order. Shared with cmd/main (kept in
@@ -133,7 +137,23 @@ fn json_to_value(j : Json) -> @ast.Value {
     Null => @ast.NullVal
     True => @ast.BoolVal(true)
     False => @ast.BoolVal(false)
-    Number(d, ..) => @ast.NumVal(d)
+    // Integer-exact input (0002 P2a, Decision 4 = (a)): an integer-valued
+    // JSON number within ±(2^53 - 1) maps to IntVal. `5.0` is indistinguishable
+    // from `5` at the Json layer (core keeps the raw repr only for
+    // non-round-trippable numbers) and becomes IntVal too; NaN/±Inf stay
+    // NumVal. The bound is 2^53 - 1, not 2^53: an integer literal at or
+    // beyond 2^53 arrives as Number(double, repr~Some(_)) where the double
+    // already aliases neighbors (2^53 + 1 parses to the same double as 2^53),
+    // so mapping it to IntVal would claim exactness it does not have — such
+    // numbers stay NumVal (documented out of P2a scope; exact repr-based
+    // int64 mapping is future work). Keep in sync with cmd/main/main.mbt and
+    // builtin/helpers.mbt.
+    Number(d, ..) =>
+      if d.floor() == d && Double::abs(d) <= 9007199254740991.0 {
+        @ast.IntVal(d.to_int64())
+      } else {
+        @ast.NumVal(d)
+      }
     String(s) => @ast.StrVal(s)
     Array(xs) => @ast.ArrayVal(xs.map(json_to_value))
     Object(m) => {
@@ -217,7 +237,7 @@ fn canon_str(s : String) -> String {
 }
 
 ///|
-fn hex4(code : Int) -> String {
+fn hex4(code : Int32) -> String {
   let digits = "0123456789abcdef".to_array()
   let out = StringBuilder::new()
   for i in 0..<4 {
@@ -373,7 +393,7 @@ fn parse_user_functions(j : Json) -> Result[Array[UserFnSpec], String] {
     if !has_body {
       return Err("functions[" + i.to_string() + "]: missing \"body\"")
     }
-    specs.push({ name, params, body, description })
+    specs.push({ name, params, body, description, })
   }
   Ok(specs)
 }
@@ -385,11 +405,11 @@ fn parse_user_functions(j : Json) -> Result[Array[UserFnSpec], String] {
 /// order). Page-facing: used to render the function chips.
 pub fn describe_functions(funcs_json : String) -> String {
   let fj = @json.parse(funcs_json) catch {
-    _ => return error_out("functions file is not valid JSON")
+    _ => return code_out("functions file is not valid JSON", "FUNCS_JSON")
   }
   let specs = match parse_user_functions(fj) {
     Ok(specs) => specs
-    Err(msg) => return error_out(msg)
+    Err(msg) => return code_out(msg, functions_file_code(msg))
   }
   let out = StringBuilder::new()
   out.write_string("[")
@@ -403,7 +423,7 @@ pub fn describe_functions(funcs_json : String) -> String {
       Some(ps) => ps
       None =>
         @engine.user_function_params(sp.name, sp.body) catch {
-          @engine.EngineErr(m) => return error_out(m)
+          @engine.EngineErr(m) => return code_out(m, registration_code(m))
         }
     }
     out.write_string("{\"name\":")
@@ -424,8 +444,11 @@ pub fn describe_functions(funcs_json : String) -> String {
 /// "checked" (standard, strict), "legacy" (classic); `engine` selects
 /// "walk" (default) or "vm". The evaluation env doubles as the
 /// functions' default bindings: unpassed parameters fall back to
-/// same-named env keys, explicit arguments win. All failures (file
-/// format, registration, evaluation) return {"$error": "..."}.
+/// same-named env keys, explicit arguments win. In "checked" mode the
+/// bodies are type-checked at registration (lexical params, complete
+/// symbol table) and the expression's calls are checked against the
+/// registered arities. All failures (file format, registration,
+/// evaluation) return {"$error": "..."}.
 pub fn eval_with_functions(
   expr : String,
   env : String,
@@ -434,33 +457,33 @@ pub fn eval_with_functions(
   engine : String,
 ) -> String {
   let ctx = json_to_value(@json.parse(env)) catch {
-    _ => return error_out("env is not valid JSON")
+    _ => return code_out("env is not valid JSON", "ENV_JSON")
   }
   let fj = @json.parse(funcs_json) catch {
-    _ => return error_out("functions file is not valid JSON")
+    _ => return code_out("functions file is not valid JSON", "FUNCS_JSON")
   }
   let specs = match parse_user_functions(fj) {
     Ok(specs) => specs
-    Err(msg) => return error_out(msg)
+    Err(msg) => return code_out(msg, functions_file_code(msg))
   }
-  let inst = @engine.new()
-  register_demo_transforms(inst)
-  if engine == "vm" {
-    @engine.Engine::set_engine(inst, Vm)
-  }
+  let inst = make_instance(engine)
   let defs : Array[@engine.UserFunctionDef] = []
   for sp in specs {
-    defs.push({ name: sp.name, params: sp.params, body: sp.body })
+    defs.push({ name: sp.name, params: sp.params, body: sp.body, })
   }
   // non-object envs simply provide no default bindings
   let defaults : @ast.Value? = match ctx {
     @ast.ObjectVal(_) => Some(ctx)
     _ => None
   }
-  let registered = @engine.Engine::add_expression_functions(
-    inst, defs, defaults,
-  ) catch {
-    @engine.EngineErr(m) => return error_out(m)
+  let registered = try {
+    if mode == "checked" {
+      @engine.Engine::add_expression_functions_checked(inst, defs, defaults)
+    } else {
+      @engine.Engine::add_expression_functions(inst, defs, defaults)
+    }
+  } catch {
+    @engine.EngineErr(m) => return code_out(m, registration_code(m))
   }
   ignore(registered)
   let v = try {

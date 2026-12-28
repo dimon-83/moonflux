@@ -1,4 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
 // mbel expression runner — evaluates Jexl expressions end to end.
+//
+// Runs the Jexl-compatible legacy dialect. The grammar/lexer/parser/
+// evaluator/ast/engine packages it drives are Apache-2.0 AND MIT;
+// the TomFrost/Jexl copyright and MIT text are in
+// THIRD_PARTY_NOTICES.md at the repository root.
 //
 // Usage:
 //   moon run cmd/main -- "<expression>"
@@ -83,7 +89,23 @@ fn json_to_value(j : Json) -> @ast.Value {
     Null => @ast.NullVal
     True => @ast.BoolVal(true)
     False => @ast.BoolVal(false)
-    Number(d, ..) => @ast.NumVal(d)
+    // Integer-exact input (0002 P2a, Decision 4 = (a)): an integer-valued
+    // JSON number within ±(2^53 - 1) maps to IntVal. `5.0` is indistinguishable
+    // from `5` at the Json layer (core keeps the raw repr only for
+    // non-round-trippable numbers) and becomes IntVal too; NaN/±Inf stay
+    // NumVal. The bound is 2^53 - 1, not 2^53: an integer literal at or
+    // beyond 2^53 arrives as Number(double, repr~Some(_)) where the double
+    // already aliases neighbors (2^53 + 1 parses to the same double as 2^53),
+    // so mapping it to IntVal would claim exactness it does not have — such
+    // numbers stay NumVal (documented out of P2a scope; exact repr-based
+    // int64 mapping is future work). Keep in sync with playground/web/web.mbt
+    // and builtin/helpers.mbt.
+    Number(d, ..) =>
+      if d.floor() == d && Double::abs(d) <= 9007199254740991.0 {
+        @ast.IntVal(d.to_int64())
+      } else {
+        @ast.NumVal(d)
+      }
     String(s) => @ast.StrVal(s)
     Array(xs) => @ast.ArrayVal(xs.map(json_to_value))
     Object(m) => {
@@ -193,7 +215,7 @@ fn canon_str(s : String) -> String {
 }
 
 ///|
-fn hex4(code : Int) -> String {
+fn hex4(code : Int32) -> String {
   let digits = "0123456789abcdef".to_array()
   let out = StringBuilder::new()
   for i in 0..<4 {

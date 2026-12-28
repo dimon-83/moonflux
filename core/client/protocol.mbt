@@ -185,19 +185,21 @@ pub const CMD_AUTH = 35
 
 ///|
 /// One member as it travels: who it is and where it can be reached.
+#derive(Debug, Eq, Show)
 pub(all) struct WireGroupMember {
   id : String
   address : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A join (or the initial declaration): the group, the member, and the
 /// topics it wants to consume.
+#derive(Debug, Eq, Show)
 pub(all) struct GroupJoin {
   group : String
   member : WireGroupMember
   topics : Array[String]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_group_join(join : GroupJoin) -> Bytes {
@@ -252,10 +254,11 @@ pub fn decode_group_join(payload : Bytes) -> Result[GroupJoin, String] {
 /// A heartbeat is the same report as a join, without the declaration:
 /// the topics were settled at join, and repeating them would let a
 /// silent member re-declare the world every tick.
+#derive(Debug, Eq, Show)
 pub(all) struct GroupHeartbeat {
   group : String
   member : WireGroupMember
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_group_heartbeat(beat : GroupHeartbeat) -> Bytes {
@@ -290,6 +293,7 @@ pub fn decode_group_heartbeat(
 /// A commit: the member, the epoch it believes in, and where it got to
 /// on one partition. One partition per message keeps the fence
 /// meaningful — a batch spanning partitions could half-apply.
+#derive(Debug, Eq, Show)
 pub(all) struct GroupCommit {
   group : String
   member : String
@@ -297,7 +301,7 @@ pub(all) struct GroupCommit {
   topic : String
   partition : Int32
   offset : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_group_commit(commit : GroupCommit) -> Bytes {
@@ -346,21 +350,23 @@ pub fn decode_group_commit(payload : Bytes) -> Result[GroupCommit, String] {
 /// against, the partitions it holds, the coordinated liveness timeout
 /// (so heartbeats are paced by the coordinator's clock, not the
 /// member's guess), and how far each of its partitions got.
+#derive(Debug, Eq, Show)
 pub(all) struct GroupView {
   group : String
   epoch : Int64
   timeout_ms : Int64
   partitions : Array[WireGroupPartition]
   members : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
+#derive(Debug, Eq, Show)
 pub(all) struct WireGroupPartition {
   topic : String
   partition : Int32
   /// the offset this member should resume from
   committed : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_group_view(view : GroupView) -> Bytes {
@@ -423,12 +429,13 @@ pub fn decode_group_view(payload : Bytes) -> Result[GroupView, String] {
 ///|
 /// One group as an operator sees it: who is in it, and how far each
 /// partition got. Deleted groups are reported by absence.
+#derive(Debug, Eq, Show)
 pub(all) struct GroupDescription {
   group : String
   epoch : Int64
   members : Array[WireGroupMember]
   commits : Array[WireGroupPartition]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_group_description(desc : GroupDescription) -> Bytes {
@@ -503,11 +510,12 @@ pub fn decode_group_description(
 
 ///|
 /// One segment as the wire reports it.
+#derive(Debug, Eq, Show)
 pub(all) struct WireSegment {
   base : Int64
   records : Int64
   bytes : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_wire_segments(segments : Array[WireSegment]) -> Bytes {
@@ -552,6 +560,7 @@ pub fn decode_wire_segments(
 ///|
 /// One rewritten segment, as the wire carries it: the numbers an
 /// operator reads to decide whether the pass was worth its IO.
+#derive(Debug, Eq, Show)
 pub(all) struct WireCompaction {
   base : Int64
   frames_before : Int32
@@ -559,7 +568,7 @@ pub(all) struct WireCompaction {
   dropped_records : Int32
   bytes_before : Int32
   bytes_after : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_wire_compactions(entries : Array[WireCompaction]) -> Bytes {
@@ -692,11 +701,12 @@ pub const PRODUCE_CHUNK_BYTES : Int32 = 4194304
 pub const FETCH_WINDOW_BYTES : Int32 = @protocol.MAX_BATCH_BYTES
 
 ///|
+#derive(Debug, Eq, Show)
 pub(all) struct Frame {
   cmd : Int32
   rid : Int32
   payload : Bytes
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Encodes one frame.
@@ -822,12 +832,13 @@ pub fn decode_error(payload : Bytes) -> (Int32, String) {
 
 ///|
 /// The role a node plays in a cluster.
+#derive(Debug, Eq, Show)
 pub(all) enum NodeRole {
   /// Control plane: owns cluster metadata and elections.
   Sc
   /// Data plane: owns partition logs and serves produce/fetch.
   Spu
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Parses a role name; unknown names are rejected rather than
@@ -856,12 +867,13 @@ pub fn role_name(role : NodeRole) -> String {
 /// per partition and this record is per node (§T21 scope: one
 /// partition per topic, so a single LEO suffices and the per-partition
 /// shape arrives with the placement work in T24).
+#derive(Debug, Eq, Show)
 pub(all) struct NodeRecord {
   id : String
   role : NodeRole
   address : String
   leo : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 fn write_field(buf : @buffer.Buffer, s : String) -> Unit {
@@ -926,6 +938,7 @@ pub fn encode_nodes(records : Array[NodeRecord]) -> Bytes {
 /// They are ONE verb here — the first report registers, every later one is a
 /// heartbeat, and the last one carries `stopped` — because two verbs would mean
 /// two permission checks and two state machines for one fact: "this run, now".
+#derive(Debug, Eq, Show)
 pub(all) struct RunRecord {
   id : String
   task : String
@@ -951,7 +964,7 @@ pub(all) struct RunRecord {
   /// filled in by the table when it serves the list. A reporter leaves it
   /// empty — a run does not get to declare itself offline.
   state : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 
@@ -1120,18 +1133,20 @@ pub fn decode_nodes(payload : Bytes) -> Result[Array[NodeRecord], String] {
 /// topic for now; the struct exists so the command does not have to
 /// change shape when placement starts spreading partitions across
 /// nodes (T24).
+#derive(Debug, Eq, Show)
 pub(all) struct PartitionRef {
   topic : String
   partition : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A SYNC_FETCH request: the partition and the offset to resume from.
+#derive(Debug, Eq, Show)
 pub(all) struct SyncRequest {
   partition : PartitionRef
   from : Int64
   max_records : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_sync_request(request : SyncRequest) -> Bytes {
@@ -1179,6 +1194,7 @@ pub fn decode_sync_request(payload : Bytes) -> Result[SyncRequest, String] {
 /// A leader's answer: raw frame bytes plus the watermarks that were
 /// current when they were read. `base_offset` is where the bytes
 /// start, so the follower can check it is not being handed a hole.
+#derive(Debug, Eq, Show)
 pub(all) struct SyncResponse {
   base_offset : Int64
   record_count : Int32
@@ -1186,7 +1202,7 @@ pub(all) struct SyncResponse {
   log_end_offset : Int64
   /// concatenated frames, byte-identical to the leader's segment
   frames : Bytes
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_sync_response(response : SyncResponse) -> Bytes {
@@ -1245,11 +1261,12 @@ pub fn decode_sync_response(payload : Bytes) -> Result[SyncResponse, String] {
 /// its progress ledger — the node's own view of who its replicas are
 /// comes from the control plane, and a report must be attributable to
 /// one of them (`ProgressLedger::observe` refuses strangers).
+#derive(Debug, Eq, Show)
 pub(all) struct SyncAck {
   partition : PartitionRef
   from : String
   leo : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_sync_ack(ack : SyncAck) -> Bytes {
@@ -1297,13 +1314,14 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
 /// the control plane owns — a node must not invent it — and the reply
 /// is the channel a node already polls, exactly like the nomination
 /// travels in the leader reply (README 决策 20).
+#derive(Debug, Eq, Show)
 pub(all) struct AssignmentView {
   topic : String
   partition : Int32
   leader : String
   replicas : Array[String]
   nominated : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_assignments(assignments : Array[AssignmentView]) -> Bytes {
@@ -1443,6 +1461,7 @@ pub const CMD_FUNCTION_SET_FETCH = 34
 ///|
 /// The cluster pipeline as it travels: a monotonic revision and, when
 /// asked for, the document itself.
+#derive(Debug, Eq, Show)
 pub(all) struct ClusterPipeline {
   revision : Int64
   /// The cluster's TASK-SET document (P37), or empty when the control plane
@@ -1451,7 +1470,7 @@ pub(all) struct ClusterPipeline {
   /// refuses a set document it cannot parse as a spec rather than misreading
   /// it — noisy, never silent.
   document : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_cluster_pipeline(pipeline : ClusterPipeline) -> Bytes {
@@ -1483,6 +1502,7 @@ pub fn decode_cluster_pipeline(
 /// to answer one question honestly: what may retention delete? The
 /// committed prefix bounds it from one side, the slowest consumer from
 /// the other, and only the coordinator knows the second.
+#derive(Debug, Eq, Show)
 pub(all) struct GroupFloor {
   topic : String
   partition : Int32
@@ -1490,7 +1510,7 @@ pub(all) struct GroupFloor {
   /// "absent means zero": absence means no group is consuming this
   /// partition, which is a different fact from "a group is at zero".
   floor : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The assignments payload with the consumer floors appended as an
@@ -1597,11 +1617,12 @@ pub fn decode_assignments_full(
 /// One partition's progress as a node reports it: enough for the
 /// control plane to weigh candidates per partition instead of trusting
 /// one node-level number (P7).
+#derive(Debug, Eq, Show)
 pub(all) struct PartitionReport {
   topic : String
   partition : Int32
   leo : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The node report with its per-partition section. The section is
@@ -1713,6 +1734,7 @@ pub fn decode_partition_ref(payload : Bytes) -> Result[PartitionRef, String] {
 /// leader is a state the caller waits out rather than a fault to
 /// retry. The replica list is what lets the leader build its
 /// progress ledger without inventing members.
+#derive(Debug, Eq, Show)
 pub(all) struct PartitionView {
   leader : String
   /// addresses of every replica, leader included when assigned
@@ -1721,7 +1743,7 @@ pub(all) struct PartitionView {
   /// "" when no election is pending. A node that finds itself here
   /// promotes itself and confirms.
   nominated : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_partition_view(view : PartitionView) -> Bytes {
@@ -1794,10 +1816,11 @@ pub fn decode_offset_info(payload : Bytes) -> Result[(Int64, Int64), String] {
 /// plane accepts it only from the node it offered the partition to,
 /// so a confirmation cannot create leadership — only report the one
 /// it authorized.
+#derive(Debug, Eq, Show)
 pub(all) struct Confirmation {
   partition : PartitionRef
   candidate : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_confirmation(confirmation : Confirmation) -> Bytes {
@@ -1838,11 +1861,12 @@ pub fn decode_confirmation(payload : Bytes) -> Result[Confirmation, String] {
 ///|
 /// A topic declaration as it travels: the same fields as the metadata
 /// store's, encoded with the protocol's conventions.
+#derive(Debug, Eq, Show)
 pub(all) struct WireTopic {
   name : String
   partitions : Int32
   replication_factor : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_wire_topic(topic : WireTopic) -> Bytes {
@@ -2022,13 +2046,14 @@ pub fn decode_partition_ref_opt(
 /// field — a beat IS the claim "I am here and I am available", and silence
 /// is the only way to say otherwise (the control plane derives absence by
 /// sweeping, exactly as it does for nodes and runs).
+#derive(Debug, Eq, Show)
 pub(all) struct WorkerBeat {
   /// The worker id this runner was started with (`--worker`), which is the
   /// name a task's `target` is matched against.
   worker : String
   address : String
   data_dir : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_worker_beat(beat : WorkerBeat) -> Bytes {
@@ -2068,11 +2093,12 @@ pub fn decode_worker_beat(payload : Bytes) -> Result[WorkerBeat, String] {
 /// task list in that case means "I have no opinion", not "run nothing".
 /// A worker that cannot tell those apart would stop running a locally
 /// applied set the moment it was pointed at a fresh control plane.
+#derive(Debug, Eq, Show)
 pub(all) struct WorkerPlacement {
   has_set : Bool
   revision : Int64
   tasks : Array[String]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_worker_placement(placement : WorkerPlacement) -> Bytes {
@@ -2116,6 +2142,7 @@ pub fn decode_worker_placement(
 ///|
 /// One row of the scheduling table: a task, where it declared it wants to
 /// run, who the control plane gave it to, and what is actually happening.
+#derive(Debug, Eq, Show)
 pub(all) struct ScheduleRow {
   task : String
   /// Where the task declared it wants to run: a node id, or "any".
@@ -2129,7 +2156,7 @@ pub(all) struct ScheduleRow {
   /// Why a row is not running. Empty when it is — a reason that has to be
   /// filled in is a reason that gets written.
   reason : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn encode_schedule_rows(rows : Array[ScheduleRow]) -> Bytes {

@@ -126,7 +126,7 @@ fn segment_base_of(name : String) -> Int64? {
       return None
     }
   }
-  let parsed = try? @string.parse_int64(stem)
+  let parsed = Ok(@string.parse_int64(stem)) catch { e => Err(e) }
   match parsed {
     Ok(base) => Some(base)
     Err(_) => None

@@ -162,7 +162,8 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
       let rows : Map[String, Bytes] = {}
       let order : Array[String] = []
       for e in state_in {
-        let k = match (try? @utf8.decode(e.key[0:e.key.length()])) {
+        let k = match
+          (Ok(@utf8.decode(e.key[0:e.key.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("state key is not UTF-8 text")
         }

@@ -246,4 +246,87 @@ partition_bytes "$FOLLOWER_DIR" "$FOLLOWER_LOG"
 cmp -s "$LEADER_LOG" "$FOLLOWER_LOG" || fail "the divergent tail was not actually removed"
 pass "a divergent tail was truncated to the leader's LEO and the discard reported"
 
+# ---- 5. equal-length, different-content divergence is detected --------
+# Legs 1-4 are about "the local tail is longer". A replica whose tail is
+# the same *length* but different bytes looks caught up to a pure-LEO
+# comparison (errata E1), so the replicate round also probes frame
+# content. Staging a 5-record log with different bytes is exactly that
+# shape: the leader's LEO stays 5, so nothing in the LEO arithmetic can
+# notice.
+if [ "$FOLLOWER_ID" = "spu-a" ]; then kill "$A_PID" 2>/dev/null || true; wait "$A_PID" 2>/dev/null || true; A_PID=""; else kill "$B_PID" 2>/dev/null || true; wait "$B_PID" 2>/dev/null || true; B_PID=""; fi
+sleep 0.5
+printf 'zeta\neta\ntheta\niota\nkappa\n' > "$WORK/same-length.txt"
+"$EXE" produce --topic "$TOPIC" --file "$WORK/same-length.txt" --data-dir "$WORK/scratch-eq" > /dev/null \
+  || fail "could not stage an equal-length divergent log"
+read -r HW_BEFORE LEO_BEFORE <<< "$(offsets "$LEADER")"
+[ "$LEO_BEFORE" = "5" ] || fail "the leader's LEO should be 5 before the equal-length leg (got $LEO_BEFORE)"
+for f in "$FOLLOWER_DIR"/topics/"$TOPIC"/partition-0/*.log; do
+  cp "$WORK/scratch-eq/topics/$TOPIC/partition-0/$(basename "$f")" "$f"
+done
+rm -f "$FOLLOWER_DIR"/topics/"$TOPIC"/partition-0/*.idx
+
+NEW_PID="$(start_spu "$FOLLOWER_ID" "$FOLLOWER_PORT" "$FOLLOWER_DIR")"
+if [ "$FOLLOWER_ID" = "spu-a" ]; then A_PID="$NEW_PID"; else B_PID="$NEW_PID"; fi
+wait_listen "$FOLLOWER_PORT" || fail "the follower did not come back after the equal-length stage"
+
+REPORTED=no
+for _ in $(seq 1 80); do
+  if grep -q "divergent prefix: rolled back" "$(log_of "$FOLLOWER_ID")"; then
+    REPORTED=yes
+    break
+  fi
+  sleep 0.25
+done
+[ "$REPORTED" = "yes" ] \
+  || { cat "$(log_of "$FOLLOWER_ID")"; fail "a same-length, different-bytes tail was accepted silently"; }
+grep -q "first mismatch at frame base" "$(log_of "$FOLLOWER_ID")" \
+  || { cat "$(log_of "$FOLLOWER_ID")"; fail "the divergence report does not name the frame base"; }
+
+# the rollback must be followed by re-replication, not by a stuck replica
+CONVERGED=no
+for _ in $(seq 1 80); do
+  partition_bytes "$LEADER_DIR" "$LEADER_LOG"
+  partition_bytes "$FOLLOWER_DIR" "$FOLLOWER_LOG"
+  if cmp -s "$LEADER_LOG" "$FOLLOWER_LOG"; then
+    CONVERGED=yes
+    break
+  fi
+  sleep 0.25
+done
+[ "$CONVERGED" = "yes" ] || fail "the replica did not re-replicate after the equal-length rollback"
+pass "a same-length, different-bytes tail was detected, rolled back and re-replicated"
+
+# ---- 6. the ack is local; --wait-committed turns it into "committed" ---
+# A produce ack is the leader's local durable append (acks=1). A caller
+# that needs the stronger statement asks for it: with the follower alive
+# the watermark covers the batch, so the wait returns; with the follower
+# dead the watermark cannot move, so the wait must fail rather than
+# pretend the batch is safe (docs/production-readiness.md §3.11).
+for _ in $(seq 1 40); do
+  read -r HW LEO <<< "$(offsets "$LEADER")"
+  [ "$HW" = "$LEO" ] && break
+  sleep 0.25
+done
+printf 'committed-a\ncommitted-b\n' > "$WORK/committed.txt"
+"$EXE" produce --topic "$TOPIC" --file "$WORK/committed.txt" --remote "$LEADER" \
+  --wait-committed --wait-ms 5000 > "$WORK/wait-ok.txt" 2>&1 \
+  || { cat "$WORK/wait-ok.txt"; fail "produce --wait-committed failed while the follower was alive"; }
+grep -q "committed: watermark" "$WORK/wait-ok.txt" \
+  || { cat "$WORK/wait-ok.txt"; fail "--wait-committed did not report a covering watermark"; }
+pass "produce --wait-committed returned once the watermark covered the batch"
+
+# now the same call with the follower down: the watermark stalls, so the
+# wait must time out with a structured error (and a non-zero exit)
+if [ "$FOLLOWER_ID" = "spu-a" ]; then kill "$A_PID" 2>/dev/null || true; wait "$A_PID" 2>/dev/null || true; A_PID=""; else kill "$B_PID" 2>/dev/null || true; wait "$B_PID" 2>/dev/null || true; B_PID=""; fi
+sleep 0.5
+printf 'unreplicated\n' > "$WORK/unreplicated.txt"
+if "$EXE" produce --topic "$TOPIC" --file "$WORK/unreplicated.txt" --remote "$LEADER" \
+  --wait-committed --wait-ms 600 > "$WORK/wait-stall.txt" 2>&1; then
+  cat "$WORK/wait-stall.txt"
+  fail "--wait-committed returned success while no replica could confirm"
+fi
+grep -q "not committed after" "$WORK/wait-stall.txt" \
+  || { cat "$WORK/wait-stall.txt"; fail "--wait-committed did not explain why it gave up"; }
+pass "produce --wait-committed failed by name when the follower was down"
+
 echo "E2E-P3-REPL: all green"

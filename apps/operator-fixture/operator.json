@@ -1,0 +1,16 @@
+{
+  "id": "std.fixture",
+  "version": "1.0.0",
+  "abi": 1,
+  "category": "fixture",
+  "summary": "failure-path fixture operator for host tests",
+  "package": "apps/operator-fixture",
+  "artifact": "operator-fixture.wasm",
+  "state": {
+    "keyed": false,
+    "encodingVersion": 0
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "test"
+}

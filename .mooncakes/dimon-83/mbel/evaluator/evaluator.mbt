@@ -1,8 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2020 Tom Shawver
 // mbel — MoonBit Expression Language
 // evaluator package: tree-walking evaluation of parsed expressions.
 //
-// Ported from Jexl's lib/evaluator/Evaluator.js + handlers.js.
+// Ported from Jexl's lib/evaluator/Evaluator.js + handlers.js
+// (TomFrost/Jexl v2.3.0, MIT — see THIRD_PARTY_NOTICES.md at the
+// repository root for the upstream copyright and license text).
+// MoonBit-specific adaptations are original mbel work under Apache-2.0.
 // MoonBit is synchronous, so the JS Promise machinery (Promise and
 // PromiseSync) collapses into plain direct evaluation. The grammar
 // operator tables carry eval functions, exactly like Jexl's
@@ -51,9 +55,13 @@ pub(all) struct Grammar {
   on_demand_ops : Array[(String, FnL)]
   unary_ops : Array[(String, FnU)]
   // Compiled-regex cache for the `matches` operator (expr compiles
-  // string literals at check time; we cache at eval time).
+  // string literals at check time; we cache at eval time). Patterns are
+  // first translated from RE2 syntax — see regex_translate.mbt.
   mut regex_cache : Array[(String, @string.Regex)]
-  mut regex_failed : Array[String]
+  // Patterns that failed to compile, with the message to re-raise. The
+  // message is cached (not recomputed) so a repeated evaluation reports
+  // exactly the same text.
+  mut regex_failed : Array[(String, String)]
 }
 
 ///|
@@ -273,7 +281,59 @@ fn range_op(a : @ast.Value, b : @ast.Value) -> @ast.Value raise EvalError {
 }
 
 ///|
+/// Upper bound on the number of distinct compiled `matches` patterns a
+/// grammar retains. The cache is a linear scan and lives as long as the
+/// engine, so an embedded engine fed dynamic patterns (rule engines,
+/// low-code platforms) would otherwise grow without limit — both in
+/// memory and in per-match scan time. Once full, the oldest half is
+/// dropped, which keeps inserts amortized O(1).
+pub fn regex_cache_capacity() -> Int32 {
+  256
+}
+
+///|
+/// Upper bound on remembered *failing* patterns. Small on purpose: the
+/// point is to keep repeat failures reporting one consistent message,
+/// not to memoize every bad pattern ever seen.
+pub fn regex_failed_capacity() -> Int32 {
+  64
+}
+
+///|
+/// Drops the oldest half of `cache` once it is at `cap`, so the retained
+/// set stays bounded without shifting on every insert.
+fn[T] trim_cache(cache : Array[T], cap : Int32) -> Unit {
+  if cache.length() < cap {
+    return
+  }
+  let drop = cache.length() / 2
+  let kept : Array[T] = []
+  for i in drop..<cache.length() {
+    kept.push(cache[i])
+  }
+  cache.clear()
+  for x in kept {
+    cache.push(x)
+  }
+}
+
+///|
+/// Empties a grammar's compiled-pattern caches. Provided so a long-lived
+/// embedder can release the retained patterns deterministically instead
+/// of waiting for the whole engine to be dropped.
+pub fn clear_regex_cache(g : Grammar) -> Unit {
+  g.regex_cache.clear()
+  g.regex_failed.clear()
+}
+
+///|
 /// Cached regex match against a grammar's cache.
+///
+/// The pattern is first translated from RE2 syntax to the core dialect
+/// (regex_translate.mbt) and then compiled. Both outcomes are cached —
+/// including the failure message, so that a repeated evaluation of a bad
+/// pattern reports exactly the same text instead of a shorter one. Both
+/// caches are capacity-bounded (see `regex_cache_capacity`).
 fn grammar_regex_match(
   g : Grammar,
   s : String,
@@ -285,19 +345,37 @@ fn grammar_regex_match(
       return re.execute(s) is Some(_)
     }
   }
-  for p in g.regex_failed {
+  for pair in g.regex_failed {
+    let (p, msg) = pair
     if p == pattern {
-      raise EvalError::EvalErr("invalid regex: " + pattern)
+      raise EvalError::EvalErr(msg)
     }
   }
-  let re = @string.Regex::string(pattern) catch {
-    _ => {
-      g.regex_failed.push(pattern)
-      raise EvalError::EvalErr("invalid regex: " + pattern)
+  // Translate and compile without touching the grammar inside a handler:
+  // failures are turned into values first, then folded into one message.
+  let compiled : Result[@string.Regex, String] = match
+    translate_re2_pattern(pattern) {
+    Err(detail) => Err(detail)
+    Ok(translated) =>
+      Ok(@string.Regex::Regex(translated)) catch {
+        // The engine's own diagnostic names the offending construct,
+        // which is far more useful than a bare "invalid regex".
+        e => Err(e.to_string())
+      }
+  }
+  match compiled {
+    Ok(re) => {
+      trim_cache(g.regex_cache, regex_cache_capacity())
+      g.regex_cache.push((pattern, re))
+      re.execute(s) is Some(_)
+    }
+    Err(detail) => {
+      let msg = "invalid regex: " + pattern + " (" + detail + ")"
+      trim_cache(g.regex_failed, regex_failed_capacity())
+      g.regex_failed.push((pattern, msg))
+      raise EvalError::EvalErr(msg)
     }
   }
-  g.regex_cache.push((pattern, re))
-  re.execute(s) is Some(_)
 }
 
 ///|
@@ -426,8 +504,23 @@ fn neq(a : @ast.Value, b : @ast.Value) -> @ast.Value raise EvalError {
 }
 
 ///|
-/// JS `in`: substring check on strings, strict element match on arrays,
-/// false for anything else.
+/// `in`: substring check on strings, element match on arrays, key
+/// membership on maps/objects, false for anything else.
+///
+/// Array membership uses the same equality as `==`: under the typed value
+/// model that is `typed_eq`, so `1 in [1.0]` agrees with `1 == 1.0`
+/// (true). Bare `strict_eq` made the two disagree — the checker accepts
+/// `1 in [1.0]` (numbers are comparable in expr) while the runtime
+/// answered false. The dynamic/legacy case keeps `strict_eq`, so no
+/// locked legacy behaviour moves.
+///
+/// Map/object membership is expr's key test (`"foo" in {foo: 0}`), which
+/// is also JS semantics for `in` on an object, so the legacy dialect gains
+/// the same answer rather than a divergent one. Only a string member can
+/// match: mbel map keys are strings, and expr's checker rejects a
+/// non-string member at compile time (`cannot use int as type string in
+/// map key`), so coercing numbers to keys here would invent matches that
+/// the checked entry forbids.
 fn in_op(a : @ast.Value, b : @ast.Value) -> @ast.Value raise EvalError {
   guard_value_nesting(a, b)
   match b {
@@ -435,10 +528,30 @@ fn in_op(a : @ast.Value, b : @ast.Value) -> @ast.Value raise EvalError {
     @ast.ArrayVal(xs) => {
       let mut found = false
       for elem in xs {
-        if strict_eq(elem, a) {
+        let hit = if typed_bin(elem, a) {
+          typed_eq(elem, a)
+        } else {
+          strict_eq(elem, a)
+        }
+        if hit {
           found = true
           break
         }
+      }
+      @ast.BoolVal(found)
+    }
+    @ast.ObjectVal(pairs) => {
+      let mut found = false
+      match a {
+        @ast.StrVal(s) =>
+          for pair in pairs {
+            let (k, _) = pair
+            if k == s {
+              found = true
+              break
+            }
+          }
+        _ => ()
       }
       @ast.BoolVal(found)
     }
@@ -452,9 +565,9 @@ fn in_op(a : @ast.Value, b : @ast.Value) -> @ast.Value raise EvalError {
 /// serialization: env data nested deeper than the cap would overflow
 /// the host stack inside the recursive comparator/serializer, so the
 /// raising entries reject it first with a clean error.
-pub fn value_nesting_depth(root : @ast.Value) -> Int {
+pub fn value_nesting_depth(root : @ast.Value) -> Int32 {
   let vals : Array[@ast.Value] = [root]
-  let depths : Array[Int] = [1]
+  let depths : Array[Int32] = [1]
   let mut max = 0
   let mut i = 0
   while i < vals.length() {
@@ -485,7 +598,7 @@ pub fn value_nesting_depth(root : @ast.Value) -> Int {
 /// Deep-nesting cap for structural equality and serialization — mirrors
 /// core json's parser limit; 1024 recursion frames sit far below every
 /// target's host stack.
-pub fn max_value_nesting() -> Int {
+pub fn max_value_nesting() -> Int32 {
   1024
 }
 
@@ -607,7 +720,7 @@ pub fn slice_value(
 
 ///|
 /// A slice bound must be an integral number.
-fn bound_int(v : @ast.Value) -> Int raise EvalError {
+fn bound_int(v : @ast.Value) -> Int32 raise EvalError {
   match v {
     @ast.NumVal(d) =>
       if d != d.floor() || d != d {
@@ -622,7 +735,7 @@ fn bound_int(v : @ast.Value) -> Int raise EvalError {
 
 ///|
 /// Clamps a slice bound into [0, n] after negative normalization.
-fn clamp_bound(x : Int, n : Int) -> Int {
+fn clamp_bound(x : Int32, n : Int32) -> Int32 {
   let mut v = if x < 0 { n + x } else { x }
   if v < 0 {
     v = 0
@@ -769,7 +882,7 @@ fn key_of(pairs : Array[(String, @ast.Value)], k : String) -> @ast.Value {
 ///|
 /// Default max evaluation depth, mirroring expr's nesting protection.
 /// 0 disables the limit.
-pub fn default_max_depth() -> Int {
+pub fn default_max_depth() -> Int32 {
   10000
 }
 
@@ -777,7 +890,7 @@ pub fn default_max_depth() -> Int {
 /// Default max evaluation steps (charged at allocation points only —
 /// array/object literals, ranges, relative filters), mirroring
 /// expr's memory budget magnitude. 0 disables the limit.
-pub fn default_max_steps() -> Int {
+pub fn default_max_steps() -> Int32 {
   1000000
 }
 
@@ -786,7 +899,7 @@ pub fn default_max_steps() -> Int {
 /// element on a fresh Evaluator that shares this cell, so the whole
 /// expression draws from one budget (expr's VM-wide memory budget).
 pub(all) struct BudgetCell {
-  mut steps : Int
+  mut steps : Int32
 }
 
 ///|
@@ -798,14 +911,14 @@ pub struct Evaluator {
   grammar : Grammar
   context : @ast.Value
   rel_context : @ast.Value
-  mut depth : Int
-  max_depth : Int
+  mut depth : Int32
+  max_depth : Int32
   budget : BudgetCell
-  max_steps : Int
+  max_steps : Int32
   // Predicate slots (expr # / #index / #acc), set while evaluating a
   // predicate for aggregates; default to undefined elsewhere.
   mut slot_elem : @ast.Value
-  mut slot_idx : Int
+  mut slot_idx : Int32
   mut slot_acc : @ast.Value
   // Lexical let-bindings (expr `let`/sequences): innermost last. Empty
   // for every legacy (Jexl) evaluation, so legacy behavior is unchanged.
@@ -826,8 +939,8 @@ pub fn new_evaluator(grammar : Grammar, context : @ast.Value) -> Evaluator {
 pub fn new_evaluator_limited(
   grammar : Grammar,
   context : @ast.Value,
-  max_depth : Int,
-  max_steps : Int,
+  max_depth : Int32,
+  max_steps : Int32,
 ) -> Evaluator {
   {
     grammar,
@@ -835,7 +948,7 @@ pub fn new_evaluator_limited(
     rel_context: context,
     depth: 0,
     max_depth,
-    budget: { steps: 0 },
+    budget: { steps: 0, },
     max_steps,
     slot_elem: @ast.UndefVal,
     slot_idx: 0,
@@ -856,7 +969,7 @@ pub fn new_relative_evaluator(
     rel_context,
     depth: 0,
     max_depth: default_max_depth(),
-    budget: { steps: 0 },
+    budget: { steps: 0, },
     max_steps: default_max_steps(),
     slot_elem: @ast.UndefVal,
     slot_idx: 0,
@@ -902,7 +1015,7 @@ pub fn Evaluator::eval(
 ///|
 /// Charges `n` allocation units against the shared budget (expr's
 /// memGrow analogue).
-fn Evaluator::charge_alloc(self : Evaluator, n : Int) -> Unit raise EvalError {
+fn Evaluator::charge_alloc(self : Evaluator, n : Int32) -> Unit raise EvalError {
   if self.max_steps > 0 {
     self.budget.steps = self.budget.steps + n
     if self.budget.steps > self.max_steps {

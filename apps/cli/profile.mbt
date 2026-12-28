@@ -31,9 +31,10 @@ fn profile_path() -> String {
 }
 
 ///|
+#derive(Eq, Debug, Show)
 struct ProfileEntry {
   remote : String
-} derive(Eq, Debug, Show)
+}
 
 ///|
 struct ProfileConfig {

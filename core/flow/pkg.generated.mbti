@@ -1,0 +1,49 @@
+// Generated file, DON'T EDIT IT
+package "moonflux/core/flow"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn compile_flow(String) -> Result[CompiledFlow, Array[FlowIssue]]
+
+// Errors
+type FlowFailure
+
+// Types and methods
+pub(all) struct CompiledFlow {
+  id : String
+  title : String
+  source : @json.Json
+  data_topic : String
+  state_topic : String
+  result_topic : String
+  result_key : String
+  transforms : Array[CompiledTransform]
+  subscriptions : Array[CompiledSubscription]
+}
+
+pub(all) struct CompiledSubscription {
+  url : String
+  headers : @json.Json
+  ca : String
+}
+
+pub(all) struct CompiledTransform {
+  operator_id : String
+  version : String
+  config : @json.Json
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FlowIssue {
+  path : String
+  code : String
+  message : String
+}
+
+// Type aliases
+
+// Traits

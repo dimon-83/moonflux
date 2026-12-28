@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/core/cluster"
 
 import {
@@ -10,7 +10,7 @@ pub fn apply_actions(ClusterState, Array[Action]) -> ClusterState
 
 pub fn canonical_state(ClusterState) -> ClusterState
 
-pub fn place(String, Int, Int, Array[String]) -> Array[String]
+pub fn place(String, Int32, Int32, Array[String]) -> Array[String]
 
 pub fn reconcile(ClusterState, ClusterSpec) -> Result[Array[Action], ClusterError]
 
@@ -24,42 +24,49 @@ pub(all) suberror ClusterError {
 pub impl Show for ClusterError
 
 // Types and methods
+#derive(Eq, Show, @debug.Debug)
 pub(all) enum Action {
   PlacePartition(PartitionId, Array[String])
   AssignLeader(PartitionId, String)
   RemovePartition(PartitionId)
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct ClusterSpec {
   topics : Array[TopicSpec]
   spus : Array[SpuSpec]
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct ClusterState {
   partitions : Array[ReplicaSet]
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct PartitionId {
   topic : String
-  index : Int
-} derive(Eq, Show, @debug.Debug)
+  index : Int32
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct ReplicaSet {
   partition : PartitionId
   leader : String
   replicas : Array[String]
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct SpuSpec {
   id : String
   address : String
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct TopicSpec {
   name : String
-  partitions : Int
-  replication_factor : Int
-} derive(Eq, Show, @debug.Debug)
+  partitions : Int32
+  replication_factor : Int32
+}
 
 // Type aliases
 

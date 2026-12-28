@@ -105,7 +105,8 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
       // the registered table, keyed by plate
       let registered : Map[String, (String, String)] = {}
       for e in state_in {
-        let plate = match (try? @utf8.decode(e.key[0:e.key.length()])) {
+        let plate = match
+          (Ok(@utf8.decode(e.key[0:e.key.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("state key is not UTF-8 text")
         }

@@ -103,7 +103,7 @@ pub fn mf_op_process(input : Bytes) -> Bytes {
       let out : Array[@protocol.Record] = []
       for r in records {
         let text = @utf8.decode_lossy(r.value[0:r.value.length()])
-        let parsed = match (try? @json.parse(text)) {
+        let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
           Ok(json) => json
           Err(_) => return Err("bank event is not JSON")
         }

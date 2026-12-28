@@ -9,7 +9,8 @@ fn cmd_consume(argv : Array[String]) -> Unit {
   let topic = flags.require("topic")
   let from : Int64 = match flags.get("from") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) => n.to_int64()
         Err(_) => fail("--from expects an integer, got \{text}")
       }
@@ -18,7 +19,8 @@ fn cmd_consume(argv : Array[String]) -> Unit {
   let committed = flags.get("committed") is Some(_)
   let partition = match flags.get("partition") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n >= 0 => n
         _ => fail("--partition expects a non-negative integer, got \{text}")
       }
@@ -37,7 +39,8 @@ fn cmd_consume(argv : Array[String]) -> Unit {
     let follow = flags.get("follow") is Some(_)
     let commit_ms = match flags.get("commit-ms") {
       Some(text) =>
-        match (try? @string.parse_int(text[0:text.length()])) {
+        match
+          (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
           Ok(n) if n > 0 => n.to_int64()
           _ => fail("--commit-ms expects a positive integer, got \{text}")
         }

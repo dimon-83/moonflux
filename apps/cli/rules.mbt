@@ -243,7 +243,8 @@ fn compile_node(
 fn op_batch_records() -> Int32 {
   match @env.get_env_var("MOONFLUX_OP_BATCH_RECORDS") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) => if n > 0 { n } else { DEFAULT_OP_BATCH_RECORDS }
         Err(_) => DEFAULT_OP_BATCH_RECORDS
       }

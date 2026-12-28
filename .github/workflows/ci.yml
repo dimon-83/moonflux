@@ -22,8 +22,8 @@
 # and the drift is real: between the 2026-10-11 green run and the
 # 2026-10-13 one, `latest` started normalising C FFI boundaries to
 # Int32, which failed `moon fmt --check` on 95 files. The dev loop is
-# now on the same generation (moon 0.1.20261012) and the migration is
-# in-tree (README decision 80), so the divergence is closed by moving
+# now on the same generation (moon 0.1.20261218 / moonc 1.0.0-rc3) and
+# the migrations are in-tree (README decisions 80, 134), so the divergence is closed by moving
 # the dev loop forward rather than by pinning. Pin it here as soon as a
 # version string the CDN accepts is confirmed from a green run.
 name: ci
@@ -66,7 +66,7 @@ jobs:
           path: ~/.moon/registry
           key: moon-registry-${{ runner.os }}
       - name: Fetch the MoonBit registry index
-        # The single dependency's sources (dimon-83/mbel@0.3.3) are
+        # The single dependency's sources (dimon-83/mbel@0.5.5) are
         # vendored under .mooncakes/ and tracked in git, but moon still
         # resolves through the registry index, which a fresh runner does
         # not have: the first run failed all ten legs with "module was
@@ -264,4 +264,3 @@ jobs:
           path: /tmp/moonflux-gates.*/*.log
           if-no-files-found: ignore
           retention-days: 7
-

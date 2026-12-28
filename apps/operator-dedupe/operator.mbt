@@ -74,7 +74,8 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
       // keys the host says we have already seen
       let seen : Map[String, Bool] = {}
       for e in state_in {
-        let k = match (try? @utf8.decode(e.key[0:e.key.length()])) {
+        let k = match
+          (Ok(@utf8.decode(e.key[0:e.key.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("state key is not UTF-8 text")
         }
@@ -88,7 +89,8 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
             "dedupe needs a key on every record: the key IS the deduplication dimension (set it with operator-keyfield, or make a window part of it with operator-tumble)",
           )
         }
-        let k = match (try? @utf8.decode(r.key[0:r.key.length()])) {
+        let k = match
+          (Ok(@utf8.decode(r.key[0:r.key.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("record key is not UTF-8 text")
         }

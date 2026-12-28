@@ -20,6 +20,7 @@ pub struct Consumer {
 
 ///|
 /// Raises a client-side protocol failure.
+#derive(Debug, Eq)
 pub(all) suberror ClientError {
   /// Transport failure (connect/send/recv/close).
   Transport(String)
@@ -28,7 +29,7 @@ pub(all) suberror ClientError {
   Server(Int32, String)
   /// The reply frame did not match the request (id or command kind).
   Protocol(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub impl Show for ClientError with fn output(self, logger) {

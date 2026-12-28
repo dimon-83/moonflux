@@ -594,7 +594,8 @@ fn cmd_sc(argv : Array[String]) -> Unit {
   let ha = flags.get("ha") is Some(_)
   let lease_ms = match flags.get("lease-ms") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) => if n >= 200 { n.to_int64() } else { DEFAULT_LEASE_MS }
         Err(_) => DEFAULT_LEASE_MS
       }
@@ -1570,6 +1571,13 @@ struct PartitionHost {
   /// stay byte-identical. It can lag, and then a follower deletes less —
   /// never more, which is the direction that matters.
   mut committed_from_leader : Int64
+  /// The next offset the content probe will compare (errata E1). The
+  /// probe walks the prefix one frame per round and wraps at the end, so
+  /// every frame is checked within a bounded number of rounds without a
+  /// second request per round.
+  mut probe_base : Int64
+  /// Rounds seen; the probe rides every `VERIFY_EVERY`-th one.
+  mut ticks : Int32
   /// the follower's persistent connection to this partition's leader
   /// (P10). Dropped on any error, redialled on the next round; `None`
   /// means "not connected", which is the normal state for a leader.
@@ -1606,6 +1614,8 @@ fn PartitionHost::new(
     nominated: "",
     group_floor: None,
     committed_from_leader: 0L,
+    probe_base: 0L,
+    ticks: 0,
     sync: None,
     link_auth,
   }
@@ -1738,6 +1748,116 @@ fn PartitionHost::sync_leader_leo(self : PartitionHost) -> Unit {
 }
 
 ///|
+/// The content probe (errata E1): compare the records at one offset of
+/// this replica's prefix with the leader's records at the same offsets.
+///
+/// Equal LEOs say nothing about content, so a replica whose tail was
+/// written by a different leader looks "caught up" while holding other
+/// bytes at the same offsets — and the watermark counts those bytes as
+/// committed. The probe walks the prefix (one frame per round, wrapping at
+/// the end) and compares *records by offset*, not frame bytes: compaction
+/// re-frames each replica independently, so equal bytes are not the
+/// invariant — equal records at equal offsets are. Compaction only deletes
+/// records it has superseded, so a leader-side hole is stepped over rather
+/// than reported: the probe never calls a legitimate compaction
+/// difference a divergence.
+fn PartitionHost::verify_prefix_once(
+  self : PartitionHost,
+  pump : () -> Unit,
+  link : SyncLink,
+  log : @log.SegmentedLog,
+  my_leo : Int64,
+) -> Unit {
+  if self.probe_base < log.first_offset() || self.probe_base >= my_leo {
+    self.probe_base = log.first_offset()
+  }
+  let mine = match
+    log.read_raw_bounded(self.probe_base, 1, @protocol.MAX_BATCH_BYTES) {
+    Ok(window) => window
+    Err(_) => {
+      // the cursor fell into a hole (compaction or retention): restart
+      // the walk at the readable beginning
+      self.probe_base = log.first_offset()
+      return
+    }
+  }
+  if mine.record_count == 0 {
+    self.probe_base = log.first_offset()
+    return
+  }
+  let base = mine.base_offset
+  // ask for enough records to cover our whole frame; one frame per round
+  let theirs = match
+    sync_fetch(pump, link, self.topic, self.partition, base, mine.record_count) {
+    Ok(window) => window
+    Err(_) => {
+      // a probe that cannot be answered is not evidence of divergence:
+      // drop the link (the replication discipline) and let the next round
+      // redial and resume pulling
+      link.close()
+      self.sync = None
+      return
+    }
+  }
+  // advance to the next boundary of *our* log: the cursor must always sit
+  // on a frame base, or the next probe would be refused
+  self.probe_base = base + mine.record_count.to_int64()
+  let my_frame = match @protocol.decode_frame(@codec.Reader::new(mine.bytes)) {
+    Ok(batch) => batch
+    Err(_) => return
+  }
+  // the leader's reply may span several frames; collect (offset, record)
+  // pairs so a hole or a different frame grid cannot misalign the compare
+  let their_pairs : Array[(Int64, @protocol.Record)] = []
+  let reader = @codec.Reader::new(theirs.frames)
+  while reader.remaining() > 0 {
+    match @protocol.decode_frame(reader) {
+      Ok(batch) =>
+        for i, record in batch.records {
+          their_pairs.push((batch.base_offset + i.to_int64(), record))
+        }
+      Err(_) => break
+    }
+  }
+  // compare only offsets both sides hold: an offset the leader compacted
+  // away is a legitimate difference, not a divergence
+  let mut mismatch = false
+  for i, my_record in my_frame.records {
+    let offset = my_frame.base_offset + i.to_int64()
+    for entry in their_pairs {
+      if entry.0 == offset {
+        if entry.1 != my_record {
+          mismatch = true
+        }
+        break
+      }
+    }
+    if mismatch {
+      break
+    }
+  }
+  if !mismatch {
+    return
+  }
+  note(
+    "divergent prefix: \{self.label()} holds different records at offset \{base} than the leader (same length, different bytes)",
+  )
+  match log.truncate_to_boundary(base) {
+    Ok(report) => {
+      // the next ack must be sent even if the number is unchanged, and the
+      // data path must resume from the rolled-back end
+      self.caught_up = false
+      self.last_acked = -1L
+      self.probe_base = base
+      note(
+        "divergent prefix: rolled back \{self.label()} from \{my_leo} to \{base} (dropped \{report.dropped_records} records, \{report.dropped_bytes} bytes; first mismatch at frame base \{base})",
+      )
+    }
+    Err(e) => note("warning: cannot roll back a divergent prefix: \{e}")
+  }
+}
+
+///|
 /// One follower tick: make this node's log match the leader's.
 ///
 /// The order matters. The follower asks the leader where its log
@@ -1792,6 +1912,16 @@ fn PartitionHost::replicate_once(
   let link = match self.sync {
     Some(link) => link
     None => return
+  }
+  // **One request per tick per partition still holds** (P7): every
+  // `VERIFY_EVERY`-th round the probe below *replaces* the pull instead
+  // of adding to it. Comparing LEOs cannot see a replica that is the
+  // same length but holds different bytes (errata E1); the probe is what
+  // can, so it is the one place allowed to spend the round on content.
+  self.ticks = self.ticks + 1
+  if my_leo > 0L && self.ticks % VERIFY_EVERY == 0 {
+    self.verify_prefix_once(pump, link, log, my_leo)
+    return
   }
   // **One** request per tick per partition (P7): the pull *is* the
   // probe. Asking "where does your log end?" first cost an extra call
@@ -1931,6 +2061,13 @@ const REPLICATION_BATCH : Int32 = 512
 /// One MiB is ~0.2s of writing at that cadence: comfortably inside the
 /// deadline, and still 20 MB/s per partition per tick.
 const REPLICATION_WINDOW_BYTES : Int32 = 1048576
+
+///|
+/// How often a follower spends a round on the content probe instead of a
+/// data pull (errata E1). One frame is compared per probe and the cursor
+/// wraps, so a quiet partition costs one frame read every N rounds and a
+/// busy one loses one N-th of its pull opportunities.
+const VERIFY_EVERY : Int32 = 8
 
 ///|
 /// Asks the leader for raw frames from `from`.

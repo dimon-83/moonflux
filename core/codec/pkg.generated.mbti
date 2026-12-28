@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/core/codec"
 
 import {
@@ -6,23 +6,23 @@ import {
 }
 
 // Values
-pub fn adler32(Bytes) -> Int
+pub fn adler32(Bytes) -> Int32
 
-pub fn crc32(Bytes) -> UInt
+pub fn crc32(Bytes) -> UInt32
 
-pub fn crc32_extend(UInt, Bytes) -> UInt
+pub fn crc32_extend(UInt32, Bytes) -> UInt32
 
-pub fn crc32_extend_view(UInt, BytesView) -> UInt
+pub fn crc32_extend_view(UInt32, BytesView) -> UInt32
 
-pub fn crc32_view(BytesView) -> UInt
+pub fn crc32_view(BytesView) -> UInt32
 
-pub fn crc32c(Bytes) -> UInt
+pub fn crc32c(Bytes) -> UInt32
 
-pub fn crc32c_extend(UInt, Bytes) -> UInt
+pub fn crc32c_extend(UInt32, Bytes) -> UInt32
 
-pub fn crc32c_extend_view(UInt, BytesView) -> UInt
+pub fn crc32c_extend_view(UInt32, BytesView) -> UInt32
 
-pub fn crc32c_view(BytesView) -> UInt
+pub fn crc32c_view(BytesView) -> UInt32
 
 pub fn deflate_raw(Bytes) -> Bytes
 
@@ -32,21 +32,22 @@ pub fn hex_decode(String) -> Result[Bytes, DecodeError]
 
 pub fn hex_encode(Bytes) -> String
 
-pub fn inflate_raw(Bytes, Int) -> Result[Bytes, String]
+pub fn inflate_raw(Bytes, Int32) -> Result[Bytes, String]
 
 pub fn kafka_compress_gzip(Bytes) -> Bytes
 
-pub fn kafka_decompress(Bytes, Int) -> Result[Bytes, String]
+pub fn kafka_decompress(Bytes, Int32) -> Result[Bytes, String]
 
 pub fn zlib_wrap(Bytes, Bytes) -> Bytes
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub(all) suberror DecodeError {
   UnexpectedEof
   VarintTooLong
   LengthOutOfRange
   InvalidHex
-} derive(Eq, @debug.Debug)
+}
 pub impl Show for DecodeError
 
 // Types and methods
@@ -60,22 +61,22 @@ type HuffmanTable
 
 pub struct Reader {
   bytes : Bytes
-  mut pos : Int
+  mut pos : Int32
 }
 pub fn Reader::is_empty(Self) -> Bool
 pub fn Reader::new(Bytes) -> Self
 pub fn Reader::peek_byte(Self) -> Result[Byte, DecodeError]
-pub fn Reader::position(Self) -> Int
+pub fn Reader::position(Self) -> Int32
 pub fn Reader::read_byte(Self) -> Result[Byte, DecodeError]
-pub fn Reader::read_bytes(Self, Int) -> Result[Bytes, DecodeError]
+pub fn Reader::read_bytes(Self, Int32) -> Result[Bytes, DecodeError]
 pub fn Reader::read_i64_be(Self) -> Result[Int64, DecodeError]
 pub fn Reader::read_u16_be(Self) -> Result[UInt16, DecodeError]
-pub fn Reader::read_u32_be(Self) -> Result[UInt, DecodeError]
+pub fn Reader::read_u32_be(Self) -> Result[UInt32, DecodeError]
 pub fn Reader::read_u64_be(Self) -> Result[UInt64, DecodeError]
 pub fn Reader::read_uleb128(Self) -> Result[UInt64, DecodeError]
-pub fn Reader::read_uleb128_len(Self) -> Result[Int, DecodeError]
-pub fn Reader::read_view(Self, Int) -> Result[BytesView, DecodeError]
-pub fn Reader::remaining(Self) -> Int
+pub fn Reader::read_uleb128_len(Self) -> Result[Int32, DecodeError]
+pub fn Reader::read_view(Self, Int32) -> Result[BytesView, DecodeError]
+pub fn Reader::remaining(Self) -> Int32
 
 // Type aliases
 

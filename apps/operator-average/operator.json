@@ -1,0 +1,16 @@
+{
+  "id": "std.average",
+  "version": "1.0.0",
+  "abi": 3,
+  "category": "stateful",
+  "summary": "keyed running average",
+  "package": "apps/operator-average",
+  "artifact": "operator-average.wasm",
+  "state": {
+    "keyed": true,
+    "encodingVersion": 1
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "stable"
+}

@@ -12,6 +12,7 @@
 
 ///|
 /// Host-reported failure or log-semantic violation.
+#derive(Debug, Eq)
 pub(all) suberror LogError {
   /// The injected storage reported an IO failure.
   Storage(String)
@@ -23,7 +24,7 @@ pub(all) suberror LogError {
   OffsetOutOfRange
   /// The encoded batch exceeds the protocol batch limit.
   BatchTooLarge
-} derive(Debug, Eq)
+}
 
 ///|
 pub impl Show for LogError with fn output(self, logger) {
@@ -39,6 +40,7 @@ pub impl Show for LogError with fn output(self, logger) {
 /// Host-injected handle for one segment file. Function fields keep
 /// the kernel IO-free while letting the native adapter supply real
 /// files and tests supply memory.
+#derive(Debug)
 pub(all) struct SegmentFile {
   /// Reads `length` bytes at absolute `position`.
   read : (Int32, Int32) -> Result[Bytes, LogError]
@@ -51,7 +53,7 @@ pub(all) struct SegmentFile {
   /// Cuts the file to `new_size` bytes (crash recovery truncates
   /// torn tails).
   truncate : (Int32) -> Result[Unit, LogError]
-} derive(Debug)
+}
 
 ///|
 /// In-memory segment for tests and WASM backends.
@@ -113,17 +115,19 @@ pub fn MemorySegment::handle(self : MemorySegment) -> SegmentFile {
 /// host's wall clock at creation: the kernel compares it against a
 /// `now` the caller supplies, because the kernel never reads a clock
 /// itself (AGENTS §5).
+#derive(Debug, Eq, Show)
 pub(all) struct SegmentInfo {
   base : Int64
   size : Int32
   created_ms : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Host-injected storage for one partition's segments. The kernel owns
 /// *what* a segment means (frames, offsets, boundaries); the host owns
 /// where the bytes live. Listing is the source of truth for what
 /// exists: a store that cannot list its segments cannot be recovered.
+#derive(Debug)
 pub(all) struct SegmentStore {
   /// Opens (creating if needed) the segment whose first record is
   /// `base`.
@@ -144,7 +148,7 @@ pub(all) struct SegmentStore {
   /// leave a half-written log — so the host writes a temporary file
   /// and renames it over the old one where the platform allows.
   replace : (Int64, Bytes) -> Result[SegmentFile, LogError]
-} derive(Debug)
+}
 
 ///|
 /// A memory-backed store: tests and non-IO backends. Segments are
@@ -290,22 +294,25 @@ pub fn MemorySegmentStore::set_created_ms(
 ///|
 /// One segment as an operator sees it: which offsets it covers and how
 /// many bytes it costs.
+#derive(Debug, Eq, Show)
 pub(all) struct SegmentSummary {
   base : Int64
   records : Int64
   bytes : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// One log entry as returned by `read`: the assigned offset plus the
 /// record stored under it.
+#derive(Debug, Eq, Show)
 pub(all) struct LogEntry {
   offset : Int64
   record : @protocol.Record
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Why recovery cut bytes off the segment end.
+#derive(Debug, Eq, Show)
 pub(all) enum RecoveryReason {
   /// Every byte decoded as complete frames.
   Clean
@@ -315,27 +322,29 @@ pub(all) enum RecoveryReason {
   /// discarded (crash-recovery semantics: ignore torn/corrupt
   /// batches, expose the confirmed watermark).
   CorruptFrame
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Outcome of the recovery scan performed by `open`.
+#derive(Debug, Eq, Show)
 pub(all) struct RecoveryReport {
   reason : RecoveryReason
   /// Bytes kept: the end of the last complete, valid frame.
   valid_size : Int32
   /// Bytes removed from the tail by recovery.
   discarded_bytes : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// One sparse index anchor: the offset of the record that starts at
 /// byte `position` within its segment. Anchors always sit on frame
 /// boundaries, which is what lets a reader start there without
 /// resynchronising.
+#derive(Debug, Eq, Show)
 pub(all) struct IndexAnchor {
   offset : Int64
   position : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Every Nth record (and at least every M bytes) becomes an anchor.
@@ -465,6 +474,7 @@ fn read_i64_be(bytes : Bytes, at : Int32) -> Int64 {
 /// segment are therefore not contiguous after compaction, which is
 /// why every reader trusts each frame's own `base_offset` instead of
 /// counting frames.
+#derive(Debug)
 pub struct SegmentedLog {
   store : SegmentStore
   /// ascending by base; the last one is active
@@ -476,11 +486,12 @@ pub struct SegmentedLog {
   /// how many records may pass between index anchors (size bounds the
   /// scan, record count bounds the index)
   index_every_records : Int32
-} derive(Debug)
+}
 
 ///|
 /// One open segment: the file, its byte size, and when it was created
 /// (the store's stamp, for age-based policy).
+#derive(Debug)
 struct LogSegment {
   base : Int64
   /// the handle to the segment's bytes; compaction swaps it when it
@@ -492,7 +503,7 @@ struct LogSegment {
   mut anchors : Array[IndexAnchor]
   /// whether the on-disk index matches `anchors`
   mut index_saved : Bool
-} derive(Debug)
+}
 
 ///|
 /// Opens the log over a single file — the pre-P8 shape, kept because
@@ -1212,15 +1223,17 @@ fn fits_one_more(
 /// What a truncation discarded. Reported rather than silent: dropping
 /// an unreplicated tail is a correctness action, and an operator (or
 /// a test) must be able to see how much was dropped and why.
+#derive(Debug, Eq, Show)
 pub(all) struct TruncateReport {
   /// Records removed from the log end.
   dropped_records : Int32
   /// Bytes removed from the segment.
   dropped_bytes : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A window of raw frame bytes, exactly as stored.
+#derive(Debug, Eq, Show)
 pub(all) struct RawWindow {
   /// Offset of the first record in the window.
   base_offset : Int64
@@ -1228,7 +1241,7 @@ pub(all) struct RawWindow {
   record_count : Int32
   /// Concatenated frames, byte-identical to what the leader stored.
   bytes : Bytes
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Reads whole frames starting at or after `from` up to `max_records`
@@ -1497,22 +1510,24 @@ fn SegmentedLog::drop_segments_after(
 /// When the log may drop its oldest data. Both bounds are policy:
 /// zero means "no bound", and the caller supplies the clock — the
 /// kernel never reads one (AGENTS §5).
+#derive(Debug, Eq, Show)
 pub(all) struct RetentionPolicy {
   /// Keep at most this many bytes of segments. 0 = unbounded.
   max_bytes : Int32
   /// Drop segments older than this. 0 = unbounded.
   max_age_ms : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// What retention removed. Reported per segment, because "the log got
 /// smaller" is not an operable statement — an operator needs to know
 /// which offsets left and how much disk that freed.
+#derive(Debug, Eq, Show)
 pub(all) struct RetainReport {
   removed : Array[SegmentSummary]
   removed_records : Int64
   removed_bytes : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Applies retention: whole segments whose **end offset is at or below
@@ -1598,12 +1613,14 @@ pub fn SegmentedLog::apply_retention(
 /// (0 = rewrite as soon as anything is droppable). Rewriting is IO, and
 /// a segment holding nothing superseded must never be touched — that
 /// is also what makes a second pass a no-op.
+#derive(Debug, Eq, Show)
 pub(all) struct CompactionPolicy {
   min_dirty_bytes : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// One rewritten segment, before and after.
+#derive(Debug, Eq, Show)
 pub(all) struct SegmentCompaction {
   base : Int64
   frames_before : Int32
@@ -1611,15 +1628,16 @@ pub(all) struct SegmentCompaction {
   dropped_records : Int32
   bytes_before : Int32
   bytes_after : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// What one compaction pass rewrote. Empty means "nothing below the
 /// floor was superseded" — which is exactly what a second consecutive
 /// pass reports, because compaction settles.
+#derive(Debug, Eq, Show)
 pub(all) struct CompactionReport {
   rewritten : Array[SegmentCompaction]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Records dropped across all rewritten segments.

@@ -15,7 +15,7 @@ moon test --target wasm-gc          # 174 项（内核全后端）
 scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.sh fast 跳过 E2E
 ```
 
-- **`moon update` 是首次克隆的前置步骤**（CI 首跑实测）：唯一的依赖 `dimon-83/mbel@0.3.3` 的**源码已随仓库 vendored** 在 `.mooncakes/`（119 个文件，随 git 追踪），但 moon 解析依赖仍要过 registry 索引——索引不在时每条 moon 命令都报 `Failed to resolve registry dependency dimon-83/mbel: module was not found in the registry`（`--frozen` 也一样失败）。moon 自己会提示 `you may need to run 'moon update'`。
+- **`moon update` 是首次克隆的前置步骤**（CI 首跑实测）：唯一的依赖 `dimon-83/mbel@0.5.5` 的**源码已随仓库 vendored** 在 `.mooncakes/`（随 git 追踪），但 moon 解析依赖仍要过 registry 索引——索引不在时每条 moon 命令都报 `Failed to resolve registry dependency dimon-83/mbel: module was not found in the registry`（`--frozen` 也一样失败）。moon 自己会提示 `you may need to run 'moon update'`。
 - **工具链必须与 CI 同版本**（决策 51）：CI 装 MoonBit 的 `latest`（版本化下载 URL 被 CDN 403，钉不住旧版），仓库的格式以该版本为准——两个格式器方向相反（新版给结构体字面量补尾随逗号、旧版删掉），因此**旧版本地工具链会让 `moon fmt --check` 朝相反方向报红**，`moon info` 也会把这些 `.mbti` 改回去。升级一条命令：`moon upgrade`（升级后重跑 `scripts/gates.sh fast` 确认 12 步绿）。
 
 - CLI 是**单二进制多子命令**：`serve`（单机 all-in-one）、`spu`（数据节点）、`sc`（控制面）加上各运维子命令，都从同一个 `cli.exe` 出。
@@ -54,6 +54,8 @@ cli.exe consume --topic events --remote 127.0.0.1:19420
 ```
 
 规则热重载：改完 spec 再 `apply` 即可，`serve` 按 `topology.json` 的纳秒 mtime 自动换入，**无需重启**；带表达式的变换作用于消费/回放路径，所以**历史数据按当前规则重现**。
+
+**生产应答的持久性等级（acks）**：`produce` 的应答是 **leader 本地落盘**（fsync）之后返回的，等同 Kafka 的 `acks=1`——它保证"记录在 leader 的日志里"，**不保证**"已经在每个副本上"。leader 在副本拉取之前死亡、且一个落后的副本被提升时，这段已应答但未复制的尾部会被截断（截断量会被报告）。需要更强保证的调用方用 `produce --wait-committed [--wait-ms N]`（默认 5000 ms）：发送成功后再等到**水位**（`hw`）覆盖本批才返回成功，超时以结构化错误失败并给出 `hw/leo` 与目标偏移；本地单副本模式下该开关是 no-op，并会打印一行说明。
 
 **大文件与大记录（P15）**：`produce` 对文件大小没有人为上限——记录按 4 MiB 一批发送（本地与远端同一套逻辑），偏移在到达序上连续，所以一次发送仍然只报一个区间；消费端按服务端给出的窗口推进，`consume` 会把一个分区**读干**再退出（不再有"一次最多读一百万条"的静默截断）。两条硬边界要知道：单条记录的 key/value 上限 4 MiB（生产者在自己进程里**按名字**拒绝，不会丢给服务端报 `ValueTooLarge`），一个批帧上限 16 MiB（服务端超限时给结构化拒绝并在日志里写明）。批之间**不保证原子**：第 3 批失败时前 2 批已经落盘——这是至少一次口径的推论。
 

@@ -61,11 +61,11 @@ fn parse_state_value(
   if parts != 2 {
     return Err("state for \{key} is not a sum,count pair (\{text})")
   }
-  let sum = match (try? @string.parse_double(sum_text)) {
+  let sum = match (Ok(@string.parse_double(sum_text)) catch { e => Err(e) }) {
     Ok(d) => d
     Err(_) => return Err("state sum for \{key} is not a number (\{sum_text})")
   }
-  let count = match (try? @string.parse_int(count_text)) {
+  let count = match (Ok(@string.parse_int(count_text)) catch { e => Err(e) }) {
     Ok(n) => n
     Err(_) =>
       return Err("state count for \{key} is not a number (\{count_text})")
@@ -166,11 +166,13 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
       let sums : Map[String, Double] = {}
       let counts : Map[String, Int32] = {}
       for e in state_in {
-        let k = match (try? @utf8.decode(e.key[0:e.key.length()])) {
+        let k = match
+          (Ok(@utf8.decode(e.key[0:e.key.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("state key is not UTF-8 text")
         }
-        let v = match (try? @utf8.decode(e.value[0:e.value.length()])) {
+        let v = match
+          (Ok(@utf8.decode(e.value[0:e.value.length()])) catch { e => Err(e) }) {
           Ok(text) => text
           Err(_) => return Err("state value is not UTF-8 text")
         }

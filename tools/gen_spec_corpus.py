@@ -25,18 +25,20 @@ HEADER = """\
 
 ///|
 /// A valid spec document (must parse).
+#derive(Debug, Eq)
 struct ValidCase {
   name : String
   json : String
-} derive(Debug, Eq)
+}
 
 ///|
 /// An invalid spec document: must fail and report every listed code.
+#derive(Debug, Eq)
 struct InvalidCase {
   name : String
   json : String
   expect_codes : Array[String]
-} derive(Debug, Eq)
+}
 
 ///|
 let valid_cases : Array[ValidCase] = [

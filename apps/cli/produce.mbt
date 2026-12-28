@@ -25,11 +25,26 @@ fn cmd_produce(argv : Array[String]) -> Unit {
   }
   let partition = match flags.get("partition") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n >= 0 => n
         _ => fail("--partition expects a non-negative integer, got \{text}")
       }
     None => 0
+  }
+  // The ack means "on the leader's disk", not "on every replica": a
+  // failover to a lagging replica truncates an acked-but-unreplicated
+  // tail (docs/production-readiness.md §3.11). `--wait-committed` turns
+  // the ack into the stronger statement by waiting for the watermark.
+  let wait_committed = flags.get("wait-committed") is Some(_)
+  let wait_ms = match flags.get("wait-ms") {
+    Some(text) =>
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
+        Ok(n) if n > 0 => n
+        _ => fail("--wait-ms expects a positive integer, got \{text}")
+      }
+    None => 5000
   }
   match flags.get("remote") {
     Some(addr) =>
@@ -41,10 +56,12 @@ fn cmd_produce(argv : Array[String]) -> Unit {
         addr,
         client_token(flags),
         tls_options(flags),
+        wait_committed,
+        wait_ms,
       )
     None => {
       let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
-      produce_local(topic, file, key_mode, data_dir)
+      produce_local(topic, file, key_mode, data_dir, wait_committed)
     }
   }
 }
@@ -89,6 +106,7 @@ fn produce_local(
   file : String,
   key_mode : @connectors.KeyMode,
   data_dir : String,
+  wait_committed : Bool,
 ) -> Unit {
   let records = match file_records(file, key_mode) {
     Ok(records) => records
@@ -120,7 +138,69 @@ fn produce_local(
   println(
     "produced \{total} records to topic \{topic} at offsets \{first}..\{first + total.to_int64()} (log end \{log.high_watermark()})",
   )
+  // a single-replica log is committed at its own end: the flag is a
+  // no-op here, but saying so keeps the two paths from meaning different
+  // things under the same flag name
+  if wait_committed {
+    println(
+      "committed: watermark \{log.high_watermark()} covers offsets \{first}..\{first + total.to_int64()} (single replica)",
+    )
+  }
   cli_exit(0)
+}
+
+///|
+/// Turns the produce ack into "committed": waits until the replicated
+/// prefix — the watermark every replica has confirmed — covers the batch.
+/// The ack alone is the leader's local durable append, so a failover to a
+/// lagging replica can truncate it; this is the wait that removes that
+/// window for callers that ask for it.
+fn wait_for_committed(
+  addr : String,
+  topic : String,
+  partition : Int32,
+  target : Int64,
+  wait_ms : Int32,
+  token : String?,
+  tls : TlsOptions?,
+) -> Result[Int64, String] {
+  let link = PeerLink::{ token, tls, }
+  let ask = @client.encode_partition_ref(@client.PartitionRef::{
+    topic,
+    partition,
+  })
+  // a monotonic clock: a wall-clock jump must not shorten or extend the wait
+  let deadline = cli_now_us() + wait_ms.to_int64() * 1000L
+  let mut hw : Int64 = -1L
+  let mut leo : Int64 = -1L
+  let mut last = ""
+  while true {
+    match control_call_secure(addr, @client.CMD_OFFSET_INFO, ask, link) {
+      Ok(payload) =>
+        match @client.decode_offset_info(payload) {
+          Ok((h, l)) => {
+            hw = h
+            leo = l
+            if h >= target {
+              return Ok(h)
+            }
+          }
+          Err(e) => last = "offset info: \{e}"
+        }
+      // a leader change or a dropped link is not the answer; keep asking
+      // until the deadline, and report the last reason if it expires
+      Err(e) => last = e
+    }
+    if cli_now_us() >= deadline {
+      let detail = if last == "" { "" } else { " (\{last})" }
+      return Err(
+        "not committed after \{wait_ms} ms: hw=\{hw} leo=\{leo}, the batch ends at \{target}; a lagging or dead replica keeps the watermark below it\{detail}",
+      )
+    }
+    cli_sleep_ms(50)
+  } nobreak {
+    Err("unreachable: the wait loop returns on success or on the deadline")
+  }
 }
 
 ///|
@@ -132,6 +212,8 @@ fn produce_remote(
   addr : String,
   token : String?,
   tls : TlsOptions?,
+  wait_committed : Bool,
+  wait_ms : Int32,
 ) -> Unit {
   let records = match file_records(file, key_mode) {
     Ok(records) => records
@@ -148,10 +230,24 @@ fn produce_remote(
     producer.send_partition(topic, partition, records)
   }
   match produced {
-    Ok((base, count)) =>
+    Ok((base, count)) => {
       println(
         "produced \{count} records to topic \{topic}[\{partition}] at offsets \{base}..\{base + count.to_int64()}",
       )
+      if wait_committed {
+        let target = base + count.to_int64()
+        match
+          wait_for_committed(
+            addr, topic, partition, target, wait_ms, token, tls,
+          ) {
+          Ok(hw) =>
+            println(
+              "committed: watermark \{hw} covers offsets \{base}..\{target}",
+            )
+          Err(e) => fail("produce --wait-committed: \{e}")
+        }
+      }
+    }
     Err(e) => fail("send: \{e}")
   }
   producer.close()

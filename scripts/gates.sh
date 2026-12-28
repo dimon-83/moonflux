@@ -165,7 +165,8 @@ step "no gate routes data through the stdin device" bash -c '
 step "generated artifacts are current" bash -c '
   python3 tools/gen_spec_corpus.py --check &&
   python3 tools/gen_protocol_vectors.py --check &&
-  python3 tools/gen_operator_golden.py --check'
+  python3 tools/gen_operator_golden.py --check &&
+  python3 tools/gen_operator_catalog.py --check'
 
 # interfaces must be regenerated with the code that changed them: a
 # stale pkg.generated.mbti is how P15 shipped a whole round without
@@ -206,6 +207,13 @@ for target in wasm wasm-gc js native; do
     exit 0"
 done
 
+# Operator artifacts are sanitized (import-free guest) before native tests:
+# under newer toolchains a whole-module wasm build links the WASI print helper
+# into operator executables, and the wasmtime whitebox test loads those
+# artifacts. Building them here keeps the "guest has no imports" contract true
+# for the test matrix; E2E uses the same artifacts afterwards.
+step "build-operators.sh" scripts/build-operators.sh
+
 # 2. tests: the kernel must pass on at least two backends (AGENTS §6)
 step "moon test --target native" moon test --target native
 step "moon test --target wasm-gc" moon test --target wasm-gc
@@ -215,9 +223,6 @@ step "moon test --target wasm-gc" moon test --target wasm-gc
 # testing at all. The target the page actually runs on was the one target nobody
 # tested; the management UI's new verbs are gated by exactly these tests.
 step "moon test --target js apps/editor-kernel" moon test --target js apps/editor-kernel
-
-# 3. operator artifacts + ABI surface
-step "build-operators.sh" scripts/build-operators.sh
 
 # The E2E gates below must test *this* build. They default to the debug
 # binary for the same reason, and exporting it here makes that explicit
@@ -309,6 +314,12 @@ if [ "$MODE" != "fast" ]; then
   # durable progress: a group member that survives a restart without losing what
   # arrived while it was down and without replaying what it already delivered
   step "e2e-p60-group-source.sh" scripts/e2e-p60-group-source.sh
+  # FlowSpec v1 (M1): COD consecutive alert from rule -> catalog operators -> result log -> webhook
+  step "e2e-p61-flow-cod.sh" scripts/e2e-p61-flow-cod.sh
+  # std.aggregate: event-time tumbling window aggregates + HAVING (eKuiper shape)
+  step "e2e-p62-aggregate.sh" scripts/e2e-p62-aggregate.sh
+  # std.analytic: cross-event lag/latest/changed/had_changed/acc_* over keyed state
+  step "e2e-p63-analytic.sh" scripts/e2e-p63-analytic.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

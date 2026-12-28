@@ -210,7 +210,7 @@ flowchart TB
 - **双预算**：记录数上限（内核）+ fuel 指令上限（宿主，确定性计量）；**墙钟只做观测**（`over_time_hint`），因为不可重放的预算不是预算（决策 33）；
 - 失败 fail-closed：trap/拒绝/超预算 → 结构化错误，**半批绝不落 Sink**；
 - 语义对拍：同一变换的 native（mbel）与 wasm 实现输出**字节级一致**（`scripts/crosscheck-operators.sh`）；
-- 不可信标量函数的路线是 ABI v2（加法扩展，**只设计未实现**，`docs/operator-abi-v2-scalar.md`）。
+- 不可信标量函数的路线是 ABI v2（加法扩展，**已实现**：README 决策 50，门禁 `scripts/e2e-p26-scalar.sh`；设计稿 `docs/operator-abi-v2-scalar.md`）。
 
 **动态规则**（P1/P6，`apps/transform` + mbel）：mbel 表达式作为消费路径的 transforms，**作用于 fetch/回放**——历史数据按当前规则重现；`topology.json` mtime 纳秒热重载，改规则秒级生效；mbel 函数集是**版本化规则资产**（`function-set` 命令面 + spec 按名引用 + 发布期静态检查 + 纯度拒绝 `now`），更新必须 re-apply 才换绑（决策 27）。
 
@@ -224,7 +224,7 @@ flowchart TB
 
 ## 10. 验证体系（架构的执行者）
 
-架构纪律不是注释，是会红的脚本（AGENTS.md §6，`scripts/gates.sh` 一次跑完，**54 步**；CI 跑的是同一条脚本——`fast` 随推送在 Linux，`full` 手动在 macOS）：
+架构纪律不是注释，是会红的脚本（AGENTS.md §6，`scripts/gates.sh` 一次跑完，**82 个步骤**；CI 跑的是同一条脚本——`fast` 随推送在 Linux，`full` 手动在 macOS）：
 
 | 层 | 机制 |
 | :--- | :--- |
@@ -235,7 +235,7 @@ flowchart TB
 | 分布式行为 | 故障注入门禁（宕机/恢复/分区隔离/选主/分歧回归/水位一致性） |
 | 安全面 | 拒绝路径断言（伪造命令、错 CA、无凭据）+ TLS 下复制逐字节一致 |
 | 门禁产物 | E2E 脚本测 `moon build --target native` 产出的 **debug** 二进制（`MOONFLUX_EXE` 可覆盖）——门禁测"这次构建"是事实不是巧合 |
-| 持续集成 | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)：`fast`（12 步）随推送在 Linux，`full`（43 步）手动在 macOS；两者跑的都是本仓库的 `gates.sh`，工具链随 CI 安装的 `latest` 对齐（决策 51） |
+| 持续集成 | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)：`fast`（跳过端到端部分）随推送在 Linux，`full`（全量）手动在 macOS；两者跑的都是本仓库的 `gates.sh`，工具链随 CI 安装的 `latest` 对齐（决策 51） |
 
 ## 维护规则
 

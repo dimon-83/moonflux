@@ -29,14 +29,17 @@ or from JSON text (CLI contexts, or `@builtin.json_to_value`):
 
 ```moonbit
 let j = @json.parse("{\"user\": {\"age\": 36}}") catch { _ => abort("bad json") }
-let ctx = @builtin.json_to_value(j) // ObjectVal[("user", ObjectVal[("age", NumVal 36.0)])]
+let ctx = @builtin.json_to_value(j) // ObjectVal[("user", ObjectVal[("age", IntVal 36)])]
 ```
 
-JSON mapping: `null` → `NullVal`, numbers → floating-point `NumVal`,
-strings/booleans/arrays/objects map 1:1. JSON numbers are doubles, so
-context integers beyond 2^53 lose precision; exact integers come from
-integer literals and integer arithmetic (see
-[Language definition](language-definition.md) → Types).
+JSON mapping: `null` → `NullVal`, **integer-valued numbers within ±(2^53 − 1) →
+`IntVal`** (exact; `5` and `5.0` are indistinguishable at the JSON layer and
+both map to `IntVal`), other numbers → `NumVal` doubles, strings/booleans/
+arrays/objects map 1:1. Integers at or beyond 2^53 stay `NumVal` and lose
+precision — doubles alias there (2^53 + 1 parses to the same double as 2^53),
+so the boundary refuses to claim exactness it cannot carry. Exact large
+integers up to int64 still come from integer literals and integer arithmetic
+(see [Language definition](language-definition.md) → Types).
 
 Inside an expression:
 
@@ -103,6 +106,41 @@ Ranges are additionally hard-capped at 1e6 elements. Parse budgets protect
 MoonBit's fixed wasm stack: deep nesting (parens/unary chains), oversized
 programs and integer literals beyond int64 are rejected at parse time.
 
+### Observing the gate
+
+The failure messages above are a fixed contract, so they carry no counters.
+Use `Engine::budget_stats()` to see that the gate fired:
+
+```moonbit
+@engine.Engine::budget_stats(inst)        // [("depth", 2), ("nodes", 1)]
+@engine.Engine::reset_budget_stats(inst)  // after scraping into your metrics
+```
+
+Each entry is `(reason, count)`, in first-hit order, with `reason` one of
+`nodes`, `nesting`, `depth`, `steps`, `memory`, `value_nesting`,
+`flatten_depth`. Ordinary errors (syntax, type, unknown name) are not counted.
+The snapshot is a copy.
+
+Two limits of the gate are worth stating explicitly:
+
+- **Host-registered callbacks are outside the budget.** Functions, transforms
+  and operators added with `add_function`/`add_transform`/`add_binary_op` run
+  host code behind an opaque callback boundary; the engine cannot account for
+  their allocations or CPU. Registered *expression* functions
+  (`add_expression_functions`) are evaluated by the engine and therefore are
+  budgeted. `0` disables a limit entirely — expose `set_limits` to untrusted
+  input only with care.
+- **`max_steps` is an allocation budget, not a CPU budget.** It is charged at
+  allocation points (arrays, objects, ranges, slices, filters); a purely
+  computational long expression is not metered by it.
+
+### Reclaiming engine state
+
+The only state an instance keeps between evaluations is its compiled `matches`
+pattern cache (`Engine::clear_caches()` drops it). It is capacity-bounded, but
+an embedder feeding unbounded dynamic patterns should clear it on its own
+schedule.
+
 ## Configuration options: expr vs mbel
 
 expr option | mbel status
@@ -113,7 +151,7 @@ expr option | mbel status
 `expr.WithContext("ctx")` | Not available (no user-function context injection)
 `expr.ConstExpr("fib")` compile-time evaluation | Partial: the engine constant-folds pure literal subtrees automatically (`evaluator.constant_fold`); no opt-in per-function marking
 `expr.Patch(...)` AST patching | Not available — see [Patch](patch.md)
-`expr.Timezone(...)` / timezone objects | Minimal: `now()`, `duration()`, `date()` (ISO), `timezone()` = UTC. No time.Time objects or tzdata (documented cut)
+`expr.Timezone(...)` / timezone objects | Minimal: `now()`, `duration()`, `date()` (ISO), `timezone()` = UTC + a fixed-offset IANA subset (no-DST +08:00/+09:00 zones). No time.Time objects; the full tzdata (with DST) is a documented cut
 `expr.Optimize` (12 passes) | Constant folding only; further optimizer passes are roadmap items
 `expr.MaxNodes` | `set_limits(max_nodes, ...)` (default 10000)
 Memory budget (1e6 units) | `set_limits(..., max_steps)` charged at allocation points

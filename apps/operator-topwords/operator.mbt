@@ -118,7 +118,7 @@ fn parse_accumulator(
     let chunk = piece.to_owned()
     part = part + 1
     if part == 1 {
-      window = match (try? @string.parse_int(chunk)) {
+      window = match (Ok(@string.parse_int(chunk)) catch { e => Err(e) }) {
         Ok(n) => n.to_int64()
         Err(_) =>
           return Err("accumulator header is not a window start (\{chunk})")
@@ -131,7 +131,8 @@ fn parse_accumulator(
     }
     let word = chunk[0:colon].to_owned()
     let count_text = chunk[colon + 1:chunk.length()].to_owned()
-    let count = match (try? @string.parse_int(count_text)) {
+    let count = match
+      (Ok(@string.parse_int(count_text)) catch { e => Err(e) }) {
       Ok(n) => n
       Err(_) => return Err("accumulator count is not a number (\{count_text})")
     }
@@ -372,7 +373,9 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
       // batch there is no state, and reading the key from it was a real bug
       // (the operator refused its own first batch)
       let key = match
-        (try? @utf8.decode(records[0].key[0:records[0].key.length()])) {
+        (Ok(@utf8.decode(records[0].key[0:records[0].key.length()])) catch {
+          e => Err(e)
+        }) {
         Ok(text) => text
         Err(_) => return Err("record key is not UTF-8 text")
       }

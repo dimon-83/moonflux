@@ -187,7 +187,7 @@ fn partition_index_of(entry : String) -> Int32? {
   } else {
     rest
   }
-  match (try? @string.parse_int(rest[0:rest.length()])) {
+  match (Ok(@string.parse_int(rest[0:rest.length()])) catch { e => Err(e) }) {
     Ok(index) => Some(index)
     Err(_) => None
   }

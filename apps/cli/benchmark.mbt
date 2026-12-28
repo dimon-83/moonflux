@@ -136,7 +136,8 @@ fn stats_line(label : String, samples : Array[Int64]) -> String {
 fn require_positive(flags : Flags, name : String, fallback : Int32) -> Int32 {
   match flags.get(name) {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) =>
           if n > 0 {
             n
@@ -365,7 +366,8 @@ fn bench_consume(flags : Flags) -> Unit {
   let topic = flags.require("topic")
   let from : Int64 = match flags.get("from") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) => n.to_int64()
         Err(_) => fail("--from expects an integer, got \{text}")
       }

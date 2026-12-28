@@ -60,12 +60,13 @@ pub const SCALAR_ERR_REQUEST : Int64 = -2L
 /// The value kinds a scalar function may take across the boundary.
 /// Bytes and objects are deliberately absent: they are refused at the
 /// marshal, not smuggled.
+#derive(Debug, Eq)
 pub(all) enum ScalarValue {
   SStr(String)
   SNum(Double)
   SBool(Bool)
   SArr(Array[ScalarValue])
-} derive(Debug, Eq)
+}
 
 ///|
 fn scalar_to_json(v : ScalarValue) -> Json {

@@ -125,10 +125,14 @@ The browser entry lives in `playground/web` and exports
 `eval_expr`/`eval_jexl`/`eval_checked` (each `(expr, env, engine)`),
 `eval_with_functions` `(code, env, funcs_json, mode, engine)` — the env
 doubles as the loaded functions' default bindings — `describe_functions`
-(funcs_json → resolved signature list), `disassemble`/`dump_ast`; all
-callable with plain JS strings via the js-string builtins integration
-(no glue code). Requirements: Chrome/Edge 130+, Firefox 134+, Safari
-18.4+; serve over HTTP, never `file://`. The wasm is stateless —
+(funcs_json → resolved signature list), `describe_abi` (the machine-readable
+ABI manifest), `disassemble`/`dump_ast`; all callable with plain JS strings
+via the js-string builtins integration (no glue code). The manifest is also
+shipped as `playground/mbel.abi.json`; `node tools/check_abi.mjs` checks its
+export names/kinds against the wasm and the `describe_abi()` output (CI runs
+it on the committed artifact and on a fresh release build). Requirements:
+Chrome/Edge 130+, Firefox 134+, Safari 18.4+; serve over HTTP, never
+`file://`. The wasm is stateless —
 custom functions persist on the page (localStorage) and embedding hosts
 must pass the funcs JSON on every call. Build and interop details:
 AGENTS.md "Playground (browser WASM)".
@@ -138,8 +142,10 @@ AGENTS.md "Playground (browser WASM)".
 User documentation, in English and Chinese:
 
 - English: docs/en (getting-started, environment & configuration,
-  custom functions, visitor, patch, language definition)
-- 中文: docs/zh(快速上手、环境与配置、自定义函数、visitor、patch、语言定义)
+  custom functions, regular expressions, visitor, patch, language
+  definition)
+- 中文: docs/zh(快速上手、环境与配置、自定义函数、正则表达式、visitor、
+  patch、语言定义)
 
 Internal/dev docs (parity contract, coverage matrix, gap analysis,
 perf report) live in docs/.
@@ -185,6 +191,15 @@ let doubled = try {
 // resource budgets: nodes at parse time, depth + steps at
 // eval time (0 disables a limit)
 @engine.Engine::set_limits(inst, 10000, 10000, 1000000)
+
+// the gate is observable: per-reason counters, since the failure
+// messages themselves are a fixed contract
+let hits = @engine.Engine::budget_stats(inst) // e.g. [("depth", 2)]
+@engine.Engine::reset_budget_stats(inst)
+
+// the only cross-evaluation state is the compiled `matches` pattern
+// cache; it is capacity-bounded, and this releases it eagerly
+@engine.Engine::clear_caches(inst)
 ```
 
 ### Expression-defined user functions (JSON)
@@ -195,14 +210,25 @@ JSON file (the playground's 🧩 card) or built directly:
 
 ```moonbit nocheck
 // params omitted: auto-extracted from the body's free identifiers
+
+///|
 let resolved = @engine.Engine::add_expression_functions(
   inst,
-  [{ name: "tax", params: None, body: "price * rate" }],
+  [{ name: "tax", params: None, body: "price * rate", }],
   Some(ctx), // unpassed params fall back to same-named env keys
 )
 // resolved == [("tax", ["price", "rate"])] — usable as tax(…), x | tax(),
 // and (classic dialect) x|tax; pass None instead for purely lexical params
 ```
+
+`Engine::add_expression_functions_checked` is the strict variant: every
+body is type-checked with the same checker as `eval_expr_checked`, with
+the parameters as the body's only lexical bindings and the complete set
+(forward references included) as the callable symbol table. Call sites —
+in bodies and in the checked main expression — must match each function's
+exact arity (explicit or auto-extracted params; the env fallback is not
+consulted). Errors carry `function "name":` and a `(L:C)` position in the
+body. `eval_with_functions(..., mode="checked")` uses this variant.
 
 Names must be valid identifiers and may not shadow aggregates;
 validation is atomic; bodies run on the instance's current engine with
@@ -269,6 +295,19 @@ All three entries run on either engine (Walk or Vm) with identical
 results, and all honor `set_limits` budgets (the standard dialect
 applies `max_nodes` at parse time).
 
+Two builtins deliberately differ between the dialects, because both
+answers are right for their model:
+
+| Expression | Standard dialect (`eval_expr`) | Classic dialect (`eval`) |
+|---|---|---|
+| `len('👍')` | `1` — code points, as expr counts | `2` — UTF-16 code units, as JS counts |
+| `len("a👍b")` | `3` | `4` |
+| `type(5.0)` | `"float"` — expr's name | `"number"` — JS's name |
+| `type(5)` | `"int"` | `"number"` (the classic lexer produces only doubles) |
+
+The standard dialect reaches the first column through a lowering step, so
+the classic dialect keeps the JS answers its corpus locks.
+
 ## Current capabilities (classic dialect)
 
 - **Literals**: numbers, single/double-quoted strings with escapes,
@@ -322,7 +361,26 @@ $ moon run cmd/main -- "missing ?? 'fallback'"
 
 $ moon run cmd/main -- "sort([3,1,2]) | first"
 1
+
+$ moon run cmd/main -- "\"Ünïcode\" matches \"^\\p{L}+$\""
+true
+
+$ moon run cmd/main -- "\"abc123\" matches \"\\p{L}+\\p{Nd}+\""
+true
+
+$ moon run cmd/main -- "date(\"2024-01-01T00:00:00+08:00\")"
+1704038400000000000
+
+$ moon run cmd/main -- "date(\"2024-01-01\") + duration(\"24h\") == date(\"2024-01-02\")"
+true
+
+$ moon run cmd/main -- "\"foo\" in {foo: 1}"
+true
 ```
+
+The examples above run through the CLI, which uses the **classic
+dialect**; `in` on a map matches keys, and `matches` accepts the full
+RE2 surface, including Unicode classes.
 
 ## Roadmap
 
@@ -334,9 +392,14 @@ phase. Remaining items — the verifiable list lives in
   errors (`行:列` with caret), classic-package physical split, Options
   alignment (env whitelist, AsBool), and the reference TestExpr
   167-line want-table transcription.
-- **4.5**: full regex for `matches` (the MoonBit core regex is
-  literal-only), full time objects/timezones, and implicit time-string
+- **4.5**: full time objects/timezones, and implicit time-string
   arithmetic (`request.Time - resource.Age < duration("24h")`).
+  (`matches` now takes RE2 patterns: an internal translation layer
+  rewrites class shorthands, `.` and inline flags for the MoonBit core
+  engine, verified case-by-case against Go's `regexp`. The constructs
+  with no core equivalent — `(?m)`, class-internal
+  `\D`/`\W`/`\S` — are documented cuts in
+  [docs/expr-gap-analysis.md](docs/expr-gap-analysis.md).)
 
 Already delivered: the standard-dialect syntax layer (4.4.1/4.4.2),
 typed value model (4.4.3), static checker with the Compile-mode entry
@@ -410,3 +473,37 @@ moon run cmd/main -- "2+2"      # expression runner
 See also: [docs/parity-contract.md](docs/parity-contract.md) (JS
 semantics and known divergences) and
 [docs/expr-gap-analysis.md](docs/expr-gap-analysis.md).
+
+## License and third-party notices
+
+mbel's own work is under the Apache License 2.0
+([LICENSE](LICENSE)). Part of the code is ported from MIT-licensed
+projects, and every ported file is therefore dual licensed —
+`SPDX-License-Identifier: Apache-2.0 AND MIT` plus the upstream holder
+in `SPDX-FileCopyrightText`.
+
+- **TomFrost/Jexl** — v2.3.0, MIT, Copyright (c) 2020 Tom Shawver. The
+  legacy dialect (`lexer/`, `grammar/`, `parser/`, `ast/`, `evaluator/`,
+  `engine/`) and its ported test suites. Upstream copyright, the full
+  MIT text and the per-file covered-material table:
+  **[THIRD_PARTY_NOTICES.md:64](THIRD_PARTY_NOTICES.md#tomfrostjexl)**.
+- **Unicode Character Database** — Unicode License V3, Copyright ©
+  1991-2026 Unicode, Inc. The `\p{…}` range tables in
+  `evaluator/unicode_classes.mbt` are transcribed UCD data
+  (`Categories.txt`/`Scripts.txt`, via Go's `unicode` tables), so the
+  file is `Apache-2.0 AND Unicode-3.0`; full text in
+  [LICENSE-UNICODE.txt](LICENSE-UNICODE.txt) and the UCD section of
+  **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md#unicode-character-database-ucd)**.
+- **expr-lang/expr** — MIT, Copyright (c) 2018 Anton Medvedev. Only two
+  transcribed test-fixture tables (`expr_test/want_table_test.mbt`,
+  `expr_test/checker_ok_test.mbt`) are covered material. The rest of the
+  expr surface — `builtin/*.mbt`, `expr/check.mbt`, `expr/lower.mbt`,
+  the tokenizer/parser, the VM and the optimizer — is original MoonBit
+  written against `builtin.go`/`checker` semantics, not line-by-line
+  copied, so it stays Apache-2.0. The boundary and why it matters for
+  the MIT obligation: **[docs/license-notes.md](docs/license-notes.md)**.
+
+Files that merely exercise or host the legacy dialect are original mbel
+work and stay Apache-2.0, with a pointer to the notices file in their
+header. `node tools/check_notices.mjs` (run in CI) fails if a covered
+file loses its notice or a new Jexl port is not declared there.

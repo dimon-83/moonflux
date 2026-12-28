@@ -39,6 +39,7 @@ pub const ENVELOPE_BASE_OFFSET : Int64 = -1L
 // see `call_timeout_hint_ms` for why (README 决策 33).
 
 ///|
+#derive(Debug, Eq, Show)
 pub(all) enum BudgetTier {
   /// Platform-internal rules: the widest envelope.
   Internal
@@ -46,7 +47,7 @@ pub(all) enum BudgetTier {
   User
   /// Per-tenant rules: the tightest envelope.
   Tenant
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Max records per process call, by tier.
@@ -106,6 +107,7 @@ pub fn fuel_per_call(tier : BudgetTier) -> Int64 {
 ///|
 /// Operator sandbox failure modes. Closed set: adapters map their
 /// platform errors onto these (AGENTS §5).
+#derive(Debug, Eq)
 pub(all) suberror OperatorError {
   /// The spec or payload was rejected before execution.
   InvalidSpec(String)
@@ -122,7 +124,7 @@ pub(all) suberror OperatorError {
   /// refused its arguments or its own logic errored). The record does
   /// not pass — the scalar path is fail-closed like the batch path.
   EvalError(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub impl Show for OperatorError with fn output(self, logger) {
@@ -141,13 +143,14 @@ pub impl Show for OperatorError with fn output(self, logger) {
 /// budget, and the guest's own config payload. The export names are
 /// fixed by ABI v1 (not configurable); the config is opaque to the
 /// kernel and handed to mf_op_init verbatim.
+#derive(Debug, Eq, Show)
 pub(all) struct OperatorSpec {
   name : String
   module_path : String
   budget : BudgetTier
   /// compact JSON text ("{}" = no config)
   config : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Validates an operator spec.
@@ -204,10 +207,11 @@ pub const EXPORT_STATE_APPLY = "mf_op_state_apply"
 ///|
 /// One keyed state entry. Both sides are opaque bytes: the host moves
 /// them and never interprets a value, exactly as it treats a record.
+#derive(Debug, Eq)
 pub(all) struct StateEntry {
   key : Bytes
   value : Bytes
-} derive(Debug, Eq)
+}
 
 ///|
 /// Encodes the v3 envelope: a self-describing state prefix, then the v1

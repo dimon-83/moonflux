@@ -25,14 +25,14 @@ pub(all) enum TokenKind {
 pub struct Token {
   kind : TokenKind
   text : String
-  pos : Int
-  line : Int
-  col : Int
+  pos : Int32
+  line : Int32
+  col : Int32
 } derive(Debug, Eq)
 
 ///|
 pub(all) suberror LexError {
-  LexErr(String, Int, Int) // message, line, col
+  LexErr(String, Int32, Int32) // message, line, col
 }
 
 ///|
@@ -43,8 +43,8 @@ pub fn tokenize(source : String) -> Array[Token] raise LexError {
   let mut i = 0
   let mut line = 1
   let mut line_start = 0
-  fn tok(kind : TokenKind, text : String, pos : Int) -> Token {
-    { kind, text, pos, line, col: pos - line_start + 1 }
+  fn tok(kind : TokenKind, text : String, pos : Int32) -> Token {
+    { kind, text, pos, line, col: pos - line_start + 1, }
   }
   while i < n {
     let c = chars[i]
@@ -97,7 +97,7 @@ pub fn tokenize(source : String) -> Array[Token] raise LexError {
       while i < n && is_ident_cont(chars[i]) {
         i += 1
       }
-      let text = source[start:i].to_owned()
+      let text = cp_slice(chars, start, i)
       out.push(tok(keyword_or_ident(text), text, pos))
       continue
     }
@@ -108,7 +108,7 @@ pub fn tokenize(source : String) -> Array[Token] raise LexError {
       while i < n && is_ident_cont(chars[i]) {
         i += 1
       }
-      out.push(tok(TkPointer, source[start:i].to_owned(), pos))
+      out.push(tok(TkPointer, cp_slice(chars, start, i), pos))
       continue
     }
     // byte strings b"…" / b'…' (value is a raw byte sequence)
@@ -476,7 +476,7 @@ pub fn tokenize(source : String) -> Array[Token] raise LexError {
 ///|
 /// Encodes code point `cp` as UTF-8, appending each byte as a 0-255
 /// char so a byte string's text is one char per byte.
-fn write_utf8_bytes(buf : StringBuilder, cp : Int) -> Unit {
+fn write_utf8_bytes(buf : StringBuilder, cp : Int32) -> Unit {
   if cp <= 0x7F {
     buf.write_char(cp.unsafe_to_char())
   } else if cp <= 0x7FF {
@@ -537,7 +537,7 @@ fn is_digit(c : Char) -> Bool {
 }
 
 ///|
-fn hex_val(c : Char) -> Int? {
+fn hex_val(c : Char) -> Int32? {
   if c >= '0' && c <= '9' {
     return Some(c.to_int() - '0'.to_int())
   }
@@ -552,7 +552,23 @@ fn hex_val(c : Char) -> Int? {
 
 ///|
 /// Operators, longest-match first.
-fn scan_operator(chars : Array[Char], i : Int, n : Int) -> (String, Int) {
+
+///|
+/// Slices by code point. The lexer tracks indices into `chars`, so slicing
+/// `source[a:b]` (UTF-16 units) silently shifted every token after an
+/// astral character by one unit: `"\u{1F600}" matches "x"` lexed the
+/// operator as ` matche`, and `len("\u{1F600}") + 1` evaluated to 1
+/// instead of 2.
+fn cp_slice(chars : Array[Char], start : Int32, stop : Int32) -> String {
+  let buf = StringBuilder::new()
+  for k in start..<stop {
+    buf.write_char(chars[k])
+  }
+  buf.to_string()
+}
+
+///|
+fn scan_operator(chars : Array[Char], i : Int32, n : Int32) -> (String, Int32) {
   let two = if i + 1 < n {
     String::from_array([chars[i], chars[i + 1]])
   } else {
@@ -594,9 +610,9 @@ fn scan_operator(chars : Array[Char], i : Int, n : Int) -> (String, Int) {
 /// Scans `[0-9]*\.[0-9]+([eE][+-]?d+)?` starting at a '.'.
 fn scan_float(
   chars : Array[Char],
-  start : Int,
+  start : Int32,
   source : String,
-) -> (String, Int) {
+) -> (String, Int32) {
   let n = chars.length()
   let mut i = start
   if i < n && chars[i] == '.' {
@@ -618,7 +634,7 @@ fn scan_float(
       i = j
     }
   }
-  (strip_underscores(source[start:i].to_owned()), i)
+  (strip_underscores(cp_slice(chars, start, i)), i)
 }
 
 ///|
@@ -626,9 +642,9 @@ fn scan_float(
 /// prefixes, `_` separators, fraction and exponent.
 fn scan_number(
   chars : Array[Char],
-  start : Int,
+  start : Int32,
   source : String,
-) -> (TokenKind, String, Int) {
+) -> (TokenKind, String, Int32) {
   let n = chars.length()
   let c0 = chars[start]
   // radix prefixes
@@ -639,7 +655,7 @@ fn scan_number(
         while i < n && (hex_val(chars[i]) is Some(_) || chars[i] == '_') {
           i += 1
         }
-        let text = strip_underscores(source[start + 2:i].to_owned())
+        let text = strip_underscores(cp_slice(chars, start + 2, i))
         let v = parse_radix(text, 16)
         return (TkInt, "int:" + v.to_string(), i)
       }
@@ -648,7 +664,7 @@ fn scan_number(
         while i < n && ((chars[i] >= '0' && chars[i] <= '7') || chars[i] == '_') {
           i += 1
         }
-        let text = strip_underscores(source[start + 2:i].to_owned())
+        let text = strip_underscores(cp_slice(chars, start + 2, i))
         let v = parse_radix(text, 8)
         return (TkInt, "int:" + v.to_string(), i)
       }
@@ -657,7 +673,7 @@ fn scan_number(
         while i < n && (chars[i] == '0' || chars[i] == '1' || chars[i] == '_') {
           i += 1
         }
-        let text = strip_underscores(source[start + 2:i].to_owned())
+        let text = strip_underscores(cp_slice(chars, start + 2, i))
         let v = parse_radix(text, 2)
         return (TkInt, "int:" + v.to_string(), i)
       }
@@ -689,7 +705,7 @@ fn scan_number(
       i = j
     }
   }
-  let raw = strip_underscores(source[start:i].to_owned())
+  let raw = strip_underscores(cp_slice(chars, start, i))
   if is_float {
     let d = parse_float_str(raw)
     (TkFloat, "float:" + d.to_string(), i)
@@ -722,7 +738,7 @@ fn strip_underscores(s : String) -> String {
 
 ///|
 /// Radix string to Int64 (digits assumed valid for the radix).
-fn parse_radix(digits : String, radix : Int) -> Int64 {
+fn parse_radix(digits : String, radix : Int32) -> Int64 {
   let mut v = 0L
   let base = radix.to_int64()
   for c in digits {

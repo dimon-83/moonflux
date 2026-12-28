@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/core/protocol"
 
 import {
@@ -7,19 +7,19 @@ import {
 }
 
 // Values
-pub const FRAME_OVERHEAD_BYTES : Int = 28
+pub const FRAME_OVERHEAD_BYTES : Int32 = 28
 
-pub const MAX_BATCH_BYTES : Int = 16777216
+pub const MAX_BATCH_BYTES : Int32 = 16777216
 
-pub const MAX_HEADERS_PER_RECORD : Int = 1024
+pub const MAX_HEADERS_PER_RECORD : Int32 = 1024
 
-pub const MAX_RECORDS_PER_BATCH : Int = 100000
+pub const MAX_RECORDS_PER_BATCH : Int32 = 100000
 
-pub const MAX_RECORD_BYTES : Int = 4194304
+pub const MAX_RECORD_BYTES : Int32 = 4194304
 
-pub fn batch_fit(Array[Record], Int) -> Int
+pub fn batch_fit(Array[Record], Int32) -> Int32
 
-pub fn batch_wire_size(Array[Record]) -> Int
+pub fn batch_wire_size(Array[Record]) -> Int32
 
 pub fn decode_frame(@codec.Reader) -> Result[DecodedBatch, ProtocolError]
 
@@ -29,36 +29,39 @@ pub fn encode_frame(Int64, Array[Record]) -> Bytes
 
 pub fn record_size_violation(Record) -> String?
 
-pub fn record_wire_size(Record) -> Int
+pub fn record_wire_size(Record) -> Int32
 
 pub fn records_from_json(String) -> Result[Array[Record], String]
 
-pub fn split_batches(Array[Record], Int) -> Array[Array[Record]]
+pub fn split_batches(Array[Record], Int32) -> Array[Array[Record]]
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub(all) suberror ProtocolError {
   Incomplete
   BadMagic
-  UnsupportedVersion(Int)
+  UnsupportedVersion(Int32)
   CrcMismatch
   MalformedLength
   InvalidVarint
   ValueTooLarge
-} derive(Eq, @debug.Debug)
+}
 pub impl Show for ProtocolError
 
 // Types and methods
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct DecodedBatch {
   base_offset : Int64
   records : Array[Record]
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct Record {
   timestamp : Int64
   key : Bytes
   value : Bytes
   headers : Array[(Bytes, Bytes)]
-} derive(Eq, Show, @debug.Debug)
+}
 
 // Type aliases
 

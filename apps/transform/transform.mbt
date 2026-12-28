@@ -67,11 +67,12 @@ pub const BUDGET_MAX_STEPS = 100000
 /// auto-extract free identifiers from a body, and that convenience is
 /// deliberately not exposed here: a typo in a body must fail the
 /// publish-time check, never silently become a parameter.
+#derive(Debug, Eq, Show)
 pub(all) struct RuleFunction {
   name : String
   params : Array[String]
   body : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// How long an error message may get before it is truncated. Measured

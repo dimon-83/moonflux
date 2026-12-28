@@ -58,7 +58,7 @@ fn expect_checked(
 fn expect_checked_err(
   src : String,
   msg_line : String,
-  dots : Int,
+  dots : Int32,
   label : String,
 ) -> Unit raise {
   let mut caret = ""
@@ -109,6 +109,24 @@ test "checker: known-type operator mismatches are compile errors" {
     "1 && true", "invalid operation: && (mismatched types int and bool) (1:3)", 2,
     "and on int",
   )
+}
+
+///|
+test "checker: unary not reports the operator as written" {
+  // expr keeps the source spelling in the message: `not 1` says
+  // "not", `!1` says "!" (checker/checker_test.go: `not IntPtr`).
+  expect_checked_err(
+    "not 1", "invalid operation: not (mismatched type int) (1:1)", 0, "not int",
+  )
+  expect_checked_err(
+    "!1", "invalid operation: ! (mismatched type int) (1:1)", 0, "bang int",
+  )
+  expect_checked_err(
+    "not \"a\"", "invalid operation: not (mismatched type string) (1:1)", 0, "not string",
+  )
+  expect_checked("not true", "false", "not true")
+  expect_checked("not not true", "true", "double not")
+  expect_checked("true and not false", "true", "and not")
 }
 
 ///|
@@ -208,4 +226,55 @@ test "strict mode: byte strings type as []uint8" {
     "b\"a\" < b\"b\"", "invalid operation: < (mismatched types []uint8 and []uint8) (1:6)",
     5, "bytes ordering",
   )
+}
+
+///|
+/// expr checks a membership operand against the array's element type
+/// ("cannot use int as type string in array") and points the caret at the
+/// `in` operator. Numbers stay comparable across int/float, nil is
+/// comparable with anything, and a heterogeneous literal has an unknown
+/// element type (expr types it as a plain `array`, not an error).
+test "checker: in checks membership types like expr" {
+  expect_checked_err(
+    "1 in [\"a\"]", "cannot use int as type string in array (1:3)", 2, "int in [string]",
+  )
+  expect_checked_err(
+    "\"a\" in [1]", "cannot use string as type int in array (1:5)", 4, "string in [int]",
+  )
+  expect_checked_err(
+    "true in [1]", "cannot use bool as type int in array (1:6)", 5, "bool in [int]",
+  )
+  expect_checked_err(
+    "1 in [b\"x\"]", "cannot use int as type []uint8 in array (1:3)", 2, "int in [bytes]",
+  )
+  // Compatible operands still evaluate; `1 in [1.0]` agrees with
+  // `1 == 1.0` (true) because membership uses the operator's equality.
+  expect_checked("1 in [1.0]", "true", "int in [float]")
+  expect_checked("1.0 in [1]", "true", "float in [int]")
+  expect_checked("nil in [1]", "false", "nil in [int]")
+  expect_checked("1 in [1, \"a\"]", "true", "member of dynamic array")
+  expect_checked("1 in \"abc\"", "false", "string rhs is unchecked")
+}
+
+///|
+/// The map half of expr's membership rule: the member must be assignable
+/// to the key type. mbel maps are string-keyed by construction, so any
+/// known non-string member is rejected. Note `nil` is comparable with
+/// anything but not *assignable* to a string key, which is why it is an
+/// error here while `nil in [1]` is not.
+test "checker: in checks map key types like expr" {
+  expect_checked_err(
+    "1 in {a: 1}", "cannot use int as type string in map key (1:3)", 2, "int key",
+  )
+  expect_checked_err(
+    "1.5 in {a: 1}", "cannot use float as type string in map key (1:5)", 4, "float key",
+  )
+  expect_checked_err(
+    "true in {a: 1}", "cannot use bool as type string in map key (1:6)", 5, "bool key",
+  )
+  expect_checked_err(
+    "nil in {a: 1}", "cannot use nil as type string in map key (1:5)", 4, "nil key",
+  )
+  expect_checked("\"a\" in {a: 1}", "true", "string key hit")
+  expect_checked("\"z\" in {a: 1}", "false", "string key miss")
 }

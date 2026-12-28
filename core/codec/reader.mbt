@@ -10,6 +10,7 @@
 /// Failure modes of cursor-based decoding. A closed error set: the
 /// codec maps every malformed-input situation onto exactly one of
 /// these cases, with no panics and no exceptions.
+#derive(Debug, Eq)
 pub(all) suberror DecodeError {
   /// Input ended before the declared structure was complete.
   UnexpectedEof
@@ -19,7 +20,7 @@ pub(all) suberror DecodeError {
   LengthOutOfRange
   /// Hex input contains a non-hex digit or has odd length.
   InvalidHex
-} derive(Debug, Eq)
+}
 
 ///|
 pub impl Show for DecodeError with fn output(self, logger) {

@@ -6,7 +6,7 @@
 ///|
 fn arg(
   args : Array[@ast.Value],
-  i : Int,
+  i : Int32,
   name : String,
 ) -> @ast.Value raise @evaluator.EvalError {
   if i >= args.length() {
@@ -92,7 +92,7 @@ fn collect_numbers(
 // uniq concat flatten sort) ---
 
 ///|
-fn value_len(v : @ast.Value) -> Int {
+fn value_len(v : @ast.Value) -> Int32 {
   match v {
     @ast.ArrayVal(xs) => xs.length()
     @ast.ObjectVal(pairs) => pairs.length()
@@ -103,13 +103,38 @@ fn value_len(v : @ast.Value) -> Int {
 }
 
 ///|
+/// Code-point count, used by the standard dialect's `len` (the legacy
+/// dialect lowercases to UTF-16 code units through `value_len`).
+///
+/// expr counts runes: `len('👍')` is 1 while JS `.length` — and therefore
+/// the legacy dialect — says 2. The standard dialect lowers `len` here so
+/// both can be right at once; see expr/lower.mbt.
+fn value_len_runes(v : @ast.Value) -> Int32 {
+  match v {
+    @ast.StrVal(s) => {
+      let mut n = 0
+      for _ in s {
+        n = n + 1
+      }
+      n
+    }
+    _ => value_len(v)
+  }
+}
+
+///|
+/// Sorts a homogeneous numeric or string array. `IntVal` counts as a
+/// number: the standard dialect produces `IntVal` for every integer
+/// literal and integer operation, so classifying only `NumVal` as
+/// numeric left integer arrays unsorted (and silently so — the array came
+/// back in input order).
 fn sort_values(xs : Array[@ast.Value]) -> Array[@ast.Value] {
   let mut all_str = true
   let mut all_num = true
   for x in xs {
     match x {
       @ast.StrVal(_) => all_num = false
-      @ast.NumVal(_) => all_str = false
+      @ast.NumVal(_) | @ast.IntVal(_) => all_str = false
       _ => {
         all_str = false
         all_num = false
@@ -120,7 +145,9 @@ fn sort_values(xs : Array[@ast.Value]) -> Array[@ast.Value] {
   if all_num {
     out.sort_by(fn(a, b) {
       match (a, b) {
-        (@ast.NumVal(x), @ast.NumVal(y)) =>
+        // Exact int64 ordering: routing two large integers through the
+        // double fallback would lose the order above 2^53.
+        (@ast.IntVal(x), @ast.IntVal(y)) =>
           if x < y {
             -1
           } else if x > y {
@@ -128,7 +155,17 @@ fn sort_values(xs : Array[@ast.Value]) -> Array[@ast.Value] {
           } else {
             0
           }
-        (_, _) => 0
+        (_, _) => {
+          let x = @evaluator.to_number(a)
+          let y = @evaluator.to_number(b)
+          if x < y {
+            -1
+          } else if x > y {
+            1
+          } else {
+            0
+          }
+        }
       }
     })
   } else if all_str {
@@ -146,39 +183,9 @@ fn sort_values(xs : Array[@ast.Value]) -> Array[@ast.Value] {
 // --- Conversion (expr: int float string type toJSON fromJSON toPairs
 // fromPairs; base64 in base64.mbt) ---
 
-///|
-/// Value → Json for toJSON. NaN/Infinity become null (JSON has no
-/// representation; expr's Go marshal errors there).
-fn value_to_json(v : @ast.Value) -> Json {
-  match v {
-    @ast.BoolVal(b) => Json::boolean(b)
-    @ast.NumVal(d) =>
-      if d != d || d == 1.0 / 0.0 || d == -1.0 / 0.0 {
-        Json::null()
-      } else {
-        Json::number(d)
-      }
-    // note: int64 beyond 2^53 loses precision in JSON (expr emits the
-    // exact digits) — documented divergence until a typed JSON writer
-    @ast.IntVal(i) => Json::number(i.to_double())
-    @ast.StrVal(s) => Json::string(s)
-    // Go's json.Marshal encodes []byte as a base64 string
-    @ast.BytesVal(b) => Json::string(encode64_bytes(b))
-    @ast.NullVal | @ast.UndefVal => Json::null()
-    @ast.ArrayVal(xs) => Json::array(xs.map(value_to_json))
-    @ast.ObjectVal(pairs) => {
-      let map = Map::from_iter(
-        pairs
-        .iter()
-        .map(fn(kv) {
-          let (k, val) = kv
-          (k, value_to_json(val))
-        }),
-      )
-      Json::object(map)
-    }
-  }
-}
+// (Value → Json was removed: the toJSON builtin serializes via the typed
+// writer `to_json_string` below, which emits exact int64 digits; the old
+// Json-tree path with `IntVal` → `to_double()` was dead code.)
 
 ///|
 /// Json → Value (shared with the CLI context parser).
@@ -187,7 +194,23 @@ pub fn json_to_value(j : Json) -> @ast.Value {
     Null => @ast.NullVal
     True => @ast.BoolVal(true)
     False => @ast.BoolVal(false)
-    Number(d, ..) => @ast.NumVal(d)
+    // Integer-exact input (0002 P2a, Decision 4 = (a)): an integer-valued
+    // JSON number within ±(2^53 - 1) maps to IntVal. `5.0` is indistinguishable
+    // from `5` at the Json layer (core keeps the raw repr only for
+    // non-round-trippable numbers) and becomes IntVal too; NaN/±Inf stay
+    // NumVal. The bound is 2^53 - 1, not 2^53: an integer literal at or
+    // beyond 2^53 arrives as Number(double, repr~Some(_)) where the double
+    // already aliases neighbors (2^53 + 1 parses to the same double as 2^53),
+    // so mapping it to IntVal would claim exactness it does not have — such
+    // numbers stay NumVal (documented out of P2a scope; exact repr-based
+    // int64 mapping is future work). Keep in sync with playground/web/web.mbt
+    // and cmd/main/main.mbt.
+    Number(d, ..) =>
+      if d.floor() == d && Double::abs(d) <= 9007199254740991.0 {
+        @ast.IntVal(d.to_int64())
+      } else {
+        @ast.NumVal(d)
+      }
     String(s) => @ast.StrVal(s)
     Array(xs) => @ast.ArrayVal(xs.map(json_to_value))
     Object(m) => {
@@ -210,6 +233,19 @@ pub fn json_to_value(j : Json) -> @ast.Value {
 /// Unix time in milliseconds (UTC).
 pub fn now_ms() -> Int64 {
   @env.now().to_int64()
+}
+
+///|
+/// Unix time in nanoseconds (UTC) — the unit time values are represented
+/// in, matching Go's `time.Time.UnixNano` and the nanosecond
+/// `time.Duration`, so that `time + duration` is plain int64 addition
+/// rather than an addition of two different units.
+///
+/// Exact int64, not a double: nanoseconds since the epoch (~1.8e18) exceed
+/// 2^53, so a double representation would make timestamps less than
+/// ~256 ns apart compare equal.
+pub fn now_ns() -> Int64 {
+  now_ms() * 1000000L
 }
 
 ///|
@@ -275,7 +311,7 @@ pub fn parse_duration(s : String) -> Int64? {
 ///|
 /// Days from civil date (Howard Hinnant's algorithm) — days since
 /// 1970-01-01 for a proleptic Gregorian date.
-fn days_from_civil(y : Int, m : Int, d : Int) -> Int64 {
+fn days_from_civil(y : Int32, m : Int32, d : Int32) -> Int64 {
   let y2 = if m <= 2 { y - 1 } else { y }
   let era = (if y2 >= 0 { y2 } else { y2 - 399 }) / 400
   let yoe = y2 - era * 400
@@ -294,7 +330,7 @@ pub fn parse_iso_date(s : String) -> Int64? {
   if n < 10 {
     return None
   }
-  let digits_of = fn(a : Array[Char], from : Int, len : Int) -> Int? {
+  let digits_of = fn(a : Array[Char], from : Int32, len : Int32) -> Int32? {
     let mut v = 0
     for k in 0..<len {
       let c = a[from + k]
@@ -482,8 +518,8 @@ fn write_json_string(b : StringBuilder, s : String) -> Unit {
 }
 
 ///|
-fn hex2(u : Int) -> String {
-  let hex_c = fn(x : Int) -> Char {
+fn hex2(u : Int32) -> String {
+  let hex_c = fn(x : Int32) -> Char {
     if x < 10 {
       ('0'.to_int() + x).unsafe_to_char()
     } else {

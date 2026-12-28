@@ -1,0 +1,16 @@
+{
+  "id": "std.balance",
+  "version": "1.0.0",
+  "abi": 3,
+  "category": "stateful",
+  "summary": "SDF keyed account balance",
+  "package": "apps/operator-balance",
+  "artifact": "operator-balance.wasm",
+  "state": {
+    "keyed": true,
+    "encodingVersion": 1
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "example"
+}

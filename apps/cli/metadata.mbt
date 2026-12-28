@@ -19,6 +19,7 @@
 /// at. The version is what makes a second writer detectable: this
 /// project runs a single control plane (stated, not implied), and a
 /// conflicting write is refused rather than silently merged.
+#derive(Debug, Eq, Show)
 pub(all) struct ClusterMetadata {
   topics : Array[ClusterMetadataTopic]
   /// Rule assets (P6). Same document, same version counter: one
@@ -26,37 +27,40 @@ pub(all) struct ClusterMetadata {
   function_sets : Array[ClusterMetadataFunctionSet]
   /// monotonic; bumped on every successful save
   version : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A declared topic, as authored.
+#derive(Debug, Eq, Show)
 pub(all) struct ClusterMetadataTopic {
   name : String
   partitions : Int32
   replication_factor : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// One function of a set: an expression body with explicit parameters
 /// (the asset form of `@transform.RuleFunction`, plus the description
 /// mbel's JSON v1 carries for humans).
+#derive(Debug, Eq, Show)
 pub(all) struct ClusterMetadataFunction {
   name : String
   params : Array[String]
   body : String
   description : String?
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A function set as authored: a named, versioned rule asset. The
 /// revision is per-asset and monotonic — it is what a spec's apply
 /// records, so an operator can tell which revision a running pipeline
 /// was compiled against.
+#derive(Debug, Eq, Show)
 pub(all) struct ClusterMetadataFunctionSet {
   name : String
   revision : Int64
   functions : Array[ClusterMetadataFunction]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Storage failures, all structured: the control plane's own bugs and
@@ -85,6 +89,7 @@ pub impl Show for MetadataError with fn output(self, logger) {
 ///|
 /// Where metadata comes from and goes to. Injected, so a control plane
 /// can be tested against memory and later pointed at a CRD.
+#derive(Debug)
 pub(all) struct MetadataStore {
   /// Reads the current document. `version` is carried through so a
   /// writer can detect that someone else moved it.
@@ -92,7 +97,7 @@ pub(all) struct MetadataStore {
   /// Writes the document. The backend is responsible for atomicity
   /// (the local one renames a temp file over the target).
   save : (ClusterMetadata) -> Result[Unit, MetadataError]
-} derive(Debug)
+}
 
 ///|
 /// The local backend: one JSON document beside the placement state.

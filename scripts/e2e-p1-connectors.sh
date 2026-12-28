@@ -17,7 +17,8 @@ EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
 WORK="$(mktemp -d /tmp/moonflux-e2e-conn.XXXXXX)"
 PORT="${MOONFLUX_CONN_PORT:-19431}"
 FIXTURE_PID=""
-trap 'kill "$FIXTURE_PID" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+HANG_PID=""
+trap 'kill "$FIXTURE_PID" "$HANG_PID" 2>/dev/null || true; rm -rf "$WORK"' EXIT
 
 fail() { echo "E2E-CONNECTORS FAIL: $*" >&2; exit 1; }
 pass() { echo "E2E-CONNECTORS PASS: $*"; }
@@ -113,6 +114,40 @@ if "$EXE" pipeline run --spec "$WORK/spec-bad.json" --data-dir "$WORK/data-bad" 
 fi
 grep -q "source" "$WORK/out-bad.txt" || fail "failure output lacks source context"
 pass "unreachable source fails loudly with context"
+
+# ---------- a peer that accepts and never answers must time out --------
+# The plaintext http branch used to read to EOF with no deadline, so a
+# silent peer hung the source forever. The read/write deadlines (and the
+# MOONFLUX_HTTP_TIMEOUT_MS knob that keeps this leg fast) are what make
+# "every outbound call carries a deadline" true here too.
+HANG_PORT=$((PORT + 1))
+cat > "$WORK/hang.py" <<'PYSCRIPT'
+import socket, sys, time
+port = int(sys.argv[1])
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(1)
+c, _ = s.accept()
+c.recv(4096)          # read the request, then never answer
+time.sleep(20)
+PYSCRIPT
+python3 "$WORK/hang.py" "$HANG_PORT" &
+HANG_PID=$!
+for _ in $(seq 1 40); do
+  lsof -i ":$HANG_PORT" -sTCP:LISTEN > /dev/null 2>&1 && break
+  sleep 0.1
+done
+make_spec "{ \"type\": \"http\", \"url\": \"http://127.0.0.1:$HANG_PORT/hang\" }" '{ "type": "stdout" }' "$WORK/spec-hang.json"
+if MOONFLUX_HTTP_TIMEOUT_MS=300 "$EXE" pipeline run --spec "$WORK/spec-hang.json" --data-dir "$WORK/data-hang" > "$WORK/out-hang.txt" 2>&1; then
+  fail "a peer that accepts and never answers must fail the run, not hang"
+fi
+grep -q "timed out after 300 ms" "$WORK/out-hang.txt" \
+  || { cat "$WORK/out-hang.txt"; fail "the plaintext http deadline did not report a timeout"; }
+pass "plaintext http read has a deadline (peer accepted, never answered)"
+kill "$HANG_PID" 2>/dev/null || true
+wait "$HANG_PID" 2>/dev/null || true
+HANG_PID=""
 
 kill "$FIXTURE_PID" 2>/dev/null || true
 wait "$FIXTURE_PID" 2>/dev/null || true

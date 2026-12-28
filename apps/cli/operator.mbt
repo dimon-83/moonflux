@@ -92,13 +92,109 @@ fn operator_verify(argv : Array[String]) -> Unit {
 }
 
 ///|
+/// The embedded catalog (generated from apps/operator-*/operator.json).
+fn operator_catalog_entries() -> Array[Json] {
+  let parsed = @json.parse(operator_catalog_json) catch {
+    e => fail("operator catalog: \{e}")
+  }
+  match parsed.value("operators") {
+    Some(Array(items)) => items
+    _ => []
+  }
+}
+
+///|
+fn operator_catalog_string(entry : Json, key : String) -> String {
+  match entry.value(key) {
+    Some(String(text)) => text
+    _ => ""
+  }
+}
+
+///|
+fn operator_catalog_entry_for_package(package_name : String) -> Json? {
+  for entry in operator_catalog_entries() {
+    if operator_catalog_string(entry, "package") == package_name {
+      return Some(entry)
+    }
+  }
+  None
+}
+
+///|
+/// Resolves `std.threshold-run@1.0.0` (version optional) to a catalog entry.
+fn operator_catalog_find(spec : String) -> Result[Json, String] {
+  let (id, want_version) = match spec.rev_split_once("@") {
+    Some((id, version)) => (id.to_owned(), Some(version.to_owned()))
+    None => (spec, None)
+  }
+  for entry in operator_catalog_entries() {
+    if operator_catalog_string(entry, "id") != id {
+      continue
+    }
+    match want_version {
+      Some(v) =>
+        if operator_catalog_string(entry, "version") == v {
+          return Ok(entry)
+        }
+      None => return Ok(entry)
+    }
+  }
+  Err(
+    "unknown operator '\{spec}'; run: moonflux operator list to see registered id@version values",
+  )
+}
+
+///|
+fn operator_wasm_path(entry : Json) -> Result[String, String] {
+  let package_name = operator_catalog_string(entry, "package")
+  let artifact = operator_catalog_string(entry, "artifact")
+  let pkg_dir = match package_name.rev_split_once("/") {
+    Some((_, last)) => last.to_owned()
+    None => package_name
+  }
+  let dirs : Array[String] = match @env.get_env_var("MOONFLUX_OPERATORS_DIR") {
+    Some(dir) => [dir]
+    None => ["_build/wasm/debug/build/apps", "_build/wasm/release/build/apps"]
+  }
+  let searched : Array[String] = []
+  for dir in dirs {
+    let path = "\{dir}/\{pkg_dir}/\{artifact}"
+    searched.push(path)
+    match @fs.exists(path) {
+      Ok(true) => return Ok(path)
+      _ => ()
+    }
+  }
+  Err(
+    "operator artifact for \{operator_catalog_string(entry, "id")}@\{operator_catalog_string(entry, "version")} not found (searched: \{searched.join(", ")})",
+  )
+}
+
+///|
 /// `moonflux operator describe <path.wasm>` — what the host learned:
 /// ABI version, the budget envelope a data-path deployment would use,
 /// and the file's size. Budget numbers come from core/operator (the
 /// same constants the runtime enforces), so they cannot drift from it.
 fn operator_describe(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
-  let path = flags.require("file")
+  let path = match flags.get("file") {
+    Some(path) => path
+    None =>
+      match flags.get("operator") {
+        Some(spec) =>
+          match operator_catalog_find(spec) {
+            Ok(entry) =>
+              match operator_wasm_path(entry) {
+                Ok(path) => path
+                Err(e) => fail("describe: \{e}")
+              }
+            Err(e) => fail("describe: \{e}")
+          }
+        None =>
+          fail("describe: pass --file <path.wasm> or --operator <id>[@version]")
+      }
+  }
   let size = match @fs.exists(path) {
     Ok(true) =>
       match @fs.read_file(path) {
@@ -160,7 +256,12 @@ fn operator_list(argv : Array[String]) -> Unit {
           }
           Err(e) => "unusable: \{e}"
         }
-        println("\{entry}\t\{status}")
+        let extra = match operator_catalog_entry_for_package("apps/\{entry}") {
+          Some(c) =>
+            "\{operator_catalog_string(c, "id")}@\{operator_catalog_string(c, "version")}\t\{operator_catalog_string(c, "category")}"
+          None => "-\t-"
+        }
+        println("\{entry}\t\{status}\t\{extra}")
       }
       _ => ()
     }

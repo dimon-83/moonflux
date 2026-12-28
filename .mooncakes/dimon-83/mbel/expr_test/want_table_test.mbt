@@ -1,7 +1,14 @@
-// SPDX-License-Identifier: Apache-2.0
-// GENERATED from expr-lang v1.17.8's official TestExpr want table
-// (test/expr_test.go, 167 rows) — the stage-4.4 gate acceptance
-// artifact (docs/coverage-vs-expr.md §6.3 item ⑤).
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2018 Anton Medvedev
+//
+// Transcribed from expr-lang/expr's official TestExpr want table
+// (expr_test.go, 167 rows at commit 4b31df3, i.e. tag v1.17.8 plus
+// eight commits) — the stage-4.4 gate acceptance artifact
+// (docs/coverage-vs-expr.md §6.3 item ⑤). The expression sources and
+// expected values are upstream MIT material, copyrighted above; see
+// THIRD_PARTY_NOTICES.md at the repository root for the full upstream
+// MIT text. The MoonBit harness around the rows is original mbel work
+// under Apache-2.0.
 //
 // Environment: mock.Env's data fields mirrored as engine Values; the
 // env's Go functions (Add/GetInt/Variadic) are registered per the
@@ -9,14 +16,9 @@
 // normalized to canonical JSON and compared through the same canon
 // serializer the corpus driver uses, on BOTH engines per row.
 //
-// Skipped rows (19/167), each with its documented reason:
-//   row 026: in on struct/map membership (legacy JS in-semantics lock)
-//   row 033: matches with regex metachars (mbel regex is literal-only — documented cut)
-//   row 034: matches with dynamic pattern (regex cut)
+// Skipped rows (14/167), each with its documented reason:
 //   row 042: Go method call (reflection cut)
 //   row 043: Go method call (reflection cut)
-//   row 049: len counts UTF-16 units vs expr rune count (documented divergence)
-//   row 050: len counts UTF-16 units vs expr rune count (documented divergence)
 //   row 066: time arithmetic (stage 4.5)
 //   row 094: time arithmetic (stage 4.5)
 //   row 095: time arithmetic (stage 4.5)
@@ -198,12 +200,17 @@ let want_rows : Array[(String, String, String)] = [
   ("r023", "Int in 0..1", "true"),
   ("r024", "Int32 in 0..1", "true"),
   ("r025", "Int64 in 0..1", "true"),
+  (
+    "r026", "1 in [1, 2, 3] && \"foo\" in {foo: 0, bar: 1} && \"Bar\" in Foo", "true",
+  ),
   ("r027", "1 in [1.5] || 1 not in [1]", "false"),
   ("r028", "One in 0..1 && Two not in 0..1", "true"),
   ("r029", "Two not in 0..1", "true"),
   ("r030", "Two not    in 0..1", "true"),
   ("r031", "-1 not in [1]", "true"),
   ("r032", "Int32 in [10, 20]", "false"),
+  ("r033", "String matches \"s.+\"", "true"),
+  ("r034", "String matches (\"^\" + String + \"$\")", "true"),
   ("r035", "'foo' + 'bar' not matches 'foobar'", "false"),
   ("r036", "\"foobar\" contains \"bar\"", "true"),
   ("r037", "\"foobar\" startsWith \"foo\"", "true"),
@@ -216,6 +223,10 @@ let want_rows : Array[(String, String, String)] = [
   ("r046", "len([\"hello\", \"world\"])", "2"),
   ("r047", "len(\"hello, world\")", "12"),
   ("r048", "len('北京')", "2"),
+  // expr counts code points: 👍🏻 is two, 👍 is one. The legacy dialect
+  // keeps JS UTF-16 code units — a documented dialect split.
+  ("r049", "len('👍🏻')", "2"),
+  ("r050", "len('👍')", "1"),
   ("r051", "len(ArrayOfInt)", "5"),
   ("r052", "len({a: 1, b: 2, c: 2})", "3"),
   ("r053", "max([1, 2, 3])", "3"),
@@ -349,14 +360,14 @@ test "expr want table: expr-lang TestExpr rows on both engines" {
         @engine.Walk => "walk"
         @engine.Vm => "vm"
       }
-      let made = try? want_new_engine(mode)
+      let made = Ok(want_new_engine(mode)) catch { e => Err(e) }
       match made {
         Ok(e) => {
-          let res = try? @engine.Engine::eval_expr(
-            e,
-            code,
-            @ast.ObjectVal(want_row_env()),
-          )
+          let res = Ok(
+            @engine.Engine::eval_expr(e, code, @ast.ObjectVal(want_row_env())),
+          ) catch {
+            e => Err(e)
+          }
           match res {
             Ok(v) => {
               ran += 1

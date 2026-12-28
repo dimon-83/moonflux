@@ -41,6 +41,7 @@ pub fn lease_path(data_dir : String) -> String {
 ///|
 /// The lease as it is stored. `epoch` is the fencing token: it changes on
 /// every takeover, and a writer that carries an older epoch is refused.
+#derive(Debug, Eq)
 pub(all) struct ControlLease {
   /// The address of the active control plane, as it was given to `--listen`.
   holder : String
@@ -49,7 +50,7 @@ pub(all) struct ControlLease {
   /// Wall-clock milliseconds after which the lease is void. The holder
   /// refreshes it every tick; a standby waits for it to pass.
   expires_at_ms : Int64
-} derive(Debug, Eq)
+}
 
 ///|
 /// Reads the lease. `Ok(None)` means "no lease file" (nobody has ever taken
@@ -125,6 +126,7 @@ pub fn write_lease(
 
 ///|
 /// What this process is, according to the lease it just looked at.
+#derive(Debug, Eq)
 pub(all) enum LeaseRole {
   /// We hold it (or just took it).
   Active
@@ -133,7 +135,7 @@ pub(all) enum LeaseRole {
   /// We used to hold it and someone else has it now: reported once, so the
   /// step-down is visible in the log rather than inferred from behaviour.
   SteppedDown(String)
-} derive(Debug, Eq)
+}
 
 ///|
 /// The lease holder's state machine. One instance per `sc` process; `step`

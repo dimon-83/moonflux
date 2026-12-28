@@ -19,6 +19,7 @@
 /// forever (`file_source` re-reads its path on every call, so a loop
 /// that treats every pull as fresh data would append the whole file
 /// again and again).
+#derive(Debug)
 pub(all) enum SourcePull {
   /// records are available; ask again for more
   Records(Array[@protocol.Record])
@@ -26,7 +27,7 @@ pub(all) enum SourcePull {
   Quiet
   /// a one-shot source that has delivered everything it will ever have
   Exhausted
-} derive(Debug)
+}
 
 ///|
 /// A data source: one pull yields the records currently available, or
@@ -61,19 +62,21 @@ pub(all) struct Sink {
 /// is the original behaviour; `ConstKey` stamps every record with the
 /// same key; `SplitAt` cuts each line at its **first** separator into
 /// (key, value).
+#derive(Eq, Debug)
 pub(all) enum KeyMode {
   NoKey
   ConstKey(Bytes)
   SplitAt(String)
-} derive(Eq, Debug)
+}
 
 ///|
 /// The records a text shaping produced, and how many lines a
 /// `SplitAt` mode skipped because they carried no separator.
+#derive(Debug)
 pub(all) struct ShapedText {
   records : Array[@protocol.Record]
   skipped : Int32
-} derive(Debug)
+}
 
 ///|
 /// Splits text into non-empty lines as value-only records with the
@@ -346,7 +349,10 @@ pub fn parse_http_url(
   }
   match authority.rev_split_once(":") {
     Some((host, port_text)) =>
-      match (try? @string.parse_int(port_text[0:port_text.length()])) {
+      match
+        (Ok(@string.parse_int(port_text[0:port_text.length()])) catch {
+          e => Err(e)
+        }) {
         Ok(port) => Ok((scheme, host.to_owned(), port, path))
         Err(_) => Err("bad port in URL: \{port_text}")
       }
@@ -418,7 +424,8 @@ pub fn parse_http_response(bytes : Bytes) -> Result[(Int32, Bytes), String] {
   if parts.length() < 2 || !parts[0].has_prefix("HTTP/") {
     return Err("malformed status line: \{status_line}")
   }
-  let status = match (try? @string.parse_int(parts[1][0:parts[1].length()])) {
+  let status = match
+    (Ok(@string.parse_int(parts[1][0:parts[1].length()])) catch { e => Err(e) }) {
     Ok(status) => status
     Err(_) => return Err("bad status code in: \{status_line}")
   }
@@ -436,6 +443,24 @@ const HTTP_HANDSHAKE_TIMEOUT_MS : Int32 = 10000
 
 ///|
 const HTTP_IO_TIMEOUT_MS : Int32 = 30000
+
+///|
+/// The plaintext branch's read/write deadline. Configurable so a gate can
+/// prove the failure in milliseconds instead of waiting half a minute;
+/// the default is the same 30 s the https path uses. A value that does not
+/// parse keeps the default rather than disabling the deadline — "no
+/// deadline" is exactly what this knob exists to prevent.
+fn plaintext_http_timeout_ms() -> Int32 {
+  match @env.get_env_var("MOONFLUX_HTTP_TIMEOUT_MS") {
+    Some(text) =>
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
+        Ok(n) if n > 0 => n
+        _ => HTTP_IO_TIMEOUT_MS
+      }
+    None => HTTP_IO_TIMEOUT_MS
+  }
+}
 
 ///|
 /// Milliseconds from now. Read here (the host layer), never in the kernel.
@@ -465,7 +490,7 @@ fn response_content_length(bytes : Bytes) -> Int32? {
           digits = part.to_owned()
           break
         }
-        match (try? @string.parse_int(digits)) {
+        match (Ok(@string.parse_int(digits)) catch { e => Err(e) }) {
           Ok(n) => return Some(n)
           Err(_) => return None
         }
@@ -672,10 +697,24 @@ fn http_exchange(
     Err(e) => return Err("connect \{host}:\{port}: \{e}")
   }
   let request = build_http_request(verb, host, port, path, body, headers)
+  // Every outbound call carries a deadline (P12), in both directions.
+  // This branch used to read to EOF with no timeout at all: a peer that
+  // accepted the connection and then went quiet hung the source (or the
+  // sink) until the process was killed. The https branch already had its
+  // own handshake and IO deadlines; these make the plaintext one match.
+  let plain_ms = plaintext_http_timeout_ms()
+  let deadline = http_deadline_after(plain_ms)
+  let _ = stream.set_send_timeout_ms(plain_ms)
+  let _ = stream.set_recv_timeout_ms(plain_ms)
   match stream.send_all(request) {
     Ok(_) => ()
     Err(e) => {
       let _ = stream.close()
+      if http_past_deadline(deadline) {
+        return Err(
+          "write timed out after \{plain_ms} ms (the peer accepted but never read)",
+        )
+      }
       return Err("send: \{e}")
     }
   }
@@ -691,6 +730,11 @@ fn http_exchange(
       }
       Err(e) => {
         let _ = stream.close()
+        if http_past_deadline(deadline) {
+          return Err(
+            "read timed out after \{plain_ms} ms (the peer accepted but never finished the response)",
+          )
+        }
         return Err("recv: \{e}")
       }
     }

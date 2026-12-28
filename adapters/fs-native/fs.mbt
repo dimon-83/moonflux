@@ -5,12 +5,13 @@
 ///|
 /// Failure modes of the native filesystem adapter. `code` carries
 /// the errno value when a syscall failed.
+#derive(Debug, Eq)
 pub(all) suberror FsError {
   /// Path or argument rejected before any syscall.
   BadArgument(String)
   /// Underlying syscall failed; `code` is errno, `op` names it.
   Io(Int32, String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub impl Show for FsError with fn output(self, logger) {
@@ -41,10 +42,11 @@ fn path_bytes(path : String) -> Result[Bytes, FsError] {
 ///|
 /// An open file descriptor with positional/append operations. Not
 /// thread-safe by design (AGENTS 金规则 5: no shared instances).
+#derive(Debug)
 pub struct File {
   path : String
   fd : Int32
-} derive(Debug)
+}
 
 ///|
 /// Opens `path` read-only.

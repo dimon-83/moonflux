@@ -198,6 +198,7 @@
 moonflux/
 ├── core/        # 内核：不声明 supported_targets（= 全后端）；只依赖 moonbitlang/core
 │   ├── codec protocol log spec pipeline operator   # P0–P2
+│   ├── flow                                        # FlowSpec v1：声明式规则→算子 plan 的纯编译（M1）
 │   ├── cluster replica                             # P3：控制面模型与调和 / 复制语义
 │   ├── client                                      # P4：客户端内核（帧编解码 + 会话，全后端可编译）
 │   └── auth                                        # P12：身份/角色/闭合权限表/常数时间比较（纯计算）
@@ -243,7 +244,7 @@ moonflux/
 - [ ] 涉及 codec/算子：golden vectors 对拍通过；涉及执行路径：预算与超时行为测试通过
 - [ ] 生成物一致性：`tools/gen_*.py --check` 全部 up to date（**改数据文件后必须重跑生成器**；生成器按 `moon fmt` 排版输出，故 fmt 对生成文件是 no-op）
 - [ ] 涉及集成（mbel / 参考系统互操作）：附可复现脚本与对照输出
-- [ ] **CI**：推送即跑 `scripts/gates.sh fast`（Linux）；动数据路径前手动跑全量（`gh workflow run ci`，macOS/Linux 54 步）。CI 装的是工具链 `latest` 且**无法 pin**（CDN 对版本化二进制 403）；本地与它同代是硬要求——当前同代为 **moon 0.1.20261012**，升级后必须重跑四目标矩阵/测试/门禁（`latest` 前进会让 `moon fmt --check` 先红：新格式化器把 C FFI 边界写成显式 `Int32`，见 README 决策 80）
+- [ ] **CI**：推送即跑 `scripts/gates.sh fast`（Linux）；动数据路径前手动跑全量（`gh workflow run ci`，macOS/Linux 54 步）。CI 装的是工具链 `latest` 且**无法 pin**（CDN 对版本化二进制 403）；本地与它同代是硬要求——当前同代为 **moon 0.1.20261218（moonc 1.0.0-rc3）**，升级后必须重跑四目标矩阵/测试/门禁（`latest` 前进会让 `moon fmt --check` 先红；历次迁移见 README 决策 80、134）
 - [ ] 文档同步：README / 报告章节 / 本文件金规则表（如决策有变更并注明依据；规范见 §10）
 
 ## 7. 对标参考系统（Fluvio）使用规则
@@ -255,7 +256,7 @@ moonflux/
 
 ## 8. 动态规则层（mbel）集成规则
 
-- 引擎来源：`~/workspace/mbel`（v0.3.3）；**不在本仓库复制其源码**——以依赖引用或 core-wasm 制品形式使用。
+- 引擎来源：`~/workspace/mbel`（当前依赖 v0.5.5）；**不在本仓库复制其源码**——以依赖引用或 core-wasm 制品形式使用。
 - 两种形态：MoonBit 宿主**库内嵌**；跨语言 / 沙箱用 **core-wasm + 薄 ABI 适配**（与内核适配层同构）。
 - 集成前对照报告 5.5 生产化清单：宿主墙钟超时、预算分级（内部 / 用户 / 租户）、plain wasm 目标测试、热路径"编译一次、复用到每记录"。
 - 规则资产（表达式 + 函数集 + env）必须版本化；发布前过 **Compile mode 静态检查**（`unknown name` / 类型错误在发布期拦截，而非运行期）。
@@ -352,6 +353,7 @@ moonflux/
 | 实用文档 | [docs/user-guide.md](docs/user-guide.md) | 操作手册的单一位置：构建 / 快速开始 / CLI / 集群 / 安全 / 运维 / 实战示例 / 排障 |
 | 功能矩阵 | [docs/feature-matrix.md](docs/feature-matrix.md) | 能力清单的单一真相：功能 × 状态 × 证据入口 |
 | 路线图与进度 | [docs/project-roadmap.md](docs/project-roadmap.md) | 进度与排期的单一真相：阶段详情 / 里程碑台账 / 待办 |
+| FlowSpec v1（M1） | [docs/flow-spec.md](docs/flow-spec.md) | 声明式 Pipeline DSL：数据源 / schema / 规则→算子 / 结果日志 / 事件订阅；`flow plan\|apply\|list\|run` |
 | 立项评估报告 | [docs/fluvio-moonbit-evaluation.md](docs/fluvio-moonbit-evaluation.md) | 架构与选型的全部证据（7 章） |
 | 对标参考工作规约 | [docs/fluvio-reference-guide.md](docs/fluvio-reference-guide.md) | 在 Fluvio 参考仓库作业时的硬规则 |
 | CLI 命令工具规划 | [docs/cli-roadmap.md](docs/cli-roadmap.md) | 命令面分阶段规划（对标 Fluvio CLI；README 决策 13） |
@@ -361,6 +363,7 @@ moonflux/
 | Web 编辑器与页面 | `web/editor/` + `apps/editor-kernel` | spec 的渲染器（拖拽 → 部署 → 运行 → 消费）；门禁 `scripts/e2e-p4-editor.sh` |
 | 段文件记录解码器 | `tools/decode_log_frames.py` | 直接读段文件（段文件即协议流）验证记录，不需要连接 |
 | 安全面取证客户端 | [scripts/mfs_probe.py](scripts/mfs_probe.py) | 独立实现的 MFS 客户端（Python）：安全门禁用它伪造节点命令，断言针对**服务端授权**而非 CLI 愿意发什么 |
+| 换主分歧取证探针 | [scripts/probe-equal-leo-divergence.sh](scripts/probe-equal-leo-divergence.sh) | 复现"**等长异内容**分歧不被识别"的缺口（compatibility-matrix 勘误 E1）：探针而非门禁——门禁断言我们想要的语义，而它还不存在 |
 | mbel 表达式引擎 | `~/workspace/mbel` | 动态规则层的候选内核 |
 | mbel-orch 设计 | `~/workspace/mbel-orch` | 算子/插件分发体系的设计参考 |
 

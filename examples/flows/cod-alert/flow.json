@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "id": "cod-alert",
+  "title": "污水 COD 连续超标预警",
+  "mode": "stream",
+  "connection": "default",
+  "schemas": {
+    "CodSample": {
+      "fields": {
+        "point": {"type": "string"},
+        "cod": {"type": "float"},
+        "ts": {"type": "datetime"},
+        "quality": {"type": "enum", "values": ["good", "bad", "missing"], "optional": true}
+      }
+    },
+    "CodAlert": {
+      "key": "alertId",
+      "fields": {
+        "alertId": {"type": "string"},
+        "type": {"type": "string"},
+        "point": {"type": "string"},
+        "status": {"type": "enum", "values": ["FIRING", "RESOLVED"]},
+        "value": {"type": "float"},
+        "threshold": {"type": "float"},
+        "count": {"type": "int"},
+        "firstAt": {"type": "datetime"},
+        "lastAt": {"type": "datetime"}
+      }
+    }
+  },
+  "sources": {
+    "cod_samples": {
+      "connector": {
+        "type": "file",
+        "path": "examples/flows/cod-alert/samples.jsonl"
+      },
+      "schema": "CodSample",
+      "key": ["point"],
+      "eventTime": "ts",
+      "timeFormat": "iso8601"
+    }
+  },
+  "rules": {
+    "cod_run": {
+      "kind": "consecutive",
+      "input": "cod_samples",
+      "condition": {"field": "cod", "op": "gt", "value": 300},
+      "by": ["point"],
+      "bucket": "1h",
+      "count": 8,
+      "gap": "break",
+      "late": "reject",
+      "quality": {"field": "quality", "good": ["good"], "optional": true},
+      "emits": {
+        "firing": {"event": "COD_CONSECUTIVE_EXCEED", "status": "FIRING", "schema": "CodAlert"},
+        "resolved": {"event": "COD_RECOVERED", "status": "RESOLVED", "schema": "CodAlert"}
+      }
+    }
+  },
+  "steps": [
+    {"id": "cod-alerts", "rule": "cod_run"}
+  ],
+  "results": {
+    "cod-alerts": {
+      "schema": "CodAlert",
+      "key": "alertId",
+      "store": [
+        {"type": "topic", "name": "cod.alerts"}
+      ],
+      "subscriptions": [
+        {
+          "on": "transition",
+          "to": {
+            "type": "webhook",
+            "url": "http://127.0.0.1:18091/hook",
+            "headers": {"Authorization": "Bearer ${ALERT_TOKEN}"}
+          }
+        }
+      ]
+    }
+  },
+  "execution": {
+    "state": {"topic": "cod-run-state"}
+  }
+}

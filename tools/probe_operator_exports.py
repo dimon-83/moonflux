@@ -77,21 +77,24 @@ def probe(wat_path: pathlib.Path) -> list:
     i = 0
     while i < len(lines):
         line = lines[i]
-        m = re.match(r'\(export "([^"]+)" \(func \$([\w.]*)\)\)', line)
+        m = re.match(r'\s*\(export "([^"]+)" \(func \$([\w.]*)\)\)', line)
         if m:
             export_fn[m.group(1)] = m.group(2)
             i += 1
             continue
-        m = re.match(r"\(func \$([\w.]*)", line)
+        m = re.match(r"\s*\(func \$([\w.]*)", line)
         if not m or "(func $" in line.replace(line.split(")")[0] + ")", "", 1) and False:
             i += 1
             continue
-        # function definition: header may span lines — accumulate until
-        # prologue_end (or a balanced line for one-liners)
+        # function definition: the header may span lines (old WAT layout) or
+        # sit on one line with an inline `(;N;) (type T)` annotation (new WAT
+        # layout). Accumulate only the contiguous param/result header lines;
+        # never swallow the body (a body's `(local ...)`/instructions are not
+        # part of the signature).
         name = m.group(1)
         buffer = line
         i += 1
-        while i < len(lines) and "prologue_end" not in buffer and not buffer.rstrip().endswith("))"):
+        while i < len(lines) and re.match(r"\s*\((param|result)\b", lines[i]):
             buffer += "\n" + lines[i]
             i += 1
         # strip a trailing bare-reference usage: definitions always

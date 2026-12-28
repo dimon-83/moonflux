@@ -1,0 +1,16 @@
+{
+  "id": "std.topwords",
+  "version": "1.0.0",
+  "abi": 3,
+  "category": "temporal",
+  "summary": "windowed top-N flush",
+  "package": "apps/operator-topwords",
+  "artifact": "operator-topwords.wasm",
+  "state": {
+    "keyed": true,
+    "encodingVersion": 1
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "stable"
+}

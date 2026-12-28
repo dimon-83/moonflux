@@ -60,10 +60,10 @@ test "expr parser: precedence and associativity" {
 ///|
 test "expr parser: chained comparisons" {
   expect_dump(
-    "1 < x < 10", "bin(and,bin(<,int:1,id:x),bin(<,id:x,int:10))", "chain",
+    "1 < x < 10", "bin(&&,bin(<,int:1,id:x),bin(<,id:x,int:10))", "chain",
   )
   expect_dump(
-    "1 < x <= 5 < y", "bin(and,bin(and,bin(<,int:1,id:x),bin(<=,id:x,int:5)),bin(<,int:5,id:y))",
+    "1 < x <= 5 < y", "bin(&&,bin(&&,bin(<,int:1,id:x),bin(<=,id:x,int:5)),bin(<,int:5,id:y))",
     "chain 3 (each link compares the last operand — expr semantics)",
   )
 }
@@ -147,6 +147,22 @@ test "expr parser: unary vs power precedence (expr parity)" {
 }
 
 ///|
+test "expr parser: prefix not takes a keyword literal operand" {
+  // expr compiles `not true` / `not not x`; the keyword literals are
+  // operands, so `not` there is the unary operator, not a modifier.
+  expect_dump("not true", "un(not,true)", "not true")
+  expect_dump("not false", "un(not,false)", "not false")
+  expect_dump("not nil", "un(not,nil)", "not nil parses (type error at check)")
+  expect_dump("not not x", "un(not,un(not,id:x))", "double not")
+  expect_dump("true and not false", "bin(and,true,un(not,false))", "and not")
+  // `if`/`let` are not operands — expr rejects these too.
+  expect_dump(
+    "not if true { 1 } else { 2 }", "parse error at", "if is not an operand",
+  )
+  expect_dump("not let x = 1; x", "parse error at", "let is not an operand")
+}
+
+///|
 test "expr parser: ?? mixing rules" {
   // `1 + 2 ?? 3` is legal: ?? (prec 500) binds tighter than +.
   expect_dump("1 + 2 ?? 3", "bin(+,int:1,bin(??,int:2,int:3))", "?? inside +")
@@ -206,4 +222,22 @@ test "expr parser: comments and escapes" {
   expect_dump("1 + /* c */ 2", "bin(+,int:1,int:2)", "block comment")
   expect_dump("1 // x\n+ 2", "bin(+,int:1,int:2)", "line comment")
   expect_dump("\"a\\n\\u{41}b\"", "str:a\nAb", "escapes")
+}
+
+///|
+test "expr lexer: astral characters do not shift later tokens" {
+  // Token text was sliced with code-point indices against the source
+  // string, which indexes UTF-16 units: after an astral character every
+  // later token moved by one unit. `"😀" matches "x"` lexed the operator
+  // as ` matche` (a parse error) and `len("😀") + 1` evaluated to 1.
+  expect_dump(
+    "len(\"😀\") + 1", "bin(+,call(id:len,str:😀),int:1)", "astral then +",
+  )
+  expect_dump(
+    "len('👍') + 1", "bin(+,call(id:len,str:👍),int:1)", "astral single-quoted",
+  )
+  expect_dump(
+    "\"😀\" matches \"x\"", "bin(matches,str:😀,str:x)", "astral then word operator",
+  )
+  expect_dump("\"a😀b\" + \"c\"", "bin(+,str:a😀b,str:c)", "astral inside")
 }

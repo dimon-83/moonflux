@@ -159,7 +159,9 @@ test "conversion builtins follow expr semantics" {
     @ast.StrVal("{\"a\":1,\"b\":[true]}"),
     "toJSON",
   )
-  expect_v("fromJSON(\"[1,2,3]\")[1]", @ast.NumVal(2.0), "fromJSON")
+  // 0002 P2a: fromJSON inherits the integer-exact boundary — integer-valued
+  // numbers within ±(2^53 - 1) are IntVal now.
+  expect_v("fromJSON(\"[1,2,3]\")[1]", @ast.IntVal(2L), "fromJSON")
   expect_v("toPairs({a:1})[0][0]", @ast.StrVal("a"), "toPairs key")
   expect_v("fromPairs([[\"a\", 1]]).a", @ast.NumVal(1.0), "fromPairs")
 }
@@ -213,14 +215,14 @@ test "duration parses Go-style durations" {
 
 ///|
 test "date parses ISO 8601" {
-  // 2023-08-14T00:00:00Z = 1691971200000 ms
+  // 2023-08-14T00:00:00Z = 1691971200000 ms = 1691971200000000000 ns
   expect_v(
-    "date(\"2023-08-14\") == 1691971200000",
+    "date(\"2023-08-14\") == 1691971200000000000",
     @ast.BoolVal(true),
     "date ymd",
   )
   expect_v(
-    "date(\"2023-08-14T10:30:00Z\") == 1691971200000 + 37800000",
+    "date(\"2023-08-14T10:30:00Z\") == 1691971200000000000 + 37800000000000",
     @ast.BoolVal(true),
     "date time",
   )
@@ -228,12 +230,58 @@ test "date parses ISO 8601" {
 }
 
 ///|
-test "now is a plausible unix-ms timestamp" {
+test "now is a plausible unix-ns timestamp" {
   let r = eval1("now()") catch { @engine.EngineErr(msg) => abort(msg) }
   match r {
-    @ast.NumVal(d) => assert_true(d > 1700000000000.0 && d < 4000000000000.0)
-    _ => abort("now: expected number")
+    // ns, not a double: the value exceeds 2^53.
+    @ast.IntVal(ns) =>
+      assert_true(ns > 1700000000000000000L && ns < 4000000000000000000L)
+    _ => abort("now: expected an int64 nanosecond timestamp")
   }
+}
+
+///|
+test "time values share one unit, so time arithmetic is meaningful" {
+  // Time and duration are both int64 nanoseconds: this used to add
+  // milliseconds to nanoseconds and return a meaningless number.
+  expect_v(
+    "date(\"2024-01-01\") + duration(\"24h\") == date(\"2024-01-02\")",
+    @ast.BoolVal(true),
+    "date + duration",
+  )
+  expect_v(
+    "date(\"2024-01-02\") - date(\"2024-01-01\") == duration(\"24h\")",
+    @ast.BoolVal(true),
+    "date - date",
+  )
+  expect_v(
+    "date(\"2024-01-02\") - date(\"2024-01-01\") == 86400000000000",
+    @ast.BoolVal(true),
+    "date difference is ns",
+  )
+  expect_v(
+    "date(\"2024-06-15\") + duration(\"12h\") == date(\"2024-06-15T12:00:00Z\")",
+    @ast.BoolVal(true),
+    "date + half day",
+  )
+  // Subtracting a duration moves time backwards and stays comparable.
+  expect_v(
+    "date(\"2024-01-02\") - duration(\"24h\") == date(\"2024-01-01\")",
+    @ast.BoolVal(true),
+    "date - duration",
+  )
+  expect_v(
+    "date(\"2024-01-01\") < date(\"2024-01-02\")",
+    @ast.BoolVal(true),
+    "date compare",
+  )
+  // now() is on the same scale.
+  expect_v("now() - now() == 0", @ast.BoolVal(true), "now difference")
+  expect_v(
+    "now() - duration(\"1h\") < now()",
+    @ast.BoolVal(true),
+    "now - duration",
+  )
 }
 
 // --- expr operators: ?? .. matches ---
@@ -269,13 +317,68 @@ test "range respects the step budget" {
 }
 
 ///|
-test "matches operator (limited regex engine)" {
-  // The MoonBit core regex engine currently behaves as literal
-  // substring matching — full RE2-style patterns are a stage-4.5
-  // follow-up (docs/expr-gap-analysis.md §E.2).
+test "matches operator (regex semantics)" {
+  // `matches` compiles the right operand as a real regex (MoonBit core
+  // regex). Divergences from Go RE2 are documented in
+  // docs/coverage-vs-expr.md: no `\d`/`\w`/`\s` class escapes (use POSIX
+  // classes) and `.` matches newline.
   expect_v("\"hello\" matches \"ell\"", @ast.BoolVal(true), "matches substr")
   expect_v("\"hello\" matches \"xyz\"", @ast.BoolVal(false), "matches miss")
   expect_v("\"hello\" matches \"hello\"", @ast.BoolVal(true), "matches full")
+  // Anchors and the `.` wildcard are regex, not literal text.
+  expect_v(
+    "\"hello\" matches \"^h.*o$\"",
+    @ast.BoolVal(true),
+    "matches anchors",
+  )
+  expect_v(
+    "\"hello\" matches \"h.llo\"",
+    @ast.BoolVal(true),
+    "matches wildcard",
+  )
+  expect_v(
+    "\"hello\" matches \"^e\"",
+    @ast.BoolVal(false),
+    "matches anchor miss",
+  )
+  expect_v("\"hello\" matches \"o$\"", @ast.BoolVal(true), "matches end anchor")
+  // Character classes and quantifiers.
+  expect_v("\"abc123\" matches \"[0-9]+\"", @ast.BoolVal(true), "matches class")
+  expect_v(
+    "\"abc123\" matches \"[[:digit:]]+\"",
+    @ast.BoolVal(true),
+    "matches POSIX class",
+  )
+  expect_v(
+    "\"abc\" matches \"^[0-9]+$\"",
+    @ast.BoolVal(false),
+    "matches class miss",
+  )
+  // Alternation and groups.
+  expect_v(
+    "\"b\" matches \"a|b\"",
+    @ast.BoolVal(true),
+    "matches alternation hit",
+  )
+  expect_v(
+    "\"x\" matches \"a|b\"",
+    @ast.BoolVal(false),
+    "matches alternation miss",
+  )
+  expect_v(
+    "\"ab\" matches \"^(a|b)+$\"",
+    @ast.BoolVal(true),
+    "matches grouped alt",
+  )
+  expect_v(
+    "\"HELLO\" matches \"(?i:hello)\"",
+    @ast.BoolVal(true),
+    "matches (?i:...)",
+  )
+  // A malformed pattern is a runtime error, never a silent false.
+  expect_err(
+    "\"hello\" matches \"[\"", "invalid regex", "matches invalid pattern",
+  )
 }
 
 // --- Constant folding (stage 4.3) ---
@@ -311,4 +414,18 @@ test "folding preserves semantics" {
   // Non-foldable call around foldable range: folding composes with
   // evaluation.
   expect_v("len(1..3) * 2", @ast.NumVal(6.0), "fold + call")
+}
+
+///|
+test "legacy dialect keeps JS type names and UTF-16 length" {
+  // The deliberate other half of the dialect split documented in
+  // typed_builtin_test.mbt: the same source means different things.
+  expect_v("type(5.0)", @ast.StrVal("number"), "legacy float name")
+  expect_v("len(\"\u{1F44D}\")", @ast.IntVal(2L), "legacy UTF-16 length")
+  expect_v("len(\"\u{4EAC}\u{5317}\")", @ast.IntVal(2L), "BMP unchanged")
+  // Astral literals used to be cut mid-surrogate: the lexer stripped the
+  // quotes using the code-point count but sliced UTF-16 units, so
+  // `"a👍b"` decoded to `a` plus a lone surrogate and lost the `b`.
+  expect_v("\"a\u{1F44D}b\"", @ast.StrVal("a\u{1F44D}b"), "astral round-trip")
+  expect_v("len(\"a\u{1F44D}b\")", @ast.IntVal(4L), "astral JS length")
 }

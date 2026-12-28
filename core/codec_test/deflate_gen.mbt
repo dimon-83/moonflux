@@ -7,6 +7,7 @@
 
 ///|
 /// One DEFLATE golden-vector case.
+#derive(Debug, Eq)
 struct DeflateCase {
   name : String
   data_hex : String
@@ -16,7 +17,7 @@ struct DeflateCase {
   raw_hex : String
   crc32_hex : String
   adler32_hex : String
-} derive(Debug, Eq)
+}
 
 ///|
 let deflate_cases : Array[DeflateCase] = [

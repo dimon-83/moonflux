@@ -85,6 +85,7 @@ pub struct HubConnection {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum Phase {
   /// A TLS session is being negotiated on this connection. It is stepped
   /// once per poll round and never waited on (P13): waiting is what made
@@ -96,7 +97,7 @@ pub(all) enum Phase {
   Frames
   /// The peer went away; the hub drops it on the next pass.
   Closed
-} derive(Debug, Eq)
+}
 
 ///|
 /// What the hub needs to know about one request to answer it. The

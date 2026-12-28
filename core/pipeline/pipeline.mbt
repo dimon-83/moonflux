@@ -6,6 +6,7 @@
 
 ///|
 /// One executable process in the compiled topology.
+#derive(Debug, Eq, Show)
 pub(all) struct Process {
   name : String
   role : String
@@ -15,19 +16,21 @@ pub(all) struct Process {
   capability : String
   /// Human-readable configuration snapshot (plan/apply display).
   detail : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The compiled form of one pipeline: the processes that make up its
 /// runtime path.
+#derive(Debug, Eq, Show)
 pub(all) struct Topology {
   pipeline : String
   topic : String
   processes : Array[Process]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// One difference between two topologies.
+#derive(Debug, Eq, Show)
 pub(all) enum DiffOp {
   /// Process present only in the new topology.
   Add(Process)
@@ -35,7 +38,7 @@ pub(all) enum DiffOp {
   Update(String, String, String)
   /// Process present only in the old topology (by name).
   Remove(String)
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Compiles a validated spec. Deterministic: the same spec always

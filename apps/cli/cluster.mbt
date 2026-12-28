@@ -131,7 +131,7 @@ fn cluster_offsets(argv : Array[String]) -> Unit {
 ///|
 /// `--partition N`: one rule for the flag, wherever it appears.
 fn parse_partition_flag(text : String) -> Int32 {
-  match (try? @string.parse_int(text[0:text.length()])) {
+  match (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
     Ok(n) if n >= 0 => n
     _ => fail("--partition expects a non-negative integer, got \{text}")
   }

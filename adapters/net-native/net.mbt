@@ -4,6 +4,7 @@
 ///|
 /// Failure modes of the native network adapter. `code` carries
 /// errno; `op` names the operation.
+#derive(Debug, Eq)
 pub(all) suberror NetError {
   /// Host or address rejected before any syscall.
   BadAddress(String)
@@ -19,7 +20,7 @@ pub(all) suberror NetError {
   /// A non-blocking socket had nothing to give. The event loop moves on
   /// to the connections that do have something.
   WouldBlock
-} derive(Debug, Eq)
+}
 
 ///|
 pub impl Show for NetError with fn output(self, logger) {
@@ -87,9 +88,10 @@ fn host_bytes(host : String) -> Result[Bytes, NetError] {
 
 ///|
 /// A connected TCP socket. Blocking IO; not thread-safe by design.
+#derive(Debug)
 pub struct TcpStream {
   fd : Int32
-} derive(Debug)
+}
 
 ///|
 /// A listening TCP socket awaiting `accept`. `accept_timeout_ms` is
@@ -97,10 +99,11 @@ pub struct TcpStream {
 /// call, not of the socket: macOS ignores SO_RCVTIMEO for accept, so
 /// the listener holds the deadline and `accept` passes it down to a
 /// poll()-based shim call.
+#derive(Debug)
 pub struct TcpListener {
   fd : Int32
   mut accept_timeout_ms : Int32
-} derive(Debug)
+}
 
 ///|
 /// Connects to `host:port` (host may be a name or numeric address).
@@ -195,6 +198,24 @@ pub fn TcpStream::set_recv_timeout_ms(
     return Err(BadAddress("timeout must not be negative"))
   }
   match io_result(net_set_recv_timeout(self.fd, ms), "setsockopt") {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// The write-side twin of `set_recv_timeout_ms`: a peer that accepts the
+/// connection and never reads would otherwise block `send` forever. Used
+/// by the plaintext HTTP connector so its outbound calls carry a deadline
+/// in both directions (the TLS path has its own).
+pub fn TcpStream::set_send_timeout_ms(
+  self : TcpStream,
+  ms : Int32,
+) -> Result[Unit, NetError] {
+  if ms < 0 {
+    return Err(BadAddress("timeout must not be negative"))
+  }
+  match io_result(net_set_send_timeout(self.fd, ms), "setsockopt") {
     Ok(_) => Ok(())
     Err(e) => Err(e)
   }

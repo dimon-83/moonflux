@@ -6,12 +6,13 @@
 ///|
 /// One golden-vector case: a records spec (JSON) plus the exact bytes
 /// the v1 encoder must produce for it.
+#derive(Debug, Eq)
 struct VectorCase {
   name : String
   base_offset : Int64
   hex : String
   records_json : String
-} derive(Debug, Eq)
+}
 
 ///|
 let vector_cases : Array[VectorCase] = [

@@ -21,7 +21,7 @@
 | 13 | **协议服务化**：版本协商握手 + 请求应答 + 错误码 | 线协议版本化（评估报告 1.2） | 帧 v2（MFS+版本 2+cmd+请求 id）；HELLO/WELCOME 主版本门；错误帧稳定码；旧版本对端收到结构化拒绝 | ✅ 对拍通过 | `apps/client` 单测（version sniffing / rid echo）+ `scripts/e2e-p0.sh` 远程路径 |
 | 14 | **算子资源治理**：按信任层级限制单次调用的工作量 | SmartModule 预算/超时治理（报告 5.3/5.5） | tier（Internal/User/Tenant）三档：记录数上限（内核）+ **指令数（fuel）**上限（宿主，确定性计量、无时钟），超限报 `BudgetExceeded` 而非裸 trap；**墙钟是观测口径而非强制口径**（决策 33）——宿主测量每次调用的耗时（`OperatorInstance.last_call_ms`），超档只**报告**（`over_time_hint`，run 路径告警、`operator verify` 打印耗时、`describe` 明说 report-only）；理由是重放红线：墙钟门禁会让同一批数据因机器负载时而通过时而失败，**不可重放的预算不是预算** | ✅ 对拍通过（记录数 + fuel 拦截，spin 腿 0s 内拦下；墙钟为观测，语义与理由写进矩阵与决策 33） | `scripts/crosscheck-operators.sh`（spin 腿：0s 内被拦下）+ `core/operator/operator_wbtest.mbt`（tier 单调性） |
 
-| 15 | **复制语义**：follower 拉取、副本进度、高水位 | follower-pull（SyncRequest 复用 fetch）+ LRS≈ISR + `HW=min(LEO)`（报告 §1.2.5/§1.2.6-B） | 副本主动 `SYNC_FETCH` 原样搬运帧（**字节副本**而非重编码）；`HW = 副本集合各 LEO 最小值`（含 leader 自身）、只前进不回退；LRS 按滞后阈值现算（落后失投票权、仍收记录、追上回归）；分歧按"新 leader LEO 唯一权威"截断并报告 | ✅ 对拍通过 | `scripts/e2e-p3-replication.sh`（字节前缀、HW 待确认、停机停滞、追平）+ `core/replica_test`（13 项语义） |
+| 15 | **复制语义**：follower 拉取、副本进度、高水位 | follower-pull（SyncRequest 复用 fetch）+ LRS≈ISR + `HW=min(LEO)`（报告 §1.2.5/§1.2.6-B） | 副本主动 `SYNC_FETCH` 原样搬运帧（**字节副本**而非重编码）；`HW = 副本集合各 LEO 最小值`（含 leader 自身）、只前进不回退；LRS 按滞后阈值现算（落后失投票权、仍收记录、追上回归）；分歧按"新 leader LEO 唯一权威"截断并报告——**只覆盖"本地尾部比 leader 更长"**；**等长异内容**（LEO 相等、字节不同）既不识别也不恢复（见勘误 E1） | ⚠️ 部分（等长异内容未覆盖，勘误 E1） | `scripts/e2e-p3-replication.sh`（字节前缀、HW 待确认、停机停滞、追平）+ `core/replica_test`（13 项语义） |
 | 16 | **选主与故障转移**：集中提名 + 候选自我提升 + 旧 leader 自降 | SC 检测离线→挑最小滞后 follower→候选自我提升并确认；旧 leader 回归自降（报告 §1.2.6-B） | 提名是控制面的**状态**（随 leader 应答下发，SC 不拨号数据节点）；候选自己提升后 `CMD_CONFIRM` 回报，未获提名/被许给他人的提升一律拒绝；候选耗尽→分区无 leader（fail-closed）；旧 leader 回归**自降**并字节级追平 | ✅ 对拍通过 | `scripts/e2e-p3-failover.sh`（9 条断言，含 SIGSTOP 回归自降、kill -9 记录守恒、无确认则无 leader） |
 
 | 17 | **安全面（一）：认证**：连接必须先证明身份，未认证不服务任何命令 | Fluvio 的 TLS + 凭据模型（Root/ReadOnly/Basic 角色、x509 或 token 绑定；报告 §1.2/§2.x 的安全面事实） | 凭据在**握手期**交换（`CMD_AUTH=35`，HELLO/WELCOME 之后、任何业务命令之前）；未认证 → `ERR_AUTH_REQUIRED=9`，认证失败 → 同码并明说 `unknown credential`；**三处服务端**全部"认证前不服务"（数据 hub、控制面、SC 控制端口）；token 比较**常数时间**（`core/auth.constant_time_eq`：`==` 会在首个不同字节返回，足以秒表逐字节恢复）；**默认关闭但启动明示**（`authentication DISABLED (...): every connection is trusted`），未配置 `auth.json` 的行为与 P11 完全一致 | ✅ 对拍通过 | `scripts/e2e-p12-security.sh`（腿 1/2/3：关闭时行为不变且明示、无凭据被拒、坏 token 被拒且**不入日志**）+ `core/auth_test`（4 项，含"未知命令默认拒绝"与常数时间比较）；**并发与停摆边界**（P13）：`scripts/e2e-p13-control-plane.sh` 腿 1（沉默对端不夺走健康节点的存活窗、不触发选举）、腿 4（真死仍判离线——反例腿） |
@@ -41,5 +41,21 @@
 | 25 | **细粒度授权与审计**：按主题实例级授权 + 独立审计流 | 参考系统的授权为三级策略（Root/ReadOnly/Basic RBAC——JSON 策略文件把 Role 绑到 ObjectType×Action，8 类对象，判定在 SC 管理面；报告 §2.11.1）；报告未列独立审计面 | 角色闭合表先行（解析载荷之前），按主题 grants **只收窄**（read-only 带 write grant 仍不可写）；无 grants = 角色决定；Node/Root 越过；审计 `audit.log` 认证结果/权限拒绝/主题生命周期（JSON 行，append 即落盘，**凭据永不入**）；拒绝 = `ERR_FORBIDDEN` + 按名说明 | ✅ 对拍通过 | `scripts/e2e-p12-security.sh`（腿 8：授权主题双向可用 + 未授权按名拒绝；腿 9：收窄不放大 + 无 grants 回归；腿 10：审计三断言 + 无凭据泄漏）+ `core/auth_test`（authorize_topic 7 断言） |
 
 **图例**：✅ 对拍通过（有可复现脚本/测试）｜⚠️ 部分验证（注明缺口）｜⏳ 未验证（属后续里程碑门禁）。
+
+## 勘误
+
+### E1（2026-10-15）：换主分歧只覆盖"更长"，等长异内容既不识别也不恢复
+
+**影响条目**：#15（复制语义）。**等级**：正确性缺口（可以被门禁照到的语义边界，不是运行期偶发）。
+
+**事实**：换主分歧的判定是纯 LEO 比较——`core/replica` 的 `resolve_rejoin(local, leader)` 只在 `local > leader` 时返回 `TruncateTo`，等长即 `CatchUp`；`apps/cli/node.mbt` 的拉取回合同样只有 `window.log_end_offset < my_leo` 一个截断分支，而且请求只带 `from = my_leo`，**重叠前缀永不重读**，所以没有任何可比较的对象。于是两个副本可以持有**记录数相同、字节不同**的日志而互不知情；`ProgressLedger::high_watermark` 是 `min(各副本最近上报 LEO)`（纯数字、无存活过滤、无内容校验），会把已经分叉的前缀算进已提交水位。
+
+**证据**：`scripts/probe-equal-leo-divergence.sh`（探针，**不在** `gates.sh` 里——门禁断言的是我们想要的语义，而想要的语义还不存在）。实测输出：复制成功后停掉 follower、把它的段文件换成另外 5 条记录（记录数不变 ⇒ LEO 仍为 5）、重启，得到 `offsets -> 5 5`、follower **未报告**任何 divergent 报告、`cmp` 副本字节**不一致**，且 `consume --from 3` 在 leader 读到 `L3/L4`、在 follower 读到 `X3/X4`——同偏移不同记录，且都在已提交前缀内。
+
+**为什么既有门禁没照到**：`scripts/e2e-p3-replication.sh` 腿 4 与 `scripts/e2e-p7-partitions.sh` 腿 5 都用 `produce --data-dir` 给受害者**追加更多记录**来造分歧，即"本地尾部更长"那一类；等长情形没有任何腿构造它。
+
+**识别与恢复机制（设计，未实现）**：逐帧内容锚（拉取应答的可选尾段带 `(base_offset, record_count, crc)`）+ 前缀摘要链 `D_k = H(D_{k-1} ‖ frame_k)`（纯计算，`core/codec` 的 CRC-32C，可在 open 时重算）+ 二分定位最后一个共同帧 + 按分歧点相对 HW 的位置分两类处置（HW 之上：`truncate_to_boundary` 回滚并报告丢弃量；HW 及以下：**不静默回滚**，发 `CommittedDivergence` 并让提交读 fail-closed，等运维裁定幸存副本）+ 内容锚水位（HW 只在"摘要一致"的帧上前进）。完整设计、三类案例与门禁形态见 `项目申报.md` 的「换主分歧：等长异内容日志的识别与恢复」一节。
+
+**修复状态（2026-10-17，第一版已落地）**：`apps/cli/node.mbt` 的 `PartitionHost::verify_prefix_once` 实现了**内容探针**——跟随副本每 `VERIFY_EVERY`（8）轮用一轮做探针（不增加每轮调用数）：在自己的前缀上走一帧，向 leader 拉取同一偏移的帧，**按记录逐偏移比较**（不像素比较帧字节，因为压实会各自重帧），leader 侧的空洞按跳过处理而不是判为分歧；检出后回滚到**首个检出帧的基址**（`truncate_to_boundary`）并报告丢弃量与首个不一致基址，随后正常拉取重新复制。门禁 `scripts/e2e-p3-replication.sh` 第 5 段：等长异内容 ⇒ 检出报告含 `first mismatch at frame base` ⇒ 回滚 ⇒ 收敛到与 leader 逐字节一致；取证脚本 `scripts/probe-equal-leo-divergence.sh` 的契约已翻转为"修复是否仍成立"。**仍存（故 #15 保持 ⚠️ 部分）**：① 探针逐帧、每 8 轮一次，**检出前的窗口内分叉记录仍可能已计入提交前缀**；② 回滚到首个检出帧、无二分定位，靠多轮收敛；③ 水位仍是纯数字（无存活过滤、无内容校验），G2/G5 未闭环；④ 未实现前缀摘要链，因此证明的是"这一帧相同"而不是"整个前缀相同"。后续增量为摘要链 + 二分定位 + 内容锚水位。
 
 **维护规则**：新增对标语义先入表（状态 ⏳），落地并取得可证伪证据后更新为 ✅ 并附证据入口；状态变更需在 PR 说明中注明依据（AGENTS.md §7）。

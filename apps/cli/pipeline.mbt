@@ -541,7 +541,8 @@ let topic_source_window : Int32 = 256
 fn topic_source_poll_ms() -> Int32 {
   match @env.get_env_var("MOONFLUX_TOPIC_POLL_MS") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) => if n > 0 { n } else { DEFAULT_TOPIC_POLL_MS }
         Err(_) => DEFAULT_TOPIC_POLL_MS
       }
@@ -669,7 +670,7 @@ fn group_source_loop(
       )
     _ => {
       let text = start_from[7:start_from.length()].to_owned()
-      match (try? @string.parse_int(text)) {
+      match (Ok(@string.parse_int(text)) catch { e => Err(e) }) {
         Ok(n) => n.to_int64()
         Err(_) => fail("group source: from=\"\{start_from}\" is not a position")
       }
@@ -886,7 +887,7 @@ fn cluster_topic_source_loop(
       }
     _ => {
       let text = from[7:from.length()].to_owned()
-      match (try? @string.parse_int(text)) {
+      match (Ok(@string.parse_int(text)) catch { e => Err(e) }) {
         Ok(n) => n.to_int64()
         Err(_) => fail("topic source: from=\"\{from}\" is not a position")
       }
@@ -978,7 +979,7 @@ fn topic_source_loop(
     _ => {
       // "offset:<n>" — normalized by the spec parser
       let text = from[7:from.length()].to_owned()
-      match (try? @string.parse_int(text)) {
+      match (Ok(@string.parse_int(text)) catch { e => Err(e) }) {
         Ok(n) => n.to_int64()
         Err(_) => fail("topic source: from=\"\{from}\" is not a position")
       }

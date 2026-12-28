@@ -18,24 +18,27 @@
 /// A member as the group sees it: identity, where to reach it, and when
 /// it last spoke. Liveness is never stored as a flag; it is derived
 /// from `last_seen_ms` against a timeout the caller supplies.
+#derive(Debug, Eq, Show)
 pub(all) struct GroupMember {
   id : String
   address : String
   last_seen_ms : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// One committed position: the offset the *next* read of this partition
 /// should start at (the offset after the last processed record).
+#derive(Debug, Eq, Show)
 pub(all) struct CommitRecord {
   topic : String
   partition : Int32
   offset : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A group's whole state. `epoch` is the membership generation and the
 /// fence every commit is checked against.
+#derive(Debug, Eq, Show)
 pub(all) struct GroupState {
   group : String
   mut epoch : Int64
@@ -43,7 +46,7 @@ pub(all) struct GroupState {
   /// the topics the group consumes; assignment only ever covers these
   topics : Array[String]
   committed : Array[CommitRecord]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub(all) suberror GroupError {
@@ -71,10 +74,11 @@ pub impl Show for GroupError with fn output(self, logger) {
 
 ///|
 /// One member's share of a topic's partitions.
+#derive(Debug, Eq, Show)
 pub(all) struct MemberAssignment {
   member : String
   partitions : Array[@cluster.PartitionId]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn new_group(group : String) -> GroupState {

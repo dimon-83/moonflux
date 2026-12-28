@@ -1,0 +1,16 @@
+{
+  "id": "std.predicate",
+  "version": "1.0.0",
+  "abi": 1,
+  "category": "stateless",
+  "summary": "JSON field predicate",
+  "package": "apps/operator-predicate",
+  "artifact": "operator-predicate.wasm",
+  "state": {
+    "keyed": false,
+    "encodingVersion": 0
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "stable"
+}

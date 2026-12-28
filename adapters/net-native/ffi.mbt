@@ -47,6 +47,9 @@ pub extern "C" fn net_socketpair(pair : FixedArray[Int32]) -> Int32 = "mf_net_so
 pub extern "C" fn net_set_recv_timeout(fd : Int32, ms : Int32) -> Int32 = "mf_net_set_recv_timeout"
 
 ///|
+pub extern "C" fn net_set_send_timeout(fd : Int32, ms : Int32) -> Int32 = "mf_net_set_send_timeout"
+
+///|
 pub extern "C" fn net_accept_timeout(fd : Int32, ms : Int32) -> Int32 = "mf_net_accept_timeout"
 
 ///|

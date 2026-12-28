@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/core/group"
 
 import {
@@ -37,30 +37,34 @@ pub(all) suberror GroupError {
 pub impl Show for GroupError
 
 // Types and methods
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct CommitRecord {
   topic : String
-  partition : Int
+  partition : Int32
   offset : Int64
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct GroupMember {
   id : String
   address : String
   last_seen_ms : Int64
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct GroupState {
   group : String
   mut epoch : Int64
   members : Array[GroupMember]
   topics : Array[String]
   committed : Array[CommitRecord]
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct MemberAssignment {
   member : String
   partitions : Array[@cluster.PartitionId]
-} derive(Eq, Show, @debug.Debug)
+}
 
 // Type aliases
 

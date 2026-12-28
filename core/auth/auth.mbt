@@ -17,6 +17,7 @@
 /// Who is asking. The name comes from the credential (a certificate CN,
 /// or the name a token is bound to); the role comes from the same
 /// binding, never from the request.
+#derive(Debug, Eq, Show)
 pub(all) struct Identity {
   name : String
   role : Role
@@ -24,12 +25,13 @@ pub(all) struct Identity {
   /// identity; non-empty means data-plane topics must be covered by a
   /// matching grant (which narrows the role, never widens it)
   grants : Array[TopicGrant]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// What an identity may do. Deliberately few: a role model that grows
 /// per command becomes an ACL system, and this milestone's job is a
 /// security face, not an IAM product.
+#derive(Debug, Eq, Show)
 pub(all) enum Role {
   /// Everything, including rewriting the cluster's assets.
   Root
@@ -39,7 +41,7 @@ pub(all) enum Role {
   ReadOnly
   /// A peer node: registration, heartbeats, replication, confirmations.
   Node
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn role_name(role : Role) -> String {
@@ -159,12 +161,13 @@ pub fn is_node_command(cmd : Int32) -> Bool {
 
 ///|
 /// One binding: a name, the secret it presents, and what it becomes.
+#derive(Debug, Eq, Show)
 pub(all) struct Credential {
   name : String
   token : String
   role : Role
   grants : Array[TopicGrant]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Resolves a presented token to an identity, or None when nothing
@@ -217,11 +220,12 @@ pub fn constant_time_eq(a : String, b : String) -> Bool {
 /// What one credential may do to ONE topic. A credential with no grants
 /// at all is governed by its role alone; a credential WITH grants must
 /// find a matching topic for every data-plane touch.
+#derive(Debug, Eq, Show)
 pub(all) struct TopicGrant {
   topic : String
   read : Bool
   write : Bool
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The second, narrower gate for topic-carrying commands: may this

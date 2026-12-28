@@ -157,6 +157,23 @@ int mf_net_accept_timeout(int fd, int ms) {
  * Sets SO_RCVTIMEO (which also makes accept() time out) in
  * milliseconds; 0 clears it. Returns 0 or -errno.
  */
+/*
+ * The write-side twin of the receive timeout. A peer that accepts our
+ * connection but never reads fills the send window, and `send` then blocks
+ * forever; with SO_SNDTIMEO the call fails instead, which is what makes
+ * "every outbound call carries a deadline" true for the plaintext
+ * connector as well (the TLS path already had its own).
+ */
+int mf_net_set_send_timeout(int fd, int ms) {
+  struct timeval tv;
+  tv.tv_sec = ms / 1000;
+  tv.tv_usec = (ms % 1000) * 1000;
+  if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
+    return -errno;
+  }
+  return 0;
+}
+
 int mf_net_set_recv_timeout(int fd, int ms) {
   struct timeval tv;
   tv.tv_sec = ms / 1000;

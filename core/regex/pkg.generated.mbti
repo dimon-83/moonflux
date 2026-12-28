@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/core/regex"
 
 // Values
@@ -10,19 +10,19 @@ pub fn is_match(Regex, String) -> Bool
 
 // Types and methods
 pub enum Inst {
-  Byte(UInt16, Int)
-  AnyByte(Int)
-  ClassByte(Array[(UInt16, UInt16)], Bool, Int)
-  Split(Int, Int)
-  Jmp(Int)
-  AnchorStart(Int)
-  AnchorEnd(Int)
+  Byte(UInt16, Int32)
+  AnyByte(Int32)
+  ClassByte(Array[(UInt16, UInt16)], Bool, Int32)
+  Split(Int32, Int32)
+  Jmp(Int32)
+  AnchorStart(Int32)
+  AnchorEnd(Int32)
   Match
 }
 
 pub struct Regex {
   insts : Array[Inst]
-  start : Int
+  start : Int32
 }
 
 // Type aliases

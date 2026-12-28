@@ -83,7 +83,7 @@ fn usage() -> Unit {
   println("")
   println("commands:")
   println(
-    "  produce  --topic T --file F [--key K | --key-separator S] [--partition N] [--data-dir D] [--remote host:port]",
+    "  produce  --topic T --file F [--key K | --key-separator S] [--partition N] [--data-dir D] [--remote host:port] [--wait-committed [--wait-ms N]]",
   )
   println(
     "  consume  --topic T [--from N] [--partition N] [--group G [--member M] [--follow] [--commit-ms N]] [--data-dir D] [--remote host:port]",
@@ -98,6 +98,7 @@ fn usage() -> Unit {
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
   println("  pipeline apply|plan|run|list|delete -f spec.json ...")
+  println("  flow     plan|apply|list|run -f flow.json ...")
   println("  run      list --remote host:port")
   println("  profile  add|list|use|remove ...")
   println("  partition list --topic T --remote host:port")
@@ -152,6 +153,9 @@ fn flag_is_boolean(name : String) -> Bool {
   // `--resume --state-remote X` would have read "resume=--state-remote" and
   // dropped the address (the P18 lesson, which this list exists to keep)
   name == "resume" ||
+  // the produce ack/wait pair: without this entry `--wait-committed`
+  // would swallow the following `--wait-ms`
+  name == "wait-committed" ||
   name == "set" ||
   name == "replace" ||
   name == "ha" ||
@@ -224,6 +228,7 @@ fn main {
     text == "function-set" ||
     text == "group" ||
     text == "operator" ||
+    text == "flow" ||
     text == "benchmark" ||
     text == "profile" ||
     text == "partition" ||
@@ -262,6 +267,7 @@ fn main {
     "function-set" => cmd_function_set(rest)
     "group" => cmd_group(rest)
     "operator" => cmd_operator(rest)
+    "flow" => cmd_flow(rest)
     "benchmark" => cmd_benchmark(rest)
     "profile" => cmd_profile(rest)
     "partition" => cmd_partition(rest)
@@ -298,7 +304,8 @@ fn client_token(flags : Flags) -> String? {
 fn parse_listen_addr(addr : String) -> (String, Int32) {
   match addr.rev_split_once(":") {
     Some((host, port)) =>
-      match (try? @string.parse_int(port[0:port.length()])) {
+      match
+        (Ok(@string.parse_int(port[0:port.length()])) catch { e => Err(e) }) {
         Ok(port) => (host.to_owned(), port)
         Err(_) => fail("bad port in --listen/--remote \{addr}")
       }

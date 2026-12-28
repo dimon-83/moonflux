@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/core/client"
 
 import {
@@ -8,117 +8,117 @@ import {
 }
 
 // Values
-pub const CMD_APPLY_PIPELINE : Int = 19
+pub const CMD_APPLY_PIPELINE : Int32 = 19
 
-pub const CMD_AUTH : Int = 35
+pub const CMD_AUTH : Int32 = 35
 
-pub const CMD_CLUSTER_PIPELINE_APPLY : Int = 32
+pub const CMD_CLUSTER_PIPELINE_APPLY : Int32 = 32
 
-pub const CMD_CLUSTER_PIPELINE_DELETE : Int = 37
+pub const CMD_CLUSTER_PIPELINE_DELETE : Int32 = 37
 
-pub const CMD_CLUSTER_PIPELINE_FETCH : Int = 33
+pub const CMD_CLUSTER_PIPELINE_FETCH : Int32 = 33
 
-pub const CMD_COMPACT : Int = 36
+pub const CMD_COMPACT : Int32 = 36
 
-pub const CMD_CONFIRM : Int = 14
+pub const CMD_CONFIRM : Int32 = 14
 
-pub const CMD_ERR : Int = 6
+pub const CMD_ERR : Int32 = 6
 
-pub const CMD_FETCH : Int = 4
+pub const CMD_FETCH : Int32 = 4
 
-pub const CMD_FETCH_COMMITTED : Int = 18
+pub const CMD_FETCH_COMMITTED : Int32 = 18
 
-pub const CMD_FETCH_PARTITION : Int = 21
+pub const CMD_FETCH_PARTITION : Int32 = 21
 
-pub const CMD_FUNCTION_SET_CREATE : Int = 22
+pub const CMD_FUNCTION_SET_CREATE : Int32 = 22
 
-pub const CMD_FUNCTION_SET_DELETE : Int = 25
+pub const CMD_FUNCTION_SET_DELETE : Int32 = 25
 
-pub const CMD_FUNCTION_SET_FETCH : Int = 34
+pub const CMD_FUNCTION_SET_FETCH : Int32 = 34
 
-pub const CMD_FUNCTION_SET_GET : Int = 24
+pub const CMD_FUNCTION_SET_GET : Int32 = 24
 
-pub const CMD_FUNCTION_SET_LIST : Int = 23
+pub const CMD_FUNCTION_SET_LIST : Int32 = 23
 
-pub const CMD_GROUP_COMMIT : Int = 30
+pub const CMD_GROUP_COMMIT : Int32 = 30
 
-pub const CMD_GROUP_DESCRIBE : Int = 31
+pub const CMD_GROUP_DESCRIBE : Int32 = 31
 
-pub const CMD_GROUP_HEARTBEAT : Int = 28
+pub const CMD_GROUP_HEARTBEAT : Int32 = 28
 
-pub const CMD_GROUP_JOIN : Int = 27
+pub const CMD_GROUP_JOIN : Int32 = 27
 
-pub const CMD_GROUP_LEAVE : Int = 29
+pub const CMD_GROUP_LEAVE : Int32 = 29
 
-pub const CMD_HEARTBEAT : Int = 8
+pub const CMD_HEARTBEAT : Int32 = 8
 
-pub const CMD_HELLO : Int = 1
+pub const CMD_HELLO : Int32 = 1
 
-pub const CMD_LEADER : Int = 10
+pub const CMD_LEADER : Int32 = 10
 
-pub const CMD_NODES : Int = 9
+pub const CMD_NODES : Int32 = 9
 
-pub const CMD_OFFSET_INFO : Int = 13
+pub const CMD_OFFSET_INFO : Int32 = 13
 
-pub const CMD_OK : Int = 5
+pub const CMD_OK : Int32 = 5
 
-pub const CMD_PRODUCE : Int = 3
+pub const CMD_PRODUCE : Int32 = 3
 
-pub const CMD_PRODUCE_PARTITION : Int = 20
+pub const CMD_PRODUCE_PARTITION : Int32 = 20
 
-pub const CMD_REGISTER : Int = 7
+pub const CMD_REGISTER : Int32 = 7
 
-pub const CMD_RUN_LIST : Int = 39
+pub const CMD_RUN_LIST : Int32 = 39
 
-pub const CMD_RUN_REPORT : Int = 38
+pub const CMD_RUN_REPORT : Int32 = 38
 
-pub const CMD_SCHEDULE_LIST : Int = 41
+pub const CMD_SCHEDULE_LIST : Int32 = 41
 
-pub const CMD_SEGMENTS : Int = 26
+pub const CMD_SEGMENTS : Int32 = 26
 
-pub const CMD_SYNC_ACK : Int = 12
+pub const CMD_SYNC_ACK : Int32 = 12
 
-pub const CMD_SYNC_FETCH : Int = 11
+pub const CMD_SYNC_FETCH : Int32 = 11
 
-pub const CMD_TASK_ENABLED : Int = 42
+pub const CMD_TASK_ENABLED : Int32 = 42
 
-pub const CMD_TOPIC_CREATE : Int = 15
+pub const CMD_TOPIC_CREATE : Int32 = 15
 
-pub const CMD_TOPIC_DELETE : Int = 17
+pub const CMD_TOPIC_DELETE : Int32 = 17
 
-pub const CMD_TOPIC_LIST : Int = 16
+pub const CMD_TOPIC_LIST : Int32 = 16
 
-pub const CMD_WELCOME : Int = 2
+pub const CMD_WELCOME : Int32 = 2
 
-pub const CMD_WORKER_HEARTBEAT : Int = 40
+pub const CMD_WORKER_HEARTBEAT : Int32 = 40
 
-pub const ERR_AUTH_REQUIRED : Int = 9
+pub const ERR_AUTH_REQUIRED : Int32 = 9
 
-pub const ERR_BAD_PAYLOAD : Int = 3
+pub const ERR_BAD_PAYLOAD : Int32 = 3
 
-pub const ERR_FORBIDDEN : Int = 10
+pub const ERR_FORBIDDEN : Int32 = 10
 
-pub const ERR_GROUP : Int = 8
+pub const ERR_GROUP : Int32 = 8
 
-pub const ERR_SEQUENCE : Int = 6
+pub const ERR_SEQUENCE : Int32 = 6
 
-pub const ERR_STORAGE : Int = 4
+pub const ERR_STORAGE : Int32 = 4
 
-pub const ERR_TRANSFORM : Int = 5
+pub const ERR_TRANSFORM : Int32 = 5
 
-pub const ERR_UNKNOWN_COMMAND : Int = 2
+pub const ERR_UNKNOWN_COMMAND : Int32 = 2
 
-pub const ERR_UNSUPPORTED_VERSION : Int = 1
+pub const ERR_UNSUPPORTED_VERSION : Int32 = 1
 
-pub const ERR_WRONG_ROLE : Int = 7
+pub const ERR_WRONG_ROLE : Int32 = 7
 
-pub const FETCH_WINDOW_BYTES : Int = 16777216
+pub const FETCH_WINDOW_BYTES : Int32 = 16777216
 
-pub const MAX_FRAME_PAYLOAD : Int = 33554432
+pub const MAX_FRAME_PAYLOAD : Int32 = 33554432
 
-pub const PRODUCE_CHUNK_BYTES : Int = 4194304
+pub const PRODUCE_CHUNK_BYTES : Int32 = 4194304
 
-pub const PROTOCOL_VERSION : Int = 2
+pub const PROTOCOL_VERSION : Int32 = 2
 
 pub fn decode_assignments(Bytes) -> Result[Array[AssignmentView], String]
 
@@ -128,7 +128,7 @@ pub fn decode_cluster_pipeline(Bytes) -> Result[ClusterPipeline, String]
 
 pub fn decode_confirmation(Bytes) -> Result[Confirmation, String]
 
-pub fn decode_error(Bytes) -> (Int, String)
+pub fn decode_error(Bytes) -> (Int32, String)
 
 pub fn decode_group_commit(Bytes) -> Result[GroupCommit, String]
 
@@ -140,9 +140,9 @@ pub fn decode_group_join(Bytes) -> Result[GroupJoin, String]
 
 pub fn decode_group_view(Bytes) -> Result[GroupView, String]
 
-pub fn decode_header(Bytes) -> Result[(Int, Int, Int), String]
+pub fn decode_header(Bytes) -> Result[(Int32, Int32, Int32), String]
 
-pub fn decode_hello(Bytes) -> Result[(Int, Int), String]
+pub fn decode_hello(Bytes) -> Result[(Int32, Int32), String]
 
 pub fn decode_node(Bytes) -> Result[NodeRecord, String]
 
@@ -158,9 +158,9 @@ pub fn decode_partition_ref_opt(Bytes) -> Result[PartitionRef, String]
 
 pub fn decode_partition_view(Bytes) -> Result[PartitionView, String]
 
-pub fn decode_partitioned_fetch(Bytes) -> Result[(String, Int, Int64, Int), String]
+pub fn decode_partitioned_fetch(Bytes) -> Result[(String, Int32, Int64, Int32), String]
 
-pub fn decode_partitioned_produce(Bytes) -> Result[(String, Int, Bytes), String]
+pub fn decode_partitioned_produce(Bytes) -> Result[(String, Int32, Bytes), String]
 
 pub fn decode_run(Bytes) -> Result[RunRecord, String]
 
@@ -196,7 +196,7 @@ pub fn encode_cluster_pipeline(ClusterPipeline) -> Bytes
 
 pub fn encode_confirmation(Confirmation) -> Bytes
 
-pub fn encode_error(Int, String) -> Bytes
+pub fn encode_error(Int32, String) -> Bytes
 
 pub fn encode_fetch_reply(Array[Bytes], Int64) -> Bytes
 
@@ -214,7 +214,7 @@ pub fn encode_group_join(GroupJoin) -> Bytes
 
 pub fn encode_group_view(GroupView) -> Bytes
 
-pub fn encode_hello(Int, Int) -> Bytes
+pub fn encode_hello(Int32, Int32) -> Bytes
 
 pub fn encode_node(NodeRecord) -> Bytes
 
@@ -228,9 +228,9 @@ pub fn encode_partition_ref(PartitionRef) -> Bytes
 
 pub fn encode_partition_view(PartitionView) -> Bytes
 
-pub fn encode_partitioned_fetch(String, Int, Int64, Int) -> Bytes
+pub fn encode_partitioned_fetch(String, Int32, Int64, Int32) -> Bytes
 
-pub fn encode_partitioned_produce(String, Int, Bytes) -> Bytes
+pub fn encode_partitioned_produce(String, Int32, Bytes) -> Bytes
 
 pub fn encode_run(RunRecord) -> Bytes
 
@@ -258,42 +258,46 @@ pub fn encode_worker_beat(WorkerBeat) -> Bytes
 
 pub fn encode_worker_placement(WorkerPlacement) -> Bytes
 
-pub fn handshake_with(Conn, String?) -> Result[(Int, Int), ClientError]
+pub fn handshake_with(Conn, String?) -> Result[(Int32, Int32), ClientError]
 
 pub fn parse_node_role(String) -> Result[NodeRole, String]
 
 pub fn role_name(NodeRole) -> String
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub(all) suberror ClientError {
   Transport(String)
-  Server(Int, String)
+  Server(Int32, String)
   Protocol(String)
-} derive(Eq, @debug.Debug)
+}
 pub impl Show for ClientError
 
 // Types and methods
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct AssignmentView {
   topic : String
-  partition : Int
+  partition : Int32
   leader : String
   replicas : Array[String]
   nominated : String
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct ClusterPipeline {
   revision : Int64
   document : String
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct Confirmation {
   partition : PartitionRef
   candidate : String
-} derive(Eq, Show, @debug.Debug)
+}
 
 pub(all) struct Conn {
   send : (Bytes) -> Result[Unit, String]
-  recv_exact : (Int) -> Result[Bytes, String]
+  recv_exact : (Int32) -> Result[Bytes, String]
   close : () -> Unit
 }
 pub fn Conn::memory_pair() -> (Self, Self)
@@ -303,18 +307,18 @@ pub fn Conn::send_frame(Self, Frame) -> Result[Unit, String]
 
 pub struct Consumer {
   conn : Conn
-  mut next_rid : Int
-  session : (Int, Int)
+  mut next_rid : Int32
+  session : (Int32, Int32)
 }
 pub fn Consumer::close(Self) -> Unit
-pub fn Consumer::fetch(Self, String, Int64, Int) -> Result[Array[@log.LogEntry], ClientError]
-pub fn Consumer::fetch_committed(Self, String, Int64, Int) -> Result[(Array[@log.LogEntry], Int64, Int64), ClientError]
-pub fn Consumer::fetch_partition(Self, String, Int, Int64, Int) -> Result[Array[@log.LogEntry], ClientError]
-pub fn Consumer::fetch_partition_window(Self, String, Int, Int64, Int) -> Result[FetchWindow, ClientError]
-pub fn Consumer::fetch_window(Self, String, Int64, Int) -> Result[FetchWindow, ClientError]
+pub fn Consumer::fetch(Self, String, Int64, Int32) -> Result[Array[@log.LogEntry], ClientError]
+pub fn Consumer::fetch_committed(Self, String, Int64, Int32) -> Result[(Array[@log.LogEntry], Int64, Int64), ClientError]
+pub fn Consumer::fetch_partition(Self, String, Int32, Int64, Int32) -> Result[Array[@log.LogEntry], ClientError]
+pub fn Consumer::fetch_partition_window(Self, String, Int32, Int64, Int32) -> Result[FetchWindow, ClientError]
+pub fn Consumer::fetch_window(Self, String, Int64, Int32) -> Result[FetchWindow, ClientError]
 pub fn Consumer::from_conn(Conn) -> Result[Self, ClientError]
 pub fn Consumer::from_conn_with(Conn, String?) -> Result[Self, ClientError]
-pub fn Consumer::session_version(Self) -> (Int, Int)
+pub fn Consumer::session_version(Self) -> (Int32, Int32)
 
 pub(all) struct FetchWindow {
   entries : Array[@log.LogEntry]
@@ -324,181 +328,205 @@ pub(all) struct FetchWindow {
 pub(all) enum FirstRead {
   Got(Frame)
   Eof
-  WrongVersion(Int)
+  WrongVersion(Int32)
   Garbage(String)
 }
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct Frame {
-  cmd : Int
-  rid : Int
+  cmd : Int32
+  rid : Int32
   payload : Bytes
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct GroupCommit {
   group : String
   member : String
   epoch : Int64
   topic : String
-  partition : Int
+  partition : Int32
   offset : Int64
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct GroupDescription {
   group : String
   epoch : Int64
   members : Array[WireGroupMember]
   commits : Array[WireGroupPartition]
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct GroupFloor {
   topic : String
-  partition : Int
+  partition : Int32
   floor : Int64
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct GroupHeartbeat {
   group : String
   member : WireGroupMember
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct GroupJoin {
   group : String
   member : WireGroupMember
   topics : Array[String]
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct GroupView {
   group : String
   epoch : Int64
   timeout_ms : Int64
   partitions : Array[WireGroupPartition]
-  members : Int
-} derive(Eq, Show, @debug.Debug)
+  members : Int32
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct NodeRecord {
   id : String
   role : NodeRole
   address : String
   leo : Int64
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) enum NodeRole {
   Sc
   Spu
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct PartitionRef {
   topic : String
-  partition : Int
-} derive(Eq, Show, @debug.Debug)
+  partition : Int32
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct PartitionReport {
   topic : String
-  partition : Int
+  partition : Int32
   leo : Int64
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct PartitionView {
   leader : String
   replicas : Array[String]
   nominated : String
-} derive(Eq, Show, @debug.Debug)
+}
 
 pub struct Producer {
   conn : Conn
-  mut next_rid : Int
-  session : (Int, Int)
+  mut next_rid : Int32
+  session : (Int32, Int32)
 }
 pub fn Producer::close(Self) -> Unit
 pub fn Producer::from_conn(Conn) -> Result[Self, ClientError]
 pub fn Producer::from_conn_with(Conn, String?) -> Result[Self, ClientError]
-pub fn Producer::send(Self, String, Array[@protocol.Record]) -> Result[(Int64, Int), ClientError]
-pub fn Producer::send_partition(Self, String, Int, Array[@protocol.Record]) -> Result[(Int64, Int), ClientError]
-pub fn Producer::session_version(Self) -> (Int, Int)
+pub fn Producer::send(Self, String, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
+pub fn Producer::send_partition(Self, String, Int32, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
+pub fn Producer::session_version(Self) -> (Int32, Int32)
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct RunRecord {
   id : String
   task : String
   revision : Int64
   address : String
-  pid : Int
+  pid : Int32
   data_dir : String
   progress : Int64
   stopped : Bool
   state : String
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct ScheduleRow {
   task : String
   target : String
   owner : String
   state : String
   reason : String
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct SyncAck {
   partition : PartitionRef
   from : String
   leo : Int64
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct SyncRequest {
   partition : PartitionRef
   from : Int64
-  max_records : Int
-} derive(Eq, Show, @debug.Debug)
+  max_records : Int32
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct SyncResponse {
   base_offset : Int64
-  record_count : Int
+  record_count : Int32
   high_watermark : Int64
   log_end_offset : Int64
   frames : Bytes
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct WireCompaction {
   base : Int64
-  frames_before : Int
-  frames_after : Int
-  dropped_records : Int
-  bytes_before : Int
-  bytes_after : Int
-} derive(Eq, Show, @debug.Debug)
+  frames_before : Int32
+  frames_after : Int32
+  dropped_records : Int32
+  bytes_before : Int32
+  bytes_after : Int32
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct WireGroupMember {
   id : String
   address : String
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct WireGroupPartition {
   topic : String
-  partition : Int
+  partition : Int32
   committed : Int64
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct WireSegment {
   base : Int64
   records : Int64
-  bytes : Int
-} derive(Eq, Show, @debug.Debug)
+  bytes : Int32
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct WireTopic {
   name : String
-  partitions : Int
-  replication_factor : Int
-} derive(Eq, Show, @debug.Debug)
+  partitions : Int32
+  replication_factor : Int32
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct WorkerBeat {
   worker : String
   address : String
   data_dir : String
-} derive(Eq, Show, @debug.Debug)
+}
 
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct WorkerPlacement {
   has_set : Bool
   revision : Int64
   tasks : Array[String]
-} derive(Eq, Show, @debug.Debug)
+}
 
 // Type aliases
 

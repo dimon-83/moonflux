@@ -13,13 +13,13 @@
 
 ///|
 pub(all) suberror ParseErrorExpr {
-  ParseErrExpr(String, Int, Int) // message, line, col
+  ParseErrExpr(String, Int32, Int32) // message, line, col
 }
 
 ///|
 /// Default token budget for expr-source parsing, mirroring the legacy
 /// parser's node budget (expr's MaxNodes). 0 disables the limit.
-pub fn default_max_tokens() -> Int {
+pub fn default_max_tokens() -> Int32 {
   10000
 }
 
@@ -31,22 +31,22 @@ pub fn default_max_tokens() -> Int {
 /// capped conservatively (each nesting level costs several parser
 /// frames; 1000 frames ≈ 250 construct levels). Mirrors the legacy
 /// parser's nesting budget spirit.
-pub fn default_max_parse_frames() -> Int {
+pub fn default_max_parse_frames() -> Int32 {
   1000
 }
 
 ///|
 struct Parser {
   toks : Array[Token]
-  mut pos : Int
+  mut pos : Int32
   mut in_predicate : Bool
   // Whether the expression being parsed began at precedence 0 (a
   // top-level/program site): expr only accepts `if`/`let` at those
   // sites, never as a binary operand (`1 + if …` is a parse error).
   mut at_expr0 : Bool
   // budget: recursion-frame guard
-  max_frames : Int
-  mut frames : Int
+  max_frames : Int32
+  mut frames : Int32
 }
 
 ///|
@@ -63,7 +63,7 @@ pub fn parse(source : String) -> ENode raise ParseErrorExpr {
 /// guard always applies.
 pub fn parse_limited(
   source : String,
-  max_tokens : Int,
+  max_tokens : Int32,
 ) -> ENode raise ParseErrorExpr {
   // Source-length cap: tokenization materializes the whole token array
   // (and a single huge string literal is ONE token), so node budgets
@@ -100,7 +100,7 @@ pub fn parse_limited(
 /// later phases that recurse over the AST (lowering, constant
 /// folding, the walk engine's eval recursion) within the host stack,
 /// mirroring the legacy parser's nesting budget.
-pub fn default_max_ast_depth() -> Int {
+pub fn default_max_ast_depth() -> Int32 {
   1000
 }
 
@@ -109,8 +109,8 @@ pub fn default_max_ast_depth() -> Int {
 /// unlimited) and tracks the maximum tree depth without host
 /// recursion, so deep-but-legally-parsed shapes are rejected here
 /// rather than overflowing the stack in lowering/folding.
-fn ast_budget_check(n : ENode, max_nodes : Int) -> Unit raise ParseErrorExpr {
-  let stack : Array[(ENode, Int)] = [(n, 1)]
+fn ast_budget_check(n : ENode, max_nodes : Int32) -> Unit raise ParseErrorExpr {
+  let stack : Array[(ENode, Int32)] = [(n, 1)]
   let mut count = 0
   while stack.length() > 0 {
     let (node, depth) = stack.pop().unwrap()
@@ -483,7 +483,7 @@ fn op_of(t : Token) -> String? {
 ///|
 fn Parser::parse_binary(
   self : Parser,
-  min_prec : Int,
+  min_prec : Int32,
 ) -> ENode raise ParseErrorExpr {
   self.enter()
   let r = self.parse_binary_inner(min_prec)
@@ -494,7 +494,7 @@ fn Parser::parse_binary(
 ///|
 fn Parser::parse_binary_inner(
   self : Parser,
-  min_prec : Int,
+  min_prec : Int32,
 ) -> ENode raise ParseErrorExpr {
   // Only precedence-0 sites accept `if` at expression start; deeper
   // operand parses clear the flag so `1 + if …` errors.
@@ -599,7 +599,10 @@ fn Parser::parse_binary_inner(
         let mid = left_midpoint(left)
         let right2 = self.parse_binary(binary_prec(op2) + 1)
         left = EBinary(
-          "and",
+          // expr synthesizes `&&` for a comparison chain; using the
+          // keyword spelling here made `1 < 2 < 3` dump differently from
+          // an explicit `a && b`.
+          "&&",
           left,
           EBinary(op2, mid, right2, op2_tok.line, op2_tok.col),
           op2_tok.line,
@@ -620,9 +623,12 @@ fn is_comparison(op : String) -> Bool {
 /// The midpoint of a chained comparison: for `a < b`, `b`.
 fn left_midpoint(left : ENode) -> ENode {
   match left {
-    // chained comparisons build and-nodes; the chain continues from
-    // the last comparison's RIGHT operand
-    EBinary("and", _, r, _, _) => left_midpoint(r)
+    // A chain builds `&&` nodes; the chain continues from the last
+    // comparison's RIGHT operand. Both spellings are accepted because a
+    // user may write `a < b and c > d`, and matching only one of them
+    // silently picked the wrong midpoint for chains of three or more
+    // operators (`1 < 2 < 3 > 4` then compared a bool against an int).
+    EBinary(op, _, r, _, _) if op == "&&" || op == "and" => left_midpoint(r)
     EBinary(_, _, r, _, _) => r
     other => other
   }
@@ -655,26 +661,31 @@ fn Parser::parse_unary_inner(self : Parser) -> ENode raise ParseErrorExpr {
     return self.parse_binary(90)
   }
   if self.at_kw("not") {
-    // not is a unary operator only when not followed by an infix
-    // keyword (not in / not matches …) — those are handled in the
-    // binary loop after a left operand exists.
-    match self.peek().kind {
-      TkKeyword | TkEOF => ()
-      TkIdent | TkInt | TkFloat | TkStr | TkBytes | TkPointer | TkOperator => {
-        let t = self.peek()
-        if t.kind is TkOperator &&
-          !(t.text == "(" ||
-          t.text == "[" ||
-          t.text == "{" ||
-          t.text == "." ||
-          t.text == "?.") {
-          // e.g. `not )` — treat as identifier below
-        } else {
-          self.pos += 1
-          let not2 = self.toks[self.pos - 1]
-          return EUnary("not", self.parse_binary(50), not2.line, not2.col)
-        }
-      }
+    // `not` in operand position is the unary operator (expr's `!`); the
+    // infix forms (`not in`, `not matches`, …) are handled in the binary
+    // loop, after a left operand exists. Any token that can start an
+    // operand makes it unary — including the keyword literals, so
+    // `not true` / `not nil` / `not not x` parse exactly like expr.
+    let t = self.peek()
+    let starts_operand = match t.kind {
+      TkKeyword =>
+        t.text == "true" ||
+        t.text == "false" ||
+        t.text == "nil" ||
+        t.text == "not"
+      TkIdent | TkInt | TkFloat | TkStr | TkBytes | TkPointer => true
+      TkOperator =>
+        t.text == "(" ||
+        t.text == "[" ||
+        t.text == "{" ||
+        t.text == "." ||
+        t.text == "?."
+      TkEOF => false
+    }
+    if starts_operand {
+      self.pos += 1
+      let not2 = self.toks[self.pos - 1]
+      return EUnary("not", self.parse_binary(50), not2.line, not2.col)
     }
   }
   self.parse_postfix()
@@ -784,6 +795,41 @@ fn Parser::parse_postfix(self : Parser) -> ENode raise ParseErrorExpr {
 }
 
 ///|
+/// Parses a precedence-0 sequence body terminated by `closer` — the shared
+/// shape of `(1; 2)` groups and `{1; 2}` predicate bodies (the caller has
+/// already consumed the opening token). `let` is allowed at each item, as
+/// in a block body, and a single item yields that item rather than a
+/// one-element sequence.
+fn Parser::parse_seq_body(
+  self : Parser,
+  closer : String,
+) -> ENode raise ParseErrorExpr {
+  let items : Array[ENode] = []
+  if self.at_kw("let") {
+    items.push(self.parse_let())
+  } else {
+    items.push(self.parse_expr())
+  }
+  while self.at_op(";") {
+    self.pos += 1
+    if self.at_op(closer) {
+      break
+    }
+    if self.at_kw("let") {
+      items.push(self.parse_let())
+    } else {
+      items.push(self.parse_expr())
+    }
+  }
+  self.expect_op(closer)
+  if items.length() == 1 {
+    items[0]
+  } else {
+    ESeq(items, node_line(items[0]), node_col(items[0]))
+  }
+}
+
+///|
 /// Parses `(args)`. Inside argument position, `{` starts either a map
 /// literal or a brace-wrapped predicate — disambiguated like expr:
 /// map keys must start with an identifier/string/number/paren.
@@ -822,8 +868,9 @@ fn Parser::parse_call_args_for(
       args.push(self.parse_map_literal())
     } else if self.at_op("{") {
       self.pos += 1
-      let inner = self.parse_expr()
-      self.expect_op("}")
+      // A brace predicate body is a precedence-0 sequence site too:
+      // `map(ls, { 1; 2; 3 })`.
+      let inner = self.parse_seq_body("}")
       args.push(EPred(inner, node_line(inner), node_col(inner)))
     } else {
       args.push(self.parse_expr())
@@ -831,6 +878,10 @@ fn Parser::parse_call_args_for(
     self.in_predicate = saved
     arg_idx += 1
     if self.eat_op(",") {
+      // expr allows a trailing comma in an argument list: f(1,)
+      if self.at_op(")") {
+        break
+      }
       continue
     }
     break
@@ -867,7 +918,7 @@ fn Parser::is_kw_text(self : Parser, t : Token) -> Bool {
 }
 
 ///|
-fn Parser::next_is_colon_or_comma_like(self : Parser, offset : Int) -> Bool {
+fn Parser::next_is_colon_or_comma_like(self : Parser, offset : Int32) -> Bool {
   let idx = self.pos + 1 + offset
   if idx >= self.toks.length() {
     return false
@@ -879,7 +930,7 @@ fn Parser::next_is_colon_or_comma_like(self : Parser, offset : Int) -> Bool {
 ///|
 /// After `{` + `(`, decides if the parenthesized expression is a map
 /// key: scans to the matching `)` and checks for `:`.
-fn Parser::paren_is_key(self : Parser, offset : Int) -> Bool {
+fn Parser::paren_is_key(self : Parser, offset : Int32) -> Bool {
   let mut depth = 0
   let mut idx = self.pos + 1 + offset
   while idx < self.toks.length() {
@@ -1064,9 +1115,10 @@ fn Parser::parse_primary(self : Parser) -> ENode raise ParseErrorExpr {
     TkOperator =>
       if self.at_op("(") {
         self.pos += 1
-        let e = self.parse_expr()
-        self.expect_op(")")
-        e
+        // A parenthesized group is a precedence-0 sequence site:
+        // `(1; 2)` and `(let x = 1; x)` are valid. Parsing a single
+        // expression here made the documented form a parse error.
+        self.parse_seq_body(")")
       } else if self.at_op("[") {
         self.parse_array_literal()
       } else if self.at_op("{") {
@@ -1213,8 +1265,8 @@ fn int_from_text(text : String) -> ENode raise ParseErrorExpr {
 /// digits), rejecting values beyond int64 range like expr does.
 fn int_from_text_at(
   text : String,
-  line : Int,
-  col : Int,
+  line : Int32,
+  col : Int32,
 ) -> ENode raise ParseErrorExpr {
   let chars = text.to_array()
   let digits = if chars.length() > 4 && chars[0] == 'i' && chars[1] == 'n' {
@@ -1251,7 +1303,7 @@ fn parse_int64_checked(digits : String) -> Int64? {
 }
 
 ///|
-fn float_from_text(text : String, line : Int, col : Int) -> ENode {
+fn float_from_text(text : String, line : Int32, col : Int32) -> ENode {
   let chars = text.to_array()
   if chars.length() > 6 && chars[0] == 'f' && chars[1] == 'l' {
     EFloat(parse_float_str(text[6:].to_owned()), line, col)

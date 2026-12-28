@@ -72,7 +72,8 @@ fn open_topic_log_shared(
 fn roll_bytes() -> Int32 {
   match @env.get_env_var("MOONFLUX_ROLL_BYTES") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n > 0 => n
         _ => DEFAULT_ROLL_BYTES
       }
@@ -89,7 +90,8 @@ const DEFAULT_ROLL_BYTES : Int32 = 1048576
 fn retention_policy() -> @log.RetentionPolicy {
   let max_bytes = match @env.get_env_var("MOONFLUX_RETAIN_BYTES") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n > 0 => n
         _ => 0
       }
@@ -97,7 +99,8 @@ fn retention_policy() -> @log.RetentionPolicy {
   }
   let max_age_ms = match @env.get_env_var("MOONFLUX_RETAIN_MS") {
     Some(text) =>
-      match (try? @string.parse_int64(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int64(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n > 0L => n
         _ => 0L
       }
@@ -111,7 +114,8 @@ fn retention_policy() -> @log.RetentionPolicy {
 fn roll_after_ms() -> Int64 {
   match @env.get_env_var("MOONFLUX_ROLL_MS") {
     Some(text) =>
-      match (try? @string.parse_int64(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int64(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n > 0L => n
         _ => 0L
       }
@@ -136,7 +140,8 @@ fn roll_after_ms() -> Int64 {
 fn parse_compact_interval_ms(text : String?) -> Int64 {
   match text {
     Some(text) =>
-      match (try? @string.parse_int64(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int64(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n > 0L => n
         _ => 0L
       }
@@ -152,7 +157,8 @@ fn parse_compact_interval_ms(text : String?) -> Int64 {
 fn parse_min_dirty_bytes(text : String?) -> Int32 {
   match text {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n > 0 => n
         _ => 0
       }
@@ -269,7 +275,8 @@ fn compact_partition(
 fn index_every_records() -> Int32 {
   match @env.get_env_var("MOONFLUX_INDEX_EVERY") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n > 0 => n
         _ => 64
       }

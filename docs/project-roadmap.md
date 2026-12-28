@@ -4,6 +4,12 @@
 >
 > **日期**：2026-10-10 · 状态：P0–P29 全部达成 · 门禁全套 54 步绿（native 314 / wasm-gc 210 / 算子 7）· CI 已接线（`fast` Linux 随推送首绿，`full` macOS 手动）
 
+## FlowSpec v1（M1，2026-12-27）
+
+声明式流水线首个切片：`core/flow`（FlowSpec 解析/校验/规则→算子编译）+ `flow plan|apply|list|run` + 算子 manifest/catalog + `std.threshold-run`（ABI v3）+ append-only 结果日志与 webhook dispatch（复用 `pipeline run` 子进程）。示例 `examples/flows/cod-alert/`；单测 `core/flow_test`；门禁 `scripts/e2e-p61-flow-cod.sh`（8 腿）。
+
+**边界**：M1 单源、`consecutive` 规则、单步、topic 结果、webhook 订阅；`view`/Mesa bridge、多步 DAG、聚合/join、batch、`flow`/`mesa-command` 订阅属于后续里程碑（见 [docs/flow-spec.md](flow-spec.md)）。
+
 ## P37 任务控制台（2026-10-11 立项，分两批落地）
 
 设计稿 [`task-console.md`](task-console.md)（决策 79）：多任务地基 → 运行登记 → 只读拓扑/任务清单 → 每任务资产 → 生命周期与 Docker → 浏览器 playground。每期独立收口、各自门禁。

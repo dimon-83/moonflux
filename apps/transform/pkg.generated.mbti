@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/apps/transform"
 
 import {
@@ -8,13 +8,13 @@ import {
 }
 
 // Values
-pub const BUDGET_MAX_DEPTH : Int = 100
+pub const BUDGET_MAX_DEPTH : Int32 = 100
 
-pub const BUDGET_MAX_NODES : Int = 10000
+pub const BUDGET_MAX_NODES : Int32 = 10000
 
-pub const BUDGET_MAX_STEPS : Int = 100000
+pub const BUDGET_MAX_STEPS : Int32 = 100000
 
-pub const MAX_ERROR_CHARS : Int = 512
+pub const MAX_ERROR_CHARS : Int32 = 512
 
 pub fn apply(Transform, @protocol.Record) -> Result[@protocol.Record, String]
 
@@ -31,11 +31,12 @@ pub fn validate_functions(Array[RuleFunction]) -> Result[Unit, String]
 // Errors
 
 // Types and methods
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct RuleFunction {
   name : String
   params : Array[String]
   body : String
-} derive(Eq, Show, @debug.Debug)
+}
 
 pub struct Transform {
   source : String

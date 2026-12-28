@@ -236,10 +236,11 @@ pub fn ws_handshake(conn : @client.Conn) -> Result[Unit, String] {
 
 ///|
 /// One inbound WebSocket frame.
+#derive(Debug, Eq, Show)
 pub(all) struct WsFrame {
   opcode : Int32
   payload : Bytes
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Opcodes this transport cares about.

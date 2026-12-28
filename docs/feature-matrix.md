@@ -9,6 +9,7 @@
 | 能力 | 状态 | 说明与证据 |
 | :--- | :--- | :--- |
 | 分区提交日志（追加 / 偏移分配 / 窗口读） | ✅ | `core/log`；端到端 `scripts/e2e-p0.sh` |
+| 生产应答的持久性等级（默认 leader 本地；`--wait-committed` 等到水位覆盖） | ✅ | 默认 ack = leader 本地 fsync（等同 acks=1）；`produce --wait-committed [--wait-ms N]` 轮询 `CMD_OFFSET_INFO` 直到 `hw >= base+count`，超时按名失败。门禁 `scripts/e2e-p3-replication.sh` 第 5 段（副本存活时等到覆盖、副本停机时按名失败）；历史与残余见 `docs/production-readiness.md` §3.11 |
 | 崩溃恢复（撕裂尾/损坏帧截断到确认前缀，报告丢弃） | ✅ | `core/log_test`；恢复语义见架构 §5 |
 | 多分区（每分区独立日志/水位/选主） | ✅ | `produce/consume/cluster offsets --partition N`；`scripts/e2e-p7-partitions.sh` |
 | 段滚动（字节/时长阈值，段边界=帧边界） | ✅ | `MOONFLUX_ROLL_BYTES/_MS`；`scripts/e2e-p8-storage.sh` |
@@ -23,12 +24,12 @@
 
 | 能力 | 状态 | 说明与证据 |
 | :--- | :--- | :--- |
-| follower 拉取复制（原始帧搬运，字节一致） | ✅ | `core/replica`；`scripts/e2e-p3-replication.sh` |
-| 高水位 `HW = min(LEO)`（只前进；未确认不提交读） | ✅ | `core/replica_test`；读模式 `--committed`（`e2e-p4-readmodes.sh`） |
+| follower 拉取复制（原始帧搬运，稳态下字节一致） | ⚠️ | `core/replica`；`scripts/e2e-p3-replication.sh`。**边界**：等长异内容分歧未识别也未恢复——勘误 E1 |
+| 高水位 `HW = min(LEO)`（只前进；未确认不提交读） | ⚠️ | `core/replica_test`；读模式 `--committed`（`e2e-p4-readmodes.sh`）。**边界**：水位仍是纯数字（无存活过滤、无内容校验），离线副本的陈旧高 LEO 可以把它抬高；内容探针只解决"检出并回滚"，**不改变水位的定义**——内容锚水位未实现，见勘误 E1 的残余 |
 | LRS（滞后副本失投票权，追上回归） | ✅ | 同上；语义对标见 compatibility-matrix #15 |
 | 集中提名 + 候选自我提升 + 旧 leader 自降 | ✅ | `scripts/e2e-p3-failover.sh`（含 `kill -9` 记录守恒） |
 | 分区级隔离与逐分区换主 | ✅ | `scripts/e2e-p7-partitions.sh`（隔离/换主腿） |
-| 分歧回归：新 leader LEO 唯一权威，按帧边界截断并报告 | ✅ | `truncate_to_boundary`；`e2e-p7-partitions.sh` 重归腿 |
+| 分歧回归：新 leader LEO 唯一权威，按帧边界截断并报告；**等长异内容由内容探针检出** | ✅ | `truncate_to_boundary`；`e2e-p7-partitions.sh` 重归腿（"本地尾部更长"）；`e2e-p3-replication.sh` 第 5 段（等长异内容：检出 → 回滚 → 重新复制到逐字节一致）。**边界**：探针每 8 轮比较一帧、按记录逐偏移比较，检出后回滚到**首个检出帧**的基址（无二分，靠多轮收敛）；水位仍是纯数字，检测前的窗口内分叉记录仍可能被计入已提交前缀——见下一行与勘误 E1 |
 | 节点存活推导（3s 静默即离线）+ 离线清扫 | ✅ | `sc` 日志 `is offline`；`e2e-p3-nodes.sh` |
 | 元数据持久化与调和（放置/提名/主题声明） | ✅ | `scripts/e2e-p3-metadata.sh` |
 | 控制面资产下发（管道+函数集；修订不回退；失败保留在跑管道） | ✅ | `scripts/e2e-p11-assets.sh` |
@@ -56,9 +57,12 @@
 
 | 能力 | 状态 | 说明与证据 |
 | :--- | :--- | :--- |
+| **FlowSpec v1（M1）**：声明式流水线（schema/source/consecutive 规则 → 算子计划 → append-only 结果日志 → webhook 订阅） | ✅ | `core/flow`（纯编译，未知字段/不支持形态按名拒绝）+ `flow plan\|apply\|list\|run`；规则 `consecutive` 编译为 `std.keyfield@1.0.0 → std.threshold-run@1.0.0`；`apps/operator-*/operator.json` 生成 catalog，按 `id@version` 解析；`flow run` 复用 `pipeline run`（计算任务 + 每订阅一个 `--resume` dispatch）；示例 `examples/flows/cod-alert/`；单测 `core/flow_test`；门禁 `scripts/e2e-p61-flow-cod.sh`（8 腿）。**边界**：M1 仅单源、单规则、单步、topic 结果、webhook；view/Mesa bridge、多步 DAG、聚合/join、batch 留 M2 |
 | mbel 表达式 transforms（消费/回放路径，改规则秒级生效） | ✅ | `apps/transform`；`scripts/e2e-p1-rules.sh` |
+| **`std.analytic` 跨事件分析函数**（ABI v3） | ✅ | `apps/operator-analytic` + manifest；按记录 key 维护状态、每条输入原样输出并追加计算列；覆盖 `lag`（offset/default/ignore_null）、`latest`、`changed_col`、`had_changed`（多字段 OR）、`acc_sum/max/min/count/avg`；状态为带版本与配置签名的 JSON，配置变化后拒绝旧状态；非数值累加按名拒绝且零输出。门禁 `scripts/e2e-p63-analytic.sh`（5 腿：9 函数双 key 交错与 null 语义、跨运行状态延续、配置签名拒绝、非数值拒绝、catalog）。**边界**：`changed_cols` 多列投影、窗口/聚合/join 不在本算子；未接 FlowSpec `rules`；LAG 按到达顺序 |
+| **`std.aggregate` 事件时间滚动窗口聚合**（ABI v3） | ✅ | `apps/operator-aggregate` + manifest；按记录 key 分组、事件时间 `window_ms` 滚动窗口；后一窗口记录关闭活动窗口并输出一条（数据驱动，无时钟/无 idle 定时器）；`count/sum/avg/min/max`；迟到拒绝、状态带版本；结果 `key=<group>@<window_start>`，含 window_start/end/group/别名列；配合 `std.predicate` 实现 HAVING。门禁 `scripts/e2e-p62-aggregate.sh`（5 腿：HAVING 热窗口、双窗口关闭、多 key、迟到拒绝、catalog）。**边界**：暂无 hopping/sliding/session/count 窗口与 collect/stddev/var/percentile；尚未接 FlowSpec `rules` |
 | 表达式函数集（版本化资产 + spec 引用 + re-apply 换绑） | ✅ | `function-set` 命令面；`scripts/e2e-p6-functions.sh` |
-| 内核正则引擎 + `regex` 过滤变换（P30/T111） | ✅ | `core/regex`（纯计算、全后端；**Thompson NFA 模拟**：线性、无回溯爆炸）；子集明确（`.`/量词/字符类/`^$`/分组/`|`/`\d\w\s`），**不支持**者按名拒绝（`\b`/反向引用/环视/命名组/内联 flag/懒惰量词/Unicode 类）；apply 期编译；`scripts/e2e-p29-examples.sh` 腿 13–15（含拒绝腿） |
+| 内核正则引擎 + `regex` 过滤变换（P30/T111） | ✅ | `core/regex`（纯计算、全后端；**Thompson NFA 模拟**：线性、无回溯爆炸）；子集明确（`.`/量词/字符类/`^$`/分组/`\|`/`\d\w\s`），**不支持**者按名拒绝（`\b`/反向引用/环视/命名组/内联 flag/懒惰量词/Unicode 类）；apply 期编译；`scripts/e2e-p29-examples.sh` 腿 13–15（含拒绝腿） |
 | 函数集本地存储路径（`--data-dir`，P30/T107） | ✅ | 本地与远端**共用节点侧同一 handler**（应答逐字节同源）；`--remote` 与 `--data-dir` 互斥按名拒绝；无服务即可 create/list/get/update/apply/run/delete；`scripts/e2e-p6-functions.sh` 第 11 条 |
 | 发布期静态检查（语法/未知名/类型/纯度拒绝 `now`） | ✅ | 同上 |
 | wasm 算子沙箱（ABI v1，guest 无导入，fail-closed） | ✅ | `scripts/crosscheck-operators.sh`（native vs wasm 字节级一致）；作者面 = [算子作者指南](operator-authoring-guide.md) + 稳定 C ABI 头 `apps/operator-sdk/include/moonflux_operator.h`（P30/T112：每次构建校验头部导出名与 ABI 版本与实现不漂移） |
@@ -66,15 +70,14 @@
 | 算子管理命令面（verify/describe/list） | ✅ | `scripts/e2e-p5-operator.sh` |
 | 不可信标量函数进沙箱（ABI v2 标量调用，P26） | ✅ | 可选成对导出 `mf_op_scalar_abi_version`/`mf_op_eval`（返回指针、长度沿 v1 的 output_len）；节点注册表 `scalar-functions.json` + `{"type":"scalar"}` 变换；参数类型显式声明；燃料每调用、fail-closed；**与 mbel `upper()` 逐字节对拍**；`scripts/e2e-p26-scalar.sh`（6 腿）+ 设计稿 §7 落地实录（决策 50） |
 | JSON 载荷的字段级读写（`fromJSON`/`get`/`toJSON`/`fromPairs`，P30/T108） | ✅ | 发布期探针按**表达式自己命名的键**构造字符串/数值两种形状（任一成立即发布），字面量坏 JSON、类型冲突与未知名仍被拒；`scripts/e2e-p29-examples.sh` 腿 9–11（含**逐字节恒等往返**）+ `scripts/e2e-p1-rules.sh` 两条拒绝腿 |
-| 键控状态（ABI v3 + 状态主题 + 宿主视图，P30/T114） | ✅ | `spec.state.topic` 声明状态主题；宿主启动重放视图（`apps/cli/state.mbt`）、每批按键写回；`{"type":"wasm"}` 模块**导出 v3 成对即自动成为状态节点**；键须 UTF-8、视图上限 `MOONFLUX_STATE_KEYS`（**写前拒绝**）、状态主题≠数据主题、serve 取数路径按名拒绝；`scripts/e2e-p31-state.sh` 8 腿 + 真 wasmtime 适配器测试 + `core/spec`/`core/operator`/SDK 单测 |
-| **键控状态**（ABI v3 + 状态主题 + 宿主视图，P30/T114） | ✅ | `spec.state.topic` 声明状态主题；宿主启动重放视图、每批按键写回（`apps/cli/state.mbt`）；`{"type":"wasm"}` 模块**导出 v3 成对即自动成为状态节点**；键须 UTF-8、视图上限 `MOONFLUX_STATE_KEYS`（**写前拒绝**）、状态主题≠数据主题、serve 取数路径按名拒绝；`scripts/e2e-p31-state.sh` 腿 1–8 + 真 wasmtime 适配器测试 |
+| **键控状态**（ABI v3 + 状态主题 + 宿主视图，P30/T114） | ✅ | `spec.state.topic` 声明状态主题；宿主启动重放视图（`apps/cli/state.mbt`）、每批按键写回；`{"type":"wasm"}` 模块**导出 v3 成对即自动成为状态节点**；键须 UTF-8、视图上限 `MOONFLUX_STATE_KEYS`（**写前拒绝**）、状态主题≠数据主题、serve 取数路径按名拒绝；`scripts/e2e-p31-state.sh` 11 腿 + 真 wasmtime 适配器测试 + `core/spec`/`core/operator`/SDK 单测 |
 | **窗口**（tumbling，P30/T114 §5） | ✅ | **窗口即键的形状**：`apps/operator-tumble` 把 key 改写为 `key@窗口起点`（`window_ms` + `time_field`/`key_field`，事件时间可来自记录的 event-time 列、JSON 数字或 **ISO-8601 文本**（`time_format`，必须带 `Z`，亚毫秒按名拒绝）），窗口因此复用键控状态，不需要新 ABI 或宿主支持；**无 idle 触发器、无自动过期、不读时钟**（如实边界）；`e2e-p31-state.sh` 腿 9–10；示例 `examples/sdf/15-word-counter` |
-| **宿主侧 HTTP callout**（P30/T115） | ✅ | `{"type":"callout","method":"GET|POST","url":"…{field}…","body":"…","headers":{"Authorization":"Bearer ${VAR}"},"mode":"live|record|replay","cassette":"…","timeout_ms":N}`：`mode` **必填**（确定性是显式选择）；磁带是真实记录的产物，未命中按名拒绝；凭据不进磁带；出站带期限；占位符只认 `{标识符}`；guest 仍无导入。门禁 `scripts/e2e-p32-callout.sh` 9 腿（live 由独立 Python 对端见证、record 产磁带、replay 在**对端已停**时逐字节一致、未命中拒绝、header 出得去且 token 不进磁带、挂住的端点按期限失败、plan 标 `host-io`、无 callout 的管道不回归） |
+| **宿主侧 HTTP callout**（P30/T115） | ✅ | `{"type":"callout","method":"GET\|POST","url":"…{field}…","body":"…","headers":{"Authorization":"Bearer ${VAR}"},"mode":"live\|record\|replay","cassette":"…","timeout_ms":N}`：`mode` **必填**（确定性是显式选择）；磁带是真实记录的产物，未命中按名拒绝；凭据不进磁带；出站带期限；占位符只认 `{标识符}`；guest 仍无导入。门禁 `scripts/e2e-p32-callout.sh` 9 腿（live 由独立 Python 对端见证、record 产磁带、replay 在**对端已停**时逐字节一致、未命中拒绝、header 出得去且 token 不进磁带、挂住的端点按期限失败、plan 标 `host-io`、无 callout 的管道不回归） |
 | 状态示例（word-counter / word-probe / bank-processing / unreal-engine-analytics / car-processing / helsinki-transit / ny-transit / update-state） | ✅ | `examples/sdf/15-word-counter`（每词运行计数 + 续跑）、`16-word-probe`（**两条管道共享同一条状态主题**：计数写、`operator-probe` 只读且**零写入**）、`17-bank-processing`（参考样本 8 事件原样：`operator-bankevents` 1→2 拆 debit/credit + `operator-balance` 按 iban 累加 → Duncan 770 / Lucy 2610；透支标志 + 选流）；门禁 `e2e-p29-examples.sh` 腿 16–22 |
 | **窗口关闭的 flush**（P31，决策 69） | ✅ | `apps/operator-topwords`：窗口关闭的判据是**来了一条属于更晚窗口的记录**（水位 = 已见最大事件时间 = 输入的函数，**不读时钟**）；关闭那一刻产出一条汇总（top-N，**并列按词升序**保证确定性），窗口内不产出；迟到记录**按名拒绝**（不静默丢弃）；配套 `apps/operator-keyconst`（全局累加器 = 单键，spec 显式声明）。案例 15 与参考逐字节同形，`e2e-p29-examples.sh` 腿 16 |
 | **主题源 / 主题汇**（P31，决策 72–73） | ✅ | `{"type":"topic","name":"T","from":"beginning\|end\|<offset>"}` 作为源（**不复制**：`spec.topic` 必须就是它）、`{"type":"topic","name":"T"}` 作为汇；主题源是**常驻**的（追平 = `Quiet`，从不 `Exhausted`）；**跟随者旁路日志缓存**（另一进程是写入者）；环校验四条 apply 期按名拒绝。`scripts/e2e-p33-topic-relay.sh` 11 腿 |
 | **`dedupe` primitive**（P31，决策 71） | ✅ | `apps/operator-dedupe`：每个键的第一条通过（1→0）；**期限 = 键的形状**（`keyfield → tumble → dedupe` ⇒ 每窗去重一次，无窗口 ⇒ 永久，且状态上界如实写明）；无键的链在**宿主**处按名拒绝 |
-| 窗口（hopping / 定时器触发 flush） | ⏳ | 未立项：与"算子不读时钟"的红线正面冲突，要做先定义事件时间水位的来源 | 未立项：需要"水位推进才产出"的语义，与"算子不读时钟"的红线冲突，要做就得先定义事件时间水位的来源 |
+| 窗口（hopping / 定时器触发 flush） | ⏳ | 未立项：与"算子不读时钟"的红线正面冲突，要做先定义事件时间水位的来源；未立项：需要"水位推进才产出"的语义，与"算子不读时钟"的红线冲突，要做就得先定义事件时间水位的来源 |
 | **SDF 例子的 native 部署**（决策 86） | ✅ | [`deploy-sdf.sh`](../scripts/deploy-sdf.sh)（start/status/verify/logs/list/stop）+ 部署根（每用例自己的数据目录、共享运行登记 broker、日志、pids、catalog）；三种模式逐行写明（**无静默跳过**）：5 个跑并逐字节验证、3 个跑了但无单一 golden、18 个 deploy-only 带理由；**跨用例主题冲突**（sentence/cars）由"每用例一个数据目录"化解。门禁 `e2e-p41-deploy.sh` 7 腿。指南 [`docs/deployment.md`](deployment.md)。**Docker 部署见下一行** |
 | **双语孪生（P2-3）**（[AGENT.md](AGENT.md) 铁律 2） | ⏳ 规则已落地 | **规则**：面向 agent 的规则文件用英文（`AGENT.md` ✓ 5244 字节，两条铁律），**其余一律中文**（决策 / 功能矩阵 / roadmap / 看板 / ticket / 设计稿 / 指南）✓；**双语副本是目标不是现状** ✓ —— 由**读者需要时**再生成、**紧邻原文**放置、**不投机生成** ✓（用户 2026-10-16 明确"可以先记录到文档规则，不生成文档，后面补齐"✓）。**判据**：任何承载英文读者所需规则的**中文**文档，必须**指向** `AGENT.md` 的对应铁律条目（现状：AGENTS.md 顶部已指 ✓）|
 | **GuestTrap 文本按 UTF-8 解码（P2-2）**（决策 126） | ✅ | 修用户可见缺陷：算子 trap 的中文消息曾被按 Latin-1 逐字节转字符 ⇒ `ç®å¨ node_name ...`；两处合成一个 `guest_text`，UTF-8 **lossy** 解码（错误路径不 panic）；wbtest **已证明可证伪**（改回旧映射即失败，失败信息就是那串乱码）|
@@ -114,7 +117,7 @@
 | **SDF 例子的 Docker 部署**（决策 87） | ✅ | 多阶段 [`Dockerfile`](../deploy/docker/Dockerfile)（**保留仓库相对布局**：`/opt/moonflux` 是仓库根、带目录引用的 debug 算子模块）+ [`compose.yaml`](../deploy/docker/compose.yaml)（broker / console / 一用例一容器 profile `case` / 集群 profile `cluster`）；非 root、`/data` 卷、healthcheck 打 `/healthz`。**本机无 docker 守护进程**，动态证明在 **CI `docker` 作业**（`MOONFLUX_REQUIRE_DOCKER=1`：构建 + doctor + 目录 spec 视图模型 + broker `/healthz` + **容器内跑真实用例与 expected.txt 逐字节对拍**）；`e2e-p42-docker.sh` 在 gates.sh 里只做静态并**明说动态那半未跑** |
 | **控制台面板（任务清单 + 运行表）**（P37-3b，决策 85） | ✅ | 两个内核导出（`mf_editor_task_list`/`mf_editor_run_list`）+ ABI 4；**按 request id 读应答**（`CMD_OK` 不区分命令，靠形状猜就是 P27 教训）；页面两个面板只渲染内核解码的 kind；run-log 按钮读 broker 的 `<task>.run-log`（**浏览器不拥有日志**）。门禁 `e2e-p40-panels.sh` 5 腿：node 用页面产物连真 broker，与 CLI 逐字段对拍。**不做像素门禁** |
 | **控制台视图模型（只读拓扑）**（P37-3a，决策 84） | ✅ | 模型由内核导出（`core/pipeline/view.mbt`，纯投影：节点=进程、边=成文规则）；CLI `pipeline view` 与**页面加载的 JS 产物**逐字节一致（门禁在 node 里跑真产物）；编辑器内核 ABI 3；页面按边走序渲染、不可运行画虚线；**不做像素门禁**。**P37-3b 未落地**：任务清单/执行记录面板（需 broker 往返）。门禁 `e2e-p39-console.sh` 5 腿 |
-| **运行登记（运行对平台可见）**（P37-2，决策 83） | ✅ | `CMD_RUN_REPORT`（Node 类）+ `CMD_RUN_LIST`（只读），`run list`；`sc` 与 `serve` 同一张表、同一静默窗口；**优雅停止（stopped）与被杀（offline）可区分**且回收不碰 stopped；`<task>.run-log` 主题持有结构化事件，**run id 由 run-log 偏移推导**（不读时钟）；`/metrics` 只出无标签计数。**边界**：无 `--control` 不登记、不写 run-log；运行没有地址（pid+主机名）。门禁 `e2e-p38-run-registration.sh` 7 腿 |
+| **运行登记（运行对平台可见）**（P37-2，决策 83） | ✅ | `CMD_RUN_REPORT`（Node 类）+ `CMD_RUN_LIST`（只读），`run list`；`sc` 与 `serve` 同一张表、同一静默窗口；**优雅停止（stopped）与被杀（offline）可区分**且回收不碰 stopped；`<task>.run-log` 主题持有结构化事件，**run id 由 run-log 偏移推导**（不读时钟）；`/metrics` 只出无标签计数。**边界**：无 `--control` 不登记、不写 run-log；运行没有地址（pid+主机名）。门禁 `e2e-p38-run-registration.sh` 8 腿 |
 | **多任务（一个节点持一组任务）**（P37-1，决策 81/82） | ✅ | `topology.json` v2 集合 + 一个文档级修订（整份采纳）；`apply` 按名 upsert / `--set` 替换全集 / `delete --name` / `list`；**取数按 topic 选链**；同主题冲突按名拒绝；v1 文档内存迁移；`moonflux_tasks` 无标签 gauge。**集群侧（P37-1b，决策 82）**：控制面持同一份集合文档 + 一个文档级修订，`apply --remote` 三形状 + `delete --remote`（Root-only），节点**整份采纳**，坏文档被拒且保留在跑的。门禁 `e2e-p37-multi-task.sh` 11 腿 + `e2e-p37b-cluster-tasks.sh` 6 腿 |
 | **有状态管道的跨节点迁移与续算**（P36，决策 77） | ✅ | 状态 = 键控主题（随复制走）+ **进度标记**（状态主题保留键 = 已折算到的输入偏移）+ **写入走集群**（`--state-remote`，一个分区一个写入者）；`--resume` 从标记续算，**不重不漏**；一次批 = 一次 append。**边界**：副本新鲜度决定正确性、无跨节点键空间再均衡、不是分布式事务——见 [`state-migration.md`](state-migration.md) §3。门禁 `e2e-p36-state-migration.sh` 8 腿 |
 | 算子间 shuffle（跨节点键空间再均衡） | ⏳ | 未立项：把键空间在多个运行实例之间切分没有做（管道是进程，跟随所在节点的副本） |
@@ -133,6 +136,7 @@
 | 控制面并发服务（`sc` 同 hub；沉默对端不伤害他人） | ✅ | `scripts/e2e-p13-control-plane.sh` |
 | WebSocket 网关（同端口，浏览器与 CLI 同协议） | ✅ | `serve --ws`；`scripts/e2e-p4-ws.sh` |
 | 连接器：file / stdin / http（source+sink） | ✅ | `apps/connectors`；`scripts/e2e-p1-connectors.sh`；HTTP 源可选轮询（`interval_ms`，P30/T109）：0 = 一次性 GET，正数 = 按时重取，轮询期说 `Quiet` 永不说 `Exhausted` |
+| 明文 HTTP 出站期限（读与写；`MOONFLUX_HTTP_TIMEOUT_MS`，默认 30 s） | ✅ | `SO_RCVTIMEO` + 新增 `SO_SNDTIMEO`（`adapters/net-native` 的 `set_send_timeout_ms`）；对端接受后不应答 ⇒ 按名失败而非挂住。门禁 `scripts/e2e-p1-connectors.sh` 末段（300 ms 证明）+ `adapters/net-native/net_wbtest.mbt` 两条白盒测试 |
 | **MQTT 连接器（P19）**：订阅源 + 发布汇（手写 MQTT 3.1.1，零依赖） | ✅ | `mqtt://[user:pass@]host[:port]/topic`；三态 pull（流式源不退出、一次性源语义不变）；QoS 0 边界与 URL 凭据提示见 README 决策 43；`scripts/e2e-p19-mqtt.sh`（5 腿，对端 = 独立 Python broker）；**增量源批量**：`pipeline run` 成为流式循环，消费按批追加 + 变换 + 汇 |
 | **Kafka 连接器（P20）**：消费源 + 生产汇（手写五个锁定版本 API + RecordBatch v2 + CRC-32C） | ✅ | `kafka://host:port/topic[?partition=N&from=earliest\|latest\|<offset>]`；连接期版本探针按名拒绝不兼容 broker；无压缩/无消费组/acks=1 等边界见 README 决策 44；开发期经 kafka-python 3.0.11 解码对拍（ticket 83）；`scripts/e2e-p20-kafka.sh`（5 腿，对端 = 独立 Python broker 且**校验收到的批 CRC**） |
 | 认证（握手期 CMD_AUTH + 凭据表 + 常数时间比较） | ✅ | `core/auth`；`scripts/e2e-p12-security.sh` |

@@ -45,13 +45,13 @@ corpus(3360+ 表达式,byte-identical)。双引擎性能/稳定性实测见 §7�
 | 比较 == != < <= > >= | ✅ | evaluator_test, corpus | JS loose ==;expr 严格 → 4.4.5 |
 | 逻辑 && \|\| ! | ✅ | evaluator_test(短路) | 惰性求值 |
 | not / and / or 词形 | ✅ | parser_test | 关键字词法;`and`/`or` 二元(15/10),`not` 一元(50)+后缀否定 |
-| in / not in | ✅ / ✅ | corpus, parser_test | 后缀否定集=in/matches/contains/startsWith/endsWith;`a not in b`→`not (a in b)`;字符串上的 legacy `in` 为子串语义(expr 报错,差异记录) |
+| in / not in | ✅ / ✅ | corpus, parser_test, check_test, typed_builtin_test | 后缀否定集=in/matches/contains/startsWith/endsWith;`a not in b`→`not (a in b)`;字符串上的 legacy `in` 为子串语义(expr 报错,差异记录);**数组成员类型检查对齐 expr**(Compile 模式:`1 in ["a"]` 报 `cannot use int as type string in array`),成员相等用与 `==` 同一套相等(`1 in [1.0]`=true,与 `1 == 1.0` 一致);**映射表/对象键成员已支持**(`"a" in {a:1}`=true,与 expr 及 JS 对象 `in` 语义一致),Compile 模式按键类型检查(`1 in {a:1}` 报 `cannot use int as type string in map key`) |
 | ?? 空合并 | ✅ | eval_test | expr 混用限制已实现(`1 ?? 2 + 3` 解析报错,提示用括号);链式 `a ?? b ?? c` 合法;仅 nil/undefined 触发 |
 | .. 范围 | ✅ | builtin_test | 1e6 内存预算;负边界合法,降序空 |
 | 切片 [1:3] [:3] [3:] | ✅ | eval_test(双引擎) | expr 语义:负边界 len+x、越界 clamp、from>to 为空;数组+字符串(字符串按字符,mbel 注:expr 按字节,非 ASCII 差异记录) |
 | 可选链 ?. /?.[ | ✅ | parser_test, eval_test `user?.name` | 求值走 nil-safe drill(与 mbel drill 语义一致) |
 | 链式比较 a<b<c | ✅ | parser_test(结构) | `< > <= >=` 合取;`==`/`!=` 不链 |
-| matches 正则 | 🟡 | builtin_test | MoonBit core regex=字面量;完整 RE2 → 4.5 |
+| matches 正则 | ✅ | regex_re2_test(Go RE2 对拍 **174 例** × 双引擎), builtin_test, want 表 033/034 | 右操作数是 RE2 模式,经翻译层(evaluator/regex_translate.mbt)转 core 方言:简写类、`.`(不含换行,`(?s)` dot-all)、字符类首/末位 `-`、裸 `(?i)`/内联标志、`\xHH`/`\x{H…}`、`\Q…\E`、`(?P<name>…)`、**`\p{…}`/`\P{…}`(类别与脚本,表由 Go 的 unicode 包生成)** 均与 RE2 一致。剩余裁剪:`(?m)`、类内 `\D`/`\W`/`\S`、类内 `\Q…\E`、类内 `\P{…}`、`(?U)`、`(?i)` 作用域内 `(?-i)`;非法模式透传 core 诊断 |
 | contains/startsWith/endsWith 运算符 | ✅ | eval_test, parser_test | expr 语义是**运算符**(非函数):infix、nil-safe(空操作数=false),双引擎注册 |
 | 管道 \| | ✅ | parser_test, eval_test | expr 管道:`x\|f(a)` desugar 为 `f(x,a)`;RHS 必须是调用(`1\|2` 解析报错);需宿主注册函数/转换 |
 | 一元 -/!(优先级) | ✅ | parser_test, eval_test | expr:一元 -/+ 90、not/! 50、幂 100 → `-2**2`=-(2**2)、`2**-2` 合法;Jexl legacy 词法负号保留 |
@@ -76,9 +76,9 @@ corpus(3360+ 表达式,byte-identical)。双引擎性能/稳定性实测见 §7�
 | 数学 8 | ✅ 8/8 | builtin_test;round=Go 半远离零 |
 | 字符串 16 | ✅ 16/16 | upper/lower 仅 ASCII(差异记录) |
 | 集合 12 | ✅ 12/12 | get 越界 nil;sort 数字/字符串 |
-| 转换 9 | 🟡 9/9 实现 | type() 对整数返回 "int"(4.4.3);float 仍报 "number"(legacy 锁定,expr 报 "float",待 dialect 拆分);toJSON NaN→null(expr 报错);大 int64 JSON 精度损失已记录 |
+| 转换 9 | ✅ 9/9 | type() 对整数返回 "int"(4.4.3);float 在**标准方言报 "float"**(expr 名称)、经典方言报 "number"(JS 名称)——降层按方言改写;toJSON NaN→null(expr 报错);大 int64 JSON 精度损失已记录 |
 | 位运算 8 | ✅ 8/8 | Int64 语义 |
-| 时间 4 | 🟡 最小集 | now/duration/date(ISO)/timezone=UTC;无 time.Time 对象/方法/多 layout/时区库 |
+| 时间 4 | 🟢 布局与偏移对齐 | now(可带 location)/duration/date(**expr 的 7 种 layout** + 调用方 layout + RFC3339 数字偏移)/timezone=UTC + 固定偏移 IANA 子集(无夏令时的 +08:00/+09:00 时区);三者统一为 **int64 纳秒**(与 Go `UnixNano`/`Duration` 同单位,故 `date(…)+duration("24h")` 是精确 int64 加法)。`date()` 支持 expr 的全部参数形态(位置参数在前/在后、layout、zone 名),location 偏移为墙钟字段默认解析偏移、字符串内数字偏移覆盖它。**Go 对拍 27 例**(tools/time_oracle,含闰年/非法日期/偏移/小数秒/RFC822-850-1123)。仍裁剪:完整 IANA 时区库(含夏令时的时区需 tzdata)、`Local`(需宿主 FFI)、无 time.Time 对象/方法 |
 | 谓词聚合 15 | ✅ 15/15 | 函数式调用形式已交付(2026-09-06,如 `count(list, # > 2)`):# /#index/#acc 指针、省略 # 的相对访问、子 Program+类型化槽位;`{expr}` 花括号谓词形式已随 parser 重写交付(4.4.2,双引擎一致) |
 
 ## 5. 工程能力
@@ -88,9 +88,9 @@ corpus(3360+ 表达式,byte-identical)。双引擎性能/稳定性实测见 §7�
 | 节点上限(1e4,可配) | ✅ | budget_test |
 | 嵌套上限(1000;expr 无此项,wasm 栈必需) | ✅ | budget_test |
 | 求值深度 + 步数预算(跨 filter 共享) | ✅ | budget_test, stability_test, budget_parity_test | 深度预算双引擎同语义:Vm 每条指令携带源 AST 深度(program.depths),仅当 max_depth 低于程序最大深度时逐指令检查(默认预算零开销);相对过滤器谓词按「每元素新求值器」重新计深,与 Walk 一致;expr 前端 parse 应用 max_nodes(节点数,迭代统计)与递归/深度护栏(嵌套约 500-1000 层) |
-| env 白名单 / Strict | 🟡 严格模式 | `eval_expr_checked`/`compile_expr_checked_limited`(4.4.4 checker 阶段1):已知类型的运算符规则按 expr Compile 文案报错(`invalid operation: + (mismatched types int and string)`、`non-bool expression (type int) used as condition`);`eval_expr` 保持 Eval 模式(动态语义,与 expr 的 Eval/Compile 双模式对齐);env 白名单=阶段 2 |
+| env 白名单 / Strict | 🟡 严格模式 | `eval_expr_checked`/`compile_expr_checked_limited`(4.4.4 checker 阶段1):已知类型的运算符规则按 expr Compile 文案报错(`invalid operation: + (mismatched types int and string)`、`non-bool expression (type int) used as condition`、`in` 的成员类型检查);`eval_expr` 保持 Eval 模式(动态语义,与 expr 的 Eval/Compile 双模式对齐);env 白名单=阶段 2。**注:expr 不要求数组字面量元素同质**——异质字面量推断为 `array`/`UnknownN` 而非报错,mbel 与此一致 |
 | 常量折叠 | ✅ | builtin_test fold 套件 |
-| 12-pass optimizer 其余 | ❌ | 4.3 剩余(需 VM 落点) |
+| 12-pass optimizer 其余 | ❌ **不照搬(已实测)** | 仅常量折叠已交付。expr 的其余 pass 在 mbel 的契约下会改变可观测行为,实测反例:`len(filter(x,p))`→`count(x,p)` 会把错误文案从 `filter: first argument must be an array` 变成 `count: …`;`filter(x,p)[0]`→`find(x,p)` 未命中时 `undefined` vs `null` 不一致;`x in 1..3`→`x >= 1 && x <= 3` 在 `x=nil` 时把 `false` 变成 `invalid operation: nil >= int`;范围不物化的快路径会让 `x in 0..2000000` 不再触发 `memory budget exceeded`(安全测试断言该报错)。每个 pass 都需单独的语义/文案等价性证明 + 双引擎 parity,属独立立项;不做"看起来优化了"的移植。**行为抽样 ✅**:`TestOptimize` 全部 43 行在无 pass 下结果与 expr(带 pass)完全一致(`expr_test/optimizer_sample_test.mbt`) |
 | 字节码 VM | ✅ v2(指令化) | 26 opcode(0-25)平行 Int 数组 + 编译期预解析 + 栈预分配 + 原生过滤器/聚合循环帧 + 词法作用域(局部变量槽/切片/env 指令,4.4.2);`Engine::set_engine(Walk \| Vm)`,默认 Walk;207 corpus + 手写用例 Walk vs Vm **真绿**(值+错误消息严格相等,NaN-aware;f37f10d 恢复端到端分发后首次为真,此前"假绿"见 §7 勘误);实测:迭代型负载 Vm 领先(过滤器 native −69% / wasm −39%,聚合 native −30~41%),微负载 Vm 落后(常量求值 +38~118%)——同批数据见 §7 |
 | 编译错误 行:列\|…^ | ❌ | 4.4.1 位置信息 |
 | 差分验证 harness | ✅ | tools/(expr 侧待 go 差分) |
@@ -197,13 +197,20 @@ pc 语义(相对括号过滤器栈下溢)。修复后 207 条 corpus + 全节点
 6. **✅ 已交付(4.4.2,2026-09-06)**:谓词聚合 15——filter/map/all/… 与
    groupBy/sortBy/reduce 已以共享驱动+注入 runner 交付(tree-walk 每元素
    求值器 / VM 子 Program+单子 VM 复用),见 §4 行与 §7 实测。
-7. **4.5 依赖(P2/P3,评审修订)**:正则——"RE2 全特性"措辞修正(RE2 本身
-   不支持反向引用;应为"正则全特性"裁剪):范围缩至**字面量/字符类/量词/
-   锚点/非捕获分组**,明确不支持捕获替换、反向引用、Unicode 属性、环视;
-   自实现估计上调至 2000+ 行(含解析/编译/NFA 执行,16-20d);FFI 注入宿主
-   RegExp(js/wasm)为快速路径但牺牲可移植性,API 边界显式化。时间——civil
+7. **4.5 依赖(P2/P3,评审修订)**:正则——原"自实现/FFI 注入"方案已作废:
+   `matches` 现直接使用 MoonBit core 正则引擎(`Regex::Regex`,求值期编译
+   +缓存),此前误用 `Regex::string` 字面量构造器(等价于子串匹配,已修正)。
+   core 不是 RE2,故新增翻译层 `evaluator/regex_translate.mbt`:简写类
+   `\d \D \w \W \s \S`、`.`(RE2 不含换行,`(?s)` 恢复 dot-all)、字符类首/末位
+   `-`、裸 `(?i)`/`(?i:…)`/`(?s)` 均改写为 core 等价形式;并逐例对拍 Go
+   `regexp`(tools/regex_corpus.txt + tools/gen_regex_mbt.py →
+   engine_test/regex_re2_test.mbt,174 例 × 双引擎)。明确裁剪:
+   `(?m)`、类内 `\D`/`\W`/`\S`、类内 `\P{…}`、`(?U)`、`(?i)`
+   作用域内的 `(?-i)`——一律报 `invalid regex: … (…)` 并点名构造,不做静默
+   降级。注意 `\s` 必须译成 `[\t\n\f\r ]` 而非 `[[:space:]]`:Go 的 `\s`
+   不含 `\v` 而 core 的 `[[:space:]]` 含(对拍时发现)。时间——civil
    日历(已有 days_from_civil 基础)+ 固定偏移;完整 tzdata 预留外部文件
-   加载接口,可永不内置。两项均延后至核心稳定。
+   加载接口,可永不内置。时间项仍延后至核心稳定。
 8. **4.4 收尾清单(2026-09-07 起逐项收尾,完成即更新)**:① 文档对齐 ✅(本文);
    ② Bytes 字节串求值 ✅(BytesVal 全链路:相等/len/索引/切片/聚合/toJSON/
    type()/string(),Checker BytesN 类型化,expr 文案 []uint8);③ legacy 物理拆分
@@ -215,13 +222,25 @@ pc 语义(相对括号过滤器栈下溢)。修复后 207 条 corpus + 全节点
    API,不适用于 mbel 值语义运行时——审计表见 gap-analysis §5.2;④ checker 定位错误 ✅(ENode 位置化 + expr FileError 布局;注:unknown
    name 走引擎级 legacy AST 白名单,暂无位置——如需可把白名单迁入 checker
    并传 ctx 键,列为后续项);⑤ 4.4 gate 验收(§6.3):expr 官方 TestExpr 167
-   行 want 表全量转写 + parser/checker/optimizer 表抽样 ≥60%(未开始)。各项状态以本节标记与提交记录为准,发布时 CHANGELOG 同步。
+   行 want 表全量转写 + parser/checker/optimizer 表抽样 ≥60%(均已达成:
+want 153/167、parser 96/105、checker 107/112、optimizer 43/43)。各项状态以本节标记与提交记录为准,发布时 CHANGELOG 同步。
 
 ### 6.3 覆盖率目标
 4.4 gate(收尾清单 ⑤,2026-09-07 状态):TestExpr 167 行全量处置 ✅
-(148 转写 + 19 文档化跳过,双引擎);checker TestCheck 107/112 ✅;
-**parser TestParse 143 行(Go AST want → mbel dump 翻译)与 optimizer
-表抽样未完成**——gate 达标前需补。4.5 后 builtin_test 904 行对齐。
+(153 转写 + 14 文档化跳过,双引擎;正则修正后 033/034、`in` 映射表成员修正后 026、方言拆分后 len 的 049/050 均已转写);checker TestCheck 107/112 ✅;
+parser TestParse ✅:上游 105 条输入已全部转写为 AST 形状对照
+(96 匹配 + 9 条带原因跳过,`expr_test/parse_want_test.mbt`;上游真解析器
+产出期望值,非手写)。optimizer 表抽样 ✅:`TestOptimize` 全部 43 行
+**行为等价**抽样(43/43,双引擎;`expr_test/optimizer_sample_test.mbt`)——
+不移植 pass,但结果必须一致,这正是该项该验的性质。4.5 后 builtin_test 904 行对齐。
+
+> 转写来源与许可:两张转写表取自 expr-lang/expr 的
+> commit `4b31df3`(即 tag v1.17.8 + 8;v1.17.8 tag 本身的
+> TestExpr 为 163 行,167 是 `4b31df3` 的数字),上游为 MIT
+> (Copyright (c) 2018 Anton Medvedev)。上游版权与完整 MIT 文本见仓库根部
+> [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md);两个测试文件的
+> 文件级声明为 `Apache-2.0 AND MIT`,周边 MoonBit 测试骨架仍为
+> Apache-2.0。
 
 ## 7. 双引擎实测:性能与稳定性对比(2026-09-06,f37f10d 后)
 

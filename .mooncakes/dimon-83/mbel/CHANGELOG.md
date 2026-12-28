@@ -4,6 +4,520 @@ All notable changes to mbel are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versioning is SemVer
 (see AGENTS.md "Version management and releases").
 
+## [0.5.5] - 2026-12-06
+
+### Fixed
+
+- **Unicode data licensing.** `evaluator/unicode_classes.mbt` redistributes a
+  transcription of Unicode Character Database ranges (`Categories.txt` /
+  `Scripts.txt`, via Go's `unicode` tables) for `\p{…}` / `\P{…}`. The
+  Unicode License V3 requires its copyright + permission notice to travel
+  with copies; the file was Apache-2.0 only with a "pending review" note, so
+  the license/distribution review failed on the retained-notice condition.
+  The file now carries `Apache-2.0 AND Unicode-3.0` +
+  `SPDX-FileCopyrightText: 1991-2026 Unicode, Inc.`; the full V3 text ships
+  in a new `LICENSE-UNICODE.txt` and in the UCD section of
+  `THIRD_PARTY_NOTICES.md`; the generator (`tools/unicode_oracle`) emits that
+  header so regeneration cannot drop it; and `tools/check_notices.mjs` fails
+  if any part of the notice disappears.
+
+## [0.5.4] - 2026-12-06
+
+### Documentation
+
+- **Licensing boundary.** `docs/license-notes.md` records how third-party
+  material is classified: transcription-level ports (TomFrost/Jexl — 12
+  files, `Apache-2.0 AND MIT`) versus behavioral reimplementations
+  (the expr surface — `builtin/*.mbt`, `expr/check.mbt`, `expr/lower.mbt`,
+  the tokenizer/parser, VM and optimizer — written against
+  `builtin.go`/`checker` semantics, Apache-2.0 only). The README
+  licensing section states the split and links the note;
+  `tools/check_notices.mjs` fails if that link disappears.
+
+## [0.5.3] - 2026-12-06
+
+### Fixed
+
+- **Prefix `not` with keyword operands.** `not true`, `not false`,
+  `not nil`, `not not x` and `true and not false` were rejected with
+  "unexpected keyword 'not'": the parser only treated `not` as unary
+  when the operand was not a keyword. `not`/`!` now accept every operand
+  start expr accepts (`not if …` / `not let …` stay parse errors, as in
+  expr). The Compile-mode mismatch message also reports the operator as
+  written (`invalid operation: not …` vs `! …`), matching expr.
+- **Docs:** removed the stale "timezone library is UTC only" claims in
+  `docs/{zh,en}/language-definition.md` and the gap analysis — `timezone()`
+  has resolved the fixed-offset IANA subset since 0.5.1.
+- **Third-party notices (completeness).** `ast/ast.mbt`,
+  `engine/engine.mbt` and `engine/expression.mbt` are ports of Jexl
+  (`lib/parser/handlers.js` AST shapes, `lib/Jexl.js`, `lib/Expression.js`)
+  but still carried only `SPDX-License-Identifier: Apache-2.0`. They now
+  carry `Apache-2.0 AND MIT` plus `SPDX-FileCopyrightText: 2020 Tom
+  Shawver`, are listed in `THIRD_PARTY_NOTICES.md`, and the ported test
+  header no longer says `jexl_test` (the package is `engine_test`). The
+  Jexl CLI and differential harness (`cmd/main/main.mbt`,
+  `tools/jexl_driver.js`, `tools/run_diff.sh`) point at the notices file.
+  `README.md`/`README.mbt.md` gain a licensing section that points at
+  `THIRD_PARTY_NOTICES.md:64` (the TomFrost/Jexl section).
+
+### Added
+
+- **Time-contract ABI checks.** `tools/check_abi.mjs` now asserts int64
+  nanosecond units, date offsets, the `Asia/Shanghai`/`Asia/Tokyo`
+  locations, the unknown-zone error, and the host stub's ms→ns
+  conversion (fixed 1700000000000 ms instant) on both the js-string and
+  C-ABI artifacts. CI also rebuilds and verifies the C-ABI artifact,
+  which previously was neither rebuilt nor checked.
+- **License-notice guard.** `tools/check_notices.mjs` (CI job `notices`)
+  fails if `LICENSE` is not Apache-2.0, if
+  `THIRD_PARTY_NOTICES.md` loses either upstream MIT attribution or the
+  MIT grant, if any covered Jexl/expr file loses its
+  `SPDX-License-Identifier: Apache-2.0 AND MIT` / upstream copyright
+  header, or if a file that declares itself a Jexl port is missing from
+  the covered-material table.
+
+## [0.5.2] - 2026-11-11
+
+### Fixed
+
+- **ABI manifest version.** `playground/mbel.abi.json` carries the crate
+  version and is baked into both wasm artifacts through the generated
+  manifest, but the 0.5.1 release bumped only `moon.mod`. `describe_abi()`
+  therefore reported `0.5.0` and `tools/check_abi.mjs` failed in CI. The
+  manifest now tracks `moon.mod`, and the pre-commit hook rejects a commit
+  where the two disagree.
+
+## [0.5.1] - 2026-11-11
+
+### Fixed
+
+- **Timezone resolution.** `timezone()` now resolves a fixed-offset IANA
+  subset (UTC plus the no-DST +08:00/+09:00 zones such as
+  `Asia/Shanghai`, `Asia/Hong_Kong`, `Asia/Tokyo`) instead of rejecting
+  every non-UTC name. The location's offset is the default the
+  wall-clock fields are read in (Go's `ParseInLocation`); a numeric
+  offset inside the date string still overrides it. DST-bearing zones
+  remain an error, and subset-zone dates inside their historical DST era
+  (e.g. Shanghai 1986-1991) diverge boundedly from tzdata.
+- **Third-party notices.** Added the missing TomFrost/Jexl (MIT) entry
+  and marked the nine ported source/test files
+  `SPDX-License-Identifier: Apache-2.0 AND MIT` with the upstream
+  copyright (`2020 Tom Shawver`).
+- **WASM `now()` import contract.** The `__moonbit_time_unstable.now`
+  stub is `() -> i64` Unix **milliseconds**; JS hosts must return a
+  BigInt (a Number throws, and nanoseconds overflow int64). Corrected
+  `playground/index.html`, `playground/mbel.d.ts`, both
+  `wasm-embedding.md`, `mbel-cabi.md`, `tools/bindings/node-cabi.mjs`,
+  `tools/check_abi.mjs`, and the AGENTS.md note.
+
+## [0.5.0] - 2026-11-04
+
+Proposal 0003 (`docs/proposals/0003-portable-c-abi-and-host-ergonomics.md`)
+lands in full: mbel is now embeddable from any WebAssembly-MVP host, not
+just JS engines.
+
+### Added
+
+- **A portable C-ABI artifact (P0).** `playground/mbel-cabi.wasm` is built
+  from the same source for the `wasm` (MVP) target: no GC proposal, no
+  js-string builtins, `wasi_snapshot_preview1.fd_write` +
+  `__moonbit_time_unstable.now` imports (stubs are fine). Strings cross the
+  boundary as UTF-16LE pointers with a `u32` character count at `ptr - 4`
+  and a double-NUL terminator; the convention is self-described by the new
+  `abi_layout()` export and written down in `playground/mbel-cabi.md` —
+  including the one real trap: the engine owns all linear memory and
+  bump-allocates over host-written scratch, so hosts must re-write input
+  strings before every call. Verified end to end from Node, Python
+  (`wasmtime`) and Rust (`wasmtime`); runnable examples live in
+  `tools/bindings/`.
+- **Structured errors (P3, absorbs proposal 0001 P5).** Every failure now
+  returns `{"$error", "$code", "$pos"?}`. `$code` is one of 23 declared
+  codes (`PARSE_SYNTAX`, `CHECK_TYPE`, `HANDLE_UNKNOWN`, `RUNTIME_BUDGET`,
+  ...) and `$pos` carries line/col for parse and checked-mode errors.
+  Hosts can branch on `$code` instead of matching message text.
+- **Session handles (P2, absorbs proposal 0001 P1).**
+  `create_session` registers a function set once (any mode, either
+  engine, optional parameter defaults) and returns an opaque handle;
+  `eval_session` evaluates against the prepared instance;
+  `describe_session` reports mode, engine, resolved signatures and live
+  budgets; `release_session` frees the handle. With 200 functions the
+  stateless path costs ~0.475 ms per call; a session amortises that to a
+  ~106× speedup. Handles are capped (`sessionLimit`, 16) and creation is
+  atomic — nothing is registered on a validation error.
+- **Per-call budgets (P4).** `eval_with_limits(expr, env, engine,
+  limits_json)` accepts `maxNodes` / `maxDepth` / `maxSteps` /
+  `allowRaise`; `configure_session` tightens a live session. Without
+  `allowRaise` a request may only lower a budget relative to the compiled
+  default, so a misconfiguration cannot silently disable the DoS guard.
+  Budget exhaustion returns `RUNTIME_BUDGET`.
+- **Embedder documentation and bindings (P6).**
+  `docs/{en,zh}/wasm-embedding.md` (which artifact for which host,
+  loading recipes, the versioning/compatibility policy),
+  `playground/mbel.d.ts` (typed surface for the js-string artifact), and
+  three runnable examples in `tools/bindings/` (Node, Python + wasmtime,
+  Rust + wasmtime).
+
+### Changed
+
+- **The ABI manifest is now single-source and declares host requirements
+  (P1, P5).** `playground/mbel.abi.json` lists both artifacts with their
+  `hostRequirements` (proposal flags, imports, minimum browsers) and is
+  the source from which `tools/gen_abi_mbt.py` generates
+  `playground/web/manifest_generated.mbt` — `describe_abi()` returns it,
+  so a host can verify the artifact it loaded without trusting the file
+  layout. `tools/check_abi.mjs` verifies both artifacts (export sets,
+  manifest deep-equality, `engineVersion` cross-check, smoke calls per
+  signature shape including a session lifecycle).
+
+## [0.4.1] - 2026-11-03
+
+### Fixed
+
+- **Documentation failed to generate on mooncakes for 0.4.0.** The registry
+  builds docs with the latest MoonBit toolchain, which removed the `try?`
+  syntax (`Error 3002`) and no longer auto-imports core packages inside test
+  packages. All 25 `try?` sites are migrated to
+  `try Ok(expr) catch { e => Err(e) }` and `expr_test` declares
+  `moonbitlang/core/json` explicitly; the source now compiles on both the
+  previous and the latest toolchain.
+
+### Changed
+
+- **Toolchain alignment.** `.moonbit-version` pins `0.10.19+97801ee1b`
+  (moon CLI `0.1.20261029`, the toolchain the registry uses) instead of
+  `0.10.15+943464bfa`, and CI installs exactly that build. A full
+  `moon fmt` + `moon info` pass lands in the same commit: `Int` is spelled
+  `Int32` in annotations and exported signatures (same width, source
+  compatible), `moon.pkg` uses `pkgtype(kind: "executable")`, and the
+  generated `.mbti` files are refreshed (they still carried the pre-rename
+  `dexter/mbel` package path).
+
+## [0.4.0] - 2026-11-03
+
+### Added
+
+- **Verified wasm ABI manifest (P0).** `playground/mbel.abi.json` describes
+  the release artifact: ABI version, engine version, functions-file version,
+  every export with its kind/signature, the `$error` envelope and the default
+  limits. The wasm also exports `describe_abi()`, returning the same manifest.
+  `tools/check_abi.mjs` checks export names/kinds against
+  `WebAssembly.Module.exports`, deep-compares `describe_abi()` with the file,
+  cross-checks `engineVersion` against `moon.mod`, and smoke-calls
+  `eval_expr`/`eval_checked`/`describe_functions`. CI runs it on the committed
+  artifact and on a fresh release build.
+- **Checked user-function registration (P2).**
+  `Engine::add_expression_functions_checked` type-checks every body with the
+  static checker: parameters are the body's only lexical bindings, the whole
+  batch is in the symbol table before checking (forward references and
+  recursion work), call sites must match the exact arity (explicit or
+  auto-extracted), and errors carry `function "name":` plus a body position.
+  `eval_with_functions(..., mode="checked")` uses this path. Checked
+  expressions also reject unknown call targets and wrong arity for registered
+  functions (`unknown function f (1:1)`,
+  `invalid number of arguments for f (expected 1, got 2)`).
+
+### Changed
+
+- `eval_expr_checked` now reports an unknown call as `unknown function <name>
+  (L:C)` at check time instead of the runtime pool error
+  `Jexl Function <name> is not defined.`
+- **Integer-exact JSON input boundary (0002 P2a, Decision 4 = (a)).** The
+  shared `json_to_value` (env JSON parsing in the wasm/CLI hosts, and the
+  `fromJSON` builtin) now maps integer-valued JSON numbers within
+  ±(2^53 − 1) to `IntVal` instead of `NumVal`, so environment-sourced
+  integer arithmetic is exact — including Int64 wraparound on int∘int
+  multiply, Go parity. `5.0` is indistinguishable from `5` at the JSON layer
+  and maps to `IntVal` too; fractional numbers, NaN/±Inf, and integers at or
+  beyond 2^53 stay `NumVal` (doubles alias there, so the boundary refuses to
+  claim exactness). Legacy-dialect note: an `IntVal` operand takes the typed
+  operator path, so `"x" + n` over an integer env value is now a type error
+  (`invalid operation: string + int`) instead of string concatenation;
+  purely numeric results are unchanged.
+
+## [0.3.7] — 2026-10-15
+
+### Added
+
+- **`\p{…}` Unicode classes.** `matches` now supports Unicode general
+  categories and scripts (`\p{L}`, `\p{Lu}`, `\p{Greek}`, `\p{Han}`,
+  `\p{So}`, `\p{Any}`, the one-letter `\pL` spelling and the `\P{…}`
+  negation, also inside a character class). The ranges come from Go's own
+  `unicode` package (`tools/unicode_oracle` →
+  `evaluator/unicode_classes.mbt`, 212 names), so agreement with expr is a
+  property of the build. The Go differential corpus grew 122 → 174 cases,
+  including astral letters and emoji.
+- **`date()` understands Go's layouts.** It now scans expr's seven default
+  layouts and applies a numeric UTC offset when the string carries one
+  (RFC3339 `+08:00`, fractional seconds included), and accepts expr's call
+  forms: an optional location first or last, plus a caller-supplied layout
+  (`date("01/02/2024", "02/01/2006")`). A Go layout interpreter handles the
+  reference elements. `now(tz)` is accepted (an instant in nanoseconds is
+  location-free). A new Go differential corpus covers 27 inputs, including
+  leap years, rejected dates and the RFC822/850/1123 layouts.
+- `docs`/`tools` gain the two oracles and their generators, and the
+  `\p{…}` cut is removed from the documented cut list, which now reads
+  `(?m)`, class-internal `\D`/`\W`/`\S`, in-class `\P{…}`, `(?U)` and
+  `(?i)`-scoped `(?-i)`.
+- **Behavioural sample of expr's optimizer table.** `TestOptimize`'s 43
+  inputs now run against mbel with env `{a: 1, b: 2, c: 3}` and must produce
+  the values expr produces *with* its optimizer passes; all 43 match on both
+  engines (`expr_test/optimizer_sample_test.mbt`, generated by
+  `tools/gen_optimizer_sample.py`). This is the property that matters given
+  the passes themselves are documented as not portable — the rewrite set is
+  absent, the results are not.
+
+### Fixed
+
+- **An astral character corrupted every later token in the expression.**
+  The lexer tracked indices into the code-point array but sliced token text
+  out of the source string, which indexes UTF-16 units, so one astral
+  character shifted everything after it: `len("😀") + 1` evaluated to **1**
+  instead of 2, `"😀" matches "x"` failed to parse (the operator lexed as
+  ` matche`), and `"😀".length` was undefined. Token text is now sliced by
+  code point. This also explains an earlier false lead — astral ranges in
+  character classes looked unsupported, but core handles them; the subject
+  emoji had been breaking the parse.
+
+## [0.3.6] — 2026-10-15
+
+### Added
+
+- **Parser shape parity harness** against expr's own `TestParse` table.
+  All 105 upstream inputs are parsed by the *reference* expr parser
+  (`tools/parse_oracle`, a tiny Go module over a local checkout) and the
+  AST is rendered in mbel's `dump()` convention, so the expectation column
+  is generated from expr rather than written by hand; mbel matches 96 and
+  the other 9 are listed with a reason. This closes the parser half of the
+  coverage matrix's transcription gate item.
+- **More RE2 constructs now translate instead of being cut.** `\xHH` and
+  `\x{H…}` are code-point escapes in RE2 and core spells those
+  `\u00HH`/`\u{H…}`; `(?P<name>…)` is Go's other named-group spelling and
+  is normalized to `(?<name>…)`; `\Q…\E` is rewritten as escaped literal
+  text (a missing `\E` quotes to the end, as in RE2). `\x` works inside a
+  character class too, including as a range end. The documented cut list
+  shrinks to `\p{…}`, `(?m)`, class-internal `\D`/`\W`/`\S`, in-class
+  `\Q…\E`, `(?U)` and `(?-i)` in an active `(?i)` scope. All of it is
+  covered by the Go differential corpus, now 122 cases.
+- **Dialect-specific `len`/`type`** — the standard dialect now reports
+  expr's names and counting: `type(5.0)` is `"float"` (was `"number"`) and
+  `len('👍')` is `1` code point (was 2 UTF-16 units). The front end lowers
+  these two calls to a dialect-specific implementation, so the classic
+  dialect keeps the JS answers (`"number"`, UTF-16 units) that its suites
+  lock. This un-skips transcribed upstream rows 049/050: the want table is
+  now 153 transcribed + 14 documented skips.
+- **The checker type-checks array membership like expr.** Compile mode
+  reports `cannot use int as type string in array` (with expr's
+  `msg (L:C)` + source line + caret layout) for `1 in ["a"]`. Numbers stay
+  comparable across int/float, `nil` is comparable with anything, and a
+  heterogeneous array literal is typed as a plain array rather than
+  rejected — which is what expr does: container literals are *typed*, not
+  required to be homogeneous.
+- **The checker type-checks map keys like expr.** Compile mode reports
+  `cannot use int as type string in map key` for `1 in {a: 1}` (and the same
+  for float/bool/nil members). That test is expr's `AssignableTo`, not
+  `ComparableTo`: `nil` is comparable with everything but not assignable to a
+  string key, which is why `nil in [1]` is fine while `nil in {a: 1}` is a
+  compile error.
+- **Resource-gate observability** — `Engine::budget_stats()` and
+  `Engine::reset_budget_stats()`. The budget failure messages are a locked
+  contract (`expression is too large (more than N nodes)`, …), so they gain
+  no text; the counters are where the outcome of the gate becomes visible.
+  Each counter is `(reason, count)` in first-hit order, with `reason` one of
+  `nodes`, `nesting`, `depth`, `steps`, `memory`, `value_nesting`,
+  `flatten_depth`. Ordinary errors (syntax, type, unknown name) are not
+  counted, and the snapshot is a copy rather than live state. Counters are
+  incremented by per-stage guards around the parse and evaluation stages of
+  each entry point, so one failure counts once — including the expr
+  front-end path, which the tests pin down.
+- **`Engine::clear_caches()`** — drops the compiled `matches` pattern cache,
+  so an embedder fed unbounded dynamic patterns can reclaim that memory on
+  its own schedule instead of waiting for the engine to be dropped.
+- **CI gate** (`.github/workflows/ci.yml`) — the three-target matrix
+  (wasm-gc, js, native) now runs on every push to `main` and every pull
+  request. The repository previously had no automated test gate at all.
+
+### Changed
+
+- The pre-commit hook now runs `moon check` **and** `moon test` (it ran only
+  `moon check`), and `core.hooksPath` is documented as a required per-clone
+  step. Previously the hook file existed but nothing installed it, so it
+  never ran on any commit. `moon fmt` is deliberately excluded: the pinned
+  toolchain's formatter rewrites unrelated files.
+- `docs/{en,zh}/environment.md` document two boundaries of the gate that were
+  previously implicit: host-registered callbacks (`add_function` /
+  `add_transform` / `add_binary_op`) run outside the budget, and
+  `max_steps` is an allocation budget rather than a CPU budget.
+
+### Fixed
+
+- **Parenthesized and brace-predicate sequences were parse errors.** The
+  grammar documents parenthesized groups and predicate bodies as
+  precedence-0 sequence sites, but `(` parsed exactly one expression and a
+  `{…}` argument body likewise, so `(1; 2)`, `let x = (1; 2; 3); x` and
+  `map(ls, { 1; 2; 3 })` were rejected. Both now parse a `let`-capable
+  sequence, through one shared `parse_seq_body`.
+- **Argument lists rejected a trailing comma.** `f(1,)` was a parse error
+  while `{a: 1,}` was accepted and expr accepts both. `all([true, false],
+  #,)` and `func(a, b,)` now parse.
+- **A chained comparison of three or more operators picked the wrong
+  midpoint.** The chain rewrite looked up its continuation through
+  `EBinary("and", …)`, so the spelling of the synthesized node was load
+  bearing: building the chain with `&&` (which expr uses, and which mbel
+  itself prints for an explicit `&&`) made `1 < 2 < 3 > 4` evaluate the
+  boolean result as the next operand and fail with
+  `invalid operation: bool > int`. The lookup now accepts both spellings
+  and the chain is built with `&&`, matching expr's shape.
+- **The classic lexer cut astral characters out of string literals.**
+  `unquote` stripped the quotes with `str[1:n - 1]`, where `n` counts code
+  points but string slicing indexes UTF-16 units — so `"a👍b"` decoded to
+  `a` plus a lone surrogate, losing everything after the character, and
+  `len("👍")` was `0`. The quotes are now stripped by code point; the
+  classic dialect reports `len("a👍b") == 4` and `len("👍") == 2`, matching
+  JS.
+- **Time and duration arithmetic produced meaningless numbers.**
+  `now()` and `date()` returned milliseconds while `duration()` returned
+  nanoseconds, and `+`/`-` simply added the raw values, so
+  `date("2024-01-01") + duration("24h")` returned `88104067200000` and
+  `now() - duration("1h")` returned a negative number — silently, with no
+  error. All three now evaluate to **int64 nanoseconds** (the same unit as
+  Go's `UnixNano`/`Duration`), which makes time and duration arithmetic
+  exact int64 addition: `date("2024-01-01") + duration("24h")` equals
+  `date("2024-01-02")` exactly. int64 rather than double because
+  nanoseconds since the epoch exceed 2^53, so a double representation
+  would make timestamps under ~256 ns apart compare equal. `duration()`
+  keeps its nanosecond values, so the transcribed expr want-table rows
+  (r102–r113) still match.
+- **`in` used a stricter equality than `==`.** Array membership matched
+  elements with `strict_eq`, so `1 in [1.0]` was `false` while `1 == 1.0`
+  was `true` — an internal contradiction the checker did not catch,
+  because expr accepts the expression (numbers are comparable). Membership
+  now uses the operator's equality under the typed value model, while the
+  dynamic/legacy path keeps `strict_eq` so no legacy behaviour moves.
+  Comparison stays exact int64 (`9007199254740993 in [9007199254740992]`
+  is `false`).
+- **`in` now tests map keys.** `"foo" in {foo: 0}` returned `false` because
+  `in_op` only handled strings and arrays; it now checks key membership for
+  objects, matching expr and JS object `in` (so the legacy dialect gains the
+  same answer rather than a divergent one — the legacy corpus has no object
+  `in` case). Only a string member can match: mbel map keys are strings, and
+  the checked entry rejects a non-string member outright, so coercing numbers
+  to keys would invent matches the checker forbids. This un-skips the
+  transcribed upstream row 026 (`1 in [1, 2, 3] && "foo" in {foo: 0, bar: 1}
+  && "Bar" in Foo`): the want table is now 151 transcribed + 16 documented
+  skips.
+- **The `matches` pattern cache is now capacity-bounded.** It grew for the
+  lifetime of an engine: every distinct pattern and its compiled program
+  were retained forever, and the lookup is a linear scan, so both memory and
+  per-match time degraded with the number of distinct patterns seen.
+  Successful patterns are capped at 256 (`regex_cache_capacity()`),
+  remembered failures at 64 (`regex_failed_capacity()`); when full, the
+  oldest half is dropped so inserts stay amortized O(1).
+- **`sort` returned integer arrays unsorted in the standard dialect.**
+  `sort_values` classified values by matching `NumVal` and `StrVal`, so the
+  `IntVal` elements the standard dialect produces for integer literals and
+  integer arithmetic fell through to the "mixed array, no total order"
+  branch and came back in input order — silently, with no error
+  (`sort([3,1,2])` → `[3,1,2]`). `IntVal` now counts as numeric, and two
+  `IntVal`s compare as exact int64 so ordering above 2^53 is not lost
+  through the double fallback. Floats, strings and mixed numeric arrays are
+  unchanged.
+- **`get` ignored integer indices in the standard dialect.** Its array
+  branch matched `@ast.NumVal(d)` only, so `get([3,1,2], 1)` returned the
+  fallback (`nil`) instead of the element. Both integer kinds are handled
+  now; out-of-range and negative indices still fall back.
+
+  `sort`, `get` and the membership equality were all invisible to the
+  existing tests because the only coverage drove those builtins through the
+  **legacy** dialect, whose lexer produces nothing but `NumVal`.
+  `engine_test/typed_builtin_test.mbt` exercises them through `eval_expr` on
+  both engines with explicit value kinds, and AGENTS.md records the rule.
+
+
+## [0.3.5] — 2026-10-14
+
+### Fixed
+
+- **`matches` now implements RE2 regex semantics.** `grammar_regex_match`
+  called `@string.Regex::string`, which builds a *literal* matcher — the
+  pattern was matched as plain text — so `matches` behaved like
+  `contains` (`"hello" matches "^h.*o$"` was `false`). It now compiles a
+  real pattern through the core parser, and a malformed pattern raises
+  instead of silently returning `false`. That error path already existed
+  in the code but was unreachable, which is why this reads as a
+  wrong-constructor bug rather than a deliberate cut.
+- **Pattern errors carry the engine's own diagnostic.** The failure path
+  discarded it and reported a bare `invalid regex: <pattern>`; the
+  message now names the offending construct, and the failure text is
+  cached so a repeated evaluation reports exactly the same message on
+  both engines.
+
+### Added
+
+- **RE2 → core translation layer** (`evaluator/regex_translate.mbt`), so
+  the RE2 constructs with a core equivalent behave as in Go: class
+  shorthands (`\d \D \w \W`, and `\s \S` translated to `[\t\n\f\r ]` —
+  Go's `\s` excludes `\v` while core's `[[:space:]]` includes it), `.`
+  (any character except newline; `(?s)` for dot-all), a leading or
+  trailing `-`/`]` in a character class, bare `(?i)`/`(?s)` flags, and
+  named groups.
+- **Go differential harness for `matches`**: `tools/regex_corpus.txt`
+  (106 cases), `tools/regex_oracle.go` (Go's `regexp`, i.e. RE2 — the
+  engine expr itself uses), `tools/gen_regex_mbt.py` (freezes the
+  verdicts) and `engine_test/regex_re2_test.mbt` (asserts mbel agrees on
+  every row, on Walk and Vm). 106/106 identical.
+
+### Changed
+
+- The documentation claim that the MoonBit core regex is "literal-only"
+  was wrong, and so was "the remaining gaps are `\d`/`.`/`(?i)`" — those
+  are now translated. `docs/en/language-definition.md`,
+  `docs/zh/language-definition.md`, `docs/expr-gap-analysis.md`,
+  `docs/coverage-vs-expr.md`, `docs/review-roadmap-2026-09-06.md`,
+  `tools/README.md` and the README state the supported surface and the
+  exact cuts.
+- TestExpr want-table rows 033/034 — the two rows skipped as a "regex
+  cut" — are now transcribed and asserted on both engines (150
+  transcribed + 17 documented skips). `builtin_test` gains real-regex
+  cases plus an invalid-pattern case, and the VM parity suite asserts
+  regex values and the invalid-pattern error message agree across
+  engines.
+- **API:** `@evaluator.Grammar`'s `regex_failed` cache field changed type
+  from `Array[String]` to `Array[(String, String)]` — pattern plus the
+  message to re-raise — so a failed pattern keeps one consistent error
+  text. `Grammar` is `pub(all)`, so this is a source-level change for code
+  that builds a grammar literal; `default_grammar()` and the engine entry
+  points are unaffected.
+
+### Documented cuts
+
+`matches` rejects, with an actionable `invalid regex: …` message rather
+than a silent wrong answer: `\p{…}`/`\P{…}` Unicode properties, `(?m)`
+multiline, `\D`/`\W`/`\S` inside a character class, `\Q…\E`, `\xHH`,
+`(?P<name>…)`, `(?U)`, and switching `(?i)` back off inside an active
+`(?i)` scope.
+
+## [0.3.4] — 2026-10-11
+
+### Added
+
+- `THIRD_PARTY_NOTICES.md`: the MIT copyright and full license text for
+  the expr-lang/expr test fixtures transcribed into
+  `expr_test/want_table_test.mbt` and `expr_test/checker_ok_test.mbt`,
+  with the covered scope and the exact upstream revision
+  (`4b31df3`, tag v1.17.8 plus eight commits). Both files now declare
+  `SPDX-License-Identifier: Apache-2.0 AND MIT` and point at the notice;
+  the surrounding MoonBit harness remains Apache-2.0. The root file is
+  included in the `moon package` source package.
+
+### Changed
+
+- `docs/coverage-vs-expr.md` §6.3 records the transcription provenance;
+  the earlier "v1.17.8, 167 rows" note conflated the tag (163 TestExpr
+  rows) with the transcribed revision.
+- Generated repo-local diagrams (`architecture.html`,
+  `architecture-dialect-engine.html`) are gitignored so they stay out of
+  the published source package.
+
 ## [0.3.3] — 2026-09-10
 
 Documentation patch: the user-facing docs are synced to the 0.3.2

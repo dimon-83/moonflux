@@ -43,6 +43,7 @@ pub const MAX_HEADERS_PER_RECORD = 1024
 /// Wire protocol failure modes. Closed set: every malformed input
 /// maps onto exactly one case (kernel red line: no panics on
 /// untrusted bytes).
+#derive(Debug, Eq)
 pub(all) suberror ProtocolError {
   /// Fewer bytes than a fixed header (or a frame body) remain.
   Incomplete
@@ -59,7 +60,7 @@ pub(all) suberror ProtocolError {
   InvalidVarint
   /// A length or count exceeds the protocol limits.
   ValueTooLarge
-} derive(Debug, Eq)
+}
 
 ///|
 pub impl Show for ProtocolError with fn output(self, logger) {
@@ -79,20 +80,22 @@ pub impl Show for ProtocolError with fn output(self, logger) {
 /// One log/wire record. `timestamp` is milliseconds since the epoch
 /// as supplied by an injected Clock; empty `Bytes` fields denote
 /// absent values (v1 has no distinct null).
+#derive(Debug, Eq, Show)
 pub(all) struct Record {
   timestamp : Int64
   key : Bytes
   value : Bytes
   headers : Array[(Bytes, Bytes)]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A decoded batch frame: the broker-assigned base offset plus the
 /// records it carries.
+#derive(Debug, Eq, Show)
 pub(all) struct DecodedBatch {
   base_offset : Int64
   records : Array[Record]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 fn write_len_bytes(buf : @buffer.Buffer, data : Bytes) -> Unit {

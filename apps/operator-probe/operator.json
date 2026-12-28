@@ -1,0 +1,16 @@
+{
+  "id": "std.state-probe",
+  "version": "1.0.0",
+  "abi": 3,
+  "category": "stateful",
+  "summary": "read-only keyed state probe",
+  "package": "apps/operator-probe",
+  "artifact": "operator-probe.wasm",
+  "state": {
+    "keyed": true,
+    "encodingVersion": 1
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "stable"
+}

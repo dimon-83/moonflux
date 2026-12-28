@@ -1,0 +1,16 @@
+{
+  "id": "std.scalar-fixture",
+  "version": "1.0.0",
+  "abi": 2,
+  "category": "fixture",
+  "summary": "scalar ABI fixture operator",
+  "package": "apps/operator-scalar",
+  "artifact": "operator-scalar.wasm",
+  "state": {
+    "keyed": false,
+    "encodingVersion": 0
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "test"
+}

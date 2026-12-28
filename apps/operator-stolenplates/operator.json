@@ -1,0 +1,16 @@
+{
+  "id": "std.stolenplates",
+  "version": "1.0.0",
+  "abi": 1,
+  "category": "example",
+  "summary": "SDF stolen-plate lookup fixture",
+  "package": "apps/operator-stolenplates",
+  "artifact": "operator-stolenplates.wasm",
+  "state": {
+    "keyed": false,
+    "encodingVersion": 0
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "example"
+}

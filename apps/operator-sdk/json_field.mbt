@@ -21,12 +21,13 @@
 
 ///|
 /// One scalar JSON member.
+#derive(Debug, Eq)
 pub(all) enum JsonScalar {
   ScalarText(String)
   ScalarNumber(Double)
   ScalarBool(Bool)
   ScalarNull
-} derive(Debug, Eq)
+}
 
 ///|
 fn jf_is_ws(b : Byte) -> Bool {
@@ -309,7 +310,7 @@ pub fn json_field(value : Bytes, field : String) -> Result[JsonScalar?, String] 
             i = i + 1
           }
           let text = @utf8.decode_lossy(data[start:i])
-          match (try? @string.parse_double(text)) {
+          match (Ok(@string.parse_double(text)) catch { e => Err(e) }) {
             Ok(d) => return Ok(Some(ScalarNumber(d)))
             Err(_) => return Err("field \{field} is not a number")
           }

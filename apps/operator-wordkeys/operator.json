@@ -1,0 +1,16 @@
+{
+  "id": "std.wordkeys",
+  "version": "1.0.0",
+  "abi": 1,
+  "category": "stateless",
+  "summary": "split sentence into word-keyed records (SDF example helper)",
+  "package": "apps/operator-wordkeys",
+  "artifact": "operator-wordkeys.wasm",
+  "state": {
+    "keyed": false,
+    "encodingVersion": 0
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "example"
+}

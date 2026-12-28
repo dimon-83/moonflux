@@ -37,6 +37,46 @@ test "recv returns zero on clean end of stream" {
 }
 
 ///|
+/// The recv/send deadlines are what keep an outbound call from hanging
+/// on a peer that accepted and then went quiet (P12: "every outbound
+/// call carries a deadline"). The plaintext HTTP connector depends on
+/// both halves; a silent peer must produce an error, not a block.
+test "a receive timeout turns a silent peer into an error" {
+  let pair = match socketpair() {
+    Ok(pair) => pair
+    Err(e) => abort("socketpair: \{e}")
+  }
+  let (a, b) = pair
+  assert_eq(b.set_recv_timeout_ms(100), Ok(()))
+  let buf : FixedArray[Byte] = FixedArray::make(4, b'\x00')
+  // nothing was sent and `a` stays open: without the timeout this blocks
+  assert_true(b.recv(buf, 4) is Err(_))
+  assert_eq(
+    b.set_recv_timeout_ms(-1),
+    Err(BadAddress("timeout must not be negative")),
+  )
+  assert_eq(a.close(), Ok(()))
+  assert_eq(b.close(), Ok(()))
+}
+
+///|
+test "a send timeout is installable and rejects negatives" {
+  let pair = match socketpair() {
+    Ok(pair) => pair
+    Err(e) => abort("socketpair: \{e}")
+  }
+  let (a, b) = pair
+  assert_eq(a.set_send_timeout_ms(100), Ok(()))
+  assert_eq(b.set_send_timeout_ms(100), Ok(()))
+  assert_eq(
+    a.set_send_timeout_ms(-5),
+    Err(BadAddress("timeout must not be negative")),
+  )
+  assert_eq(a.close(), Ok(()))
+  assert_eq(b.close(), Ok(()))
+}
+
+///|
 test "port validation rejects nonsense before any syscall" {
   match TcpStream::connect("localhost", 0) {
     Err(BadAddress(_)) => ()

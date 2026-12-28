@@ -1,0 +1,4 @@
+// Blackbox tests for moonflux/core/flow (M1 FlowSpec compiler).
+import {
+  "moonflux/core/flow",
+}

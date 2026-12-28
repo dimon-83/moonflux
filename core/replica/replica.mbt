@@ -22,26 +22,29 @@
 ///|
 /// A replica's observed progress: the end of its log (LEO). Offsets
 /// are exclusive upper bounds, matching core/log's convention.
+#derive(Debug, Eq, Show)
 pub(all) struct ReplicaProgress {
   spu : String
   leo : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// What a partition's read path is allowed to expose. The default
 /// across the reference system is Uncommitted (report §2.3.1); the
 /// switch exists so consumers can ask for the replicated prefix.
+#derive(Debug, Eq, Show)
 pub(all) enum ReadMode {
   Committed
   Uncommitted
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The watermark pair every fetch response carries.
+#derive(Debug, Eq, Show)
 pub(all) struct OffsetInfo {
   high_watermark : Int64
   log_end_offset : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Replication bookkeeping failures. All are violations of an
@@ -74,10 +77,11 @@ pub impl Show for ReplicaError with fn output(self, logger) {
 /// keyed by spu id and hold the *highest* LEO observed — progress
 /// never goes backwards within a term, and a stale report arriving
 /// late must not drag a watermark down.
+#derive(Debug, Eq, Show)
 pub(all) struct ProgressLedger {
   leader : String
   replicas : Array[ReplicaProgress]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Builds a ledger, rejecting structurally invalid input: an empty
@@ -191,9 +195,10 @@ pub fn ProgressLedger::offset_info(self : ProgressLedger) -> OffsetInfo {
 /// How far behind the leader a replica may fall and keep its vote.
 /// The bound is policy, not mechanism: it is passed in so the
 /// control plane (or a test) can tighten or loosen it per topic.
+#derive(Debug, Eq, Show)
 pub(all) struct LrsPolicy {
   max_lag_records : Int64
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The default lag bound, in records. Chosen to be generous enough
@@ -270,19 +275,21 @@ pub fn check_read(
 /// A replica's role. There is deliberately no term/epoch field: the
 /// reference system has none on the data plane, and inventing one
 /// would change what "rejoin" means.
+#derive(Debug, Eq, Show)
 pub(all) enum Role {
   Follower
   Candidate
   Leader
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A replica's control state: its role and the leader it believes in.
+#derive(Debug, Eq, Show)
 pub(all) struct ReplicaState {
   spu : String
   role : Role
   leader : String?
-} derive(Debug, Eq, Show)
+}
 
 ///|
 pub fn ReplicaState::follower(spu : String, leader : String) -> ReplicaState {
@@ -295,10 +302,11 @@ pub fn ReplicaState::follower(spu : String, leader : String) -> ReplicaState {
 /// ledger — and holds no authority until it has promoted itself.
 /// Modelled as a value so "who was nominated for what" is data, not
 /// a call.
+#derive(Debug, Eq, Show)
 pub(all) struct Nomination {
   partition_leader : String
   candidate : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Promotes a nominated replica. Two-phase in the reference (SC
@@ -340,6 +348,7 @@ pub fn follow(state : ReplicaState, leader : String) -> ReplicaState {
 ///|
 /// What a rejoining replica must do before it may serve as a source:
 /// catch up, or truncate a prefix the new leader does not have.
+#derive(Debug, Eq, Show)
 pub(all) enum RejoinPlan {
   /// Local LEO is at or behind the leader: replicate forward.
   CatchUp(Int64)
@@ -349,7 +358,7 @@ pub(all) enum RejoinPlan {
   /// fall back on, so this project defines the rule here: the new
   /// leader's LEO is the only authority, and the discard is reported.
   TruncateTo(Int64)
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Decides how a replica rejoins. This is the case the reference

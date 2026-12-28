@@ -14,33 +14,37 @@
 ///|
 /// One data-plane node declaration. `id` is the stable identity a
 /// node persists across restarts; `address` is where peers reach it.
+#derive(Debug, Eq, Show)
 pub(all) struct SpuSpec {
   id : String
   address : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A topic's desired shape: how many partitions, how many replicas
 /// each. Placement is derived, never authored (see `place`).
+#derive(Debug, Eq, Show)
 pub(all) struct TopicSpec {
   name : String
   partitions : Int32
   replication_factor : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The desired state of the cluster.
+#derive(Debug, Eq, Show)
 pub(all) struct ClusterSpec {
   topics : Array[TopicSpec]
   spus : Array[SpuSpec]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// A partition's identity: its topic plus its index within the topic.
+#derive(Debug, Eq, Show)
 pub(all) struct PartitionId {
   topic : String
   index : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Hashing for placement. FNV-1a over UTF-8 bytes: deterministic
@@ -62,24 +66,27 @@ fn fnv1a(s : String) -> Int32 {
 /// leader (an election outcome persisted by the control plane);
 /// replication progress and LRS membership are runtime facts owned
 /// by core/replica, not control-plane state.
+#derive(Debug, Eq, Show)
 pub(all) struct ReplicaSet {
   partition : PartitionId
   leader : String
   /// stable placement order; `leader` is always a member
   replicas : Array[String]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The observed state of the cluster: what each partition currently
 /// has, as the control plane knows it.
+#derive(Debug, Eq, Show)
 pub(all) struct ClusterState {
   partitions : Array[ReplicaSet]
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// What the control plane must do to close a gap. Actions are
 /// declarative descriptions, not calls: something outside the kernel
 /// executes them.
+#derive(Debug, Eq, Show)
 pub(all) enum Action {
   /// Create the partition on this replica set (in this order).
   PlacePartition(PartitionId, Array[String])
@@ -87,7 +94,7 @@ pub(all) enum Action {
   AssignLeader(PartitionId, String)
   /// Drop a partition entirely (its topic left the spec).
   RemovePartition(PartitionId)
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The spec cannot be reconciled, or the caller asked for something

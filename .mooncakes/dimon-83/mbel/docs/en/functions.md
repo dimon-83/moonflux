@@ -118,6 +118,39 @@ let resolved = @engine.Engine::add_expression_functions(
   `function call depth exceeded (more than 256 levels)` — see the
   Security model below.
 
+### Checked registration (P2)
+
+`add_expression_functions_checked(defs, defaults)` runs the same
+pipeline with the static checker on every body. It is the mode behind
+`eval_with_functions(..., mode="checked")`.
+
+- **Lexical parameters**: parameters are the body's only lexical
+  bindings (plus let bindings inside the body). An identifier that is
+  neither is rejected (`unknown name x`), so a missing argument cannot
+  silently read a same-named env key. `$env.member` remains available
+  as an explicit escape hatch.
+- **Complete symbol table first**: the batch's function names and
+  arities are collected before any body is checked (along with
+  already-registered functions, builtins and aggregates), so bodies may
+  forward-reference functions or recurse (`fact(n - 1)`).
+- **Exact arity**: a call must match the callee's registered arity —
+  explicit `params` or the auto-extracted list — otherwise checking
+  fails with `invalid number of arguments for f (expected 1, got 2)`.
+  Builtins and aggregates are callable, but their arity is not
+  constrained.
+- **Positioned errors**: body errors carry the function name and a
+  body position, e.g.
+  `function "bad": invalid operation: + (mismatched types int and string) (1:3)`
+  followed by the body line and a caret.
+- **Atomic**: a failing body registers nothing and leaves the instance's
+  arity table unchanged.
+
+Checked expressions (`eval_expr_checked`) also consult the registered
+arity table: unknown call targets and wrong argument counts are
+compile-mode errors (`unknown function nosuch (1:1)`) instead of runtime
+pool errors. Unchecked `add_expression_functions` keeps its dynamic
+behavior (env fallback, extra arguments ignored) for compatibility.
+
 ### Functions file format v1 (playground)
 
 The playground's "🧩 Custom functions" drawer (opened from the control
@@ -140,7 +173,7 @@ row) loads UTF-8 JSON (see `playground/functions.example.json`):
 | `functions` | required array (may be empty) |
 | `functions[].name` | required, valid identifier, not a keyword / aggregate / `$env`, unique in the file |
 | `functions[].params` | optional (auto-extracted); array of strings, each a valid non-keyword identifier, unique |
-| `functions[].body` | required, standard-dialect expression |
+| `functions[].body` | required, standard-dialect expression (type-checked in `checked` mode) |
 | `functions[].description` | optional, shown in the card tooltip |
 | `env` | optional object, **page-level example environment**: the page fills the env box on load; the engine ignores it |
 
@@ -153,9 +186,11 @@ custom functions. The playground stores the file in localStorage and
 restores it on page load; applications embedding mbel.wasm must persist
 the JSON themselves and pass it on every
 `eval_with_functions(code, env, funcs_json, mode, engine)` call
-(`mode` ∈ `eval`/`checked`/`legacy`). Hosts using the MoonBit API
-directly are unaffected: a long-lived Engine instance keeps its
-registrations.
+(`mode` ∈ `eval`/`checked`/`legacy`). With `mode="checked"` the file is
+validated more strictly: every body is type-checked and every call is
+arity-checked before evaluation (see "Checked registration"). Hosts using
+the MoonBit API directly are unaffected: a long-lived Engine instance
+keeps its registrations.
 
 ## Security model
 
@@ -219,7 +254,45 @@ lists.
 - Conversion (9): int float type toJSON fromJSON toBase64 fromBase64
   toPairs fromPairs
 - Bitwise (8): bitand bitor bitxor bitnand bitnot bitshl bitshr bitushr
-- Time (4, minimal): now duration date timezone
+- Time (4): now duration date timezone
+
+`now()`, `date()` and `duration()` all evaluate to **int64 nanoseconds**
+(`now()`/`date()`: nanoseconds since the Unix epoch; `duration()`: a
+nanosecond count — the same unit as Go's `UnixNano` and `Duration`).
+One unit throughout is what makes `date("2024-01-01") + duration("24h")`
+exact int64 addition.
+
+`date()` follows expr: it takes Go reference layouts, not a strftime
+pattern. With no layout it scans expr's seven defaults (`2006-01-02`,
+`15:04:05`, `2006-01-02 15:04:05`, RFC3339, RFC822, RFC850, RFC1123); a
+caller may pass its own layout. A numeric offset carried by the string is
+applied, which is where expr supports fixed offsets:
+
+```text
+date("2024-01-01T00:00:00+08:00")      // 1704038400000000000
+date("2024-01-01T00:00:00.5+08:00")    // 1704038400500000000
+date("01 Jan 24 15:04 UTC")            // 1704121440000000000   (RFC822)
+date("01/02/2024", "02/01/2006")       // 1706745600000000000   (day/month/year)
+```
+
+expr's call forms are accepted: a location may come first
+(`date(timezone("Asia/Shanghai"), "2024-01-01")`) or last, and `now(tz)` is
+the same instant in a location (a nanosecond count is location-free).
+`timezone()` resolves UTC and a **fixed-offset IANA subset** — +08:00 for
+`Asia/Shanghai`, `Asia/Chongqing`, `Asia/Harbin`, `Asia/Hong_Kong`,
+`Asia/Macau`, `Asia/Taipei`, `Asia/Singapore`; +09:00 for `Asia/Tokyo`,
+`Asia/Seoul` — zones with no DST in the modern era. The location's
+offset is the default the wall-clock fields are read in (Go's
+`ParseInLocation`), and a numeric offset carried by the string overrides
+it. `timezone("+08:00")` is an error in Go too (`time.LoadLocation`
+rejects it), so a bare offset still belongs in the date string. Two cuts
+remain, both failing the same way Go does rather than differing
+silently: a DST-bearing IANA zone (e.g. `America/New_York`) needs the
+full zone database, and `Local` needs host FFI; also, dates inside a
+subset zone's historical DST era (e.g. Shanghai 1986-1991) diverge
+boundedly from Go's tzdata result. Relative to Go's `time.Parse`, a
+time-only layout reproduces its int64 overflow (the same value Go's
+`UnixNano` gives) instead of adding a range check.
 - Predicate aggregates (15): all none any one filter map count sum find
   findIndex findLast findLastIndex groupBy sortBy reduce
 
@@ -231,6 +304,25 @@ integer-preserving `abs`/`min`/`max`/`sum` on integer inputs.
 is fixed by name; the predicate argument is recognized at parse time
 (`#`, `#index`, `#acc`). If you need a new aggregate-like function, register
 a plain function and pass a pre-computed array, or open an issue.
+
+## Dialect-sensitive builtins
+
+Two builtins answer differently per dialect, because the two value models
+differ. Both answers are correct for their model, and both are locked by
+tests:
+
+| Expression | Standard dialect (`eval_expr`) | Classic dialect (`eval`) |
+|---|---|---|
+| `len('👍')` | `1` — expr counts code points | `2` — JS counts UTF-16 code units |
+| `len("a👍b")` | `3` | `4` |
+| `type(5.0)` | `"float"` (expr's name) | `"number"` (JS's name) |
+| `type(5)` | `"int"` | `"number"` |
+
+The standard dialect reaches its column through a lowering step in the
+expr front end, so the classic dialect keeps the answers its corpus locks.
+`matches` is not dialect-sensitive: an RE2 pattern means the same thing in
+both, including Unicode classes (`\p{L}`, `\p{Greek}`, `\p{Any}`,
+`\P{…}`) — see [Language definition](language-definition.md).
 
 ## Calling convention notes
 

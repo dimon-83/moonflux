@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "moonflux/core/spec_test"
 
 import {
@@ -10,9 +10,11 @@ import {
 // Errors
 
 // Types and methods
-type InvalidCase derive(Eq, @debug.Debug)
+#derive(Eq, @debug.Debug)
+type InvalidCase
 
-type ValidCase derive(Eq, @debug.Debug)
+#derive(Eq, @debug.Debug)
+type ValidCase
 
 // Type aliases
 

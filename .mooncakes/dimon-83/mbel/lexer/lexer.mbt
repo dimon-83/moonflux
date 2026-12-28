@@ -1,8 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2020 Tom Shawver
 // mbel — MoonBit Expression Language
 // lexer package: tokenization of Jexl expression strings
 //
-// Ported from Jexl's lib/Lexer.js.  The original splits the input with
+// Ported from Jexl's lib/Lexer.js (TomFrost/Jexl v2.3.0, MIT — see
+// THIRD_PARTY_NOTICES.md at the repository root for the upstream
+// copyright and license text). MoonBit-specific adaptations are
+// original mbel work under Apache-2.0.  The original splits the input with
 // a regex built from the grammar's element symbols (longest first,
 // word-boundary-wrapped when identifier-like); MoonBit has no regex
 // split, so this is a hand-written character scanner that matches
@@ -92,7 +96,7 @@ pub fn tokenize_with(
         continue
       }
       // It's a binaryOp subtract
-      tokens.push(Token::{ typ: @grammar.BinaryOp, value: Str("-"), raw: "-" })
+      tokens.push(Token::{ typ: @grammar.BinaryOp, value: Str("-"), raw: "-", })
       pos += 1
       continue
     }
@@ -274,7 +278,7 @@ fn is_space(c : Char) -> Bool {
 /// boundaries on both sides (Jexl wraps them in `\b...\b`).
 fn match_element_at(
   chars : Array[Char],
-  pos : Int,
+  pos : Int32,
   elements : Array[@grammar.ElementDef],
 ) -> @grammar.ElementDef? {
   let n = chars.length()
@@ -299,7 +303,7 @@ fn match_element_at(
 }
 
 ///|
-fn prefix_eq(chars : Array[Char], pos : Int, sym : String) -> Bool {
+fn prefix_eq(chars : Array[Char], pos : Int32, sym : String) -> Bool {
   let sym_chars = sym.to_array()
   for i in 0..<sym_chars.length() {
     if chars[pos + i] != sym_chars[i] {
@@ -311,7 +315,7 @@ fn prefix_eq(chars : Array[Char], pos : Int, sym : String) -> Bool {
 
 ///|
 /// Matches `true` or `false` at pos (word-boundary check).
-fn match_boolean(chars : Array[Char], pos : Int) -> (String, Bool)? {
+fn match_boolean(chars : Array[Char], pos : Int32) -> (String, Bool)? {
   let n = chars.length()
   // true
   if pos + 4 <= n &&
@@ -344,7 +348,10 @@ fn match_boolean(chars : Array[Char], pos : Int) -> (String, Bool)? {
 ///|
 /// Scans a string literal starting at `pos` (the opening quote).
 /// Returns (raw_string_including_quotes, end_pos_after_closing_quote).
-fn scan_string(chars : Array[Char], pos : Int) -> Result[(String, Int), String] {
+fn scan_string(
+  chars : Array[Char],
+  pos : Int32,
+) -> Result[(String, Int32), String] {
   let n = chars.length()
   let quote = chars[pos]
   let buf = StringBuilder::new()
@@ -370,7 +377,7 @@ fn scan_string(chars : Array[Char], pos : Int) -> Result[(String, Int), String] 
 
 ///|
 /// Scans a numeric literal starting at `pos` (no sign — caller handles negation).
-fn scan_number(chars : Array[Char], pos : Int) -> (String, Int) {
+fn scan_number(chars : Array[Char], pos : Int32) -> (String, Int32) {
   let n = chars.length()
   let buf = StringBuilder::new()
   let mut i = pos
@@ -395,7 +402,7 @@ fn scan_number(chars : Array[Char], pos : Int) -> (String, Int) {
 
 ///|
 /// Scans an identifier starting at `pos`.
-fn scan_identifier(chars : Array[Char], pos : Int) -> (String, Int) {
+fn scan_identifier(chars : Array[Char], pos : Int32) -> (String, Int32) {
   let n = chars.length()
   let buf = StringBuilder::new()
   let mut i = pos
@@ -411,7 +418,7 @@ fn scan_identifier(chars : Array[Char], pos : Int) -> (String, Int) {
 ///|
 /// Scans a pointer token: '#' optionally followed by identifier chars
 /// ("#", "#index", "#acc", ...).
-fn scan_pointer(chars : Array[Char], pos : Int) -> (String, Int) {
+fn scan_pointer(chars : Array[Char], pos : Int32) -> (String, Int32) {
   let n = chars.length()
   let buf = StringBuilder::new()
   buf.write_char('#')
@@ -545,8 +552,14 @@ fn unquote(str : String) -> String {
     return str
   }
   let quote = chars[0]
-  let inner = str[1:n - 1].to_owned()
-  let inner_chars = inner.to_array()
+  // Strip the quotes by code point: `str[1:n - 1]` would index UTF-16
+  // units while `n` counts code points, so a literal containing an astral
+  // character was cut mid-surrogate — `"a👍b"` decoded to `a` plus a lone
+  // surrogate and lost the `b`.
+  let inner_chars : Array[Char] = []
+  for k in 1..<(n - 1) {
+    inner_chars.push(chars[k])
+  }
   let m = inner_chars.length()
   let buf = StringBuilder::new()
   let mut i = 0
@@ -587,30 +600,38 @@ fn create_token(
   // String literal
   if first == '"' || first == '\'' {
     let val = unquote(element)
-    return Ok(Token::{ typ: @grammar.Literal, value: Str(val), raw: element })
+    return Ok(Token::{ typ: @grammar.Literal, value: Str(val), raw: element, })
   }
 
   // Numeric
   if is_numeric(element) {
     match parse_double(element) {
       Ok(d) =>
-        return Ok(Token::{ typ: @grammar.Literal, value: Num(d), raw: element })
+        return Ok(Token::{ typ: @grammar.Literal, value: Num(d), raw: element, })
       Err(_) => return Err("Invalid expression token: " + element)
     }
   }
 
   // Boolean
   if element == "true" {
-    return Ok(Token::{ typ: @grammar.Literal, value: Bool(true), raw: element })
+    return Ok(Token::{ typ: @grammar.Literal, value: Bool(true), raw: element, })
   }
   if element == "false" {
-    return Ok(Token::{ typ: @grammar.Literal, value: Bool(false), raw: element })
+    return Ok(Token::{
+      typ: @grammar.Literal,
+      value: Bool(false),
+      raw: element,
+    })
   }
 
   // Grammar element (operator/control char)
   match @grammar.find_element(elements, element) {
     Some(def) =>
-      return Ok(Token::{ typ: def.elem_type, value: Str(element), raw: element })
+      return Ok(Token::{
+        typ: def.elem_type,
+        value: Str(element),
+        raw: element,
+      })
     None => ()
   }
 

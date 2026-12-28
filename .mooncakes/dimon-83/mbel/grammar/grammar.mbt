@@ -1,9 +1,13 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2020 Tom Shawver
 // mbel — MoonBit Expression Language
 // grammar package: token types and element definitions
 //
 // Ported from Jexl's lib/grammar.js element type definitions plus the
-// Lexer/Parser-visible parts of the grammar object. The Lexer matches
+// Lexer/Parser-visible parts of the grammar object (TomFrost/Jexl
+// v2.3.0, MIT — see THIRD_PARTY_NOTICES.md at the repository root for
+// the upstream copyright and license text). MoonBit-specific
+// adaptations are original mbel work under Apache-2.0. The Lexer matches
 // element symbols (longest first, word boundaries for identifier-like
 // symbols), the Parser reads operator precedence from them, and the
 // Evaluator carries the eval functions in its op tables.
@@ -40,7 +44,7 @@ pub(all) enum TokenType {
 pub struct ElementDef {
   symbol : String
   elem_type : TokenType
-  precedence : Int
+  precedence : Int32
 }
 
 ///|
@@ -83,9 +87,9 @@ fn is_ident_cont_c(c : Char) -> Bool {
 pub fn element_def(
   symbol : String,
   elem_type : TokenType,
-  precedence : Int,
+  precedence : Int32,
 ) -> ElementDef {
-  { symbol, elem_type, precedence }
+  { symbol, elem_type, precedence, }
 }
 
 ///|
@@ -150,7 +154,7 @@ pub fn find_element(
 ///|
 /// Looks up an operator's precedence in an element list, falling back
 /// to the static default grammar table.
-pub fn precedence_of(elements : Array[ElementDef], op : String) -> Int {
+pub fn precedence_of(elements : Array[ElementDef], op : String) -> Int32 {
   match find_element(elements, op) {
     Some(def) => def.precedence
     None => precedence(op)
@@ -202,7 +206,7 @@ pub fn element_type(s : String) -> TokenType? {
 /// Values from Jexl's grammar.js. `!` (unary) has Infinity there;
 /// the parser walks through unary nodes when placing binary ops, so
 /// it must outrank every finite precedence.
-pub fn precedence(op : String) -> Int {
+pub fn precedence(op : String) -> Int32 {
   match op {
     "!" => 1000000
     "^" | "%" => 50

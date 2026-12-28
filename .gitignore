@@ -19,3 +19,4 @@ _deploy/
 
 # agent scratch/memory directories are not part of the repository
 .workbuddy/
+项目申报.md

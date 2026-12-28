@@ -18,13 +18,15 @@ pub const SPEC_KIND = "Pipeline"
 ///|
 /// One validation failure: JSON-path-style location, stable machine
 /// code, human message.
+#derive(Debug, Eq, Show)
 pub(all) struct SpecError {
   path : String
   code : String
   message : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
+#derive(Debug, Eq, Show)
 pub(all) enum SourceSpec {
   /// Read newline-delimited text from a local file path.
   FileSource(String)
@@ -65,7 +67,7 @@ pub(all) enum SourceSpec {
   /// The semantics stay AT LEAST ONCE: the coordinator can hand the same
   /// partition to another member, and a window can be delivered twice.
   GroupSource(String, String)
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Deployment traps the platform can SEE, as text the operator should read.
@@ -403,6 +405,7 @@ fn is_placeholder_identifier(s : String) -> Bool {
 /// (per record); `wasm` runs a compiled operator module through the
 /// sandbox ABI (per batch, P2) with the operator's own JSON config.
 /// Both execute on the consumption path.
+#derive(Debug, Eq, Show)
 pub(all) enum TransformSpec {
   /// expression + the function set it may call ("" = no set). The
   /// reference sits on the node that uses it, not on the spec as a
@@ -431,10 +434,11 @@ pub(all) enum TransformSpec {
   /// nobody chose, and "it happened to work when I ran it" is not a
   /// property a pipeline can be gated on.
   CalloutTransform(CalloutSpec)
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// One host-side HTTP callout (P30/T115).
+#derive(Debug, Eq, Show)
 pub(all) struct CalloutSpec {
   /// "GET" or "POST".
   method : String
@@ -452,14 +456,16 @@ pub(all) struct CalloutSpec {
   cassette : String
   /// The outbound deadline, in milliseconds.
   timeout_ms : Int32
-} derive(Debug, Eq, Show)
+}
 
 ///|
+#derive(Debug, Eq, Show)
 pub(all) struct TopicSpec {
   name : String
-} derive(Debug, Eq, Show)
+}
 
 ///|
+#derive(Debug, Eq, Show)
 pub(all) enum SinkSpec {
   /// Write one line per record to standard output.
   StdoutSink
@@ -476,7 +482,7 @@ pub(all) enum SinkSpec {
   /// — what makes a pipeline the first half of a relay rather than a
   /// terminal consumer.
   TopicSink(String)
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// The spec-level shape check for an MQTT URL (P19): scheme plus a
@@ -523,7 +529,8 @@ fn kafka_url_ok(url : String) -> Bool {
         Some((key, value)) =>
           match key.to_owned() {
             "partition" =>
-              match (try? @string.parse_int(value.to_owned())) {
+              match
+                (Ok(@string.parse_int(value.to_owned())) catch { e => Err(e) }) {
                 Ok(n) => if n < 0 { return false }
                 Err(_) => return false
               }
@@ -531,7 +538,7 @@ fn kafka_url_ok(url : String) -> Bool {
               match value.to_owned() {
                 "earliest" | "latest" => ()
                 other =>
-                  match (try? @string.parse_int(other)) {
+                  match (Ok(@string.parse_int(other)) catch { e => Err(e) }) {
                     Ok(n) => if n < 0 { return false }
                     Err(_) => return false
                   }
@@ -554,6 +561,7 @@ fn kafka_url_ok(url : String) -> Bool {
 }
 
 ///|
+#derive(Debug, Eq, Show)
 pub(all) struct PipelineSpec {
   metadata_name : String
   source : SourceSpec
@@ -566,7 +574,7 @@ pub(all) struct PipelineSpec {
   /// state, and a stateful module in the chain is then refused at apply
   /// time rather than silently running without it (P30/T114).
   state : String?
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// Shared rule for a required string field whose value must equal

@@ -84,7 +84,7 @@ fn expand_env(text : String, path : String) -> Result[String, String] {
 ///|
 /// Parses one cassette line.
 fn parse_cassette_line(line : String) -> Result[CassetteEntry, String] {
-  let parsed = match (try? @json.parse(line)) {
+  let parsed = match (Ok(@json.parse(line)) catch { e => Err(e) }) {
     Ok(json) => json
     Err(_) => return Err("cassette line is not JSON")
   }
@@ -244,7 +244,7 @@ fn compile_callout(c : @spec.CalloutSpec) -> Result[Callout, String] {
 /// reader: correctness first, and the cost is the host's.
 fn json_field_text(value : Bytes, field : String) -> Result[String, String] {
   let text = @utf8.decode_lossy(value[0:value.length()])
-  let parsed = match (try? @json.parse(text)) {
+  let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
     Ok(json) => json
     Err(_) => return Err("record value is not JSON, so \{field} cannot be read")
   }

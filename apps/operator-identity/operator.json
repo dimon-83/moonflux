@@ -1,0 +1,16 @@
+{
+  "id": "std.identity",
+  "version": "1.0.0",
+  "abi": 1,
+  "category": "stateless",
+  "summary": "pass records through unchanged",
+  "package": "apps/operator-identity",
+  "artifact": "operator-identity.wasm",
+  "state": {
+    "keyed": false,
+    "encodingVersion": 0
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "stable"
+}

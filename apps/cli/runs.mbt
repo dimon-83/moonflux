@@ -23,11 +23,12 @@
 ///|
 /// Run states as the platform reports them. `Offline` is DERIVED (silence past
 /// the liveness window), which is why it is not something a runner can claim.
+#derive(Debug, Eq, Show)
 pub(all) enum RunState {
   Running
   Stopped
   Offline
-} derive(Debug, Eq, Show)
+}
 
 ///|
 /// One run's row.

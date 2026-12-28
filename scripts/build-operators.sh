@@ -22,13 +22,24 @@ echo "[1/3] building operator modules (wasm target)"
 #     while it KEEPS an existing .wasm — so the binary build goes first and the
 #     WAT pass second. The probe reads the compiler-emitted WAT as ground truth
 #     for the import section; the artifact under test is the .wasm.
-OPS="operator-identity operator-upper operator-fixture operator-scalar operator-filter operator-flatmap operator-counter operator-wordkeys operator-tumble operator-probe operator-bankevents operator-balance operator-predicate operator-keyfield operator-loadtable operator-stolenplates operator-average operator-modelreq operator-subscribe operator-notify operator-keyconst operator-topwords operator-dedupe operator-stuck"
+OPS="operator-identity operator-upper operator-fixture operator-scalar operator-filter operator-flatmap operator-counter operator-wordkeys operator-tumble operator-probe operator-bankevents operator-balance operator-predicate operator-keyfield operator-loadtable operator-stolenplates operator-average operator-modelreq operator-subscribe operator-notify operator-keyconst operator-topwords operator-dedupe operator-stuck operator-threshold-run operator-aggregate operator-analytic"
 PKGS=""
 for op in $OPS; do
   PKGS="$PKGS apps/$op"
 done
 moon build --target wasm $PKGS
 moon build --target wasm --output-wat $PKGS
+
+# Newer MoonBit toolchains link the WASI fd_write print helper into wasm
+# executables. Verify/describe/list and the sandbox contract require an
+# import-free guest, so rebuild the affected artifact from a WAT with that
+# one import replaced by a local no-op (any other import is refused).
+for op in $OPS; do
+  WAT="_build/wasm/debug/build/apps/$op/$op.wat"
+  if [ -f "$WAT" ] && grep -q 'wasi_snapshot_preview1' "$WAT"; then
+    python3 tools/sanitize_operator_wat.py "$WAT"
+  fi
+done
 
 for op in $OPS; do
   WASM="_build/wasm/release/build/apps/$op/$op.wasm"

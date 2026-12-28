@@ -303,12 +303,13 @@ pub fn scalar_abi_version() -> Int32 {
 
 ///|
 /// The parameter kinds a scalar function declares.
+#derive(Debug, Eq)
 pub(all) enum ScalarKind {
   KStr
   KNum
   KBool
   KArr
-} derive(Debug, Eq)
+}
 
 ///|
 /// One sandboxed scalar function: its name, its declared parameter

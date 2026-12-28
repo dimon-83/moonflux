@@ -16,7 +16,7 @@
 | 谓词 lambda:`filter(xs, {# % 2 == 0})`,`#`/`#acc`/`#index`/省略 `#` 相对访问(parser.go:419-435) | 过滤器 `[.x==1]`(Jexl 语义,非函数式) | parser 重写 | 同上 |
 | 管道接函数 `x\|f()\|g()`(优先级 0) | 管道接 transform(语义不同) | parser+eval | 同上 |
 | `not in/matches/contains/startsWith/endsWith` 后缀否定;链式比较 `a<b<c`(parser.go:907-940) | 无 | parser 重写 | 同上 |
-| `matches` 正则(右端字面量编译期编译,checker.go:461-467) | 无 | 依赖 4.5 | 计入 4.5 |
+| `matches` 正则(右端字面量编译期编译,checker.go:461-467) | core 正则引擎,求值期编译+缓存(已交付) | 残留 RE2 语法差异见差异表 | ✅ |
 | `**`/`^` 幂,右结合,优先级 100;一元 `-` 90(`-2^2` = `-(2^2)`) | `^` 左结合优先级 50 | parser 扩展 | 同上 |
 | 数字字面量:hex/oct/bin/`_` 分隔/指数/`.5`(parser.go:485-524) | 仅十进制 | lexer 扩展 | 4.4.1 3-4d |
 | 字符串:`\u{...}`/`\xNN`/八进制转义;原始反引号串;字节串 `b".."`(lexer utils.go:110-337) | 单双引号 + `\"`/`\\` | lexer 扩展 | 同上 |
@@ -55,12 +55,17 @@
 | 时间 4 | now duration date timezone(含 Go time 方法直调) | MoonBit 无 time — 4.5 | 4-6 |
 | 集合 9 | len first last get take keys values reverse uniq concat flatten sort | 无 | 2-3 |
 | 位运算 8 | bitand bitor bitxor bitnand bitnot bitshl bitshr bitushr | Int64 值模型(4.4.3) | 1-2 |
-| matches/正则 | — | MoonBit 无 regexp — 4.5 | 4-6 |
+| matches/正则 | core 引擎 + RE2 翻译层(regex_translate.mbt),逐例对拍 Go regexp 106 例 | 无 core 等价物的构造按差异表裁剪 | ✅ |
 
 ### E. 架构差异(不可 1:1,需显式裁剪并记录)
 
 1. **反射**:expr 经 Go reflect 访问任意 struct env 的字段/方法(运行时 Field/Method 索引、methodset 缓存)。MoonBit 无反射 → env 收敛为引擎数据模型(Value ObjectVal/ArrayVal);"任意宿主结构体作为 env"裁剪。影响公开 API 形态与 `foo.bar()` 方法调用的宿主扩展方式(改为注册式)。
-2. **time/regexp**:expr 直接依赖 Go time 与 regexp(方法集很大:`.Year() .In(tz) .Seconds()` 等)。MoonBit 核心无 → 4.5 最小自实现或 FFI(wasm/js 后端可注入宿主实现)。最大外部依赖风险。
+2. **time/regexp**:expr 直接依赖 Go time 与 regexp(方法集很大:`.Year() .In(tz) .Seconds()` 等)。regexp 一侧已由 MoonBit core 正则引擎 + 翻译层
+   (`evaluator/regex_translate.mbt`)覆盖:`matches` 现按 RE2 语义解析(A 类简写、
+   `.`、字符类、内联标志),并逐例对拍 Go `regexp`(tools/regex_corpus.txt,
+   106 例 × 双引擎);余下为无 core 等价物的构造,一律报错并点名(见差异表)。
+   此前误用 `Regex::string` 字面量构造器(等价于子串匹配),已修正。time 一侧
+   核心仍无 → 4.5 最小自实现或 FFI(wasm/js 后端可注入宿主实现)。最大外部依赖风险。
 3. **生成代码**:VM runtime helpers 3718 行 + func_types 370 行为 Go 生成代码;MoonBit 侧以手写特化/泛型替代,不追求同构。
 4. **性能口径**:wasm-gc 与 Go 原生无可比性;验收 = 自身基准 + 复杂度同阶(4.3 内建 bench)。
 5. **错误通道**:expr panic→recover→file.Error;MoonBit checked errors(raise)天然等价,不需 recover。
@@ -77,7 +82,7 @@
 | 4.4.3 | 值模型 Int64/Float 分离 + Nature 标注 | 5-8 | 4.4.2 | checker 前置 |
 | 4.4.4 | checker 类型检查 | 12-18 | 4.4.3 | checker fixture |
 | 4.4.5 | 严格语义引擎(mbel::expr)+ Jexl legacy 并存 | 4-6 | 4.4.4 | expr want 表 167 行 |
-| 4.5 | time/regexp 依赖(最小实现或 FFI) | 5-10 | 可并行 | expr time/regexp fixture |
+| 4.5 | time 依赖(最小实现或 FFI);regexp 已由 core 引擎覆盖 | 5-10 | 可并行 | expr time/regexp fixture |
 | 4.6 | 验证贯穿:fixtures 转写 + (go 可用则)差分 | 8-12 | 各期 | 转写覆盖率 |
 
 **合计 ≈ 75-105 人日(3.5-5 人月)**,低-中置信。单项最大:checker(12-18d)、parser 重写(10-14d)、VM+optimizer(15-20d)。
@@ -99,11 +104,12 @@ byte-identical):
   conversions 9 (int/float/string/type/toJSON/fromJSON/toBase64/
   fromBase64/toPairs/fromPairs, with own UTF-8 + base64 codec),
   bitwise 8 (Int64 semantics via the Double value model), time
-  minimal set (now/duration/date ISO/timezone=UTC only).
+  minimal set (now/duration/date ISO/timezone=UTC + fixed-offset IANA subset).
 - **4.2b expr operators**: `??` (nil coalescing, on-demand), `..`
-  (range, memory-budgeted at 1e6 elements), `matches` (limited regex —
-  the MoonBit core regex engine behaves as literal matching; full
-  RE2-style patterns remain future work).
+  (range, memory-budgeted at 1e6 elements), `matches` (patterns compiled
+  by the MoonBit core regex engine; the earlier literal-substring
+  behavior was a wrong-constructor bug, now fixed — remaining Go RE2
+  syntax gaps are listed in the divergence table below).
 - **4.3 partial**: constant-folding optimizer pass (`constant_fold`,
   expr-style `fold`) wired into Expression compile; bytecode VM not
   started.
@@ -113,9 +119,22 @@ New divergences recorded:
 |---|---|---|---|
 | `type(1)` | "int" | "number" | no int/float split until 4.4.3 |
 | `?? mixed with other ops` | parse error | accepted | parser-level check not ported |
-| invalid regex pattern | compile error | no match | MoonBit core regex is literal-only |
+| invalid regex pattern | compile error (check time) | runtime error `invalid regex: <pattern> (<engine detail>)` | mbel compiles the pattern at eval time, not check time |
+| `\d` `\D` `\w` `\W` (outside a class) | supported (RE2) | supported, translated to `[[:digit:]]` / `[[:word:]]` etc. | core has no class escapes; translation layer |
+| `\s` `\S` (outside a class) | `[\t\n\f\r ]` — **excludes `\v`** | translated to `[\t\n\f\r ]` / `[^\t\n\f\r ]` | core's `[[:space:]]` *includes* `\v`, so the set must be spelled out |
+| `.` | any char except newline | same, translated to `[^\n]`; `(?s)` leaves `.` | core's `.` is newline-inclusive |
+| leading/trailing `-` in a class (`[a-]`, `[-a]`) | literal dash | translated to `[a\-]` / `[\-a]` | core rejects a dash in first/last position |
+| bare `(?i)`, `(?s)` | applies to the rest of the group | translated to `(?i:…)` / dot-all bookkeeping | core only implements the `(?i:…)` group form |
+| `\p{…}` `\P{…}` | supported | supported, translated | expanded from Go's own `unicode` tables (evaluator/unicode_classes.mbt); only a negated class *inside* a class is still a cut |
+| `(?m)` | supported | `invalid regex: … multiline mode is not supported` | core has no multiline mode |
+| `\D` `\W` `\S` **inside** a class (`[\D5]`) | supported | `invalid regex: …` | needs character-class set algebra (complement ∩ union) |
+| `\xHH`, `\x{H…}`, `\Q…\E`, `(?P<name>…)` | supported | supported, translated | core spells hex escapes `\u00HH`/`\u{H…}`, has no quoting escape, and only the `(?<name>…)` group form |
+| `(?U)`, `\Q…\E` inside a class | supported | `invalid regex: …` | no core equivalent, not translated |
+| `(?-i)` inside an active `(?i)` scope | supported | `invalid regex: …` | core only implements `(?i:…)`, no way to switch it back off |
+| `\uXXXX` / `\u{…}` | **rejected** by RE2 | accepted | core-native escape; mbel superset |
 | `1..2` (Jexl corpus) | n/a | range | mbel superset; moved to tools/divergence.txt |
-| time objects / timezones | Go time.Time | unix-ms numbers | stage 4.5 cut item |
+| time objects / timezones | Go time.Time | int64 unix-ns numbers; `timezone()` = UTC + fixed-offset IANA subset (no-DST +08:00/+09:00 zones) | stage 4.5 cut item: no time.Time object/methods, no full tzdata (DST zones rejected; subset zones diverge for their historical DST-era dates), ISO-8601 layouts only |
+| time/duration unit mixing | one unit throughout | one unit throughout (ns) | both are int64 ns, so `date(…) + duration("24h")` is exact int64 addition; it previously added ms to ns and returned a meaningless number |
 
 ## 5. 已决策与待决策
 
@@ -155,7 +174,8 @@ expr playground 验收用例(4 条)暴露三类问题,处置如下(证据:v1.17.
    "2024-01-01T00:00:00Z",expr-lang 预期 `true`(时间串按 RFC3339 解析,
    23h59m = 86340000000000ns < 86400000000000ns)。
    现状盘点(2026-09-07):`duration()`/`date()`/`now()`/`timezone()` 内置
-   已有最小 UTC/ISO 实现(builtin/time.mbt,duration 返回纳秒数);缺的是
+   已有实现(builtin/time.mbt,duration 返回纳秒数;`timezone()` 为 UTC +
+   固定偏移 IANA 子集,见 0.5.1);缺的是
    **时间串在运算符里的隐式解析** —— `request.Time - resource.Age` 当前按
    JS 弱类型得 NaN(string - string),进而整条表达式得 `false`(非报错)。
    4.5 需落时:RFC3339 串在 `-`/比较等二元运算中隐式转为时间值

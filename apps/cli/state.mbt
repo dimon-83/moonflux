@@ -22,7 +22,8 @@ const DEFAULT_STATE_VIEW_KEYS : Int32 = 100000
 fn state_view_cap() -> Int32 {
   match @env.get_env_var("MOONFLUX_STATE_KEYS") {
     Some(text) =>
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) => if n > 0 { n } else { DEFAULT_STATE_VIEW_KEYS }
         Err(_) => DEFAULT_STATE_VIEW_KEYS
       }
@@ -77,7 +78,9 @@ fn StateContext::open(
     }
     for entry in entries {
       let key = match
-        (try? @utf8.decode(entry.record.key[0:entry.record.key.length()])) {
+        (Ok(@utf8.decode(entry.record.key[0:entry.record.key.length()])) catch {
+          e => Err(e)
+        }) {
         Ok(text) => text
         Err(_) =>
           return Err(
@@ -141,7 +144,8 @@ fn StateContext::progress(self : StateContext) -> Int64? {
   match self.view.get(STATE_PROGRESS_KEY) {
     Some(value) => {
       let text = @utf8.decode_lossy(value)
-      match (try? @string.parse_int(text[0:text.length()])) {
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) => Some(n.to_int64())
         Err(_) => None
       }
@@ -169,7 +173,8 @@ fn StateContext::stage(
   let cap = state_view_cap()
   let mut live = self.view.length()
   for u in updates {
-    let key = match (try? @utf8.decode(u.key[0:u.key.length()])) {
+    let key = match
+      (Ok(@utf8.decode(u.key[0:u.key.length()])) catch { e => Err(e) }) {
       Ok(text) => text
       Err(_) => return Err("the operator returned a non-UTF-8 state key")
     }
@@ -268,7 +273,8 @@ fn state_batch_keys(
         "a stateful operator needs a key on every record (produce --key or a key-setting operator)",
       )
     }
-    let k = match (try? @utf8.decode(r.key[0:r.key.length()])) {
+    let k = match
+      (Ok(@utf8.decode(r.key[0:r.key.length()])) catch { e => Err(e) }) {
       Ok(text) => text
       Err(_) => return Err("record key is not UTF-8 text")
     }
