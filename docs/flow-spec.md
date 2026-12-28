@@ -11,7 +11,7 @@
 | `id/title/mode` | 身份与模式 | `id` 为 DNS-1123 label；`mode` 仅 `stream` |
 | `connection` | 连接名（预留） | 可选字符串，M1 不读取连接表 |
 | `schemas` | 数据结构（字段/类型/可选/key） | 类型：`string/float/int/int64/number/bool/datetime/enum/object`；未知类型拒绝 |
-| `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
+| `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic/group`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`group` connector 需 `name`（topic）与 `group`（消费组），主源为 group 时 data topic 同样等于 `name`，且 `flow run` 必须带 `--control <sc>`（group 协调者在控制面）；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
 | `transforms` | 规则前预变换（M3，可选） | 仅 `mbel-record` / `join`，按文档顺序执行；经合成 PipelineSpec 用 `@spec.parse_spec` 同一规则校验；`join.right` 必须指向 `sources` 中声明的源 |
 | `dead_letter` | 死信主题（C，可选） | `{"topic":"..."}`；供预变换 `mbel-record` 的 `on_error:"dead_letter"` 使用；必须区别于 data/result/state topic；多 result 多任务 flow 的每个任务派生 `<base>-r<idx>` DLQ topic |
 | `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive` 或 `aggregate`。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"`、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3 |
@@ -73,6 +73,21 @@ Flow A 的 `results.<r>.store` 写结果 topic；Flow B 把 `sources.<s>.connect
 - `emits` 仅 `{"schema": "..."}`；结果 schema 应包含 `window_start/window_end/group` 与各别名列（结果 `key` 必须是该 schema 字段）。结果记录 `key` 由聚合算子产生，形如 `<group>@<window_start>`。
 - 窗口关闭是**数据驱动**的：只有后续窗口的记录到达才会关闭已完成窗口（无时钟/idle 定时器）；未关闭的尾部窗口不产出。
 - 门禁：`scripts/e2e-p77-flow-aggregate.sh`（3 腿）；单测 `core/flow_test` 覆盖聚合编译与窗口/字段拒绝。
+
+### 2.4 group source 的 FlowSpec 运行方式
+
+FlowSpec 可以把集群 topic 作为 `group` 主源或 join 右源。`flow plan/apply` 只做纯编译与本地 task set 记录；真正运行时由 `flow run --control <sc>` 把控制面参数（以及 token/TLS 参数）传给每个计算子进程：
+
+```text
+flow run --name <flow> --data-dir <local-dir> --control <sc> --cli <moonflux>
+```
+
+- group 源从集群 topic 的已分配分区读取，组进度由控制面提交；
+- sink/结果 topic 和 state topic 是否在集群上，仍由是否提供本地 `--data-dir` 和 `execution.state.topic` 等配置决定；当前 `flow run` 的 task set 与 flow record 在本地 `--data-dir`；
+- 若 flow 的任务含 group 主源/附加源但 `flow run` 未给 `--control`，在启动子进程前按名拒绝；
+- 完全无本地 `data-dir` 的 cluster-data FlowSpec 执行目标尚未实现。
+
+门禁：`scripts/e2e-p88-flow-group-source.sh`（plan group、缺 control 拒绝、group 主源聚合并写本地结果）。
 
 ## 3. 结果保存与事件
 

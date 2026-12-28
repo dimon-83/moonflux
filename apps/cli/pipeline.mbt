@@ -632,6 +632,7 @@ fn group_source_loop(
   start_from : String,
   session : RunSession?,
   data_dir : String,
+  cluster_data : Bool,
 ) -> Unit {
   let topic = applied.spec.topic.name
   let member = "task-\{applied.pipeline}-\{runner_pid()}"
@@ -678,12 +679,7 @@ fn group_source_loop(
     }
   }
   adopt_view(cursors, view, base)
-  let plane = RuntimePlane::{
-    data_dir,
-    control: Some(sc),
-    link,
-    cluster_data: true,
-  }
+  let plane = RuntimePlane::{ data_dir, control: Some(sc), link, cluster_data, }
   let extra_sources = match build_extra_feeds(applied, state, plane) {
     Ok(feeds) => feeds
     Err(e) => fail(e)
@@ -2457,25 +2453,26 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Err(e) => fail(e)
   }
   match group_source {
-    Some(group) if cluster_data =>
+    Some(group) =>
       match control {
         Some(sc) =>
           // A fresh group starts at the beginning: the spec's `from` is a TOPIC
           // source's notion, and a group either has committed progress (which
           // wins) or it has none. An operator who wants a different first start
-          // commits it once with `group commit`.
+          // commits it once with `group commit`. A group reads the cluster, but
+          // its sink/state may still be the local data dir (data plane and source
+          // transport are independent).
           group_source_loop(
             applied, sinks, chain, state, sc, sink_link, group, "beginning", session,
-            data_dir,
+            data_dir, cluster_data,
           )
-        None => fail("group source: cluster mode without a control plane")
+        None =>
+          // A group needs a coordinator. Locally there is none, so this is
+          // refused by name rather than run as something else.
+          fail(
+            "pipeline run: a group source needs a coordinator, which lives on a control plane. Pass --control.",
+          )
       }
-    Some(_) =>
-      // A group needs a coordinator. Locally there is none, so this is refused by
-      // name rather than run as something else.
-      fail(
-        "pipeline run: a group source needs a coordinator, which lives on a control plane. Pass --control and drop --data-dir to run on the cluster's data plane.",
-      )
     None => ()
   }
   match topic_source {

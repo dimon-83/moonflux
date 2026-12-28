@@ -460,11 +460,12 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       connector_type != "file" &&
       connector_type != "mqtt" &&
       connector_type != "kafka" &&
-      connector_type != "topic" {
+      connector_type != "topic" &&
+      connector_type != "group" {
       fail_flow(
         "\{path}.connector.type",
         "unsupported",
-        "connectors: http, file, mqtt, kafka, topic",
+        "connectors: http, file, mqtt, kafka, topic, group",
       )
     }
     if connector_type == "topic" {
@@ -499,6 +500,40 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
             "\{path}.connector.from",
             "bad-value",
             "from must be \"beginning\", \"end\", or a non-negative offset",
+          )
+      }
+    }
+    if connector_type == "group" {
+      match connector.value("name") {
+        Some(String(topic_name)) =>
+          if !@spec.valid_topic_name(topic_name) {
+            fail_flow(
+              "\{path}.connector.name",
+              "bad-name",
+              "topic name must be 1..128 of [a-z0-9._-]",
+            )
+          }
+        _ =>
+          fail_flow(
+            "\{path}.connector.name",
+            "missing-field",
+            "group sources require a topic name",
+          )
+      }
+      match connector.value("group") {
+        Some(String(group_name)) =>
+          if !@spec.valid_topic_name(group_name) {
+            fail_flow(
+              "\{path}.connector.group",
+              "bad-name",
+              "group name must be 1..128 of [a-z0-9._-]",
+            )
+          }
+        _ =>
+          fail_flow(
+            "\{path}.connector.group",
+            "missing-field",
+            "group sources require a group",
           )
       }
     }
@@ -691,7 +726,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     pspec["transforms"] = Json::array(pre_transforms)
     let ptopic : Map[String, Json] = {}
     let primary_topic = match primary.connector.value("type") {
-      Some(String("topic")) =>
+      Some(String("topic")) | Some(String("group")) =>
         match primary.connector.value("name") {
           Some(String(n)) => n
           _ => "flow-validation"
@@ -1324,7 +1359,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     )
   }
   let data_topic = match primary.connector.value("type") {
-    Some(String("topic")) =>
+    Some(String("topic")) | Some(String("group")) =>
       match primary.connector.value("name") {
         Some(String(n)) => n
         _ => id + "-in"

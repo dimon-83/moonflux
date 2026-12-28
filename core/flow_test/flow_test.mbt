@@ -519,3 +519,56 @@ test "aggregate flow rejects unknown window and non-numeric aggregate field" {
     Ok(_) => abort("non-numeric average accepted")
   }
 }
+
+///|
+fn group_fixture() -> String {
+  (
+    #|{
+    #|  "version": 1, "id": "grp-flow", "mode": "stream",
+    #|  "schemas": {
+    #|    "Sample": {"fields": {"id": {"type": "string"}, "value": {"type": "float"}, "ts": {"type": "datetime"}}},
+    #|    "Stats": {"key": "group", "fields": {
+    #|      "window_start": {"type": "datetime"}, "window_end": {"type": "datetime"},
+    #|      "group": {"type": "string"}, "cnt": {"type": "int"}, "avg": {"type": "float"}}}
+    #|  },
+    #|  "sources": {
+    #|    "s": {"connector": {"type": "group", "name": "grp-topic", "group": "grp"},
+    #|          "schema": "Sample", "key": ["id"], "eventTime": "ts"}
+    #|  },
+    #|  "rules": {
+    #|    "agg": {"kind": "aggregate", "input": "s",
+    #|            "window": {"type": "tumbling", "ms": 1000},
+    #|            "aggregates": [{"op": "count", "as": "cnt"}],
+    #|            "emits": {"schema": "Stats"}}
+    #|  },
+    #|  "steps": [{"id": "stats", "rule": "agg"}],
+    #|  "results": {"stats": {"schema": "Stats", "key": "group",
+    #|                          "store": [{"type": "topic", "name": "grp.stats"}]}},
+    #|  "execution": {"state": {"topic": "grp.state"}}
+    #|}
+  )
+}
+
+///|
+test "group connector compiles and uses the group topic as the data topic" {
+  match @flow.compile_flow(group_fixture()) {
+    Ok(flow) => {
+      let src = flow.source.stringify()
+      assert_true(src.contains("\"type\":\"group\""))
+      assert_true(src.contains("\"name\":\"grp-topic\""))
+      assert_true(src.contains("\"group\":\"grp\""))
+      assert_eq(flow.data_topic, "grp-topic")
+    }
+    Err(_) => abort("FlowSpec group connector rejected")
+  }
+  let missing = group_fixture().replace(old=", \"group\": \"grp\"", new="")
+  match @flow.compile_flow(missing) {
+    Err(issues) =>
+      assert_true(
+        issues
+        .iter()
+        .any(fn(i) { i.message.contains("group sources require a group") }),
+      )
+    Ok(_) => abort("group connector without group accepted")
+  }
+}

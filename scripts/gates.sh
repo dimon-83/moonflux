@@ -358,6 +358,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p86-cluster-topic-extra-failover.sh" scripts/e2e-p86-cluster-topic-extra-failover.sh
   # fanout retry only re-flushes failed sinks per batch
   step "e2e-p87-fanout-retry.sh" scripts/e2e-p87-fanout-retry.sh
+  # FlowSpec group connector with flow run --control
+  step "e2e-p88-flow-group-source.sh" scripts/e2e-p88-flow-group-source.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

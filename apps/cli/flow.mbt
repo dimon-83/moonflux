@@ -585,12 +585,16 @@ fn flow_spawn_task(
   data_dir : String,
   resume : Bool,
   log_dir : String,
+  extra : Array[String],
 ) -> Int32 {
   let parts : Array[String] = [
     "pipeline", "run", "--name", name, "--data-dir", data_dir,
   ]
   if resume {
     parts.push("--resume")
+  }
+  for arg in extra {
+    parts.push(arg)
   }
   let log_path = "\{log_dir}/\{name}.stderr"
   let pid = cli_spawn_to(
@@ -664,15 +668,57 @@ fn flow_run(argv : Array[String]) -> Unit {
     Ok(_) => ()
     Err(e) => fail("flow run: mkdir \{log_dir}: \{e}")
   }
+  // Pass the control-plane/auth flags the user gave `flow run` to every compute
+  // child. A group source needs --control (its coordinator lives there); a
+  // pipeline without group sources simply ignores the extra flag's effects
+  // beyond run registration. Dispatch children keep their existing local-only
+  // invocation.
+  let control_args : Array[String] = []
+  for flag in ["control", "token", "tls-ca", "tls-cert", "tls-key"] {
+    match flags.get(flag) {
+      Some(value) => {
+        control_args.push("--\{flag}")
+        control_args.push(value)
+      }
+      None => ()
+    }
+  }
+  if flags.get("control") is None {
+    let task_set = load_task_set(data_dir)
+    for c in computes {
+      match task_set.find(c) {
+        Some(task) => {
+          let mut needs_control = false
+          match task.spec.source {
+            @spec.GroupSource(_, _) => needs_control = true
+            _ => ()
+          }
+          for _, pair in task.spec.sources {
+            let (_, src) = pair
+            match src {
+              @spec.GroupSource(_, _) => needs_control = true
+              _ => ()
+            }
+          }
+          if needs_control {
+            fail(
+              "flow run: task \{c} uses a group source, which needs a coordinator: pass --control <sc>",
+            )
+          }
+        }
+        None => ()
+      }
+    }
+  }
   cli_install_term_handler()
   let pids : Array[Int32] = []
   let live : Array[Bool] = []
   for c in computes {
-    pids.push(flow_spawn_task(cli, c, data_dir, false, log_dir))
+    pids.push(flow_spawn_task(cli, c, data_dir, false, log_dir, control_args))
     live.push(true)
   }
   for d in dispatches {
-    pids.push(flow_spawn_task(cli, d, data_dir, true, log_dir))
+    pids.push(flow_spawn_task(cli, d, data_dir, true, log_dir, []))
     live.push(true)
   }
   let mut live_count = pids.length()
