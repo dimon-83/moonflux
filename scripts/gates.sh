@@ -320,6 +320,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p62-aggregate.sh" scripts/e2e-p62-aggregate.sh
   # std.analytic: cross-event lag/latest/changed/had_changed/acc_* over keyed state
   step "e2e-p63-analytic.sh" scripts/e2e-p63-analytic.sh
+  # std.aggregate window family: hopping, session and count windows
+  step "e2e-p64-windows.sh" scripts/e2e-p64-windows.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh
