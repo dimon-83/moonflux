@@ -340,6 +340,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p72-dead-letter.sh" scripts/e2e-p72-dead-letter.sh
   # FlowSpec multi-rule/multi-result orchestration (one task per result)
   step "e2e-p73-flow-orchestration.sh" scripts/e2e-p73-flow-orchestration.sh
+  # FlowSpec rule chaining through a result topic as the next rule's topic source
+  step "e2e-p74-flow-chain.sh" scripts/e2e-p74-flow-chain.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

@@ -378,12 +378,48 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     if connector_type != "http" &&
       connector_type != "file" &&
       connector_type != "mqtt" &&
-      connector_type != "kafka" {
+      connector_type != "kafka" &&
+      connector_type != "topic" {
       fail_flow(
         "\{path}.connector.type",
         "unsupported",
-        "M1 connectors: http, file, mqtt, kafka (topic is reserved for subscriptions)",
+        "connectors: http, file, mqtt, kafka, topic",
       )
+    }
+    if connector_type == "topic" {
+      match connector.value("name") {
+        Some(String(topic_name)) =>
+          if !@spec.valid_topic_name(topic_name) {
+            fail_flow(
+              "\{path}.connector.name",
+              "bad-name",
+              "topic name must be 1..128 of [a-z0-9._-]",
+            )
+          }
+        _ =>
+          fail_flow(
+            "\{path}.connector.name",
+            "missing-field",
+            "topic sources require a name",
+          )
+      }
+      match connector.value("from") {
+        None | Some(String("beginning")) | Some(String("end")) => ()
+        Some(Number(n, ..)) =>
+          if n < 0.0 || n.to_int64().to_double() != n {
+            fail_flow(
+              "\{path}.connector.from",
+              "bad-value",
+              "from must be \"beginning\", \"end\", or a non-negative offset",
+            )
+          }
+        Some(_) =>
+          fail_flow(
+            "\{path}.connector.from",
+            "bad-value",
+            "from must be \"beginning\", \"end\", or a non-negative offset",
+          )
+      }
     }
     let schema_name = req_string(src, "schema", path)
     let sample_schema = match schemas.get(schema_name) {
@@ -565,7 +601,15 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     }
     pspec["transforms"] = Json::array(pre_transforms)
     let ptopic : Map[String, Json] = {}
-    ptopic["name"] = Json::string("flow-validation")
+    let primary_topic = match primary.connector.value("type") {
+      Some(String("topic")) =>
+        match primary.connector.value("name") {
+          Some(String(n)) => n
+          _ => "flow-validation"
+        }
+      _ => "flow-validation"
+    }
+    ptopic["name"] = Json::string(primary_topic)
     pspec["topic"] = Json::object(ptopic)
     let psink : Map[String, Json] = {}
     psink["type"] = Json::string("stdout")
@@ -991,7 +1035,14 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       "execution.state.topic", "bad-name", "must be 1..128 of [a-z0-9._-]",
     )
   }
-  let data_topic = id + "-in"
+  let data_topic = match primary.connector.value("type") {
+    Some(String("topic")) =>
+      match primary.connector.value("name") {
+        Some(String(n)) => n
+        _ => id + "-in"
+      }
+    _ => id + "-in"
+  }
   if state_topic == result_topic || state_topic == data_topic {
     fail_flow(
       "execution.state.topic", "bad-value", "state topic must differ from the data topic and the result topic",

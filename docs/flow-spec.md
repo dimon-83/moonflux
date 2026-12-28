@@ -11,7 +11,7 @@
 | `id/title/mode` | 身份与模式 | `id` 为 DNS-1123 label；`mode` 仅 `stream` |
 | `connection` | 连接名（预留） | 可选字符串，M1 不读取连接表 |
 | `schemas` | 数据结构（字段/类型/可选/key） | 类型：`string/float/int/int64/number/bool/datetime/enum/object`；未知类型拒绝 |
-| `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka`；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
+| `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
 | `transforms` | 规则前预变换（M3，可选） | 仅 `mbel-record` / `join`，按文档顺序执行；经合成 PipelineSpec 用 `@spec.parse_spec` 同一规则校验；`join.right` 必须指向 `sources` 中声明的源 |
 | `rules` | 声明式规则 | 恰好一个，`kind:"consecutive"`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"`、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段） |
 | `steps` | 计算步骤 | 恰好一个 `{id, rule}`；步骤 id 是结果名 |
@@ -44,6 +44,10 @@ M3 的顶层 `transforms` 不经过算子 catalog：它们在 `flow_build` 中�
   - 每条规则必须被至少一个 result 引用，未引用规则在 plan 期拒绝。
   - `flow plan` 打印每个 task；`flow apply` 在 flow record 中记录 `computes`；`flow run` 监督所有 compute 与 dispatch 子进程。
   - 示例与门禁：`scripts/e2e-p73-flow-orchestration.sh`（同一 source + 两规则 + 三结果：hot-a/hot-b 同规则、hotter-a 另一规则）。
+
+### 2.2 规则经结果 topic 串联
+
+Flow A 的 `results.<r>.store` 写结果 topic；Flow B 把 `sources.<s>.connector` 设为 `{"type":"topic","name":"<该结果 topic>","from":"beginning"}`，即以该 topic 作为 B 的主源；`flow plan` 会显示 `source {"type":"topic",...} -> topic <name>`。无需内存 DAG：每条规则仍是独立任务，上下游由 topic 日志联系（沿用 topic source 的偏移/重放语义）。示例门禁 `scripts/e2e-p74-flow-chain.sh`。
 
 ## 3. 结果保存与事件
 

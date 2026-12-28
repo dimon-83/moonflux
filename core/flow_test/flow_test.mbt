@@ -361,3 +361,25 @@ test "multi-result flow rejects missing/unknown input and unused rules" {
     Ok(_) => abort("unused rule accepted")
   }
 }
+
+///|
+fn topic_source_fixture(topic_name : String) -> String {
+  "{\"version\":1,\"id\":\"topic-src\",\"mode\":\"stream\",\"schemas\":{\"Src\":{\"fields\":{\"id\":{\"type\":\"string\"},\"ts\":{\"type\":\"datetime\"},\"value\":{\"type\":\"float\"}}},\"Alert\":{\"key\":\"alertId\",\"fields\":{\"alertId\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"point\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"value\":{\"type\":\"float\"},\"threshold\":{\"type\":\"float\"},\"count\":{\"type\":\"int\"},\"firstAt\":{\"type\":\"datetime\"},\"lastAt\":{\"type\":\"datetime\"}}}},\"sources\":{\"up\":{\"connector\":{\"type\":\"topic\",\"name\":\"" +
+  topic_name +
+  "\",\"from\":\"beginning\"},\"schema\":\"Src\",\"key\":[\"id\"],\"eventTime\":\"ts\",\"timeFormat\":\"epoch_ms\"}},\"rules\":{\"r\":{\"kind\":\"consecutive\",\"input\":\"up\",\"condition\":{\"field\":\"value\",\"op\":\"gt\",\"value\":1},\"by\":[\"id\"],\"bucket\":1000,\"count\":1,\"gap\":\"break\",\"late\":\"reject\",\"emits\":{\"firing\":{\"event\":\"F\",\"status\":\"FIRING\",\"schema\":\"Alert\"},\"resolved\":{\"event\":\"R\",\"status\":\"RESOLVED\",\"schema\":\"Alert\"}}}},\"steps\":[{\"id\":\"alerts\",\"rule\":\"r\"}],\"results\":{\"alerts\":{\"schema\":\"Alert\",\"key\":\"alertId\",\"store\":[{\"type\":\"topic\",\"name\":\"topic-src.out\"}]}},\"execution\":{\"state\":{\"topic\":\"topic-src.state\"}}}"
+}
+
+///|
+test "topic source becomes the flow data topic and invalid names are rejected" {
+  match @flow.compile_flow(topic_source_fixture("up.topic")) {
+    Ok(flow) => assert_eq(flow.data_topic, "up.topic")
+    Err(_) => abort("valid topic source rejected")
+  }
+  match @flow.compile_flow(topic_source_fixture("Bad Name")) {
+    Err(issues) =>
+      assert_true(
+        issues.iter().any(fn(i) { i.message.contains("topic name must be") }),
+      )
+    Ok(_) => abort("invalid topic source name accepted")
+  }
+}
