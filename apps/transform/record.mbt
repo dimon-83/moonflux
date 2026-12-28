@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: Apache-2.0
+// Record-level mbel transform: filter, project, unnest (one -> many) and key
+// rewrite over a decoded JSON object. Expressions are the same mbel engine,
+// budget and function-set assets as `expr`; only the context shape differs:
+// `payload` (the JSON object), `meta` (key/timestamp/headers_count) and, when
+// unnest is configured, `item` (the current array element).
+//
+// Publish-time validation uses mbel's check-only Compile-mode entry
+// (`check_expr_checked`, mbel 0.6.1): syntax, static types, calls and the
+// exposed names (payload/meta/item) are checked without evaluating the
+// expression. Runtime-only failures stay fail-closed per record.
+
+///|
+pub struct RecordTransform {
+  filter : Transform?
+  unnest : Transform?
+  key : Transform?
+  project : Array[(String, Transform)]
+}
+
+///|
+fn is_word_char(c : UInt16) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+  (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') ||
+  c == '_'
+}
+
+///|
+fn is_space_char(c : UInt16) -> Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+///|
+fn record_context(payload : @ast.Value, item : @ast.Value?) -> @ast.Value {
+  let meta = @ast.ObjectVal([
+    ("key", @ast.StrVal("k")),
+    ("timestamp", @ast.NumVal(1726000000000.0)),
+    ("headers_count", @ast.NumVal(0.0)),
+  ])
+  let pairs : Array[(String, @ast.Value)] = [
+    ("payload", payload),
+    ("meta", meta),
+  ]
+  match item {
+    Some(value) => pairs.push(("item", value))
+    None => ()
+  }
+  @ast.ObjectVal(pairs)
+}
+
+///|
+/// Whether `root` appears as a top-level identifier (not a property after a
+/// dot and not inside a string literal). mbel's strict-name check catches a
+/// bare unknown variable but not the root of a member access, so `item.sku`
+/// without an unnest would otherwise evaluate to undefined/null instead of
+/// being a publish-time error.
+fn references_root(expr : String, root : String) -> Bool {
+  let n = expr.length()
+  let mut i = 0
+  let mut in_string = false
+  let mut escaped = false
+  let mut prev_sig : UInt16 = 32
+  while i < n {
+    let c = expr[i]
+    if in_string {
+      if escaped {
+        escaped = false
+      } else if c == '\\' {
+        escaped = true
+      } else if c == '"' {
+        in_string = false
+      }
+      i += 1
+    } else if c == '"' {
+      in_string = true
+      i += 1
+    } else if is_word_char(c) {
+      let start = i
+      while i < n && is_word_char(expr[i]) {
+        i += 1
+      }
+      let word = expr[start:i].to_string()
+      if word == root && prev_sig != '.' {
+        return true
+      }
+      prev_sig = expr[i - 1]
+    } else {
+      if !is_space_char(c) {
+        prev_sig = c
+      }
+      i += 1
+    }
+  }
+  false
+}
+
+///|
+fn compile_record_expr(
+  engine : @mengine.Engine,
+  expr : String,
+  has_item : Bool,
+) -> Result[Transform, String] {
+  match check_purity(expr) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if !has_item && references_root(expr, "item") {
+    return Err(
+      "item is only available when unnest is configured (use a top-level item reference)",
+    )
+  }
+  // Check-only Compile mode: syntax, static types, calls and exposed names
+  // (payload/meta/item) are validated without executing the expression, so
+  // JSONPath/base64/date runtime errors stay fail-closed per record.
+  let item : @ast.Value? = if has_item {
+    Some(@ast.ObjectVal([]))
+  } else {
+    None
+  }
+  let ctx = record_context(@ast.ObjectVal([]), item)
+  let _ = engine.check_expr_checked(expr, ctx) catch {
+    e => return Err(bounded("static check: \{error_text(e)}"))
+  }
+  let compiled = engine.compile(expr) catch {
+    e => return Err(bounded("compile: \{error_text(e)}"))
+  }
+  Ok(Transform::{ source: expr, expr: compiled, })
+}
+
+///|
+/// Compiles the expressions of one `mbel-record` node with the same engine,
+/// budget and function-set registration as `expr`.
+pub fn compile_record(
+  filter : String?,
+  project : Array[(String, String)],
+  unnest : String?,
+  key : String?,
+  functions : Array[RuleFunction],
+) -> Result[RecordTransform, String] {
+  let engine = match engine_with_functions(functions) {
+    Ok(engine) => engine
+    Err(e) => return Err(e)
+  }
+  let compiled_filter = match filter {
+    None => None
+    Some(expr) =>
+      match compile_record_expr(engine, expr, false) {
+        Ok(t) => Some(t)
+        Err(e) => return Err("filter: \{e}")
+      }
+  }
+  let compiled_unnest = match unnest {
+    None => None
+    Some(expr) =>
+      match compile_record_expr(engine, expr, false) {
+        Ok(t) => Some(t)
+        Err(e) => return Err("unnest: \{e}")
+      }
+  }
+  let has_item = compiled_unnest is Some(_)
+  let compiled_key = match key {
+    None => None
+    Some(expr) =>
+      match compile_record_expr(engine, expr, has_item) {
+        Ok(t) => Some(t)
+        Err(e) => return Err("key: \{e}")
+      }
+  }
+  let compiled_project : Array[(String, Transform)] = []
+  for _, pair in project {
+    let (name, expr) = pair
+    match compile_record_expr(engine, expr, has_item) {
+      Ok(t) => compiled_project.push((name, t))
+      Err(e) => return Err("project.\{name}: \{e}")
+    }
+  }
+  Ok(RecordTransform::{
+    filter: compiled_filter,
+    unnest: compiled_unnest,
+    key: compiled_key,
+    project: compiled_project,
+  })
+}
+
+///|
+fn eval_record_expr(
+  t : Transform,
+  ctx : @ast.Value,
+) -> Result[@ast.Value, String] {
+  match
+    (Ok(t.expr.eval(ctx)) catch { e => Err(bounded("eval: \{error_text(e)}")) }) {
+    Ok(v) => Ok(v)
+    Err(e) => Err("\{t.source}: \{e}")
+  }
+}
+
+///|
+fn value_to_json_text(v : @ast.Value) -> Result[String, String] {
+  match
+    (Ok(@mbel_builtin.to_json_string(v)) catch {
+      @evaluator.EvalErr(msg) => Err(bounded("cannot encode value: \{msg}"))
+    }) {
+    Ok(text) => Ok(text)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn emit_record_row(
+  t : RecordTransform,
+  record : @protocol.Record,
+  ctx : @ast.Value,
+  item : @ast.Value?,
+  out : Array[@protocol.Record],
+) -> Result[Unit, String] {
+  let mut new_value = record.value
+  let mut new_key = record.key
+  if t.project.length() > 0 {
+    let sb = StringBuilder::new()
+    sb.write_string("{")
+    let mut idx = 0
+    for _, pair in t.project {
+      let (name, expr) = pair
+      if idx > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(Json::string(name).stringify())
+      sb.write_string(":")
+      let v = match eval_record_expr(expr, ctx) {
+        Ok(v) => v
+        Err(e) => return Err("project.\{name}: \{e}")
+      }
+      let text = match value_to_json_text(v) {
+        Ok(text) => text
+        Err(e) => return Err("project.\{name}: \{e}")
+      }
+      sb.write_string(text)
+      idx += 1
+    }
+    sb.write_string("}")
+    new_value = @utf8.encode(sb.to_string())
+  } else if item is Some(v) {
+    let text = match value_to_json_text(v) {
+      Ok(text) => text
+      Err(e) => return Err("unnest item: \{e}")
+    }
+    new_value = @utf8.encode(text)
+  }
+  match t.key {
+    None => ()
+    Some(expr) =>
+      match eval_record_expr(expr, ctx) {
+        Ok(@ast.StrVal(s)) => new_key = @utf8.encode(s)
+        Ok(other) =>
+          return Err(
+            "key must evaluate to a string, got \{value_kind(other)} (\{expr.source})",
+          )
+        Err(e) => return Err("key: \{e}")
+      }
+  }
+  out.push(@protocol.Record::{
+    timestamp: record.timestamp,
+    key: new_key,
+    value: new_value,
+    headers: record.headers,
+  })
+  Ok(())
+}
+
+///|
+/// Applies one mbel-record node: filter (drop), unnest (one input -> zero or
+/// many), project (new JSON value) and key rewrite. Fail-closed: any parse or
+/// evaluation error fails the whole call; a filter that evaluates to false is
+/// the one intentional drop, and an empty unnest array emits zero rows.
+pub fn apply_record(
+  t : RecordTransform,
+  record : @protocol.Record,
+) -> Result[Array[@protocol.Record], String] {
+  let value = @utf8.decode_lossy(record.value[0:record.value.length()])
+  let parsed = match (Ok(@json.parse(value)) catch { e => Err(e) }) {
+    Ok(json) => json
+    Err(e) => return Err("record value is not JSON: \{e}")
+  }
+  let obj = match parsed {
+    Object(obj) => obj
+    _ => return Err("record value must be a JSON object")
+  }
+  let payload = @mbel_builtin.json_to_value(Json::object(obj))
+  let base_ctx = record_context(payload, None)
+  match t.filter {
+    None => ()
+    Some(expr) =>
+      match eval_record_expr(expr, base_ctx) {
+        Ok(@ast.BoolVal(true)) => ()
+        Ok(@ast.BoolVal(false)) => return Ok([])
+        Ok(other) =>
+          return Err(
+            "filter must evaluate to a boolean, got \{value_kind(other)} (\{expr.source})",
+          )
+        Err(e) => return Err("filter: \{e}")
+      }
+  }
+  let out : Array[@protocol.Record] = []
+  match t.unnest {
+    None =>
+      match emit_record_row(t, record, base_ctx, None, out) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    Some(expr) => {
+      let items = match eval_record_expr(expr, base_ctx) {
+        Ok(@ast.ArrayVal(items)) => items
+        Ok(other) =>
+          return Err(
+            "unnest must evaluate to an array, got \{value_kind(other)} (\{expr.source})",
+          )
+        Err(e) => return Err("unnest: \{e}")
+      }
+      for item in items {
+        let ctx = record_context(payload, Some(item))
+        match emit_record_row(t, record, ctx, Some(item), out) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+    }
+  }
+  Ok(out)
+}

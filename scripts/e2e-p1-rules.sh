@@ -84,22 +84,34 @@ printf '123*45*6789\n987*65*4321\n' > "$WORK/ssn.expect"
 diff -u "$WORK/ssn.expect" "$WORK/ssn.out" || fail "field access output"
 pass "the publish-time probe accepts JSON field access the expression names (T108)"
 
-# ... and the numeric shape is a deliberate widening, not a hole: a
-# comparison on a named numeric key publishes (the probe bound it to a
-# number), while anything that fails on *both* shapes stays rejected
+# ... and check-only (mbel 0.6.1) keeps the static rejections without
+# guessing values: unknown names/functions still fail at publish, while
+# runtime-only failures (a malformed JSON literal, a non-date) publish and
+# then fail closed on the record
 ssn_spec 'get(fromJSON(value), "mph") > 60' "$WORK/spec-numeric.json"
 "$EXE" pipeline apply -f "$WORK/spec-numeric.json" --data-dir "$WORK/numeric-data" \
   > "$WORK/numeric.out" 2>&1 ||
-  { cat "$WORK/numeric.out"; fail "a numeric field comparison should publish under the numeric probe"; }
-for bad in 'fromJSON("a")' 'value + 1' 'fromJSON_missing(value)'; do
+  { cat "$WORK/numeric.out"; fail "a numeric field comparison should publish"; }
+for bad in 'fromJSON_missing(value)'; do
   ssn_spec "$bad" "$WORK/spec-bad-json.json"
   if "$EXE" pipeline apply -f "$WORK/spec-bad-json.json" --data-dir "$WORK/bad-json-data" \
     > "$WORK/bad-json.out" 2>&1; then
-    fail "the widened probe must still reject: $bad"
+    fail "the static check must still reject: $bad"
   fi
   grep -q "rejected" "$WORK/bad-json.out" || fail "rejection of '$bad' lacks reason"
 done
-pass "the widened probe keeps the literal / type / name rejections (T108)"
+for runtime_bad in 'fromJSON("a")' 'date("nope")'; do
+  ssn_spec "$runtime_bad" "$WORK/spec-runtime-bad.json"
+  "$EXE" pipeline apply -f "$WORK/spec-runtime-bad.json" --data-dir "$WORK/bad-json-data" \
+    > "$WORK/runtime-bad.out" 2>&1 ||
+    { cat "$WORK/runtime-bad.out"; fail "runtime-only failure should publish under check-only: $runtime_bad"; }
+  if "$EXE" pipeline run --data-dir "$WORK/bad-json-data" --spec "$WORK/spec-runtime-bad.json" \
+      > "$WORK/runtime-bad-run.out" 2> "$WORK/runtime-bad-run.err"; then
+    fail "runtime-only failure should fail the record: $runtime_bad"
+  fi
+  [ ! -s "$WORK/runtime-bad-run.out" ] || fail "failing runtime expression emitted output: $runtime_bad"
+done
+pass "check-only keeps static rejections; runtime-only failures publish and fail closed (T108)"
 
 # valid rule: uppercase the value
 make_spec 'upper(value)' "$WORK/spec-upper.json"

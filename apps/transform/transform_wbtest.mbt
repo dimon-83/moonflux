@@ -176,14 +176,18 @@ test "validation is use-driven: an unreferenced broken function is accepted" {
 }
 
 ///|
-test "unbounded recursion is rejected at publish time" {
+test "unbounded recursion publishes under check-only and fails closed at runtime" {
   let fns = [
     userfn("ping", ["n"], "if n <= 0 { 0 } else { pong(n - 1) }"),
     userfn("pong", ["n"], "ping(n - 1)"),
   ]
-  // the check evaluates the literal call, so mbel's 256-level cap
-  // fires before any record flows
-  assert_true(compile_with("ping(100000)", fns) is Err(_))
+  // check-only does not execute the literal call; mbel's 256-level cap is
+  // a runtime boundary, and the transform still fails closed on that record
+  let t = match compile_with("ping(100000)", fns) {
+    Ok(t) => t
+    Err(e) => abort("check-only should publish the call: \{e}")
+  }
+  assert_true(apply(t, rec("x")) is Err(_))
 }
 
 ///|
@@ -273,8 +277,14 @@ test "long error text is truncated, short text is untouched" {
     userfn("ping", ["n"], "if n <= 0 { 0 } else { pong(n - 1) }"),
     userfn("pong", ["n"], "ping(n - 1)"),
   ]
-  match compile_with("ping(100000)", fns) {
-    Ok(_) => abort("expected a publish-time rejection")
+  // check-only does not run the call, so deep recursion is a runtime
+  // failure; the error is still bounded by the transform boundary
+  let t = match compile_with("ping(100000)", fns) {
+    Ok(t) => t
+    Err(e) => abort("check-only should publish depth-limited recursion: \{e}")
+  }
+  match apply(t, rec("x")) {
+    Ok(_) => abort("expected a runtime rejection")
     Err(e) => {
       assert_true(e.length() <= MAX_ERROR_CHARS + 40)
       assert_true(e.contains("more chars"))
@@ -284,21 +294,6 @@ test "long error text is truncated, short text is untouched" {
     Ok(_) => abort("expected a rejection")
     Err(e) => assert_true(!e.contains("more chars"))
   }
-}
-
-///|
-test "the probe names the keys the expression itself mentions" {
-  assert_eq(probe_keys("upper(value)").length(), 0)
-  // only the JSON-safe literals become keys, in first-seen order, once
-  let keys = probe_keys("concat(\"ssn\", get(fromJSON(value), \"ssn\"))")
-  assert_eq(keys, ["ssn"])
-  // separators and operators are not field names, so they are dropped
-  assert_true(!probe_keys("replace(value, \"-\", \"*\")").contains("*"))
-  assert_eq(probe_value("upper(value)", false), "{}")
-  assert_eq(probe_value("upper(value)", true), "{}")
-  assert_eq(probe_value("concat(\"ssn\")", false), "{\"ssn\":\"ssn\"}")
-  // the numeric shape exists so that numeric fields can publish at all
-  assert_eq(probe_value("concat(\"ssn\")", true), "{\"ssn\":1}")
 }
 
 ///|
@@ -336,10 +331,10 @@ test "JSON field access publishes when the expression names its keys" {
 }
 
 ///|
-test "a date-shaped probe publishes calendar expressions over JSON fields" {
-  // the field-name string probe makes `date("ts")` fail: a field value is
-  // a date at run time, not the field's own name. The date probe is the
-  // third shape, and this expression must publish and transform.
+test "check-only publishes calendar and JSONPath expressions; runtime errors stay fail-closed" {
+  // mbel 0.6.1's check_expr_checked validates syntax, types, calls and
+  // exposed names without evaluating, so a JSONPath lookup or a calendar
+  // parse cannot be rejected by a guessed probe value.
   assert_true(
     compile_with("day(date(get(fromJSON(value), \"ts\")))", []) is Ok(_),
   )
@@ -349,6 +344,9 @@ test "a date-shaped probe publishes calendar expressions over JSON fields" {
       [],
     )
     is Ok(_),
+  )
+  assert_true(
+    compile_with("to_json(json_path_query(value, \"$.a.b[*]\"))", []) is Ok(_),
   )
   let t = match
     compile_with(
@@ -363,21 +361,35 @@ test "a date-shaped probe publishes calendar expressions over JSON fields" {
     Err(e) => abort("apply: \{e}")
   }
   assert_eq(out, "2024-01-02")
-  // a genuine literal error still fails every shape
-  assert_true(compile_with("date(\"nope\")", []) is Err(_))
+  // runtime-only failures publish and fail closed per record instead
+  let bad_date = match compile_with("date(\"nope\")", []) {
+    Ok(t) => t
+    Err(e) => abort("date literal should publish under check-only: \{e}")
+  }
+  assert_true(apply(bad_date, rec("x")) is Err(_))
+  let jp = match
+    compile_with("to_json(json_path_query(value, \"$.a.b[*]\"))", []) {
+    Ok(t) => t
+    Err(e) => abort("jsonpath should publish under check-only: \{e}")
+  }
+  let jp_out = match apply(jp, rec("{\"a\":{\"b\":[1,2]}}")) {
+    Ok(record) => @utf8.decode_lossy(record.value[0:record.value.length()])
+    Err(e) => abort("apply: \{e}")
+  }
+  assert_eq(jp_out, "[1,2]")
 }
 
 ///|
-test "the probe widens what publishes without losing a rejection" {
-  // a literal that is not JSON is a publish-time error, probe or not
-  assert_true(compile_with("fromJSON(\"nope\")", []) is Err(_))
-  // a type violation that holds under *every* probe shape is still
-  // caught: `value` is a string under both, so adding a number cannot
-  // type-check. (Arithmetic on a *named* key is allowed on purpose —
-  // the numeric shape exists precisely so a JSON number can be used as
-  // one; the runtime still fails closed if a record disagrees.)
-  assert_true(compile_with("value + 1", []) is Err(_))
-  // an unknown name is still caught (the probe does not invent those)
+test "check-only keeps static rejections and leaves runtime failures to runtime" {
+  // unknown names and functions remain publish-time errors
   assert_true(compile_with("no_such_fn(value)", []) is Err(_))
   assert_true(compile_with("fromJSON_missing(value)", []) is Err(_))
+  // runtime-only failures now publish and fail closed per record
+  for expr in ["fromJSON(\"nope\")", "date(\"nope\")"] {
+    let t = match compile_with(expr, []) {
+      Ok(t) => t
+      Err(e) => abort("check-only should publish \{expr}: \{e}")
+    }
+    assert_true(apply(t, rec("x")) is Err(_))
+  }
 }

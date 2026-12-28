@@ -15,7 +15,7 @@ moon test --target wasm-gc          # 174 项（内核全后端）
 scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.sh fast 跳过 E2E
 ```
 
-- **`moon update` 是首次克隆的前置步骤**（CI 首跑实测）：唯一的依赖 `dimon-83/mbel@0.6.0` 的**源码已随仓库 vendored** 在 `.mooncakes/`（随 git 追踪），但 moon 解析依赖仍要过 registry 索引——索引不在时每条 moon 命令都报 `Failed to resolve registry dependency dimon-83/mbel: module was not found in the registry`（`--frozen` 也一样失败）。moon 自己会提示 `you may need to run 'moon update'`。
+- **`moon update` 是首次克隆的前置步骤**（CI 首跑实测）：唯一的依赖 `dimon-83/mbel@0.6.1` 的**源码已随仓库 vendored** 在 `.mooncakes/`（随 git 追踪），但 moon 解析依赖仍要过 registry 索引——索引不在时每条 moon 命令都报 `Failed to resolve registry dependency dimon-83/mbel: module was not found in the registry`（`--frozen` 也一样失败）。moon 自己会提示 `you may need to run 'moon update'`。
 - **工具链必须与 CI 同版本**（决策 51）：CI 装 MoonBit 的 `latest`（版本化下载 URL 被 CDN 403，钉不住旧版），仓库的格式以该版本为准——两个格式器方向相反（新版给结构体字面量补尾随逗号、旧版删掉），因此**旧版本地工具链会让 `moon fmt --check` 朝相反方向报红**，`moon info` 也会把这些 `.mbti` 改回去。升级一条命令：`moon upgrade`（升级后重跑 `scripts/gates.sh fast` 确认 12 步绿）。
 
 - CLI 是**单二进制多子命令**：`serve`（单机 all-in-one）、`spu`（数据节点）、`sc`（控制面）加上各运维子命令，都从同一个 `cli.exe` 出。

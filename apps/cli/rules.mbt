@@ -26,6 +26,8 @@ priv enum CompiledNode {
   /// process on purpose. Its determinism is a spec-level choice (live,
   /// record or replay), never an accident.
   Callout(Callout)
+  /// A record-level mbel node (mbel-record): filter/project/unnest/key.
+  Record(@transform.RecordTransform)
 }
 
 ///|
@@ -82,6 +84,7 @@ fn resolved_function_sets(
       @spec.RegexTransform(_pattern, _invert) => ""
       // a callout is host-side IO: it references no function set
       @spec.CalloutTransform(_callout) => ""
+      @spec.RecordTransform(spec) => spec.functions
     }
     if name != "" {
       let mut seen = false
@@ -112,6 +115,28 @@ fn resolved_function_sets(
 /// local metadata store first: the set's functions are registered
 /// before the publish-time static check, so a reference to a name the
 /// set does not define is rejected at apply (README 决策 30).
+fn resolve_rule_functions(
+  store : MetadataStore,
+  set_name : String,
+) -> Result[Array[@transform.RuleFunction], String] {
+  let functions : Array[@transform.RuleFunction] = []
+  if set_name != "" {
+    let set = match get_function_set(store, set_name) {
+      Ok(set) => set
+      Err(e) => return Err("function set \{set_name}: \{e}")
+    }
+    for f in set.functions {
+      functions.push(@transform.RuleFunction::{
+        name: f.name,
+        params: f.params,
+        body: f.body,
+      })
+    }
+  }
+  Ok(functions)
+}
+
+///|
 fn compile_node(
   store : MetadataStore,
   data_dir : String,
@@ -119,23 +144,30 @@ fn compile_node(
 ) -> Result[CompiledNode, String] {
   match t {
     ExprTransform(expr, set_name) => {
-      let functions : Array[@transform.RuleFunction] = []
-      if set_name != "" {
-        let set = match get_function_set(store, set_name) {
-          Ok(set) => set
-          Err(e) => return Err("function set \{set_name}: \{e}")
-        }
-        for f in set.functions {
-          functions.push(@transform.RuleFunction::{
-            name: f.name,
-            params: f.params,
-            body: f.body,
-          })
-        }
+      let functions = match resolve_rule_functions(store, set_name) {
+        Ok(functions) => functions
+        Err(e) => return Err(e)
       }
       match @transform.compile_with(expr, functions) {
         Ok(compiled) => Ok(Mbel(compiled))
         Err(e) => Err("transform \"\{expr}': \{e}")
+      }
+    }
+    RecordTransform(spec) => {
+      let functions = match resolve_rule_functions(store, spec.functions) {
+        Ok(functions) => functions
+        Err(e) => return Err(e)
+      }
+      match
+        @transform.compile_record(
+          spec.filter,
+          spec.project,
+          spec.unnest,
+          spec.key,
+          functions,
+        ) {
+        Ok(compiled) => Ok(Record(compiled))
+        Err(e) => Err("mbel-record: \{e}")
       }
     }
     CalloutTransform(c) =>
@@ -305,6 +337,19 @@ fn apply_nodes(
           match @transform.apply(t, r) {
             Ok(next) => out.push(next)
             Err(e) => return Err("mbel: \{e}")
+          }
+        }
+        current = out
+      }
+      Record(rt) => {
+        let out : Array[@protocol.Record] = []
+        for r in current {
+          match @transform.apply_record(rt, r) {
+            Ok(rows) =>
+              for row in rows {
+                out.push(row)
+              }
+            Err(e) => return Err("mbel-record: \{e}")
           }
         }
         current = out

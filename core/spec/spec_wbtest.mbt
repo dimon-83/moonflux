@@ -116,6 +116,50 @@ test "mqtt sources and sinks parse, and their urls are validated at apply time" 
 }
 
 ///|
+test "mbel-record transform parses filter/project/unnest/key/functions" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":[{\"type\":\"mbel-record\",\"filter\":\"payload.ok == true\",\"project\":{\"id\":\"payload.id\"},\"unnest\":\"payload.items\",\"key\":\"payload.id\",\"functions\":\"fns\"}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Ok(spec) => {
+      assert_eq(spec.transforms.length(), 1)
+      match spec.transforms[0] {
+        RecordTransform(r) => {
+          assert_eq(r.filter, Some("payload.ok == true"))
+          assert_eq(r.project, [("id", "payload.id")])
+          assert_eq(r.unnest, Some("payload.items"))
+          assert_eq(r.key, Some("payload.id"))
+          assert_eq(r.functions, "fns")
+        }
+        _ => abort("expected RecordTransform")
+      }
+    }
+    Err(errors) => abort("mbel-record spec rejected: \{errors}")
+  }
+}
+
+///|
+test "mbel-record rejects an empty node and bad field shapes" {
+  let base = "\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":[%s],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}"
+  let empty = "{" +
+    "\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":[{\"type\":\"mbel-record\"}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(empty) {
+    Err(errors) => assert_eq(errors[0].code, "missing-field")
+    Ok(_) => abort("empty mbel-record accepted")
+  }
+  let bad_project = "{" +
+    "\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":[{\"type\":\"mbel-record\",\"project\":{\"a\":1}}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(bad_project) {
+    Err(errors) => assert_eq(errors[0].code, "bad-type")
+    Ok(_) => abort("non-string project accepted")
+  }
+  let unknown = "{" +
+    "\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":[{\"type\":\"mbel-record\",\"filter\":\"true\",\"bogus\":1}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(unknown) {
+    Err(errors) => assert_eq(errors[0].code, "unknown-field")
+    Ok(_) => abort("unknown mbel-record key accepted")
+  }
+}
+
+///|
 test "unknown fields rejected at every level" {
   let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\",\"bogus\":1},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"p\",\"extra\":true},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"},\"wat\":1},\"top\":2}"
   match parse_spec(text) {

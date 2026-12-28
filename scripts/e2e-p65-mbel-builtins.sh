@@ -8,8 +8,8 @@
 #   1. string/hash/math builtins over JSON record fields (md5, substring,
 #      regexp_replace, 2-arg round) — original types preserved by fromPairs
 #   2. datetime builtins over a JSON date field (date/format_time/day/
-#      day_of_week): the field-name probe shape cannot parse "ts" as a date;
-#      the date-shaped probe publishes it, and runtime reads the real time
+#      day_of_week): check-only publish validates without guessing a value,
+#      and runtime reads the real time
 #   3. array/cast/null builtins (sequence, array_cardinality,
 #      array_intersect, cast, isnull, coalesce)
 #   4. JSON builtins (json_path_query) over a JSON literal
@@ -77,7 +77,7 @@ pass "1. md5/substring/regexp_replace/2-arg round run over JSON fields and keep 
 EXPR2='format_time(date(get(fromJSON(value), "ts")), "yyyy-MM-dd") + ":" + string(day(date(get(fromJSON(value), "ts")))) + ":" + string(day_of_week(date(get(fromJSON(value), "ts"))))'
 write_spec "$WORK/dates.json" "p65-dates" "$EXPR2"
 "$EXE" pipeline run --data-dir "$WORK/d2" --spec "$WORK/dates.json" > "$WORK/dates.out" 2> "$WORK/dates.err" ||
-  { tail -5 "$WORK/dates.err" >&2; fail "2: datetime pipeline failed (date-shaped probe?)"; }
+  { tail -5 "$WORK/dates.err" >&2; fail "2: datetime pipeline failed"; }
 python3 - "$WORK/dates.out" <<'PY' || fail "2: datetime results are wrong"
 import sys
 rows = [l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip()]

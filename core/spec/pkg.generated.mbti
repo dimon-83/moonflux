@@ -43,6 +43,15 @@ pub(all) struct PipelineSpec {
 }
 
 #derive(Eq, Show, @debug.Debug)
+pub(all) struct RecordSpec {
+  filter : String?
+  project : Array[(String, String)]
+  unnest : String?
+  key : String?
+  functions : String
+}
+
+#derive(Eq, Show, @debug.Debug)
 pub(all) enum SinkSpec {
   StdoutSink
   HttpSink(String, Array[(String, String)], String)
@@ -81,6 +90,7 @@ pub(all) enum TransformSpec {
   ScalarTransform(String)
   RegexTransform(String, Bool)
   CalloutTransform(CalloutSpec)
+  RecordTransform(RecordSpec)
 }
 
 // Type aliases

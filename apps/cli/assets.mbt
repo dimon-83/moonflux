@@ -596,5 +596,6 @@ fn transform_function_set(t : @spec.TransformSpec) -> String {
     @spec.RegexTransform(_pattern, _invert) => ""
     // a callout is host-side IO: it references no function set
     @spec.CalloutTransform(_callout) => ""
+    @spec.RecordTransform(spec) => spec.functions
   }
 }

@@ -434,6 +434,31 @@ pub(all) enum TransformSpec {
   /// nobody chose, and "it happened to work when I ran it" is not a
   /// property a pipeline can be gated on.
   CalloutTransform(CalloutSpec)
+  /// A record-level mbel node: filter and/or project, optional unnest (one
+  /// input record -> many) and key rewrite. Expressions see `payload` (the
+  /// decoded JSON object), `meta` (key/timestamp/headers_count) and, inside
+  /// an unnest, `item`. This is a host mbel node (trusted expression asset),
+  /// not a WASM operator; expressions stay the single mbel surface.
+  RecordTransform(RecordSpec)
+}
+
+///|
+/// Configuration of an `mbel-record` transform. Every expression field is
+/// optional, but at least one of filter/project/unnest/key must be present
+/// (a node that does nothing is a spec error, not a silent identity).
+#derive(Debug, Eq, Show)
+pub(all) struct RecordSpec {
+  /// Boolean expression over the input record; false drops the record.
+  filter : String?
+  /// Output field name -> expression, in source order. The value is the
+  /// JSON encoding of the expression result.
+  project : Array[(String, String)]
+  /// Expression yielding an array; each element becomes one output record.
+  unnest : String?
+  /// Expression yielding a string; replaces the output record key.
+  key : String?
+  /// Optional function-set name, like ExprTransform's second field.
+  functions : String
 }
 
 ///|
@@ -609,6 +634,181 @@ fn expect_fixed_string(
         code: "missing-field",
         message: "required",
       })
+  }
+}
+
+///|
+/// Parses one `mbel-record` transform. Every expression is optional, but
+/// at least one of filter/project/unnest/key must be present; an empty
+/// expression, a non-string project value or an unknown key is a spec error
+/// here rather than a surprise while the pipeline runs.
+fn parse_record_spec(
+  t : Map[String, Json],
+  path : String,
+  errors : Array[SpecError],
+) -> RecordSpec? {
+  let mut valid = true
+  let filter : String? = match t.get("filter") {
+    None => None
+    Some(String(s)) =>
+      if s.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.filter",
+          code: "bad-value",
+          message: "filter must not be empty",
+        })
+        valid = false
+        None
+      } else {
+        Some(s)
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.filter",
+        code: "bad-type",
+        message: "filter must be a string expression",
+      })
+      valid = false
+      None
+    }
+  }
+  let project : Array[(String, String)] = match t.get("project") {
+    None => []
+    Some(Object(m)) => {
+      let out : Array[(String, String)] = []
+      for pair in m {
+        let (name, value) = pair
+        if name.length() == 0 {
+          errors.push(SpecError::{
+            path: "\{path}.project",
+            code: "bad-value",
+            message: "project field names must not be empty",
+          })
+          valid = false
+        } else {
+          match value {
+            String(expr) =>
+              if expr.length() == 0 {
+                errors.push(SpecError::{
+                  path: "\{path}.project.\{name}",
+                  code: "bad-value",
+                  message: "project expressions must not be empty",
+                })
+                valid = false
+              } else {
+                out.push((name, expr))
+              }
+            _ => {
+              errors.push(SpecError::{
+                path: "\{path}.project.\{name}",
+                code: "bad-type",
+                message: "project values must be expression strings",
+              })
+              valid = false
+            }
+          }
+        }
+      }
+      out
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.project",
+        code: "bad-type",
+        message: "project must be an object mapping field names to expressions",
+      })
+      valid = false
+      []
+    }
+  }
+  let unnest : String? = match t.get("unnest") {
+    None => None
+    Some(String(s)) =>
+      if s.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.unnest",
+          code: "bad-value",
+          message: "unnest must not be empty",
+        })
+        valid = false
+        None
+      } else {
+        Some(s)
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.unnest",
+        code: "bad-type",
+        message: "unnest must be a string expression",
+      })
+      valid = false
+      None
+    }
+  }
+  let key : String? = match t.get("key") {
+    None => None
+    Some(String(s)) =>
+      if s.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.key",
+          code: "bad-value",
+          message: "key must not be empty",
+        })
+        valid = false
+        None
+      } else {
+        Some(s)
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.key",
+        code: "bad-type",
+        message: "key must be a string expression",
+      })
+      valid = false
+      None
+    }
+  }
+  let functions = match t.get("functions") {
+    None => ""
+    Some(String(name)) =>
+      if name.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.functions",
+          code: "bad-value",
+          message: "functions must name a function set",
+        })
+        valid = false
+        ""
+      } else {
+        name
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.functions",
+        code: "bad-type",
+        message: "functions must be a string (a function set name)",
+      })
+      valid = false
+      ""
+    }
+  }
+  if valid &&
+    filter is None &&
+    project.length() == 0 &&
+    unnest is None &&
+    key is None {
+    errors.push(SpecError::{
+      path,
+      code: "missing-field",
+      message: "mbel-record needs at least one of filter, project, unnest or key",
+    })
+    valid = false
+  }
+  if valid {
+    Some(RecordSpec::{ filter, project, unnest, key, functions, })
+  } else {
+    None
   }
 }
 
@@ -1169,6 +1369,7 @@ fn parse_body(
             [
               "type", "expr", "functions", "module", "config", "function", "pattern",
               "invert", "method", "url", "body", "headers", "mode", "cassette", "timeout_ms",
+              "filter", "project", "unnest", "key",
             ],
             errors,
           )
@@ -1497,11 +1698,16 @@ fn parse_body(
                 (_, _, _, _, _, _) => ()
               }
             }
+            Some(String("mbel-record")) =>
+              match parse_record_spec(t, path, errors) {
+                Some(spec) => out.push(RecordTransform(spec))
+                None => ()
+              }
             Some(String(other)) =>
               errors.push(SpecError::{
                 path: "\{path}.type",
                 code: "bad-value",
-                message: "unknown transform type \"\{other}\" (supported: expr, wasm, scalar, regex, callout)",
+                message: "unknown transform type \"\{other}\" (supported: expr, wasm, scalar, regex, callout, mbel-record)",
               })
             _ =>
               errors.push(SpecError::{

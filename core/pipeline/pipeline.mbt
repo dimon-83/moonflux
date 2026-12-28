@@ -110,6 +110,11 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
         )
       CalloutTransform(c) =>
         ("host-io", "http callout: \{c.mode} \{c.method} \{c.url}")
+      RecordTransform(spec) =>
+        (
+          "mbel",
+          "mbel-record: filter=\{match spec.filter { Some(e) => e; None => "-" }} project=\{spec.project.length()} unnest=\{match spec.unnest { Some(e) => e; None => "-" }} key=\{match spec.key { Some(e) => e; None => "-" }}",
+        )
     }
     processes.push(Process::{
       name: "transform-\{i}",

@@ -3,7 +3,10 @@
 
 import {
   "dimon-83/mbel/ast",
+  "dimon-83/mbel/builtin" @mbel_builtin,
   "dimon-83/mbel/engine" @mengine,
+  "dimon-83/mbel/evaluator",
   "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
   "moonflux/core/protocol",
 }

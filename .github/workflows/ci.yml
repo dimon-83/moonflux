@@ -66,7 +66,7 @@ jobs:
           path: ~/.moon/registry
           key: moon-registry-${{ runner.os }}
       - name: Fetch the MoonBit registry index
-        # The single dependency's sources (dimon-83/mbel@0.6.0) are
+        # The single dependency's sources (dimon-83/mbel@0.6.1) are
         # vendored under .mooncakes/ and tracked in git, but moon still
         # resolves through the registry index, which a fresh runner does
         # not have: the first run failed all ten legs with "module was

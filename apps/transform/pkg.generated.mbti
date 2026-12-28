@@ -20,9 +20,13 @@ pub fn apply(Transform, @protocol.Record) -> Result[@protocol.Record, String]
 
 pub fn apply_chain(Array[Transform], @protocol.Record) -> Result[@protocol.Record, String]
 
+pub fn apply_record(RecordTransform, @protocol.Record) -> Result[Array[@protocol.Record], String]
+
 pub fn check_purity(String) -> Result[Unit, String]
 
 pub fn compile(String) -> Result[Transform, String]
+
+pub fn compile_record(String?, Array[(String, String)], String?, String?, Array[RuleFunction]) -> Result[RecordTransform, String]
 
 pub fn compile_with(String, Array[RuleFunction]) -> Result[Transform, String]
 
@@ -31,6 +35,13 @@ pub fn validate_functions(Array[RuleFunction]) -> Result[Unit, String]
 // Errors
 
 // Types and methods
+pub struct RecordTransform {
+  filter : Transform?
+  unnest : Transform?
+  key : Transform?
+  project : Array[(String, Transform)]
+}
+
 #derive(Eq, Show, @debug.Debug)
 pub(all) struct RuleFunction {
   name : String
