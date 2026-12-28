@@ -59,6 +59,7 @@ pub(all) struct PipelineSpec {
   state : String?
   watermark_idle_ms : Int64?
   watermark_eof_flush : Bool
+  outbox : Bool
 }
 
 #derive(Eq, Show, @debug.Debug)

@@ -2054,6 +2054,21 @@ fn pull_extra_rights(
 }
 
 ///|
+fn outbox_seq_key(pipeline : String) -> String {
+  "__moonflux_host__/outbox/\{pipeline}/seq"
+}
+
+///|
+fn outbox_sink_key(pipeline : String, seq : Int64, idx : Int32) -> String {
+  "__moonflux_host__/outbox/\{pipeline}/batch/\{seq}/\{idx}"
+}
+
+///|
+fn outbox_idempotency_key(pipeline : String, seq : Int64) -> String {
+  "\{pipeline}:\{seq}"
+}
+
+///|
 /// Flushes one batch to every sink. Progress is per sink for this batch: a
 /// sink that already succeeded is never called again while retrying the ones
 /// that failed. The returned false only means the run was asked to stop while
@@ -2061,26 +2076,76 @@ fn pull_extra_rights(
 fn BatchDelivery::flush_sinks(
   self : BatchDelivery,
   records : Array[@protocol.Record],
-) -> Bool {
+  seq : Int64,
+) -> Result[Bool, String] {
   if records.length() == 0 {
-    return true
+    return Ok(true)
   }
   let done : Array[Bool] = []
-  for _ in self.sinks {
-    done.push(false)
+  if self.outbox_enabled {
+    let ctx = match self.state {
+      Some(ctx) => ctx
+      None => return Err("outbox requires a state topic")
+    }
+    for i = 0; i < self.sinks.length(); i = i + 1 {
+      let key = outbox_sink_key(self.applied.pipeline, seq, i)
+      done.push(ctx.value(key) is Some(_))
+    }
+  } else {
+    for _ in self.sinks {
+      done.push(false)
+    }
   }
-  let mut remaining = self.sinks.length()
+  let mut remaining = 0
+  for d in done {
+    if !d {
+      remaining = remaining + 1
+    }
+  }
+  if remaining == 0 {
+    return Ok(true)
+  }
+  let payload : Array[@protocol.Record] = if self.outbox_enabled {
+    let key = outbox_idempotency_key(self.applied.pipeline, seq)
+    let out : Array[@protocol.Record] = []
+    for r in records {
+      let hs : Array[(Bytes, Bytes)] = []
+      for h in r.headers {
+        hs.push(h)
+      }
+      hs.push((@utf8.encode("moonflux-idempotency-key"), @utf8.encode(key)))
+      out.push(@protocol.Record::{
+        timestamp: r.timestamp,
+        key: r.key,
+        value: r.value,
+        headers: hs,
+      })
+    }
+    out
+  } else {
+    records
+  }
   while remaining > 0 {
     if cli_term_requested() != 0 {
-      return false
+      return Ok(false)
     }
     for i, sink in self.sinks {
       if done[i] {
         continue
       }
-      match (sink.flush)(records) {
+      match (sink.flush)(payload) {
         Ok(_) => {
           self.sink_retries[i].recovered("sink \{sink.name}")
+          if self.outbox_enabled {
+            let entry = @operator.StateEntry::{
+              key: @utf8.encode(outbox_sink_key(self.applied.pipeline, seq, i)),
+              value: b"1",
+            }
+            match commit_state(self.state, [entry], None) {
+              Ok(_) => ()
+              Err(e) => return Err("outbox: \{e}")
+            }
+          }
           done[i] = true
           remaining = remaining - 1
         }
@@ -2088,7 +2153,7 @@ fn BatchDelivery::flush_sinks(
       }
     }
   }
-  true
+  Ok(true)
 }
 
 ///|
@@ -2103,6 +2168,8 @@ priv struct BatchDelivery {
   plane : RuntimePlane
   sink_retries : Array[RetryState]
   mut last_activity_ms : Int64
+  outbox_enabled : Bool
+  mut batch_seq : Int64
 }
 
 ///|
@@ -2117,6 +2184,23 @@ fn BatchDelivery::new(
   for _ in sinks {
     retries.push(RetryState::new())
   }
+  let mut seq = 0L
+  if applied.spec.outbox {
+    match state {
+      Some(ctx) =>
+        match ctx.value(outbox_seq_key(applied.pipeline)) {
+          Some(value) => {
+            let text = @utf8.decode_lossy(value[0:value.length()])
+            match (Ok(@string.parse_int(text)) catch { e => Err(e) }) {
+              Ok(n) => seq = n.to_int64()
+              Err(_) => fail("outbox: saved batch sequence is not a number")
+            }
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }
   BatchDelivery::{
     chain,
     state,
@@ -2125,7 +2209,32 @@ fn BatchDelivery::new(
     plane,
     sink_retries: retries,
     last_activity_ms: now_ms(),
+    outbox_enabled: applied.spec.outbox,
+    batch_seq: seq,
   }
+}
+
+///|
+/// Adds the end-of-batch outbox cleanup and sequence advance to the state
+/// batch that is committed with the operator state/progress.
+fn BatchDelivery::stage_outbox_end(
+  self : BatchDelivery,
+  staged : Array[@operator.StateEntry],
+  seq : Int64,
+) -> Unit {
+  if !self.outbox_enabled {
+    return
+  }
+  for i = 0; i < self.sinks.length(); i = i + 1 {
+    staged.push(@operator.StateEntry::{
+      key: @utf8.encode(outbox_sink_key(self.applied.pipeline, seq, i)),
+      value: b"",
+    })
+  }
+  staged.push(@operator.StateEntry::{
+    key: @utf8.encode(outbox_seq_key(self.applied.pipeline)),
+    value: @utf8.encode((seq + 1L).to_string()),
+  })
 }
 
 ///|
@@ -2191,18 +2300,23 @@ fn BatchDelivery::deliver(
       Err(e) => return Err("dead_letter: \{e}")
     }
   }
+  let seq = self.batch_seq
   if batch.records.length() > 0 {
-    if !self.flush_sinks(batch.records) {
-      return Ok(false)
+    match self.flush_sinks(batch.records, seq) {
+      Ok(true) => ()
+      Ok(false) => return Ok(false)
+      Err(e) => return Err(e)
     }
   }
   for e in stage_extra_entries(feeds) {
     batch.staged.push(e)
   }
+  self.stage_outbox_end(batch.staged, seq)
   match commit_state(self.state, batch.staged, progress) {
     Ok(_) => ()
     Err(e) => return Err("state: \{e}")
   }
+  self.batch_seq = seq + 1L
   confirm_extra_feeds(feeds)
   self.last_activity_ms = now_ms()
   Ok(true)
@@ -2251,15 +2365,20 @@ fn BatchDelivery::maybe_idle_watermark(
       Err(e) => return Err("dead_letter: \{e}")
     }
   }
+  let seq = self.batch_seq
   if batch.records.length() > 0 {
-    if !self.flush_sinks(batch.records) {
-      return Ok(false)
+    match self.flush_sinks(batch.records, seq) {
+      Ok(true) => ()
+      Ok(false) => return Ok(false)
+      Err(e) => return Err(e)
     }
   }
+  self.stage_outbox_end(batch.staged, seq)
   match commit_state(self.state, batch.staged, None) {
     Ok(_) => ()
     Err(e) => return Err("state: \{e}")
   }
+  self.batch_seq = seq + 1L
   Ok(true)
 }
 

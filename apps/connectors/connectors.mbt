@@ -316,7 +316,27 @@ pub fn http_sink(
         body.write_bytes(@utf8.encode(line[0:line.length()]))
         body.write_byte(b'\n')
       }
-      match http_post(url, body.to_bytes(), headers, ca) {
+      // A batch's idempotency key rides on the records (stamped by the host
+      // outbox). Forward it as a stable HTTP header so the receiver can dedup.
+      let mut idem : String? = None
+      for r in records {
+        for h in r.headers {
+          let (k, v) = h
+          if @utf8.decode_lossy(k[0:k.length()]) == "moonflux-idempotency-key" {
+            idem = Some(@utf8.decode_lossy(v[0:v.length()]))
+          }
+        }
+      }
+      let req_headers : Array[(String, String)] = match idem {
+        Some(v) => {
+          let extra : Array[(String, String)] = [
+            ("X-Moonflux-Idempotency-Key", v),
+          ]
+          headers + extra
+        }
+        None => headers
+      }
+      match http_post(url, body.to_bytes(), req_headers, ca) {
         Ok(_) => Ok(())
         Err(e) => Err("POST \{url}: \{e}")
       }

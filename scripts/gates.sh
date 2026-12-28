@@ -364,6 +364,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p89-aggregate-sliding-ops.sh" scripts/e2e-p89-aggregate-sliding-ops.sh
   # explicit watermark channel: EOF flush and host idle watermark
   step "e2e-p90-watermark-close.sh" scripts/e2e-p90-watermark-close.sh
+  # per-sink outbox: idempotency key and crash resume
+  step "e2e-p91-outbox-idempotency.sh" scripts/e2e-p91-outbox-idempotency.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

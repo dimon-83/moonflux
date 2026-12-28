@@ -648,6 +648,10 @@ pub(all) struct PipelineSpec {
   /// inputs are exhausted. Off by default so existing streaming/file semantics
   /// stay unchanged until the spec asks for it.
   watermark_eof_flush : Bool
+  /// Explicit per-sink outbox: batch/sink delivery progress lives in the state
+  /// topic so a crash resumes only unfinished sinks, and each batch carries a
+  /// stable idempotency key for receivers that deduplicate.
+  outbox : Bool
 }
 
 ///|
@@ -1173,7 +1177,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
           body,
           [
             "source", "sources", "transforms", "topic", "sink", "sinks", "state",
-            "dead_letter", "watermark",
+            "dead_letter", "watermark", "delivery",
           ],
           errors,
         )
@@ -1203,6 +1207,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             dead_letter,
             watermark_idle_ms,
             watermark_eof_flush,
+            outbox,
           ),
         ),
       ) => {
@@ -1229,6 +1234,13 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             message: "mbel-record on_error=\"dead_letter\" requires spec.dead_letter.topic",
           })
         }
+        if outbox && state is None {
+          errors.push(SpecError::{
+            path: "$.spec.delivery.outbox",
+            code: "missing-field",
+            message: "outbox requires spec.state.topic (delivery progress lives in the state topic)",
+          })
+        }
         if errors.is_empty() {
           Ok(PipelineSpec::{
             metadata_name: name,
@@ -1242,6 +1254,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             dead_letter,
             watermark_idle_ms,
             watermark_eof_flush,
+            outbox,
           })
         } else {
           Err(errors)
@@ -1839,6 +1852,7 @@ fn parse_body(
   String?,
   Int64?,
   Bool,
+  Bool,
 )? {
   let watermark_idle_ms : Int64? = match body.get("watermark") {
     None => None
@@ -1914,6 +1928,33 @@ fn parse_body(
         })
       }
     _ => ()
+  }
+  let outbox : Bool = match body.get("delivery") {
+    None => false
+    Some(Object(d)) => {
+      reject_unknown_keys("$.spec.delivery", d, ["outbox"], errors)
+      match d.get("outbox") {
+        None => false
+        Some(True) => true
+        Some(False) => false
+        Some(_) => {
+          errors.push(SpecError::{
+            path: "$.spec.delivery.outbox",
+            code: "bad-type",
+            message: "outbox must be a boolean",
+          })
+          false
+        }
+      }
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "$.spec.delivery",
+        code: "bad-type",
+        message: "must be an object {\"outbox\": <bool>}",
+      })
+      false
+    }
   }
   // source
   let source : SourceSpec? = match body.get("source") {
@@ -2594,7 +2635,7 @@ fn parse_body(
       Some(
         (
           source, sources, transforms, topic, sink, sinks, state, dead_letter, watermark_idle_ms,
-          watermark_eof_flush,
+          watermark_eof_flush, outbox,
         ),
       )
     }
