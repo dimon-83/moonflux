@@ -1,6 +1,6 @@
 # FlowSpec v1：声明式流水线（M1）
 
-> **定位**：Mesa/数据平台插件面向作者的高层 Pipeline DSL：一份文档声明数据源、数据结构、规则、规则到算子的编译、步骤、结果、结果保存与结果事件订阅。**规约依据**：AGENTS.md §1（spec-first）、§8.1（算子沙箱）；**边界声明**：M1 已实现单源、`consecutive` 规则、单步、append-only topic 结果、webhook 订阅；M3 在此基础上允许**多个 `sources`**（规则 `input` 选主/左源，其余为 join 右源）与可选顶层 **`transforms`**（仅 `mbel-record`/`join`，按顺序在规则算子之前）。视图/Mesa bridge、多步 DAG、`flow`/`mesa-command` 订阅、batch 模式、聚合/join 作为规则 kind、多结果仍按名拒绝。
+> **定位**：Mesa/数据平台插件面向作者的高层 Pipeline DSL：一份文档声明数据源、数据结构、规则、规则到算子的编译、步骤、结果、结果保存与结果事件订阅。**规约依据**：AGENTS.md §1（spec-first）、§8.1（算子沙箱）；**边界声明**：M1 已实现单源、`consecutive` 规则、单步、append-only topic 结果、webhook 订阅；M3 在此基础上允许**多个 `sources`**（规则 `input` 选主/左源，其余为 join 右源）与可选顶层 **`transforms`**（仅 `mbel-record`/`join`，按顺序在规则算子之前）。后续已实现多规则/多结果、共享多 sink、topic/group source、`aggregate` 规则（含 sliding/collect/stddev/HAVING）、join topic/group 附加源；仍未实现 `view`/Mesa bridge、多步 DAG、`flow`/`mesa-command` 订阅、batch 模式、完全无本地 `data-dir` 的 cluster-data FlowSpec；FlowSpec 尚未暴露 `watermark` 与 `delivery.outbox`。
 
 ## 1. 一份文档
 

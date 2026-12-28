@@ -2,13 +2,19 @@
 
 > **定位**：项目的**进度管理**单一真相——分阶段路线图、每阶段的交付物与门禁证据、已达成的里程碑清单与后续排期。**规约依据**：AGENTS.md §2（阶段与门禁，工程纪律口径）；**边界声明**：README 只保留路线图**摘要**并链接到这里（2026-09-17 文档重构，决策 37）；阶段推进的门禁必须可证伪、可复现，"看起来能跑"不计数（AGENTS.md §2）。
 >
-> **日期**：2026-10-10 · 状态：P0–P29 全部达成 · 门禁全套 54 步绿（native 314 / wasm-gc 210 / 算子 7）· CI 已接线（`fast` Linux 随推送首绿，`full` macOS 手动）
+> **日期**：2026-12-29 · 状态：P0–P29 全部达成；FlowSpec v1 及其后续、README 决策 160–166 已落地 · 本地 `gates.sh fast` 19/19（native 388 / wasm-gc 267 / js editor-kernel 14；本轮另跑 26 条 E2E 回归）· CI 已接线（`fast` Linux 随推送；`full` macOS 与 `full-linux` ubuntu 手动触发，`full-linux` 跑完整 `gates.sh`；full 步数以脚本为准，已非旧快照的 54 步）
 
 ## FlowSpec v1（M1，2026-12-27）
 
 声明式流水线首个切片：`core/flow`（FlowSpec 解析/校验/规则→算子编译）+ `flow plan|apply|list|run` + 算子 manifest/catalog + `std.threshold-run`（ABI v3）+ append-only 结果日志与 webhook dispatch（复用 `pipeline run` 子进程）。示例 `examples/flows/cod-alert/`；单测 `core/flow_test`；门禁 `scripts/e2e-p61-flow-cod.sh`（8 腿）。
 
 **边界**：M1 单源、`consecutive` 规则、单步、topic 结果、webhook 订阅；`view`/Mesa bridge、多步 DAG、聚合/join、batch、`flow`/`mesa-command` 订阅属于后续里程碑（见 [docs/flow-spec.md](flow-spec.md)）。
+
+## FlowSpec 后续（2026-12-28 已落地）
+
+在 M1/M3 之上已实现（README 决策 149–166）：多规则/多结果并合并为每 rule 一个 compute task（共享多 sink，`sinks` fanout）、规则经结果 topic 串联、dead_letter、join 的 topic/group 附加源；`aggregate` 规则（tumbling/hopping/session/count/sliding；count/sum/avg/min/max/collect/stddev；可选 HAVING；schema `array`）；FlowSpec `group` connector + `flow run --control`。门禁 `e2e-p73`–`p77`、`p83`–`p91`；`core/flow_test` 15 条。
+
+**边界**：完全无本地 `data-dir` 的 cluster-data FlowSpec 未实现；FlowSpec 尚未暴露 `watermark` 与 `delivery.outbox`；`view`/Mesa bridge、多步 DAG、batch 未实现；cron/增量游标仅有设计稿（未实现）。
 
 ## P37 任务控制台（2026-10-11 立项，分两批落地）
 
@@ -115,7 +121,7 @@
 
 ## 3. 待办与排期
 
-**P34（用户裁定，2026-10-11）**：① 控制面 HA 与备份/恢复 ✅（决策 74，门禁 `e2e-p34-sc-ha.sh` 12 腿）；② Linux 全量门禁 + macOS 真落盘 ✅（决策 75，CI `full-linux` + `F_FULLFSYNC` + `moonflux doctor`）；③ metrics + 健康端点 ✅（决策 76，门禁 `e2e-p35-metrics.sh` 10 腿）；④ 跨节点状态迁移与续算 ✅（决策 77，`docs/state-migration.md` + 门禁 8 腿；**跨节点键空间再均衡仍未立项**）；⑤ 镜像/多区域与恰好一次/事务的显式决策 ⏳。ticket：`.scratch/moonflux-p34/issues/00-overview.md`。
+**P34（用户裁定，2026-10-11）**：① 控制面 HA 与备份/恢复 ✅（决策 74，门禁 `e2e-p34-sc-ha.sh` 12 腿）；② Linux 全量门禁 + macOS 真落盘 ✅（决策 75，CI `full-linux` + `F_FULLFSYNC` + `moonflux doctor`）；③ metrics + 健康端点 ✅（决策 76，门禁 `e2e-p35-metrics.sh` 10 腿）；④ 跨节点状态迁移与续算 ✅（决策 77，`docs/state-migration.md` + 门禁 8 腿；**跨节点键空间再均衡仍未立项**）；⑤ 镜像/多区域与恰好一次/事务的显式决策 ✅（决策 78：明确不做，导出替代；见 README）。ticket：`.scratch/moonflux-p34/issues/00-overview.md`。
 
 
 - [x] ~~compaction~~ **已达成**（2026-09-18，P14：键语义启用 + 键控压实落地）
