@@ -140,6 +140,14 @@ fn flow_build_one(
   let state : Map[String, Json] = {}
   state["topic"] = Json::string(flow.state_topic)
   spec["state"] = Json::object(state)
+  match flow.dead_letter {
+    Some(topic) => {
+      let dead : Map[String, Json] = {}
+      dead["topic"] = Json::string(topic)
+      spec["dead_letter"] = Json::object(dead)
+    }
+    None => ()
+  }
   let meta : Map[String, Json] = {}
   meta["name"] = Json::string(flow.task_name)
   let doc : Map[String, Json] = {}

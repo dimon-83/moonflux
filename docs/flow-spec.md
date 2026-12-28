@@ -13,6 +13,7 @@
 | `schemas` | 数据结构（字段/类型/可选/key） | 类型：`string/float/int/int64/number/bool/datetime/enum/object`；未知类型拒绝 |
 | `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
 | `transforms` | 规则前预变换（M3，可选） | 仅 `mbel-record` / `join`，按文档顺序执行；经合成 PipelineSpec 用 `@spec.parse_spec` 同一规则校验；`join.right` 必须指向 `sources` 中声明的源 |
+| `dead_letter` | 死信主题（C，可选） | `{"topic":"..."}`；供预变换 `mbel-record` 的 `on_error:"dead_letter"` 使用；必须区别于 data/result/state topic；多 result 多任务 flow 暂不支持 |
 | `rules` | 声明式规则 | 恰好一个，`kind:"consecutive"`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"`、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段） |
 | `steps` | 计算步骤 | 恰好一个 `{id, rule}`；步骤 id 是结果名 |
 | `results` | 结果结构、保存与事件 | 键必须等于步骤 id；`schema/key`；`store` 恰好一个 `{type:"topic",name}`（**append-only 结果日志**）；`subscriptions[]` 仅 `{on:"transition",to:{type:"webhook",url,headers?,ca?}}` |

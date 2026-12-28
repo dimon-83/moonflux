@@ -22,6 +22,7 @@ pub(all) struct CompiledFlow {
   source : @json.Json
   extra_sources : @json.Json
   pre_transforms : Array[@json.Json]
+  dead_letter : String?
   data_topic : String
   state_topic : String
   result_topic : String

@@ -342,6 +342,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p73-flow-orchestration.sh" scripts/e2e-p73-flow-orchestration.sh
   # FlowSpec rule chaining through a result topic as the next rule's topic source
   step "e2e-p74-flow-chain.sh" scripts/e2e-p74-flow-chain.sh
+  # FlowSpec dead_letter + pre-transform mbel-record on_error=dead_letter
+  step "e2e-p75-flow-dead-letter.sh" scripts/e2e-p75-flow-dead-letter.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

@@ -49,6 +49,8 @@ pub(all) struct CompiledFlow {
   /// Validated mbel-record/join transform documents applied before the rule
   /// operators (same shape as PipelineSpec transforms).
   pre_transforms : Array[Json]
+  /// Optional dead-letter topic for mbel-record on_error="dead_letter".
+  dead_letter : String?
   data_topic : String
   state_topic : String
   result_topic : String
@@ -308,7 +310,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     top,
     [
       "version", "id", "title", "mode", "connection", "schemas", "sources", "rules",
-      "steps", "results", "execution", "transforms",
+      "steps", "results", "execution", "transforms", "dead_letter",
     ],
     "$",
   )
@@ -339,6 +341,23 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     _ => fail_flow("connection", "bad-type", "must be a string")
   }
   let schemas = parse_schemas(req_object(top, "schemas", "$"))
+  let dead_letter : String? = match top.get("dead_letter") {
+    None => None
+    Some(Object(o)) => {
+      unknown_keys(o, ["topic"], "dead_letter")
+      let topic = req_string(o, "topic", "dead_letter")
+      if !@spec.valid_topic_name(topic) {
+        fail_flow(
+          "dead_letter.topic", "bad-name", "must be 1..128 of [a-z0-9._-] (ASCII)",
+        )
+      }
+      Some(topic)
+    }
+    Some(_) =>
+      fail_flow(
+        "dead_letter", "bad-type", "must be an object {\"topic\": \"...\"}",
+      )
+  }
   // ---- sources (the rule's input is the primary/left source; every other
   // source is a join right input named by spec.transforms' join.right) ----
   let sources = req_object(top, "sources", "$")
@@ -619,6 +638,14 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     let pstate : Map[String, Json] = {}
     pstate["topic"] = Json::string("flow-validation-state")
     pspec["state"] = Json::object(pstate)
+    match dead_letter {
+      Some(topic) => {
+        let pdead : Map[String, Json] = {}
+        pdead["topic"] = Json::string(topic)
+        pspec["dead_letter"] = Json::object(pdead)
+      }
+      None => ()
+    }
     pdoc["spec"] = Json::object(pspec)
     match @spec.parse_spec(Json::object(pdoc).stringify()) {
       Ok(_) => ()
@@ -1055,6 +1082,15 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       "result topic must differ from the data topic '\{data_topic}'",
     )
   }
+  match dead_letter {
+    Some(dlq) =>
+      if dlq == data_topic || dlq == result_topic || dlq == state_topic {
+        fail_flow(
+          "dead_letter.topic", "bad-value", "dead-letter topic must differ from the data, result and state topics",
+        )
+      }
+    None => ()
+  }
   // ---- compile transforms ----
   let key_config : Map[String, Json] = {}
   key_config["field"] = Json::string(key_field)
@@ -1094,6 +1130,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     source: primary.connector,
     extra_sources: Json::object(extra_sources),
     pre_transforms,
+    dead_letter,
     data_topic,
     state_topic,
     result_topic,
@@ -1139,6 +1176,11 @@ fn compile_flow_tasks_inner(
   }
   let rules = req_object(top, "rules", "$")
   let results = req_object(top, "results", "$")
+  if top.contains("dead_letter") && results.length() != 1 {
+    fail_flow(
+      "dead_letter", "unsupported", "multi-result flow does not support dead_letter yet (one result/task is required)",
+    )
+  }
   if rules.length() == 0 {
     fail_flow("rules", "missing-field", "at least one rule is required")
   }
@@ -1230,6 +1272,7 @@ fn compile_flow_tasks_inner(
       source: task.source,
       extra_sources: task.extra_sources,
       pre_transforms: task.pre_transforms,
+      dead_letter: task.dead_letter,
       data_topic: task.data_topic,
       state_topic: task.state_topic,
       result_topic: task.result_topic,
