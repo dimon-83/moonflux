@@ -122,6 +122,9 @@ fn flow_build_one(
     om["module"] = Json::string(path)
     operators.push(Json::object(om))
   }
+  for t in flow.post_transforms {
+    transforms.push(t)
+  }
   // ---- the compute task ----
   let spec : Map[String, Json] = {}
   spec["source"] = flow.source
@@ -286,6 +289,9 @@ fn flow_plan(argv : Array[String]) -> Unit {
       println(
         "            \{t.operator_id}@\{t.version} -> \{module}\n              config=\{t.config.stringify()}",
       )
+    }
+    for t in task.post_transforms {
+      println("post        \{t.stringify()}")
     }
     println("state       \{task.state_topic} (compacted keyed state)")
     for out in task.outputs {

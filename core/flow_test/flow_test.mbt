@@ -401,3 +401,121 @@ test "multi-result tasks derive one dead-letter topic per task" {
     Err(_) => abort("multi flow with dead_letter rejected")
   }
 }
+
+///|
+fn aggregate_fixture() -> String {
+  (
+    #|{
+    #|  "version": 1,
+    #|  "id": "agg-flow",
+    #|  "mode": "stream",
+    #|  "schemas": {
+    #|    "Sample": {"fields": {
+    #|      "point": {"type": "string"},
+    #|      "value": {"type": "float"},
+    #|      "ts": {"type": "datetime"}
+    #|    }},
+    #|    "WindowStats": {"key": "group", "fields": {
+    #|      "window_start": {"type": "datetime"},
+    #|      "window_end": {"type": "datetime"},
+    #|      "group": {"type": "string"},
+    #|      "cnt": {"type": "int"},
+    #|      "avgValue": {"type": "float"}
+    #|    }}
+    #|  },
+    #|  "sources": {
+    #|    "samples": {
+    #|      "connector": {"type": "file", "path": "in.jsonl"},
+    #|      "schema": "Sample",
+    #|      "key": ["point"],
+    #|      "eventTime": "ts"
+    #|    }
+    #|  },
+    #|  "rules": {
+    #|    "stats": {
+    #|      "kind": "aggregate",
+    #|      "input": "samples",
+    #|      "window": {"type": "tumbling", "ms": 1000},
+    #|      "aggregates": [
+    #|        {"op": "count", "as": "cnt"},
+    #|        {"op": "avg", "field": "value", "as": "avgValue"}
+    #|      ],
+    #|      "having": "payload.avgValue > 20",
+    #|      "emits": {"schema": "WindowStats"}
+    #|    }
+    #|  },
+    #|  "steps": [{"id": "stats-out", "rule": "stats"}],
+    #|  "results": {
+    #|    "stats-out": {
+    #|      "schema": "WindowStats",
+    #|      "key": "group",
+    #|      "store": [{"type": "topic", "name": "agg.stats"}]
+    #|    }
+    #|  },
+    #|  "execution": {"state": {"topic": "agg.state"}}
+    #|}
+  )
+}
+
+///|
+test "compile aggregate flow: window operators and HAVING post filter" {
+  match @flow.compile_flow(aggregate_fixture()) {
+    Ok(flow) => {
+      assert_eq(flow.transforms.length(), 2)
+      assert_eq(flow.transforms[0].operator_id, "std.keyfield")
+      assert_eq(flow.transforms[1].operator_id, "std.aggregate")
+      assert_true(
+        flow.transforms[1].config
+        .stringify()
+        .contains("\"window\":\"tumbling\""),
+      )
+      assert_true(
+        flow.transforms[1].config.stringify().contains("\"window_ms\":1000"),
+      )
+      assert_true(
+        flow.transforms[1].config.stringify().contains("\"time_field\":\"ts\""),
+      )
+      assert_true(
+        flow.transforms[1].config.stringify().contains("\"late\":\"reject\""),
+      )
+      assert_eq(flow.post_transforms.length(), 1)
+      assert_true(
+        flow.post_transforms[0].stringify().contains("\"type\":\"mbel-record\""),
+      )
+      assert_true(
+        flow.post_transforms[0]
+        .stringify()
+        .contains("\"filter\":\"payload.avgValue > 20\""),
+      )
+    }
+    Err(_) => abort("aggregate flow rejected")
+  }
+}
+
+///|
+test "aggregate flow rejects unknown window and non-numeric aggregate field" {
+  let bad_window = aggregate_fixture().replace(
+    old="\"window\": {\"type\": \"tumbling\", \"ms\": 1000}",
+    new="\"window\": {\"type\": \"sliding\", \"ms\": 1000}",
+  )
+  match @flow.compile_flow(bad_window) {
+    Err(issues) =>
+      assert_true(
+        issues
+        .iter()
+        .any(fn(i) { i.message.contains("tumbling, hopping, session or count") }),
+      )
+    Ok(_) => abort("sliding window accepted")
+  }
+  let text_field = aggregate_fixture().replace(
+    old="\"field\": \"value\", \"as\": \"avgValue\"",
+    new="\"field\": \"point\", \"as\": \"avgValue\"",
+  )
+  match @flow.compile_flow(text_field) {
+    Err(issues) =>
+      assert_true(
+        issues.iter().any(fn(i) { i.message.contains("must be numeric") }),
+      )
+    Ok(_) => abort("non-numeric average accepted")
+  }
+}

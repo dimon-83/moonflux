@@ -14,7 +14,7 @@
 | `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
 | `transforms` | 规则前预变换（M3，可选） | 仅 `mbel-record` / `join`，按文档顺序执行；经合成 PipelineSpec 用 `@spec.parse_spec` 同一规则校验；`join.right` 必须指向 `sources` 中声明的源 |
 | `dead_letter` | 死信主题（C，可选） | `{"topic":"..."}`；供预变换 `mbel-record` 的 `on_error:"dead_letter"` 使用；必须区别于 data/result/state topic；多 result 多任务 flow 的每个任务派生 `<base>-r<idx>` DLQ topic |
-| `rules` | 声明式规则 | 恰好一个，`kind:"consecutive"`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"`、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段） |
+| `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive` 或 `aggregate`。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"`、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3 |
 | `steps` | 计算步骤 | 恰好一个 `{id, rule}`；步骤 id 是结果名 |
 | `results` | 结果结构、保存与事件 | 键必须等于步骤 id；`schema/key`；`store` 恰好一个 `{type:"topic",name}`（**append-only 结果日志**）；`subscriptions[]` 仅 `{on:"transition",to:{type:"webhook",url,headers?,ca?}}` |
 | `execution` | 运行语义 | `state.topic` 必填；必须与数据主题、结果主题不同 |
@@ -28,6 +28,7 @@
 | rule `kind` | 编译结果（M1） |
 | :--- | :--- |
 | `consecutive` | `std.keyfield@1.0.0`（`field=by[0]`） → `std.threshold-run@1.0.0` |
+| `aggregate` | `std.keyfield@1.0.0` → `std.aggregate@1.0.0` →（可选 HAVING）`mbel-record` filter |
 
 M3 的顶层 `transforms` 不经过算子 catalog：它们在 `flow_build` 中原样成为运行时 PipelineSpec 的 `transforms` 前缀（`mbel-record`/`join` 与 PipelineSpec 同一实现），随后才是上述规则算子。`join` 的输出 payload 是 `{"left":…,"right":…}`，通常接一个 `mbel-record` 投影回平面字段供 `consecutive` 使用。
 
@@ -39,7 +40,7 @@ M3 的顶层 `transforms` 不经过算子 catalog：它们在 `flow_build` 中�
 
 - 旧形态（有 `steps`）保持单规则、单步骤、单结果、单任务。
 - 多规则/多结果形态**省略 `steps`**：
-  - `rules.<r>` 可多个（当前 kind 仍只 `consecutive`）。
+  - `rules.<r>` 可多个（`kind` 为 `consecutive` 或 `aggregate`）。
   - `results.<name>` 必须带 `input` 指向某个规则；同一规则可被多个 result 引用；每个 result 仍只允许一个 `store` 与任意 webhook 订阅。
   - 结果按 `input` 规则分组：**每个规则编译为一个 compute task**（`<flow>-r<ruleIndex>`，规则按首次出现排序）；task data topic `<task>-in`、state topic `<execution.state.topic>-r<ruleIndex>`、derived dead_letter `<base>-r<ruleIndex>`；同一规则的多个 result 成为该任务的多个 output（各自 result topic/key/subscriptions），运行时写入多个 `sinks`（fanout）。
   - 每条规则必须被至少一个 result 引用，未引用规则在 plan 期拒绝。
@@ -49,6 +50,29 @@ M3 的顶层 `transforms` 不经过算子 catalog：它们在 `flow_build` 中�
 ### 2.2 规则经结果 topic 串联
 
 Flow A 的 `results.<r>.store` 写结果 topic；Flow B 把 `sources.<s>.connector` 设为 `{"type":"topic","name":"<该结果 topic>","from":"beginning"}`，即以该 topic 作为 B 的主源；`flow plan` 会显示 `source {"type":"topic",...} -> topic <name>`。无需内存 DAG：每条规则仍是独立任务，上下游由 topic 日志联系（沿用 topic source 的偏移/重放语义）。示例门禁 `scripts/e2e-p74-flow-chain.sh`。
+
+### 2.3 `aggregate` 规则（窗口聚合 + 可选 HAVING）
+
+```json
+"stats": {
+  "kind": "aggregate",
+  "input": "samples",
+  "window": {"type": "tumbling", "ms": 1000},
+  "aggregates": [
+    {"op": "count", "as": "cnt"},
+    {"op": "avg", "field": "value", "as": "avgValue"}
+  ],
+  "having": "payload.avgValue > 20",
+  "emits": {"schema": "WindowStats"}
+}
+```
+
+- `window.type`：`tumbling`（`ms`）、`hopping`（`ms` 窗口长、`hopMs` 步长）、`session`（`gapMs`、`maxMs`）、`count`（`size`、可选 `interval` ≤ size，按行序 `[start,end)` 窗口，无时间字段）；`ms/gapMs/maxMs/size/interval` 为正整数。`time_field`/`time_format` 取自源声明的 `eventTime`/`timeFormat`；`late` 固定 `reject`（迟到记录拒绝）。
+- `aggregates`：`op` ∈ `count/sum/avg/min/max`；`as` 是合法且唯一的别名（标识符）；非 `count` 必须带 `field`，且该字段必须存在于主源 schema 且为数值类型（`float/int/int64/number`）。
+- `having`（可选）：表达式字符串，编译成规则算子**之后**的 `mbel-record.filter`；上下文是聚合结果记录（`payload`），如 `payload.avgValue > 20`。HAVING 由节点发布期表达式校验 + 运行时 mbel 执行。
+- `emits` 仅 `{"schema": "..."}`；结果 schema 应包含 `window_start/window_end/group` 与各别名列（结果 `key` 必须是该 schema 字段）。结果记录 `key` 由聚合算子产生，形如 `<group>@<window_start>`。
+- 窗口关闭是**数据驱动**的：只有后续窗口的记录到达才会关闭已完成窗口（无时钟/idle 定时器）；未关闭的尾部窗口不产出。
+- 门禁：`scripts/e2e-p77-flow-aggregate.sh`（3 腿）；单测 `core/flow_test` 覆盖聚合编译与窗口/字段拒绝。
 
 ## 3. 结果保存与事件
 

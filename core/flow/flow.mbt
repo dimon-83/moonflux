@@ -56,6 +56,9 @@ pub(all) struct CompiledFlow {
   /// Validated mbel-record/join transform documents applied before the rule
   /// operators (same shape as PipelineSpec transforms).
   pre_transforms : Array[Json]
+  /// Post-rule transforms (e.g. aggregate HAVING filter) applied after the
+  /// rule operators and before the sink.
+  post_transforms : Array[Json]
   /// Optional dead-letter topic for mbel-record on_error="dead_letter".
   dead_letter : String?
   data_topic : String
@@ -111,6 +114,55 @@ fn valid_flow_id(s : String) -> Bool {
     }
   }
   true
+}
+
+///|
+fn valid_ident(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 {
+    return false
+  }
+  for i in 0..<n {
+    let c = s[i]
+    let ok = if i == 0 {
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+    } else {
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_'
+    }
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn req_positive_int(
+  obj : Map[String, Json],
+  key : String,
+  path : String,
+) -> Int64 raise FlowFailure {
+  match obj.get(key) {
+    Some(v) =>
+      match v {
+        Number(n, ..) => {
+          let i = n.to_int64()
+          if i.to_double() != n || i <= 0L {
+            fail_flow(
+              "\{path}.\{key}",
+              "bad-value",
+              "must be a positive integer",
+            )
+          }
+          i
+        }
+        _ => fail_flow("\{path}.\{key}", "bad-type", "must be a number")
+      }
+    None => fail_flow("\{path}.\{key}", "missing-field", "required")
+  }
 }
 
 ///|
@@ -545,20 +597,28 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     Some(Object(obj)) => obj
     _ => fail_flow("rules.\{rule_name}", "bad-type", "must be an object")
   }
-  unknown_keys(
-    rule,
-    [
-      "kind", "input", "condition", "by", "bucket", "count", "gap", "late", "quality",
-      "emits",
-    ],
-    "rules.\{rule_name}",
-  )
   let kind = req_string(rule, "kind", "rules.\{rule_name}")
-  if kind != "consecutive" {
+  if kind != "consecutive" && kind != "aggregate" {
     fail_flow(
       "rules.\{rule_name}.kind",
       "unsupported",
-      "M1 supports kind \"consecutive\" only",
+      "supported rule kinds: consecutive, aggregate",
+    )
+  }
+  if kind == "consecutive" {
+    unknown_keys(
+      rule,
+      [
+        "kind", "input", "condition", "by", "bucket", "count", "gap", "late", "quality",
+        "emits",
+      ],
+      "rules.\{rule_name}",
+    )
+  } else {
+    unknown_keys(
+      rule,
+      ["kind", "input", "window", "aggregates", "having", "emits"],
+      "rules.\{rule_name}",
     )
   }
   let input = req_string(rule, "input", "rules.\{rule_name}")
@@ -673,219 +733,410 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       }
     }
   }
-  let condition = req_object(rule, "condition", "rules.\{rule_name}")
-  unknown_keys(
-    condition,
-    ["field", "op", "value"],
-    "rules.\{rule_name}.condition",
-  )
-  let cond_field = req_string(
-    condition,
-    "field",
-    "rules.\{rule_name}.condition",
-  )
-  match sample_schema.get(cond_field) {
-    Some(def) =>
-      if !is_numeric_type(def.ty) {
-        fail_flow(
-          "rules.\{rule_name}.condition.field",
-          "bad-value",
-          "field '\{cond_field}' must be numeric",
+  let mut result_schema_name = ""
+  let mut result_schema : Map[String, FieldDef] = {}
+  let mut aggregate_config : Json? = None
+  let post_transforms : Array[Json] = []
+  let mut cond_field = ""
+  let mut cond_op = ""
+  let mut cond_value = 0.0
+  let mut bucket_ms = 0L
+  let mut count = 0L
+  let mut late = ""
+  let mut quality_field = ""
+  let mut good_quality : Json = Json::array([])
+  let mut event_firing = ""
+  let mut event_resolved = ""
+  let mut firing_status = ""
+  let mut resolved_status = ""
+  if kind == "aggregate" {
+    let wpath = "rules.\{rule_name}.window"
+    let window = req_object(rule, "window", "rules.\{rule_name}")
+    let wtype = req_string(window, "type", wpath)
+    let cfg : Map[String, Json] = {}
+    cfg["window"] = Json::string(wtype)
+    cfg["late"] = Json::string("reject")
+    match wtype {
+      "tumbling" => {
+        unknown_keys(window, ["type", "ms"], wpath)
+        cfg["window_ms"] = Json::number(
+          req_positive_int(window, "ms", wpath).to_double(),
         )
+        cfg["time_field"] = Json::string(event_time)
+        cfg["time_format"] = Json::string(time_format)
       }
-    None =>
-      fail_flow(
-        "rules.\{rule_name}.condition.field",
-        "bad-value",
-        "field '\{cond_field}' is not in schema \{schema_name}",
-      )
-  }
-  let cond_op = req_string(condition, "op", "rules.\{rule_name}.condition")
-  if cond_op != "gt" && cond_op != "ge" && cond_op != "lt" && cond_op != "le" {
-    fail_flow(
-      "rules.\{rule_name}.condition.op",
-      "bad-value",
-      "op must be gt, ge, lt or le",
-    )
-  }
-  let cond_value = match condition.get("value") {
-    Some(Number(n, ..)) => n
-    _ =>
-      fail_flow(
-        "rules.\{rule_name}.condition.value",
-        "bad-type",
-        "must be a number",
-      )
-  }
-  let by = req_array(rule, "by", "rules.\{rule_name}")
-  if by.length() != 1 {
-    fail_flow(
-      "rules.\{rule_name}.by",
-      "unsupported",
-      "M1 supports one key field",
-    )
-  }
-  let by_field = match by[0] {
-    String(field) => field
-    _ => fail_flow("rules.\{rule_name}.by[0]", "bad-type", "must be a string")
-  }
-  if by_field != key_field {
-    fail_flow(
-      "rules.\{rule_name}.by[0]",
-      "bad-value",
-      "M1 requires by[0] to equal the source key field '\{key_field}'",
-    )
-  }
-  let bucket_ms = parse_bucket(
-    match rule.get("bucket") {
-      Some(v) => v
-      None =>
-        fail_flow("rules.\{rule_name}.bucket", "missing-field", "required")
-    },
-  )
-  let count = match rule.get("count") {
-    Some(v) => req_int(v, "rules.\{rule_name}.count")
-    None => fail_flow("rules.\{rule_name}.count", "missing-field", "required")
-  }
-  if count <= 0L {
-    fail_flow("rules.\{rule_name}.count", "bad-value", "must be > 0")
-  }
-  let gap = req_string(rule, "gap", "rules.\{rule_name}")
-  if gap != "break" {
-    fail_flow(
-      "rules.\{rule_name}.gap",
-      "unsupported",
-      "M1 supports gap \"break\"",
-    )
-  }
-  let late = req_string(rule, "late", "rules.\{rule_name}")
-  if late != "reject" {
-    fail_flow(
-      "rules.\{rule_name}.late",
-      "unsupported",
-      "M1 supports late \"reject\"",
-    )
-  }
-  let (quality_field, good_quality) = match rule.get("quality") {
-    None => ("", Json::array([]))
-    Some(Object(q)) => {
-      unknown_keys(
-        q,
-        ["field", "good", "optional"],
-        "rules.\{rule_name}.quality",
-      )
-      let field = req_string(q, "field", "rules.\{rule_name}.quality")
-      match sample_schema.get(field) {
-        Some(_) => ()
-        None =>
+      "hopping" => {
+        unknown_keys(window, ["type", "ms", "hopMs"], wpath)
+        cfg["window_ms"] = Json::number(
+          req_positive_int(window, "ms", wpath).to_double(),
+        )
+        cfg["hop_ms"] = Json::number(
+          req_positive_int(window, "hopMs", wpath).to_double(),
+        )
+        cfg["time_field"] = Json::string(event_time)
+        cfg["time_format"] = Json::string(time_format)
+      }
+      "session" => {
+        unknown_keys(window, ["type", "gapMs", "maxMs"], wpath)
+        cfg["gap_ms"] = Json::number(
+          req_positive_int(window, "gapMs", wpath).to_double(),
+        )
+        cfg["max_ms"] = Json::number(
+          req_positive_int(window, "maxMs", wpath).to_double(),
+        )
+        cfg["time_field"] = Json::string(event_time)
+        cfg["time_format"] = Json::string(time_format)
+      }
+      "count" => {
+        unknown_keys(window, ["type", "size", "interval"], wpath)
+        let size = req_positive_int(window, "size", wpath)
+        cfg["count_size"] = Json::number(size.to_double())
+        let interval = match window.get("interval") {
+          None => size
+          Some(_) => req_positive_int(window, "interval", wpath)
+        }
+        if interval > size {
           fail_flow(
-            "rules.\{rule_name}.quality.field",
+            "\{wpath}.interval",
             "bad-value",
-            "field '\{field}' is not in schema \{schema_name}",
+            "interval must be <= size",
           )
+        }
+        cfg["count_interval"] = Json::number(interval.to_double())
       }
-      let good = req_array(q, "good", "rules.\{rule_name}.quality")
-      if good.length() == 0 {
+      _ =>
         fail_flow(
-          "rules.\{rule_name}.quality.good",
+          "\{wpath}.type",
+          "unsupported",
+          "window type must be tumbling, hopping, session or count",
+        )
+    }
+    let aggs = req_array(rule, "aggregates", "rules.\{rule_name}")
+    if aggs.length() == 0 {
+      fail_flow(
+        "rules.\{rule_name}.aggregates",
+        "bad-value",
+        "aggregates must not be empty",
+      )
+    }
+    let agg_json : Array[Json] = []
+    let aliases : Array[String] = []
+    for i, item in aggs {
+      let apath = "rules.\{rule_name}.aggregates[\{i}]"
+      let obj = match item {
+        Object(obj) => obj
+        _ => fail_flow(apath, "bad-type", "must be an object")
+      }
+      unknown_keys(obj, ["op", "field", "as"], apath)
+      let op = req_string(obj, "op", apath)
+      if op != "count" &&
+        op != "sum" &&
+        op != "avg" &&
+        op != "min" &&
+        op != "max" {
+        fail_flow(
+          "\{apath}.op",
           "bad-value",
-          "good must not be empty",
+          "op must be count, sum, avg, min or max",
         )
       }
-      for item in good {
-        match item {
-          String(_) => ()
-          _ =>
+      let alias = req_string(obj, "as", apath)
+      if !valid_ident(alias) {
+        fail_flow("\{apath}.as", "bad-value", "as must be an identifier")
+      }
+      if aliases.contains(alias) {
+        fail_flow(
+          "\{apath}.as",
+          "bad-value",
+          "duplicate aggregate alias '\{alias}'",
+        )
+      }
+      aliases.push(alias)
+      let field = match obj.get("field") {
+        None => ""
+        Some(String(field)) => field
+        Some(_) => fail_flow("\{apath}.field", "bad-type", "must be a string")
+      }
+      if op != "count" && field.length() == 0 {
+        fail_flow("\{apath}.field", "missing-field", "required for \{op}")
+      }
+      if field.length() > 0 {
+        match sample_schema.get(field) {
+          Some(def) =>
+            if !is_numeric_type(def.ty) {
+              fail_flow(
+                "\{apath}.field",
+                "bad-value",
+                "field '\{field}' must be numeric",
+              )
+            }
+          None =>
             fail_flow(
-              "rules.\{rule_name}.quality.good",
-              "bad-type",
-              "good must be an array of strings",
+              "\{apath}.field",
+              "bad-value",
+              "field '\{field}' is not in schema \{schema_name}",
             )
         }
       }
-      match q.get("optional") {
-        None | Some(True) | Some(False) => ()
-        _ =>
-          fail_flow(
-            "rules.\{rule_name}.quality.optional",
-            "bad-type",
-            "must be a boolean",
-          )
+      let am : Map[String, Json] = {}
+      am["op"] = Json::string(op)
+      am["as"] = Json::string(alias)
+      if field.length() > 0 {
+        am["field"] = Json::string(field)
       }
-      (field, Json::array(good))
+      agg_json.push(Json::object(am))
     }
-    Some(_) =>
-      fail_flow("rules.\{rule_name}.quality", "bad-type", "must be an object")
-  }
-  let emits = req_object(rule, "emits", "rules.\{rule_name}")
-  unknown_keys(emits, ["firing", "resolved"], "rules.\{rule_name}.emits")
-  let emit_firing = req_object(emits, "firing", "rules.\{rule_name}.emits")
-  let emit_resolved = req_object(emits, "resolved", "rules.\{rule_name}.emits")
-  unknown_keys(
-    emit_firing,
-    ["event", "status", "schema"],
-    "rules.\{rule_name}.emits.firing",
-  )
-  unknown_keys(
-    emit_resolved,
-    ["event", "status", "schema"],
-    "rules.\{rule_name}.emits.resolved",
-  )
-  let event_firing = req_string(
-    emit_firing,
-    "event",
-    "rules.\{rule_name}.emits.firing",
-  )
-  let event_resolved = req_string(
-    emit_resolved,
-    "event",
-    "rules.\{rule_name}.emits.resolved",
-  )
-  let firing_status = req_string(
-    emit_firing,
-    "status",
-    "rules.\{rule_name}.emits.firing",
-  )
-  let resolved_status = req_string(
-    emit_resolved,
-    "status",
-    "rules.\{rule_name}.emits.resolved",
-  )
-  let result_schema_name = req_string(
-    emit_firing,
-    "schema",
-    "rules.\{rule_name}.emits.firing",
-  )
-  let result_schema_name2 = req_string(
-    emit_resolved,
-    "schema",
-    "rules.\{rule_name}.emits.resolved",
-  )
-  if result_schema_name != result_schema_name2 {
-    fail_flow(
-      "rules.\{rule_name}.emits",
-      "bad-value",
-      "firing and resolved must use the same result schema in M1",
+    cfg["aggregates"] = Json::array(agg_json)
+    aggregate_config = Some(Json::object(cfg))
+    match rule.get("having") {
+      None => ()
+      Some(String(having)) =>
+        if having.length() == 0 {
+          fail_flow(
+            "rules.\{rule_name}.having",
+            "bad-value",
+            "must not be empty",
+          )
+        } else {
+          let post : Map[String, Json] = {}
+          post["type"] = Json::string("mbel-record")
+          post["filter"] = Json::string(having)
+          post_transforms.push(Json::object(post))
+        }
+      Some(_) =>
+        fail_flow("rules.\{rule_name}.having", "bad-type", "must be a string")
+    }
+    let emits = req_object(rule, "emits", "rules.\{rule_name}")
+    unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")
+    let schema_name = req_string(emits, "schema", "rules.\{rule_name}.emits")
+    let schema = match schemas.get(schema_name) {
+      Some(s) => s
+      None =>
+        fail_flow(
+          "rules.\{rule_name}.emits.schema",
+          "bad-value",
+          "unknown schema '\{schema_name}'",
+        )
+    }
+    result_schema_name = schema_name
+    result_schema = schema
+  } else {
+    let condition = req_object(rule, "condition", "rules.\{rule_name}")
+    unknown_keys(
+      condition,
+      ["field", "op", "value"],
+      "rules.\{rule_name}.condition",
     )
-  }
-  let result_schema = match schemas.get(result_schema_name) {
-    Some(s) => s
-    None =>
+    cond_field = req_string(condition, "field", "rules.\{rule_name}.condition")
+    match sample_schema.get(cond_field) {
+      Some(def) =>
+        if !is_numeric_type(def.ty) {
+          fail_flow(
+            "rules.\{rule_name}.condition.field",
+            "bad-value",
+            "field '\{cond_field}' must be numeric",
+          )
+        }
+      None =>
+        fail_flow(
+          "rules.\{rule_name}.condition.field",
+          "bad-value",
+          "field '\{cond_field}' is not in schema \{schema_name}",
+        )
+    }
+    cond_op = req_string(condition, "op", "rules.\{rule_name}.condition")
+    if cond_op != "gt" && cond_op != "ge" && cond_op != "lt" && cond_op != "le" {
       fail_flow(
-        "rules.\{rule_name}.emits.firing.schema",
+        "rules.\{rule_name}.condition.op",
         "bad-value",
-        "unknown schema '\{result_schema_name}'",
+        "op must be gt, ge, lt or le",
       )
-  }
-  if event_firing.length() == 0 ||
-    event_resolved.length() == 0 ||
-    firing_status.length() == 0 ||
-    resolved_status.length() == 0 {
-    fail_flow(
-      "rules.\{rule_name}.emits",
-      "bad-value",
-      "event and status must not be empty",
+    }
+    cond_value = match condition.get("value") {
+      Some(Number(n, ..)) => n
+      _ =>
+        fail_flow(
+          "rules.\{rule_name}.condition.value",
+          "bad-type",
+          "must be a number",
+        )
+    }
+    let by = req_array(rule, "by", "rules.\{rule_name}")
+    if by.length() != 1 {
+      fail_flow(
+        "rules.\{rule_name}.by",
+        "unsupported",
+        "M1 supports one key field",
+      )
+    }
+    let by_field = match by[0] {
+      String(field) => field
+      _ => fail_flow("rules.\{rule_name}.by[0]", "bad-type", "must be a string")
+    }
+    if by_field != key_field {
+      fail_flow(
+        "rules.\{rule_name}.by[0]",
+        "bad-value",
+        "M1 requires by[0] to equal the source key field '\{key_field}'",
+      )
+    }
+    bucket_ms = parse_bucket(
+      match rule.get("bucket") {
+        Some(v) => v
+        None =>
+          fail_flow("rules.\{rule_name}.bucket", "missing-field", "required")
+      },
     )
+    count = match rule.get("count") {
+      Some(v) => req_int(v, "rules.\{rule_name}.count")
+      None => fail_flow("rules.\{rule_name}.count", "missing-field", "required")
+    }
+    if count <= 0L {
+      fail_flow("rules.\{rule_name}.count", "bad-value", "must be > 0")
+    }
+    let gap = req_string(rule, "gap", "rules.\{rule_name}")
+    if gap != "break" {
+      fail_flow(
+        "rules.\{rule_name}.gap",
+        "unsupported",
+        "M1 supports gap \"break\"",
+      )
+    }
+    late = req_string(rule, "late", "rules.\{rule_name}")
+    if late != "reject" {
+      fail_flow(
+        "rules.\{rule_name}.late",
+        "unsupported",
+        "M1 supports late \"reject\"",
+      )
+    }
+    let (q_field, q_good) = match rule.get("quality") {
+      None => ("", Json::array([]))
+      Some(Object(q)) => {
+        unknown_keys(
+          q,
+          ["field", "good", "optional"],
+          "rules.\{rule_name}.quality",
+        )
+        let field = req_string(q, "field", "rules.\{rule_name}.quality")
+        match sample_schema.get(field) {
+          Some(_) => ()
+          None =>
+            fail_flow(
+              "rules.\{rule_name}.quality.field",
+              "bad-value",
+              "field '\{field}' is not in schema \{schema_name}",
+            )
+        }
+        let good = req_array(q, "good", "rules.\{rule_name}.quality")
+        if good.length() == 0 {
+          fail_flow(
+            "rules.\{rule_name}.quality.good",
+            "bad-value",
+            "good must not be empty",
+          )
+        }
+        for item in good {
+          match item {
+            String(_) => ()
+            _ =>
+              fail_flow(
+                "rules.\{rule_name}.quality.good",
+                "bad-type",
+                "good must be an array of strings",
+              )
+          }
+        }
+        match q.get("optional") {
+          None | Some(True) | Some(False) => ()
+          _ =>
+            fail_flow(
+              "rules.\{rule_name}.quality.optional",
+              "bad-type",
+              "must be a boolean",
+            )
+        }
+        (field, Json::array(good))
+      }
+      Some(_) =>
+        fail_flow("rules.\{rule_name}.quality", "bad-type", "must be an object")
+    }
+    quality_field = q_field
+    good_quality = q_good
+    let emits = req_object(rule, "emits", "rules.\{rule_name}")
+    unknown_keys(emits, ["firing", "resolved"], "rules.\{rule_name}.emits")
+    let emit_firing = req_object(emits, "firing", "rules.\{rule_name}.emits")
+    let emit_resolved = req_object(
+      emits,
+      "resolved",
+      "rules.\{rule_name}.emits",
+    )
+    unknown_keys(
+      emit_firing,
+      ["event", "status", "schema"],
+      "rules.\{rule_name}.emits.firing",
+    )
+    unknown_keys(
+      emit_resolved,
+      ["event", "status", "schema"],
+      "rules.\{rule_name}.emits.resolved",
+    )
+    event_firing = req_string(
+      emit_firing,
+      "event",
+      "rules.\{rule_name}.emits.firing",
+    )
+    event_resolved = req_string(
+      emit_resolved,
+      "event",
+      "rules.\{rule_name}.emits.resolved",
+    )
+    firing_status = req_string(
+      emit_firing,
+      "status",
+      "rules.\{rule_name}.emits.firing",
+    )
+    resolved_status = req_string(
+      emit_resolved,
+      "status",
+      "rules.\{rule_name}.emits.resolved",
+    )
+    result_schema_name = req_string(
+      emit_firing,
+      "schema",
+      "rules.\{rule_name}.emits.firing",
+    )
+    let result_schema_name2 = req_string(
+      emit_resolved,
+      "schema",
+      "rules.\{rule_name}.emits.resolved",
+    )
+    if result_schema_name != result_schema_name2 {
+      fail_flow(
+        "rules.\{rule_name}.emits",
+        "bad-value",
+        "firing and resolved must use the same result schema in M1",
+      )
+    }
+    result_schema = match schemas.get(result_schema_name) {
+      Some(s) => s
+      None =>
+        fail_flow(
+          "rules.\{rule_name}.emits.firing.schema",
+          "bad-value",
+          "unknown schema '\{result_schema_name}'",
+        )
+    }
+    if event_firing.length() == 0 ||
+      event_resolved.length() == 0 ||
+      firing_status.length() == 0 ||
+      resolved_status.length() == 0 {
+      fail_flow(
+        "rules.\{rule_name}.emits",
+        "bad-value",
+        "event and status must not be empty",
+      )
+    }
   }
   // ---- steps (exactly one in M1) ----
   let steps = req_array(top, "steps", "$")
@@ -1104,35 +1355,52 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   // ---- compile transforms ----
   let key_config : Map[String, Json] = {}
   key_config["field"] = Json::string(key_field)
-  let threshold_config : Map[String, Json] = {}
-  threshold_config["value_field"] = Json::string(cond_field)
-  threshold_config["time_field"] = Json::string(event_time)
-  threshold_config["time_format"] = Json::string(time_format)
-  threshold_config["op"] = Json::string(cond_op)
-  threshold_config["threshold"] = Json::number(cond_value)
-  threshold_config["bucket_ms"] = Json::number(bucket_ms.to_double())
-  threshold_config["consecutive"] = Json::number(count.to_double())
-  threshold_config["late"] = Json::string(late)
-  threshold_config["event_firing"] = Json::string(event_firing)
-  threshold_config["event_resolved"] = Json::string(event_resolved)
-  threshold_config["firing_status"] = Json::string(firing_status)
-  threshold_config["resolved_status"] = Json::string(resolved_status)
-  if quality_field.length() > 0 {
-    threshold_config["quality_field"] = Json::string(quality_field)
-    threshold_config["good_quality"] = good_quality
+  let key_transform = CompiledTransform::{
+    operator_id: "std.keyfield",
+    version: "1.0.0",
+    config: Json::object(key_config),
   }
-  let transforms : Array[CompiledTransform] = [
-    CompiledTransform::{
-      operator_id: "std.keyfield",
-      version: "1.0.0",
-      config: Json::object(key_config),
-    },
-    CompiledTransform::{
-      operator_id: "std.threshold-run",
-      version: "1.0.0",
-      config: Json::object(threshold_config),
-    },
-  ]
+  let transforms : Array[CompiledTransform] = if kind == "aggregate" {
+    let cfg = match aggregate_config {
+      Some(cfg) => cfg
+      None =>
+        fail_flow("rules.\{rule_name}", "bad-type", "missing aggregate config")
+    }
+    [
+      key_transform,
+      CompiledTransform::{
+        operator_id: "std.aggregate",
+        version: "1.0.0",
+        config: cfg,
+      },
+    ]
+  } else {
+    let threshold_config : Map[String, Json] = {}
+    threshold_config["value_field"] = Json::string(cond_field)
+    threshold_config["time_field"] = Json::string(event_time)
+    threshold_config["time_format"] = Json::string(time_format)
+    threshold_config["op"] = Json::string(cond_op)
+    threshold_config["threshold"] = Json::number(cond_value)
+    threshold_config["bucket_ms"] = Json::number(bucket_ms.to_double())
+    threshold_config["consecutive"] = Json::number(count.to_double())
+    threshold_config["late"] = Json::string(late)
+    threshold_config["event_firing"] = Json::string(event_firing)
+    threshold_config["event_resolved"] = Json::string(event_resolved)
+    threshold_config["firing_status"] = Json::string(firing_status)
+    threshold_config["resolved_status"] = Json::string(resolved_status)
+    if quality_field.length() > 0 {
+      threshold_config["quality_field"] = Json::string(quality_field)
+      threshold_config["good_quality"] = good_quality
+    }
+    [
+      key_transform,
+      CompiledTransform::{
+        operator_id: "std.threshold-run",
+        version: "1.0.0",
+        config: Json::object(threshold_config),
+      },
+    ]
+  }
   let outputs : Array[CompiledOutput] = [
     CompiledOutput::{ topic: result_topic, key: result_key, subscriptions, },
   ]
@@ -1143,6 +1411,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     source: primary.connector,
     extra_sources: Json::object(extra_sources),
     pre_transforms,
+    post_transforms,
     dead_letter,
     data_topic,
     state_topic,
@@ -1400,6 +1669,7 @@ fn compile_flow_tasks_inner(
       source: first.source,
       extra_sources: first.extra_sources,
       pre_transforms: first.pre_transforms,
+      post_transforms: first.post_transforms,
       dead_letter: derived_dead_letter,
       data_topic,
       state_topic: derived_state,
