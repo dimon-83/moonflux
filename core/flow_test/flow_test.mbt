@@ -140,3 +140,113 @@ test "reject non-consecutive rule and non-webhook target" {
     Err(_) => ()
   }
 }
+
+///|
+fn join_fixture() -> String {
+  (
+    #|{
+    #|  "version": 1,
+    #|  "id": "join-alert",
+    #|  "mode": "stream",
+    #|  "schemas": {
+    #|    "Left": {"fields": {"id": {"type": "string"}, "ts": {"type": "datetime"}, "value": {"type": "float"}}},
+    #|    "Right": {"fields": {"id": {"type": "string"}, "ts": {"type": "datetime"}, "label": {"type": "string"}}},
+    #|    "Alert": {"key": "alertId", "fields": {
+    #|      "alertId": {"type": "string"}, "type": {"type": "string"}, "point": {"type": "string"},
+    #|      "status": {"type": "string"}, "value": {"type": "float"}, "threshold": {"type": "float"},
+    #|      "count": {"type": "int"}, "firstAt": {"type": "datetime"}, "lastAt": {"type": "datetime"}
+    #|    }}
+    #|  },
+    #|  "sources": {
+    #|    "left": {"connector": {"type": "file", "path": "left.jsonl"}, "schema": "Left", "key": ["id"], "eventTime": "ts", "timeFormat": "epoch_ms"},
+    #|    "rights": {"connector": {"type": "file", "path": "right.jsonl"}, "schema": "Right", "key": ["id"], "eventTime": "ts", "timeFormat": "epoch_ms"}
+    #|  },
+    #|  "transforms": [
+    #|    {"type": "join", "right": "rights", "how": "inner", "on": "left.payload.id == right.payload.id", "window_ms": 1000, "left_time_field": "ts", "right_time_field": "ts", "time_format": "epoch_ms"},
+    #|    {"type": "mbel-record", "project": {"id": "payload.left.id", "ts": "payload.left.ts", "value": "payload.left.value", "label": "payload.right.label"}}
+    #|  ],
+    #|  "rules": {
+    #|    "r": {"kind": "consecutive", "input": "left", "condition": {"field": "value", "op": "gt", "value": 20},
+    #|      "by": ["id"], "bucket": 1000, "count": 2, "gap": "break", "late": "reject",
+    #|      "emits": {"firing": {"event": "F", "status": "FIRING", "schema": "Alert"}, "resolved": {"event": "R", "status": "RESOLVED", "schema": "Alert"}}}
+    #|  },
+    #|  "steps": [{"id": "alerts", "rule": "r"}],
+    #|  "results": {"alerts": {"schema": "Alert", "key": "alertId", "store": [{"type": "topic", "name": "join.alerts"}]}},
+    #|  "execution": {"state": {"topic": "join.state"}}
+    #|}
+  )
+}
+
+///|
+test "compile join flow: extra source and pre-transforms, then rule operators" {
+  match @flow.compile_flow(join_fixture()) {
+    Ok(flow) => {
+      assert_eq(flow.data_topic, "join-alert-in")
+      assert_eq(flow.pre_transforms.length(), 2)
+      match flow.extra_sources {
+        Object(m) => {
+          assert_eq(m.length(), 1)
+          assert_true(m.contains("rights"))
+        }
+        _ => abort("extra_sources must be an object")
+      }
+      assert_eq(flow.transforms.length(), 2)
+      assert_eq(flow.transforms[0].operator_id, "std.keyfield")
+      assert_eq(flow.transforms[1].operator_id, "std.threshold-run")
+    }
+    Err(_) => abort("join flow rejected")
+  }
+}
+
+///|
+test "join flow rejects an undeclared right source and non-flow transforms" {
+  let bad_right = join_fixture().replace(
+    old="\"right\": \"rights\"",
+    new="\"right\": \"missing\"",
+  )
+  match @flow.compile_flow(bad_right) {
+    Err(issues) =>
+      assert_true(
+        issues
+        .iter()
+        .any(fn(i) { i.message.contains("not declared in spec.sources") }),
+      )
+    Ok(_) => abort("undeclared join right source accepted")
+  }
+  let bad_type = join_fixture().replace(
+    old="\"type\": \"mbel-record\"",
+    new="\"type\": \"wasm\"",
+  )
+  match @flow.compile_flow(bad_type) {
+    Err(issues) =>
+      assert_true(
+        issues
+        .iter()
+        .any(fn(i) {
+          i.message.contains(
+            "FlowSpec transforms support mbel-record and join only",
+          )
+        }),
+      )
+    Ok(_) => abort("wasm pre-transform accepted in FlowSpec")
+  }
+}
+
+///|
+test "multiple sources require the rule input to name a declared source" {
+  let bad_input = join_fixture().replace(
+    old="\"input\": \"left\"",
+    new="\"input\": \"nope\"",
+  )
+  match @flow.compile_flow(bad_input) {
+    Err(issues) =>
+      assert_true(
+        issues
+        .iter()
+        .any(fn(i) {
+          i.message.contains("rule input must name one of the declared sources")
+        }),
+      )
+    Ok(_) => abort("rule input naming no source accepted")
+  }
+}

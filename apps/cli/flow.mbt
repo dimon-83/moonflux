@@ -64,6 +64,11 @@ fn flow_dispatch_name(flow_id : String, index : Int32) -> String {
 fn flow_build(flow : @flow.CompiledFlow, expand_headers : Bool) -> BuiltFlow {
   let transforms : Array[Json] = []
   let operators : Array[Json] = []
+  // FlowSpec-level mbel-record/join transforms run before the compiled rule
+  // operators, in document order (same objects PipelineSpec parses).
+  for t in flow.pre_transforms {
+    transforms.push(t)
+  }
   for t in flow.transforms {
     let spec = "\{t.operator_id}@\{t.version}"
     let entry = match operator_catalog_find(spec) {
@@ -88,6 +93,10 @@ fn flow_build(flow : @flow.CompiledFlow, expand_headers : Bool) -> BuiltFlow {
   // ---- the compute task ----
   let spec : Map[String, Json] = {}
   spec["source"] = flow.source
+  match flow.extra_sources {
+    Object(m) => if m.length() > 0 { spec["sources"] = flow.extra_sources }
+    _ => ()
+  }
   let topic : Map[String, Json] = {}
   topic["name"] = Json::string(flow.data_topic)
   spec["topic"] = Json::object(topic)
@@ -171,6 +180,16 @@ fn flow_plan(argv : Array[String]) -> Unit {
   let built = flow_build(flow, false)
   println("flow        \{flow.id} (\{flow.title})  mode=stream")
   println("source      \{flow.source.stringify()} -> topic \{flow.data_topic}")
+  match flow.extra_sources {
+    Object(m) =>
+      for name, connector in m {
+        println("extra       \{name}: \{connector.stringify()}")
+      }
+    _ => ()
+  }
+  for t in flow.pre_transforms {
+    println("pre         \{t.stringify()}")
+  }
   for op in built.operators {
     println("transform   \{operator_catalog_string(op, "id")}")
   }
