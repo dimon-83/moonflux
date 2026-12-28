@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "abi": 3,
   "category": "stateful",
-  "summary": "windowed aggregate (tumbling/hopping/session/count)",
+  "summary": "windowed aggregate (tumbling/hopping/session/count/sliding; collect/stddev)",
   "package": "apps/operator-aggregate",
   "artifact": "operator-aggregate.wasm",
   "state": {

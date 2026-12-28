@@ -11,6 +11,7 @@
 //   {"window":"hopping","window_ms":5000,"hop_ms":2500, ...}
 //   {"window":"session","gap_ms":2000,"max_ms":6000, ...}
 //   {"window":"count","count_size":5,"count_interval":1, ...}
+//   {"window":"sliding","window_ms":5000,"late":"reject", ...}
 //
 // Groups come from the record key (set it with operator-keyfield first). Event
 // time windows are selected by time_field in milliseconds (epoch_ms number or
@@ -30,6 +31,9 @@
 //             a gap > gap_ms closes it at last_ts+gap_ms, and a session that
 //             reaches max_ms closes at start+max_ms. The closing row starts the
 //             next session and is not part of the closed one.
+//   sliding   event-triggered: every row emits one result over the retained
+//             rows in [ts-window_ms, ts] (inclusive; start floors at 0);
+//             rows older than the last seen event time are rejected.
 //   count     no time field; count_size rows form a window and a window is
 //             emitted every count_interval rows once count_size rows have been
 //             seen (count_interval == count_size is the tumbling count window,
@@ -39,8 +43,10 @@
 // The emitted record's key is `<group>@<window_start>`; its value is
 //   {"window_start":W,"window_end":E,"group":"...", "<as>": ...}
 // with sum/avg/min/max = null when no numeric value was present.
-// Supported aggregates: count, sum, avg, min, max over flat numeric fields
-// (missing/null values are ignored; non-numeric non-null values are refused).
+// Supported aggregates: count, sum, avg, min, max, collect (array of values
+// in arrival order), stddev (population standard deviation, eKuiper stddev)
+// over flat numeric fields (missing/null values are ignored; non-numeric
+// non-null values are refused).
 //
 // State is keyed by the record key. It is JSON text carrying a version, the
 // window mode and a configuration signature; state written for a different
@@ -69,6 +75,7 @@ priv struct AggConfig {
   mut late : String
   mut aggregates : Array[AggSpec]
   mut fields : Array[String]
+  mut collect_mask : Array[Bool]
 }
 
 ///|
@@ -94,6 +101,7 @@ fn default_config() -> AggConfig {
     late: "reject",
     aggregates: [],
     fields: [],
+    collect_mask: [],
   }
 }
 
@@ -175,8 +183,16 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
       Some(String(text)) => text
       _ => return Err("aggregates[\{i}].op must be a string")
     }
-    if op != "count" && op != "sum" && op != "avg" && op != "min" && op != "max" {
-      return Err("aggregates[\{i}].op must be count, sum, avg, min or max")
+    if op != "count" &&
+      op != "sum" &&
+      op != "avg" &&
+      op != "min" &&
+      op != "max" &&
+      op != "collect" &&
+      op != "stddev" {
+      return Err(
+        "aggregates[\{i}].op must be count, sum, avg, min, max, collect or stddev",
+      )
     }
     let alias = match obj.get("as") {
       Some(String(text)) => text
@@ -213,8 +229,18 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
     let idx = if field.length() == 0 { -1 } else { field_index(fields, field) }
     aggregates.push(AggSpec::{ op, field, alias, field_idx: idx, })
   }
+  let collect_mask : Array[Bool] = []
+  for _ in fields {
+    collect_mask.push(false)
+  }
+  for agg in aggregates {
+    if agg.op == "collect" && agg.field_idx >= 0 {
+      collect_mask[agg.field_idx.to_int()] = true
+    }
+  }
   cfg.aggregates = aggregates
   cfg.fields = fields
+  cfg.collect_mask = collect_mask
   Ok(())
 }
 
@@ -328,8 +354,9 @@ fn parse_config(config : Bytes) -> Result[AggConfig, String] {
   if out.window != "tumbling" &&
     out.window != "hopping" &&
     out.window != "session" &&
-    out.window != "count" {
-    return Err("window must be tumbling, hopping, session or count")
+    out.window != "count" &&
+    out.window != "sliding" {
+    return Err("window must be tumbling, hopping, session, count or sliding")
   }
   if out.late != "reject" {
     return Err("late must be reject (the only supported policy)")
@@ -360,6 +387,10 @@ fn parse_config(config : Bytes) -> Result[AggConfig, String] {
       }
       if out.max_ms <= 0L {
         return Err("max_ms must be > 0")
+      }
+    } else if out.window == "sliding" {
+      if out.window_ms <= 0L {
+        return Err("window_ms must be > 0")
       }
     } else {
       if out.window_ms <= 0L {
@@ -447,14 +478,24 @@ fn rows_of(cfg : AggConfig, value : Bytes) -> Result[Array[Row], String] {
 priv struct Stats {
   mut nv : Int64
   mut sum : Double
+  mut sumsq : Double
   mut min : Double
   mut max : Double
   mut has : Bool
+  mut vals : Array[Double]
 }
 
 ///|
 fn new_stats() -> Stats {
-  Stats::{ nv: 0L, sum: 0.0, min: 0.0, max: 0.0, has: false, }
+  Stats::{
+    nv: 0L,
+    sum: 0.0,
+    sumsq: 0.0,
+    min: 0.0,
+    max: 0.0,
+    has: false,
+    vals: [],
+  }
 }
 
 ///|
@@ -481,11 +522,12 @@ priv struct KeyState {
   mut seq : Int64
   mut wins : Array[Win]
   mut events : Array[Array[Json]]
+  mut event_ts : Array[Int64]
 }
 
 ///|
 fn new_key_state() -> KeyState {
-  KeyState::{ wm: 0L, seq: 0L, wins: [], events: [], }
+  KeyState::{ wm: 0L, seq: 0L, wins: [], events: [], event_ts: [], }
 }
 
 ///|
@@ -540,9 +582,15 @@ fn stats_to_json(stats : Array[Stats]) -> Json {
     let m : Map[String, Json] = {}
     m["n"] = Json::number(fs.nv.to_double())
     m["s"] = Json::number(fs.sum)
+    m["ss"] = Json::number(fs.sumsq)
     m["mn"] = Json::number(fs.min)
     m["mx"] = Json::number(fs.max)
     m["h"] = Json::boolean(fs.has)
+    let vs : Array[Json] = []
+    for v in fs.vals {
+      vs.push(Json::number(v))
+    }
+    m["vals"] = Json::array(vs)
     items.push(Json::object(m))
   }
   Json::array(items)
@@ -565,7 +613,7 @@ fn parse_stats(v : Json, nfields : Int32) -> Result[Array[Stats], String] {
       Object(obj) => obj
       _ => return Err("state stats[\{i}] must be an object")
     }
-    match check_members(obj, ["n", "s", "mn", "mx", "h"]) {
+    match check_members(obj, ["n", "s", "ss", "mn", "mx", "h", "vals"]) {
       Ok(_) => ()
       Err(e) => return Err("stats[\{i}]: \{e}")
     }
@@ -616,11 +664,33 @@ fn parse_stats(v : Json, nfields : Int32) -> Result[Array[Stats], String] {
     if !has && nv != 0L {
       return Err("stats[\{i}] has counts but no numeric values")
     }
+    let sumsq = match obj.get("ss") {
+      Some(n) =>
+        match json_f64(n, "ss") {
+          Ok(n) => n
+          Err(e) => return Err("stats[\{i}]: \{e}")
+        }
+      None => 0.0
+    }
+    let vals : Array[Double] = []
+    match obj.get("vals") {
+      None => ()
+      Some(Array(items)) =>
+        for j, item in items {
+          match item {
+            Number(n, ..) => vals.push(n)
+            _ => return Err("stats[\{i}].vals[\{j}] must be a number")
+          }
+        }
+      Some(_) => return Err("stats[\{i}].vals must be an array")
+    }
     fs.nv = nv
     fs.sum = sum
+    fs.sumsq = sumsq
     fs.min = mn
     fs.max = mx
     fs.has = has
+    fs.vals = vals
     out.push(fs)
   }
   Ok(out)
@@ -750,6 +820,23 @@ fn config_sig(cfg : AggConfig) -> String {
     sb.write_string("|")
     sb.write_string(field)
   }
+  let mut extended = false
+  for agg in cfg.aggregates {
+    if agg.op == "collect" || agg.op == "stddev" {
+      extended = true
+    }
+  }
+  if extended {
+    sb.write_string("|ext")
+    for agg in cfg.aggregates {
+      sb.write_string("|")
+      sb.write_string(agg.op)
+      sb.write_string(":")
+      sb.write_string(agg.field)
+      sb.write_string(":")
+      sb.write_string(agg.alias)
+    }
+  }
   sb.to_string()
 }
 
@@ -767,14 +854,19 @@ fn state_text(cfg : AggConfig, ks : KeyState) -> String {
     }
     events.push(Json::array(vals))
   }
+  let ets : Array[Json] = []
+  for ts in ks.event_ts {
+    ets.push(Json::number(ts.to_double()))
+  }
   let m : Map[String, Json] = {}
-  m["v"] = Json::number(2.0)
+  m["v"] = Json::number(3.0)
   m["mode"] = Json::string(cfg.window)
   m["sig"] = Json::string(config_sig(cfg))
   m["wm"] = Json::number(ks.wm.to_double())
   m["seq"] = Json::number(ks.seq.to_double())
   m["wins"] = Json::array(wins)
   m["events"] = Json::array(events)
+  m["ets"] = Json::array(ets)
   Json::object(m).stringify()
 }
 
@@ -912,7 +1004,9 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
     _ => return Err("state envelope must be a JSON object")
   }
   match
-    check_members(obj, ["v", "mode", "sig", "wm", "seq", "wins", "events"]) {
+    check_members(obj, [
+      "v", "mode", "sig", "wm", "seq", "wins", "events", "ets",
+    ]) {
     Ok(_) => ()
     Err(e) => return Err(e)
   }
@@ -924,7 +1018,7 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
       }
     None => return Err("state has no version")
   }
-  if version != 2L {
+  if version != 2L && version != 3L {
     return Err("unknown aggregate state version \{version}")
   }
   let mode = match obj.get("mode") {
@@ -987,16 +1081,40 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
     Ok(events) => events
     Err(e) => return Err(e)
   }
+  let ets : Array[Int64] = []
+  match obj.get("ets") {
+    None => ()
+    Some(Array(items)) =>
+      for item in items {
+        match json_i64(item, "ets") {
+          Ok(ts) => ets.push(ts)
+          Err(e) => return Err(e)
+        }
+      }
+    Some(_) => return Err("state ets must be an array")
+  }
   if cfg.window == "count" {
     if wins.length() > 0 {
       return Err("count state must not carry time windows")
+    }
+    if ets.length() > 0 {
+      return Err("count state must not carry event times")
     }
     if events.length().to_int64() > cfg.count_size {
       return Err(
         "count state retains \{events.length()} events, count_size is \{cfg.count_size}",
       )
     }
-  } else if events.length() > 0 {
+  } else if cfg.window == "sliding" {
+    if wins.length() > 0 {
+      return Err("sliding state must not carry closed windows")
+    }
+    if events.length() != ets.length() {
+      return Err(
+        "sliding state has \{events.length()} events but \{ets.length()} event times",
+      )
+    }
+  } else if events.length() > 0 || ets.length() > 0 {
     return Err("time-window state must not carry retained events")
   }
   let ks = new_key_state()
@@ -1004,6 +1122,7 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
   ks.seq = seq
   ks.wins = wins
   ks.events = events
+  ks.event_ts = ets
   Ok(ks)
 }
 
@@ -1024,9 +1143,13 @@ fn field_value(obj : Map[String, Json], field : String) -> Json {
 }
 
 ///|
-fn add_value_to_stats(fs : Stats, n : Double) -> Unit {
+fn add_value_to_stats(fs : Stats, n : Double, collect : Bool) -> Unit {
   fs.nv += 1L
   fs.sum += n
+  fs.sumsq += n * n
+  if collect {
+    fs.vals.push(n)
+  }
   if !fs.has {
     fs.min = n
     fs.max = n
@@ -1055,7 +1178,8 @@ fn add_row_to_win(
           ()
         } else {
           match v {
-            Number(n, ..) => add_value_to_stats(w.stats[i], n)
+            Number(n, ..) =>
+              add_value_to_stats(w.stats[i], n, cfg.collect_mask[i])
             _ => return Err("field '\{field}' must be numeric or null")
           }
         }
@@ -1063,6 +1187,19 @@ fn add_row_to_win(
   }
   w.rows += 1L
   Ok(())
+}
+
+///|
+/// Deterministic Newton square root (no platform math import in the sandbox).
+fn sqrt_double(x : Double) -> Double {
+  if x <= 0.0 {
+    return 0.0
+  }
+  let mut g = x
+  for _ in 0..<64 {
+    g = 0.5 * (g + x / g)
+  }
+  g
 }
 
 ///|
@@ -1096,6 +1233,30 @@ fn aggregate_value(agg : AggSpec, w : Win) -> String {
         "null"
       } else {
         fs.min.to_string()
+      }
+    }
+    "collect" => {
+      let fs = w.stats[agg.field_idx]
+      let sb = StringBuilder::new()
+      sb.write_string("[")
+      for i, v in fs.vals {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(v.to_string())
+      }
+      sb.write_string("]")
+      sb.to_string()
+    }
+    "stddev" => {
+      let fs = w.stats[agg.field_idx]
+      if fs.nv == 0L {
+        "null"
+      } else {
+        let n = fs.nv.to_double()
+        let mean = fs.sum / n
+        let variance = fs.sumsq / n - mean * mean
+        sqrt_double(if variance < 0.0 { 0.0 } else { variance }).to_string()
       }
     }
     _ => {
@@ -1310,7 +1471,7 @@ fn emit_count_window(
     w.rows += 1L
     for i, v in ev {
       match v {
-        Number(n, ..) => add_value_to_stats(w.stats[i], n)
+        Number(n, ..) => add_value_to_stats(w.stats[i], n, cfg.collect_mask[i])
         Null => ()
         _ => return Err("retained count event value must be numeric or null")
       }
@@ -1348,6 +1509,56 @@ fn count_add_row(
 }
 
 ///|
+/// Event-triggered sliding window: every row emits one result covering the
+/// retained rows in [ts - window_ms, ts] (inclusive; start floors at 0). The
+/// retaining queue is ordered by event time and rejects a row older than the
+/// last seen event time (late=reject).
+fn sliding_add_row(
+  cfg : AggConfig,
+  ks : KeyState,
+  ts : Int64,
+  obj : Map[String, Json],
+  group : String,
+  out : Array[@protocol.Record],
+  r : @protocol.Record,
+) -> Result[Unit, String] {
+  if ts < ks.wm {
+    return Err(
+      "late record for \{group}: event time \{ts} is older than sliding watermark \{ks.wm} (late=reject)",
+    )
+  }
+  let vals = match row_values(cfg, obj) {
+    Ok(vals) => vals
+    Err(e) => return Err(e)
+  }
+  ks.wm = ts
+  ks.seq += 1L
+  ks.events.push(vals)
+  ks.event_ts.push(ts)
+  let start = if ts >= cfg.window_ms { ts - cfg.window_ms } else { 0L }
+  while ks.event_ts.length() > 0 && ks.event_ts[0] < start {
+    let _ = ks.event_ts.remove(0)
+    let _ = ks.events.remove(0)
+  }
+  let w = new_win(cfg.fields.length())
+  w.start = start
+  w.end = ts
+  w.last_ts = ts
+  for ev in ks.events {
+    w.rows += 1L
+    for i, v in ev {
+      match v {
+        Number(n, ..) => add_value_to_stats(w.stats[i], n, cfg.collect_mask[i])
+        Null => ()
+        _ => return Err("retained sliding event value must be numeric or null")
+      }
+    }
+  }
+  emit_window(cfg, group, w, out, r)
+  Ok(())
+}
+
+///|
 /// Routes one row into the configured window shape.
 fn feed_row(
   cfg : AggConfig,
@@ -1361,6 +1572,7 @@ fn feed_row(
     "tumbling" | "hopping" =>
       fixed_add_row(cfg, ks, row.ts_ms, row.obj, group, out, r)
     "session" => session_add_row(cfg, ks, row.ts_ms, row.obj, group, out, r)
+    "sliding" => sliding_add_row(cfg, ks, row.ts_ms, row.obj, group, out, r)
     _ => count_add_row(cfg, ks, row.obj, group, out, r)
   }
 }

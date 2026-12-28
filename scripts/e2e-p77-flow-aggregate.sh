@@ -59,7 +59,7 @@ flow = {
 }
 json.dump(flow, open(w + "/flow.json", "w"), indent=2)
 bad = json.loads(json.dumps(flow))
-bad["rules"]["stats"]["window"]["type"] = "sliding"
+bad["rules"]["stats"]["window"]["type"] = "bogus"
 json.dump(bad, open(w + "/bad.json", "w"), indent=2)
 PY
 
@@ -91,7 +91,7 @@ pass "2. aggregate closed the windows; HAVING kept only window 1000..2000 (count
 if "$EXE" flow plan --file "$WORK/bad.json" > "$WORK/bad.out" 2>&1; then
   fail "3: unsupported window type accepted"
 fi
-grep -q "tumbling, hopping, session or count" "$WORK/bad.out" ||
+grep -q "tumbling, hopping, session, count or sliding" "$WORK/bad.out" ||
   { cat "$WORK/bad.out" >&2; fail "3: window refusal lacks its reason"; }
 pass "3. unsupported window type is rejected by name at plan time"
 

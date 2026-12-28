@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | `id/title/mode` | 身份与模式 | `id` 为 DNS-1123 label；`mode` 仅 `stream` |
 | `connection` | 连接名（预留） | 可选字符串，M1 不读取连接表 |
-| `schemas` | 数据结构（字段/类型/可选/key） | 类型：`string/float/int/int64/number/bool/datetime/enum/object`；未知类型拒绝 |
+| `schemas` | 数据结构（字段/类型/可选/key） | 类型：`string/float/int/int64/number/bool/datetime/enum/object/array`；未知类型拒绝 |
 | `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic/group`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`group` connector 需 `name`（topic）与 `group`（消费组），主源为 group 时 data topic 同样等于 `name`，且 `flow run` 必须带 `--control <sc>`（group 协调者在控制面）；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
 | `transforms` | 规则前预变换（M3，可选） | 仅 `mbel-record` / `join`，按文档顺序执行；经合成 PipelineSpec 用 `@spec.parse_spec` 同一规则校验；`join.right` 必须指向 `sources` 中声明的源 |
 | `dead_letter` | 死信主题（C，可选） | `{"topic":"..."}`；供预变换 `mbel-record` 的 `on_error:"dead_letter"` 使用；必须区别于 data/result/state topic；多 result 多任务 flow 的每个任务派生 `<base>-r<idx>` DLQ topic |
@@ -67,8 +67,8 @@ Flow A 的 `results.<r>.store` 写结果 topic；Flow B 把 `sources.<s>.connect
 }
 ```
 
-- `window.type`：`tumbling`（`ms`）、`hopping`（`ms` 窗口长、`hopMs` 步长）、`session`（`gapMs`、`maxMs`）、`count`（`size`、可选 `interval` ≤ size，按行序 `[start,end)` 窗口，无时间字段）；`ms/gapMs/maxMs/size/interval` 为正整数。`time_field`/`time_format` 取自源声明的 `eventTime`/`timeFormat`；`late` 固定 `reject`（迟到记录拒绝）。
-- `aggregates`：`op` ∈ `count/sum/avg/min/max`；`as` 是合法且唯一的别名（标识符）；非 `count` 必须带 `field`，且该字段必须存在于主源 schema 且为数值类型（`float/int/int64/number`）。
+- `window.type`：`tumbling`（`ms`）、`hopping`（`ms` 窗口长、`hopMs` 步长）、`session`（`gapMs`、`maxMs`）、`count`（`size`、可选 `interval` ≤ size，按行序 `[start,end)` 窗口，无时间字段）、`sliding`（`ms`，事件触发：每行对 `[ts-ms, ts]` 保留区间的数据求值并输出，`window_start` 下限 0）；`ms/gapMs/maxMs/size/interval` 为正整数。`time_field`/`time_format` 取自源声明的 `eventTime`/`timeFormat`；`late` 固定 `reject`（迟到记录拒绝）。
+- `aggregates`：`op` ∈ `count/sum/avg/min/max/collect/stddev`（`collect` 输出按到达顺序的数值数组，需 schema `array` 字段；`stddev` 是总体标准差）；`as` 是合法且唯一的别名（标识符）；非 `count` 必须带 `field`，且该字段必须存在于主源 schema 且为数值类型（`float/int/int64/number`）。
 - `having`（可选）：表达式字符串，编译成规则算子**之后**的 `mbel-record.filter`；上下文是聚合结果记录（`payload`），如 `payload.avgValue > 20`。HAVING 由节点发布期表达式校验 + 运行时 mbel 执行。
 - `emits` 仅 `{"schema": "..."}`；结果 schema 应包含 `window_start/window_end/group` 与各别名列（结果 `key` 必须是该 schema 字段）。结果记录 `key` 由聚合算子产生，形如 `<group>@<window_start>`。
 - 窗口关闭是**数据驱动**的：只有后续窗口的记录到达才会关闭已完成窗口（无时钟/idle 定时器）；未关闭的尾部窗口不产出。

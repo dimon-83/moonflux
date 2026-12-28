@@ -256,7 +256,8 @@ fn is_known_type(ty : String) -> Bool {
   ty == "bool" ||
   ty == "datetime" ||
   ty == "enum" ||
-  ty == "object"
+  ty == "object" ||
+  ty == "array"
 }
 
 ///|
@@ -822,6 +823,14 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         cfg["time_field"] = Json::string(event_time)
         cfg["time_format"] = Json::string(time_format)
       }
+      "sliding" => {
+        unknown_keys(window, ["type", "ms"], wpath)
+        cfg["window_ms"] = Json::number(
+          req_positive_int(window, "ms", wpath).to_double(),
+        )
+        cfg["time_field"] = Json::string(event_time)
+        cfg["time_format"] = Json::string(time_format)
+      }
       "count" => {
         unknown_keys(window, ["type", "size", "interval"], wpath)
         let size = req_positive_int(window, "size", wpath)
@@ -843,7 +852,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         fail_flow(
           "\{wpath}.type",
           "unsupported",
-          "window type must be tumbling, hopping, session or count",
+          "window type must be tumbling, hopping, session, count or sliding",
         )
     }
     let aggs = req_array(rule, "aggregates", "rules.\{rule_name}")
@@ -868,11 +877,13 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         op != "sum" &&
         op != "avg" &&
         op != "min" &&
-        op != "max" {
+        op != "max" &&
+        op != "collect" &&
+        op != "stddev" {
         fail_flow(
           "\{apath}.op",
           "bad-value",
-          "op must be count, sum, avg, min or max",
+          "op must be count, sum, avg, min, max, collect or stddev",
         )
       }
       let alias = req_string(obj, "as", apath)

@@ -496,16 +496,18 @@ test "compile aggregate flow: window operators and HAVING post filter" {
 test "aggregate flow rejects unknown window and non-numeric aggregate field" {
   let bad_window = aggregate_fixture().replace(
     old="\"window\": {\"type\": \"tumbling\", \"ms\": 1000}",
-    new="\"window\": {\"type\": \"sliding\", \"ms\": 1000}",
+    new="\"window\": {\"type\": \"bogus\", \"ms\": 1000}",
   )
   match @flow.compile_flow(bad_window) {
     Err(issues) =>
       assert_true(
         issues
         .iter()
-        .any(fn(i) { i.message.contains("tumbling, hopping, session or count") }),
+        .any(fn(i) {
+          i.message.contains("tumbling, hopping, session, count or sliding")
+        }),
       )
-    Ok(_) => abort("sliding window accepted")
+    Ok(_) => abort("unknown window accepted")
   }
   let text_field = aggregate_fixture().replace(
     old="\"field\": \"value\", \"as\": \"avgValue\"",
@@ -570,5 +572,27 @@ test "group connector compiles and uses the group topic as the data topic" {
         .any(fn(i) { i.message.contains("group sources require a group") }),
       )
     Ok(_) => abort("group connector without group accepted")
+  }
+}
+
+///|
+test "aggregate flow maps sliding window and collect/stddev ops" {
+  let text = aggregate_fixture()
+    .replace(
+      old="\"window\": {\"type\": \"tumbling\", \"ms\": 1000}",
+      new="\"window\": {\"type\": \"sliding\", \"ms\": 1000}",
+    )
+    .replace(
+      old="{\"op\": \"avg\", \"field\": \"value\", \"as\": \"avgValue\"}",
+      new="{\"op\": \"avg\", \"field\": \"value\", \"as\": \"avgValue\"},\n        {\"op\": \"collect\", \"field\": \"value\", \"as\": \"vals\"},\n        {\"op\": \"stddev\", \"field\": \"value\", \"as\": \"sd\"}",
+    )
+  match @flow.compile_flow(text) {
+    Ok(flow) => {
+      let cfg = flow.transforms[1].config.stringify()
+      assert_true(cfg.contains("\"window\":\"sliding\""))
+      assert_true(cfg.contains("\"op\":\"collect\""))
+      assert_true(cfg.contains("\"op\":\"stddev\""))
+    }
+    Err(_) => abort("sliding/collect/stddev flow rejected")
   }
 }
