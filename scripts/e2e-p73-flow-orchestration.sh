@@ -65,11 +65,18 @@ PY
 
 # ---- 1. flow plan: three tasks, derived names ----
 PLAN="$("$EXE" flow plan --file "$WORK/flow.json" 2>&1)" || fail "1: flow plan failed: $PLAN"
-for t in multi-alert-r0 multi-alert-r1 multi-alert-r2; do
+# two rules -> two compute tasks; hot-a and hot-b share the hot task as two outputs
+for t in multi-alert-r0 multi-alert-r1; do
   echo "$PLAN" | grep -q "task        $t" || { echo "$PLAN" >&2; fail "1: plan missing task $t"; }
 done
+if echo "$PLAN" | grep -q "task        multi-alert-r2"; then
+  echo "$PLAN" >&2
+  fail "1: shared rule results should not create a third task"
+fi
 echo "$PLAN" | grep -q "state       multi.state-r0" || fail "1: plan missing derived state topic"
-pass "1. flow plan shows three compute tasks with per-task derived state topics"
+echo "$PLAN" | grep -q "result      alertId -> topic multi.hot.a" || fail "1: plan missing hot-a output"
+echo "$PLAN" | grep -q "result      alertId -> topic multi.hot.b" || fail "1: plan missing hot-b output"
+pass "1. flow plan shows two compute tasks (hot has two outputs, hotter one) with derived state topics"
 
 # ---- 2. apply/run: three result topics receive the right alerts ----
 "$EXE" flow apply --file "$WORK/flow.json" --data-dir "$WORK/d" > "$WORK/apply.out" 2>&1 ||
@@ -96,7 +103,7 @@ assert len(rows) == 1, rows
 a = json.loads(rows[0][3])
 assert a["status"] == "FIRING" and a["type"] == "HOTTER" and a["count"] == 2, a
 PY
-pass "2. flow run executed three compute tasks; hot-a/hot-b got HOT and hotter-a got HOTTER"
+pass "2. flow run executed the shared hot task and the hotter task; all three result topics got their alerts"
 
 # ---- 3. multi-result requires input naming a declared rule ----
 if "$EXE" flow plan --file "$WORK/bad.json" > "$WORK/bad.out" 2>&1; then

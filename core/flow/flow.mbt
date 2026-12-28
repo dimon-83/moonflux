@@ -37,6 +37,13 @@ pub(all) struct CompiledSubscription {
 }
 
 ///|
+pub(all) struct CompiledOutput {
+  topic : String
+  key : String
+  subscriptions : Array[CompiledSubscription]
+}
+
+///|
 pub(all) struct CompiledFlow {
   id : String
   /// Task name: the flow id for the legacy single-task shape, or
@@ -57,6 +64,9 @@ pub(all) struct CompiledFlow {
   result_key : String
   transforms : Array[CompiledTransform]
   subscriptions : Array[CompiledSubscription]
+  /// All result outputs of this task (one per result sharing the rule); the
+  /// scalar result_* / subscriptions fields mirror the first output.
+  outputs : Array[CompiledOutput]
 }
 
 ///|
@@ -1123,6 +1133,9 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       config: Json::object(threshold_config),
     },
   ]
+  let outputs : Array[CompiledOutput] = [
+    CompiledOutput::{ topic: result_topic, key: result_key, subscriptions, },
+  ]
   CompiledFlow::{
     id,
     task_name: id,
@@ -1137,6 +1150,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     result_key,
     transforms,
     subscriptions,
+    outputs,
   }
 }
 
@@ -1185,13 +1199,23 @@ fn compile_flow_tasks_inner(
   let execution = req_object(top, "execution", "$")
   let state_obj = req_object(execution, "state", "execution")
   let base_state = req_string(state_obj, "topic", "execution.state")
+  let base_dead_letter : String? = match top.get("dead_letter") {
+    None => None
+    Some(Object(o)) =>
+      match o.get("topic") {
+        Some(String(base)) => Some(base)
+        _ => None
+      }
+    _ => None
+  }
   let result_names : Array[String] = []
   for name, _ in results {
     result_names.push(name)
   }
   result_names.sort_by(fn(a, b) { a.compare(b) })
   let used_rules : Map[String, Bool] = {}
-  let tasks : Array[CompiledFlow] = []
+  let per_result_tasks : Array[CompiledFlow] = []
+  let task_rules : Array[String] = []
   for idx, result_name in result_names {
     if !valid_flow_id(result_name) {
       fail_flow(
@@ -1247,27 +1271,21 @@ fn compile_flow_tasks_inner(
     step["rule"] = Json::string(input)
     let result_only : Map[String, Json] = {}
     result_only[result_name] = Json::object(res_clean)
-    // Multi-result tasks are separate compute tasks; give each its own DLQ
-    // topic so two tasks never write the same topic log. The base topic is
-    // derived as `<base>-r<idx>` (same suffix convention as the state topic).
-    let derived_dead_letter : String? = match top.get("dead_letter") {
-      None => None
-      Some(Object(o)) =>
-        match o.get("topic") {
-          Some(String(base)) => {
-            let derived = "\{base}-r\{idx}"
-            if !@spec.valid_topic_name(derived) {
-              fail_flow(
-                "dead_letter.topic",
-                "bad-name",
-                "derived dead-letter topic '\{derived}' is not a valid topic name",
-              )
-            }
-            Some(derived)
-          }
-          _ => None
+    // Per-result synthetic validation uses result-index-derived topics; the
+    // merged tasks below re-derive by rule index.
+    let derived_dead_letter : String? = match base_dead_letter {
+      Some(base) => {
+        let derived = "\{base}-r\{idx}"
+        if !@spec.valid_topic_name(derived) {
+          fail_flow(
+            "dead_letter.topic",
+            "bad-name",
+            "derived dead-letter topic '\{derived}' is not a valid topic name",
+          )
         }
-      _ => None
+        Some(derived)
+      }
+      None => None
     }
     let doc : Map[String, Json] = {}
     for k, v in top {
@@ -1290,21 +1308,8 @@ fn compile_flow_tasks_inner(
     doc["results"] = Json::object(result_only)
     doc["execution"] = Json::object(exec_clean)
     let task = compile_flow_inner(Json::object(doc).stringify())
-    tasks.push(CompiledFlow::{
-      id: flow_id,
-      task_name,
-      title: task.title,
-      source: task.source,
-      extra_sources: task.extra_sources,
-      pre_transforms: task.pre_transforms,
-      dead_letter: task.dead_letter,
-      data_topic: task.data_topic,
-      state_topic: task.state_topic,
-      result_topic: task.result_topic,
-      result_key: task.result_key,
-      transforms: task.transforms,
-      subscriptions: task.subscriptions,
-    })
+    per_result_tasks.push(task)
+    task_rules.push(input)
   }
   for name, _ in rules {
     if !(used_rules.get(name) == Some(true)) {
@@ -1314,6 +1319,96 @@ fn compile_flow_tasks_inner(
         "rule has no result whose input names it",
       )
     }
+  }
+  // Group results by their input rule: one compute task per rule, one output
+  // (topic/key/subscriptions) per result. This is the shared multi-result
+  // compute; outputs are flushed by the task's multiple sinks.
+  let rule_order : Array[String] = []
+  let groups : Map[String, Array[CompiledFlow]] = {}
+  for i, task in per_result_tasks {
+    let rule_name = task_rules[i]
+    if !groups.contains(rule_name) {
+      rule_order.push(rule_name)
+      groups[rule_name] = []
+    }
+    groups[rule_name].push(task)
+  }
+  let tasks : Array[CompiledFlow] = []
+  for rule_idx, rule_name in rule_order {
+    let members = groups[rule_name]
+    let first = members[0]
+    let task_name = "\{flow_id}-r\{rule_idx}"
+    if !valid_flow_id(task_name) {
+      fail_flow(
+        "id", "bad-name", "flow id is too long for a multi-result task name (needs room for -rN)",
+      )
+    }
+    let derived_state = "\{base_state}-r\{rule_idx}"
+    if !@spec.valid_topic_name(derived_state) {
+      fail_flow(
+        "execution.state.topic",
+        "bad-name",
+        "derived state topic '\{derived_state}' is not a valid topic name",
+      )
+    }
+    let data_topic = "\{task_name}-in"
+    if !@spec.valid_topic_name(data_topic) {
+      fail_flow(
+        "id",
+        "bad-name",
+        "derived data topic '\{data_topic}' is not a valid topic name",
+      )
+    }
+    let outputs : Array[CompiledOutput] = []
+    for m in members {
+      outputs.push(CompiledOutput::{
+        topic: m.result_topic,
+        key: m.result_key,
+        subscriptions: m.subscriptions,
+      })
+    }
+    let derived_dead_letter : String? = match base_dead_letter {
+      Some(base) => {
+        let derived = "\{base}-r\{rule_idx}"
+        if !@spec.valid_topic_name(derived) {
+          fail_flow(
+            "dead_letter.topic",
+            "bad-name",
+            "derived dead-letter topic '\{derived}' is not a valid topic name",
+          )
+        }
+        if derived == data_topic || derived == derived_state {
+          fail_flow(
+            "dead_letter.topic", "bad-value", "derived dead-letter topic must differ from the task's data and state topics",
+          )
+        }
+        for out in outputs {
+          if derived == out.topic {
+            fail_flow(
+              "dead_letter.topic", "bad-value", "derived dead-letter topic must differ from every result topic",
+            )
+          }
+        }
+        Some(derived)
+      }
+      None => None
+    }
+    tasks.push(CompiledFlow::{
+      id: flow_id,
+      task_name,
+      title: first.title,
+      source: first.source,
+      extra_sources: first.extra_sources,
+      pre_transforms: first.pre_transforms,
+      dead_letter: derived_dead_letter,
+      data_topic,
+      state_topic: derived_state,
+      result_topic: outputs[0].topic,
+      result_key: outputs[0].key,
+      transforms: first.transforms,
+      subscriptions: first.subscriptions,
+      outputs,
+    })
   }
   tasks
 }

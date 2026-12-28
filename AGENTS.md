@@ -354,6 +354,7 @@ moonflux/
 | 功能矩阵 | [docs/feature-matrix.md](docs/feature-matrix.md) | 能力清单的单一真相：功能 × 状态 × 证据入口 |
 | 路线图与进度 | [docs/project-roadmap.md](docs/project-roadmap.md) | 进度与排期的单一真相：阶段详情 / 里程碑台账 / 待办 |
 | 持久 join/编排/死信方案 | [docs/streaming-orchestration-plan.md](docs/streaming-orchestration-plan.md) | 设计稿：join 状态走状态主题、多规则多结果编排、topic/group 附加源、mbel-record dead-letter |
+| 定时批任务与增量游标方案 | [docs/cron-batch-tasks.md](docs/cron-batch-tasks.md) | 设计稿（未实现）：任务文档 `cron`（5 段 UTC、跳过重叠、不补跑）+ 源级游标（HTTP 字段/模板、文件偏移、group drain） |
 | FlowSpec v1（M1） | [docs/flow-spec.md](docs/flow-spec.md) | 声明式 Pipeline DSL：数据源 / schema / 规则→算子 / 结果日志 / 事件订阅；`flow plan\|apply\|list\|run` |
 | 立项评估报告 | [docs/fluvio-moonbit-evaluation.md](docs/fluvio-moonbit-evaluation.md) | 架构与选型的全部证据（7 章） |
 | 对标参考工作规约 | [docs/fluvio-reference-guide.md](docs/fluvio-reference-guide.md) | 在 Fluvio 参考仓库作业时的硬规则 |

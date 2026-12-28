@@ -29,6 +29,13 @@ pub(all) struct CompiledFlow {
   result_key : String
   transforms : Array[CompiledTransform]
   subscriptions : Array[CompiledSubscription]
+  outputs : Array[CompiledOutput]
+}
+
+pub(all) struct CompiledOutput {
+  topic : String
+  key : String
+  subscriptions : Array[CompiledSubscription]
 }
 
 pub(all) struct CompiledSubscription {

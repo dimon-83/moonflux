@@ -627,7 +627,10 @@ pub(all) struct PipelineSpec {
   sources : Array[(String, SourceSpec)]
   transforms : Array[TransformSpec]
   topic : TopicSpec
+  /// Primary sink (first of `sinks`); kept for source compatibility.
   sink : SinkSpec
+  /// All configured sinks in declaration order (legacy `sink` is one item).
+  sinks : Array[SinkSpec]
   /// Optional dead-letter topic (the mbel-record on_error="dead_letter"
   /// destination). Validated distinct from data/state/sink topics.
   dead_letter : String?
@@ -1161,7 +1164,8 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
           "$.spec",
           body,
           [
-            "source", "sources", "transforms", "topic", "sink", "state", "dead_letter",
+            "source", "sources", "transforms", "topic", "sink", "sinks", "state",
+            "dead_letter",
           ],
           errors,
         )
@@ -1179,7 +1183,9 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
     match (name, parsed_body) {
       (
         Some(name),
-        Some((source, sources, transforms, topic, sink, state, dead_letter)),
+        Some(
+          (source, sources, transforms, topic, sink, sinks, state, dead_letter),
+        ),
       ) => {
         if state is None &&
           transforms.iter().any(fn(t) { t is JoinTransform(_) }) {
@@ -1212,6 +1218,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             transforms,
             topic,
             sink,
+            sinks,
             state,
             dead_letter,
           })
@@ -1659,6 +1666,144 @@ fn parse_source_object(
 ///|
 
 ///|
+/// Parses one sink object (the structured `sink` or one element of `sinks`).
+fn parse_sink_object(
+  sk : Map[String, Json],
+  path : String,
+  errors : Array[SpecError],
+) -> SinkSpec? {
+  reject_unknown_keys(
+    "\{path}",
+    sk,
+    ["type", "url", "name", "headers", "ca"],
+    errors,
+  )
+  match (sk.get("type"), sk.get("url")) {
+    (Some(String("stdout")), _) => Some(StdoutSink)
+    (Some(String("topic")), _) =>
+      match sk.get("name") {
+        Some(String(name)) =>
+          if valid_topic_name(name) {
+            Some(TopicSink(name))
+          } else {
+            errors.push(SpecError::{
+              path: "\{path}.name",
+              code: "bad-name",
+              message: "must be 1..128 of [a-z0-9._-] (ASCII)",
+            })
+            None
+          }
+        _ => {
+          errors.push(SpecError::{
+            path: "\{path}.name",
+            code: "missing-field",
+            message: "topic sinks require a name (the topic to write)",
+          })
+          None
+        }
+      }
+    (Some(String("http")), Some(String(url))) => {
+      let ok_scheme = (url.has_prefix("http://") && url.length() > 7) ||
+        (url.has_prefix("https://") && url.length() > 8)
+      if !ok_scheme {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "url must start with http:// or https://",
+        })
+        None
+      } else {
+        match
+          (
+            parse_http_headers(sk, errors, "\{path}.headers"),
+            parse_http_ca(sk, errors, "\{path}.ca"),
+          ) {
+          (Some(headers), Some(ca)) =>
+            // the alarm path is a webhook, and a webhook is https with an
+            // auth header — same refusal as the source when the anchor is
+            // missing, named where the operator typed it
+            if url.has_prefix("https://") && ca.length() == 0 {
+              errors.push(SpecError::{
+                path: "\{path}.ca",
+                code: "bad-value",
+                message: "https sinks need ca: the path to the CA bundle that signs the server",
+              })
+              None
+            } else {
+              Some(HttpSink(url, headers, ca))
+            }
+          _ => None
+        }
+      }
+    }
+    (Some(String("http")), _) => {
+      errors.push(SpecError::{
+        path: "\{path}.url",
+        code: "missing-field",
+        message: "http sinks require a url",
+      })
+      None
+    }
+    (Some(String("mqtt")), Some(String(url))) =>
+      if mqtt_url_ok(url) {
+        Some(MqttSink(url))
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "mqtt urls look like mqtt://[user:pass@]host[:port]/topic",
+        })
+        None
+      }
+    (Some(String("mqtt")), _) => {
+      errors.push(SpecError::{
+        path: "\{path}.url",
+        code: "missing-field",
+        message: "mqtt sinks require a url",
+      })
+      None
+    }
+    (Some(String("kafka")), Some(String(url))) =>
+      if kafka_url_ok(url) {
+        Some(KafkaSink(url))
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>]",
+        })
+        None
+      }
+    (Some(String("kafka")), _) => {
+      errors.push(SpecError::{
+        path: "\{path}.url",
+        code: "missing-field",
+        message: "kafka sinks require a url",
+      })
+      None
+    }
+    (Some(String(other)), _) => {
+      errors.push(SpecError::{
+        path: "\{path}.type",
+        code: "bad-value",
+        message: "unknown sink type \"\{other}\" (supported: stdout, http, mqtt, kafka)",
+      })
+      None
+    }
+    (_, _) => {
+      errors.push(SpecError::{
+        path: "\{path}",
+        code: "bad-type",
+        message: "type must be one of stdout/http with its required fields",
+      })
+      None
+    }
+  }
+}
+
+///|
+
+///|
 fn parse_body(
   body : Map[String, Json],
   errors : Array[SpecError],
@@ -1668,6 +1813,7 @@ fn parse_body(
   Array[TransformSpec],
   TopicSpec,
   SinkSpec,
+  Array[SinkSpec],
   String?,
   String?,
 )? {
@@ -2196,145 +2342,80 @@ fn parse_body(
       None
     }
   }
-  // sink
-  let sink : SinkSpec? = match body.get("sink") {
-    Some(Object(sk)) => {
-      reject_unknown_keys(
-        "$.spec.sink",
-        sk,
-        ["type", "url", "name", "headers", "ca"],
-        errors,
-      )
-      match (sk.get("type"), sk.get("url")) {
-        (Some(String("stdout")), _) => Some(StdoutSink)
-        (Some(String("topic")), _) =>
-          match sk.get("name") {
-            Some(String(name)) =>
-              if valid_topic_name(name) {
-                Some(TopicSink(name))
-              } else {
-                errors.push(SpecError::{
-                  path: "$.spec.sink.name",
-                  code: "bad-name",
-                  message: "must be 1..128 of [a-z0-9._-] (ASCII)",
-                })
-                None
-              }
-            _ => {
-              errors.push(SpecError::{
-                path: "$.spec.sink.name",
-                code: "missing-field",
-                message: "topic sinks require a name (the topic to write)",
-              })
-              None
-            }
-          }
-        (Some(String("http")), Some(String(url))) => {
-          let ok_scheme = (url.has_prefix("http://") && url.length() > 7) ||
-            (url.has_prefix("https://") && url.length() > 8)
-          if !ok_scheme {
-            errors.push(SpecError::{
-              path: "$.spec.sink.url",
-              code: "bad-value",
-              message: "url must start with http:// or https://",
-            })
-            None
-          } else {
-            match
-              (
-                parse_http_headers(sk, errors, "$.spec.sink.headers"),
-                parse_http_ca(sk, errors, "$.spec.sink.ca"),
-              ) {
-              (Some(headers), Some(ca)) =>
-                // the alarm path is a webhook, and a webhook is https with an
-                // auth header — same refusal as the source when the anchor is
-                // missing, named where the operator typed it
-                if url.has_prefix("https://") && ca.length() == 0 {
-                  errors.push(SpecError::{
-                    path: "$.spec.sink.ca",
-                    code: "bad-value",
-                    message: "https sinks need ca: the path to the CA bundle that signs the server",
-                  })
-                  None
-                } else {
-                  Some(HttpSink(url, headers, ca))
-                }
-              _ => None
-            }
-          }
-        }
-        (Some(String("http")), _) => {
-          errors.push(SpecError::{
-            path: "$.spec.sink.url",
-            code: "missing-field",
-            message: "http sinks require a url",
-          })
-          None
-        }
-        (Some(String("mqtt")), Some(String(url))) =>
-          if mqtt_url_ok(url) {
-            Some(MqttSink(url))
-          } else {
-            errors.push(SpecError::{
-              path: "$.spec.sink.url",
-              code: "bad-value",
-              message: "mqtt urls look like mqtt://[user:pass@]host[:port]/topic",
-            })
-            None
-          }
-        (Some(String("mqtt")), _) => {
-          errors.push(SpecError::{
-            path: "$.spec.sink.url",
-            code: "missing-field",
-            message: "mqtt sinks require a url",
-          })
-          None
-        }
-        (Some(String("kafka")), Some(String(url))) =>
-          if kafka_url_ok(url) {
-            Some(KafkaSink(url))
-          } else {
-            errors.push(SpecError::{
-              path: "$.spec.sink.url",
-              code: "bad-value",
-              message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>]",
-            })
-            None
-          }
-        (Some(String("kafka")), _) => {
-          errors.push(SpecError::{
-            path: "$.spec.sink.url",
-            code: "missing-field",
-            message: "kafka sinks require a url",
-          })
-          None
-        }
-        (Some(String(other)), _) => {
-          errors.push(SpecError::{
-            path: "$.spec.sink.type",
-            code: "bad-value",
-            message: "unknown sink type \"\{other}\" (supported: stdout, http, mqtt, kafka)",
-          })
-          None
-        }
-        (_, _) => {
-          errors.push(SpecError::{
-            path: "$.spec.sink",
-            code: "bad-type",
-            message: "type must be one of stdout/http with its required fields",
-          })
-          None
-        }
-      }
-    }
-    _ => {
+  // sink / sinks: one legacy `sink` object or a `sinks` array of them.
+  let sink_present = body.contains("sink")
+  let sinks_present = body.contains("sinks")
+  if sink_present && sinks_present {
+    errors.push(SpecError::{
+      path: "$.spec",
+      code: "bad-value",
+      message: "specify either sink or sinks, not both",
+    })
+  }
+  let single_sink : SinkSpec? = match body.get("sink") {
+    None => None
+    Some(Object(sk)) => parse_sink_object(sk, "$.spec.sink", errors)
+    Some(_) => {
       errors.push(SpecError::{
         path: "$.spec.sink",
-        code: "missing-field",
-        message: "required object",
+        code: "bad-type",
+        message: "must be an object",
       })
       None
     }
+  }
+  let sink_list : Array[SinkSpec] = match body.get("sinks") {
+    None => []
+    Some(Array(items)) => {
+      if items.length() == 0 {
+        errors.push(SpecError::{
+          path: "$.spec.sinks",
+          code: "bad-value",
+          message: "sinks must contain at least one sink",
+        })
+      }
+      let out : Array[SinkSpec] = []
+      for i, item in items {
+        match item {
+          Object(sk) =>
+            match parse_sink_object(sk, "$.spec.sinks[\{i}]", errors) {
+              Some(spec) => out.push(spec)
+              None => ()
+            }
+          _ =>
+            errors.push(SpecError::{
+              path: "$.spec.sinks[\{i}]",
+              code: "bad-type",
+              message: "must be an object",
+            })
+        }
+      }
+      out
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "$.spec.sinks",
+        code: "bad-type",
+        message: "must be an array of sink objects",
+      })
+      []
+    }
+  }
+  let sinks : Array[SinkSpec] = if sinks_present {
+    sink_list
+  } else {
+    match single_sink {
+      Some(spec) => [spec]
+      None => []
+    }
+  }
+  let sink : SinkSpec? = if sinks.length() > 0 { Some(sinks[0]) } else { None }
+  if !sink_present && !sinks_present {
+    errors.push(SpecError::{
+      path: "$.spec.sink",
+      code: "missing-field",
+      message: "required object (or a sinks array)",
+    })
   }
   match (source, topic, sink) {
     (Some(source), Some(topic), Some(sink)) => {
@@ -2382,7 +2463,9 @@ fn parse_body(
           None
         }
       }
-      check_topic_wiring(source, topic, sink, state, errors)
+      for s in sinks {
+        check_topic_wiring(source, topic, s, state, errors)
+      }
       match dead_letter {
         Some(dlq) =>
           if dlq == topic.name {
@@ -2403,21 +2486,25 @@ fn parse_body(
                 }
               None => ()
             }
-            match sink {
-              TopicSink(name) =>
-                if dlq == name {
-                  errors.push(SpecError::{
-                    path: "$.spec.dead_letter",
-                    code: "bad-value",
-                    message: "dead-letter topic must differ from the sink topic",
-                  })
-                }
-              _ => ()
+            for s in sinks {
+              match s {
+                TopicSink(name) =>
+                  if dlq == name {
+                    errors.push(SpecError::{
+                      path: "$.spec.dead_letter",
+                      code: "bad-value",
+                      message: "dead-letter topic must differ from the sink topic",
+                    })
+                  }
+                _ => ()
+              }
             }
           }
         None => ()
       }
-      Some((source, sources, transforms, topic, sink, state, dead_letter))
+      Some(
+        (source, sources, transforms, topic, sink, sinks, state, dead_letter),
+      )
     }
     (_, _, _) => None
   }

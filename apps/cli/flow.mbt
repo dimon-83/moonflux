@@ -133,10 +133,18 @@ fn flow_build_one(
   topic["name"] = Json::string(flow.data_topic)
   spec["topic"] = Json::object(topic)
   spec["transforms"] = Json::array(transforms)
-  let sink : Map[String, Json] = {}
-  sink["type"] = Json::string("topic")
-  sink["name"] = Json::string(flow.result_topic)
-  spec["sink"] = Json::object(sink)
+  let sink_list : Array[Json] = []
+  for out in flow.outputs {
+    let sink : Map[String, Json] = {}
+    sink["type"] = Json::string("topic")
+    sink["name"] = Json::string(out.topic)
+    sink_list.push(Json::object(sink))
+  }
+  if sink_list.length() == 1 {
+    spec["sink"] = sink_list[0]
+  } else {
+    spec["sinks"] = Json::array(sink_list)
+  }
   let state : Map[String, Json] = {}
   state["topic"] = Json::string(flow.state_topic)
   spec["state"] = Json::object(state)
@@ -156,59 +164,63 @@ fn flow_build_one(
   doc["metadata"] = Json::object(meta)
   doc["spec"] = Json::object(spec)
   let compute_json = Json::object(doc).stringify()
-  // ---- one dispatch task per webhook subscription ----
+  // ---- one dispatch task per webhook subscription of every output ----
   let dispatches : Array[(String, String)] = []
-  for i, sub in flow.subscriptions {
-    let name = flow_dispatch_name(flow.id, dispatch_base + i)
-    let dspec : Map[String, Json] = {}
-    let dsource : Map[String, Json] = {}
-    dsource["type"] = Json::string("topic")
-    dsource["name"] = Json::string(flow.result_topic)
-    dsource["from"] = Json::string("beginning")
-    dspec["source"] = Json::object(dsource)
-    let dtopic : Map[String, Json] = {}
-    dtopic["name"] = Json::string(flow.result_topic)
-    dspec["topic"] = Json::object(dtopic)
-    let dstate : Map[String, Json] = {}
-    dstate["topic"] = Json::string("\{name}-state")
-    dspec["state"] = Json::object(dstate)
-    let dsink : Map[String, Json] = {}
-    dsink["type"] = Json::string("http")
-    dsink["url"] = Json::string(sub.url)
-    let expanded_headers : Map[String, Json] = {}
-    match sub.headers {
-      Object(headers) =>
-        for header_name, value in headers {
-          match value {
-            String(text) =>
-              if expand_headers {
-                match
-                  expand_env(text, "flow subscription header \{header_name}") {
-                  Ok(expanded) =>
-                    expanded_headers[header_name] = Json::string(expanded)
-                  Err(e) => fail("flow: \{e}")
+  let mut dispatch_counter = 0
+  for out in flow.outputs {
+    for i, sub in out.subscriptions {
+      let name = flow_dispatch_name(flow.id, dispatch_base + dispatch_counter)
+      dispatch_counter = dispatch_counter + 1
+      let dspec : Map[String, Json] = {}
+      let dsource : Map[String, Json] = {}
+      dsource["type"] = Json::string("topic")
+      dsource["name"] = Json::string(out.topic)
+      dsource["from"] = Json::string("beginning")
+      dspec["source"] = Json::object(dsource)
+      let dtopic : Map[String, Json] = {}
+      dtopic["name"] = Json::string(out.topic)
+      dspec["topic"] = Json::object(dtopic)
+      let dstate : Map[String, Json] = {}
+      dstate["topic"] = Json::string("\{name}-state")
+      dspec["state"] = Json::object(dstate)
+      let dsink : Map[String, Json] = {}
+      dsink["type"] = Json::string("http")
+      dsink["url"] = Json::string(sub.url)
+      let expanded_headers : Map[String, Json] = {}
+      match sub.headers {
+        Object(headers) =>
+          for header_name, value in headers {
+            match value {
+              String(text) =>
+                if expand_headers {
+                  match
+                    expand_env(text, "flow subscription header \{header_name}") {
+                    Ok(expanded) =>
+                      expanded_headers[header_name] = Json::string(expanded)
+                    Err(e) => fail("flow: \{e}")
+                  }
+                } else {
+                  expanded_headers[header_name] = Json::string(text)
                 }
-              } else {
-                expanded_headers[header_name] = Json::string(text)
-              }
-            _ => ()
+              _ => ()
+            }
           }
-        }
-      _ => ()
+        _ => ()
+      }
+      dsink["headers"] = Json::object(expanded_headers)
+      if sub.ca.length() > 0 {
+        dsink["ca"] = Json::string(sub.ca)
+      }
+      dspec["sink"] = Json::object(dsink)
+      let dmeta : Map[String, Json] = {}
+      dmeta["name"] = Json::string(name)
+      let ddoc : Map[String, Json] = {}
+      ddoc["apiVersion"] = Json::string("moonflux.io/v1alpha1")
+      ddoc["kind"] = Json::string("Pipeline")
+      ddoc["metadata"] = Json::object(dmeta)
+      ddoc["spec"] = Json::object(dspec)
+      dispatches.push((name, Json::object(ddoc).stringify()))
     }
-    dsink["headers"] = Json::object(expanded_headers)
-    if sub.ca.length() > 0 {
-      dsink["ca"] = Json::string(sub.ca)
-    }
-    dspec["sink"] = Json::object(dsink)
-    let dmeta : Map[String, Json] = {}
-    dmeta["name"] = Json::string(name)
-    let ddoc : Map[String, Json] = {}
-    ddoc["apiVersion"] = Json::string("moonflux.io/v1alpha1")
-    ddoc["kind"] = Json::string("Pipeline")
-    ddoc["metadata"] = Json::object(dmeta)
-    ddoc["spec"] = Json::object(dspec)
-    dispatches.push((name, Json::object(ddoc).stringify()))
   }
   BuiltTask::{ task_name: flow.task_name, compute_json, dispatches, operators, }
 }
@@ -231,7 +243,7 @@ fn flow_build(
     for o in one.operators {
       operators.push(o)
     }
-    dispatch_base = dispatch_base + flow.subscriptions.length()
+    dispatch_base = dispatch_base + one.dispatches.length()
   }
   BuiltFlow::{ computes, dispatches, operators, }
 }
@@ -276,18 +288,24 @@ fn flow_plan(argv : Array[String]) -> Unit {
       )
     }
     println("state       \{task.state_topic} (compacted keyed state)")
-    println(
-      "result      \{task.result_key} -> topic \{task.result_topic} (append-only result log)",
-    )
-    for i, sub in task.subscriptions {
+    for out in task.outputs {
       println(
-        "dispatch    \{flow_dispatch_name(task.id, dispatch_base + i)} -> webhook \{sub.url}",
+        "result      \{out.key} -> topic \{out.topic} (append-only result log)",
       )
     }
-    if task.subscriptions.length() == 0 {
+    let mut task_dispatches = 0
+    for out in task.outputs {
+      for sub in out.subscriptions {
+        println(
+          "dispatch    \{flow_dispatch_name(task.id, dispatch_base + task_dispatches)} -> webhook \{sub.url}",
+        )
+        task_dispatches = task_dispatches + 1
+      }
+    }
+    if task_dispatches == 0 {
       println("dispatch    (none)")
     }
-    dispatch_base = dispatch_base + task.subscriptions.length()
+    dispatch_base = dispatch_base + task_dispatches
   }
   for op in built.operators {
     let _ = operator_catalog_string(op, "id")

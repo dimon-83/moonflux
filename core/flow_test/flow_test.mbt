@@ -291,18 +291,20 @@ fn multi_fixture() -> String {
 test "multi-rule/multi-result flow compiles one task per result with derived topics" {
   match @flow.compile_flow_tasks(multi_fixture()) {
     Ok(tasks) => {
-      assert_eq(tasks.length(), 3)
+      // one task per rule: hot (two results share it) and hotter (one result)
+      assert_eq(tasks.length(), 2)
       let names : Array[String] = []
       for t in tasks {
         assert_eq(t.id, "multi")
         names.push(t.task_name)
         assert_true(t.state_topic.has_prefix("multi.state-r"))
       }
-      assert_eq(names, ["multi-r0", "multi-r1", "multi-r2"])
-      // sorted result names: hot-a, hot-b, hotter-a
-      assert_eq(tasks[0].result_topic, "multi.hot.a")
-      assert_eq(tasks[1].result_topic, "multi.hot.b")
-      assert_eq(tasks[2].result_topic, "multi.hotter.a")
+      assert_eq(names, ["multi-r0", "multi-r1"])
+      assert_eq(tasks[0].outputs.length(), 2)
+      assert_eq(tasks[0].outputs[0].topic, "multi.hot.a")
+      assert_eq(tasks[0].outputs[1].topic, "multi.hot.b")
+      assert_eq(tasks[1].outputs.length(), 1)
+      assert_eq(tasks[1].outputs[0].topic, "multi.hotter.a")
       assert_eq(tasks[0].data_topic, "multi-r0-in")
       assert_true(tasks[0].state_topic != tasks[1].state_topic)
       // legacy single-task entry refuses a multi-task flow
@@ -392,10 +394,9 @@ test "multi-result tasks derive one dead-letter topic per task" {
   )
   match @flow.compile_flow_tasks(with_dlq) {
     Ok(tasks) => {
-      assert_eq(tasks.length(), 3)
+      assert_eq(tasks.length(), 2)
       assert_eq(tasks[0].dead_letter, Some("multi.dlq-r0"))
       assert_eq(tasks[1].dead_letter, Some("multi.dlq-r1"))
-      assert_eq(tasks[2].dead_letter, Some("multi.dlq-r2"))
     }
     Err(_) => abort("multi flow with dead_letter rejected")
   }

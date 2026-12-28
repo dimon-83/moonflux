@@ -54,6 +54,7 @@ pub(all) struct PipelineSpec {
   transforms : Array[TransformSpec]
   topic : TopicSpec
   sink : SinkSpec
+  sinks : Array[SinkSpec]
   dead_letter : String?
   state : String?
 }

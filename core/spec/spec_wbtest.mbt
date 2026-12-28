@@ -762,3 +762,27 @@ test "mbel-record on_error=dead_letter requires and validates dead_letter.topic"
     Ok(_) => abort("on_error accepted on expr")
   }
 }
+
+///|
+test "multiple sinks parse and fanout, both sink and sinks are rejected" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"t\"},\"transforms\":[],\"sinks\":[{\"type\":\"stdout\"},{\"type\":\"topic\",\"name\":\"t.out\"}]}}"
+  match parse_spec(text) {
+    Ok(spec) => {
+      assert_eq(spec.sinks.length(), 2)
+      assert_true(spec.sink is StdoutSink)
+      match spec.sinks[1] {
+        TopicSink(name) => assert_eq(name, "t.out")
+        _ => abort("second sink is not topic")
+      }
+    }
+    Err(errors) => abort("multi-sink spec rejected: \{errors}")
+  }
+  let both = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"t\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"},\"sinks\":[{\"type\":\"stdout\"}]}}"
+  match parse_spec(both) {
+    Err(errors) =>
+      assert_true(
+        errors.iter().any(fn(e) { e.message.contains("either sink or sinks") }),
+      )
+    Ok(_) => abort("both sink and sinks accepted")
+  }
+}

@@ -1200,6 +1200,57 @@ fn RetryState::recovered(self : RetryState, what : String) -> Unit {
 /// The connector source for an extra join input. Topic/group sources are the
 /// primary pipeline input only (their run loops own those offsets), so a
 /// spec.sources entry naming one is refused here with a reason.
+fn configured_sink(
+  spec_sink : @spec.SinkSpec,
+  data_dir : String,
+  cluster_data : Bool,
+  control : String?,
+  sink_link : PeerLink,
+) -> Result[@connectors.Sink, String] {
+  match spec_sink {
+    StdoutSink => Ok(@connectors.stdout_sink())
+    HttpSink(url, headers, ca) => Ok(@connectors.http_sink(url, headers, ca))
+    MqttSink(url) => Ok(@connectors.mqtt_sink(url))
+    KafkaSink(url) => Ok(@connectors.kafka_sink(url))
+    TopicSink(name) if cluster_data =>
+      match control {
+        Some(sc) =>
+          Ok(@connectors.Sink::{
+            name: "topic(cluster):\{name}",
+            flush: fn(records) {
+              if records.length() == 0 {
+                return Ok(())
+              }
+              match append_to_cluster(sc, name, records, sink_link) {
+                Ok(_) => Ok(())
+                Err(e) => Err(e)
+              }
+            },
+          })
+        None => Err("sink topic \{name}: cluster mode without a control plane")
+      }
+    TopicSink(name) => {
+      let sink_log = match open_topic_log(data_dir, name) {
+        Ok(log) => log
+        Err(e) => return Err("sink topic \{name}: \{e}")
+      }
+      Ok(@connectors.Sink::{
+        name: "topic:\{name}",
+        flush: fn(records) {
+          if records.length() == 0 {
+            return Ok(())
+          }
+          match sink_log.append(records) {
+            Ok(_) => Ok(())
+            Err(e) => Err("\{e}")
+          }
+        },
+      })
+    }
+  }
+}
+
+///|
 fn load_join_states(
   chain : Array[CompiledNode],
   state : StateContext?,
@@ -1764,56 +1815,35 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       "pipeline run: a cluster-data run with a \{source_kind_text(applied.spec.source)} source would need its BROKER topic on the cluster, which is not implemented yet. Pass --data-dir, or use a topic source.",
     )
   }
-  // 3. the sink (constructed once: a streaming run flushes many batches)
-  // The link carries this run's credentials; a cluster sink needs it, and it is
-  // built here rather than reusing the run log's (which lives in a narrower
-  // scope).
+  // 3. the sinks (constructed once: a streaming run flushes many batches).
+  // `spec.sinks` always has at least one item (legacy `sink` is one item).
+  // Multiple sinks are a fanout: the same batch is flushed to each in order;
+  // a failure retries the whole batch (at-least-once, duplicates possible).
   let sink_link = peer_link(flags)
-  let sink = match applied.spec.sink {
-    StdoutSink => @connectors.stdout_sink()
-    HttpSink(url, headers, ca) => @connectors.http_sink(url, headers, ca)
-    MqttSink(url) => @connectors.mqtt_sink(url)
-    KafkaSink(url) => @connectors.kafka_sink(url)
-    TopicSink(name) if cluster_data =>
-      match control {
-        Some(sc) =>
-          // The sink IS the cluster: the batch becomes a record in a topic the
-          // DATA PLANE hosts, so another task anywhere can read it. The leader is
-          // looked up per batch, and a topic with no host is a structured error
-          // rather than a silent drop (see append_to_cluster).
-          @connectors.Sink::{
-            name: "topic(cluster):\{name}",
-            flush: fn(records) {
-              if records.length() == 0 {
-                return Ok(())
-              }
-              match append_to_cluster(sc, name, records, sink_link) {
-                Ok(_) => Ok(())
-                Err(e) => Err(e)
-              }
-            },
+  let sink_items : Array[@connectors.Sink] = []
+  for s in applied.spec.sinks {
+    match configured_sink(s, data_dir, cluster_data, control, sink_link) {
+      Ok(item) => sink_items.push(item)
+      Err(e) => fail(e)
+    }
+  }
+  let sink = if sink_items.length() == 1 {
+    sink_items[0]
+  } else {
+    @connectors.Sink::{
+      name: "fanout(\{sink_items.length()})",
+      flush: fn(records) {
+        if records.length() == 0 {
+          return Ok(())
+        }
+        for item in sink_items {
+          match (item.flush)(records) {
+            Ok(_) => ()
+            Err(e) => return Err("\{item.name}: \{e}")
           }
-        None => fail("sink topic \{name}: cluster mode without a control plane")
-      }
-    TopicSink(name) => {
-      // the first half of a relay: the transformed batch lands in a topic
-      // this node owns, and another pipeline can consume it
-      let sink_log = match open_topic_log(data_dir, name) {
-        Ok(log) => log
-        Err(e) => fail("sink topic \{name}: \{e}")
-      }
-      @connectors.Sink::{
-        name: "topic:\{name}",
-        flush: fn(records) {
-          if records.length() == 0 {
-            return Ok(())
-          }
-          match sink_log.append(records) {
-            Ok(_) => Ok(())
-            Err(e) => Err("\{e}")
-          }
-        },
-      }
+        }
+        Ok(())
+      },
     }
   }
   // 4. state (P30/T114): a pipeline that declares a state topic gets a
