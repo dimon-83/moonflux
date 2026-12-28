@@ -34,6 +34,17 @@ M3 的顶层 `transforms` 不经过算子 catalog：它们在 `flow_build` 中�
 
 结果事件 schema 使用 `moonflux.alert.v1` 形状：`alertId/type/status/point/metric/value/threshold/count/firstAt/lastAt`；`alertId` 由点位与连续段起点决定，供接收端幂等。
 
+## 2.1 多规则与多结果（B）
+
+- 旧形态（有 `steps`）保持单规则、单步骤、单结果、单任务。
+- 多规则/多结果形态**省略 `steps`**：
+  - `rules.<r>` 可多个（当前 kind 仍只 `consecutive`）。
+  - `results.<name>` 必须带 `input` 指向某个规则；同一规则可被多个 result 引用；每个 result 仍只允许一个 `store` 与任意 webhook 订阅。
+  - 每个 result 独立编译为一个 compute task：结果名按字典序得到 `<flow>-r0`、`<flow>-r1`…；该任务 data topic 为 `<task>-in`，state topic 为 `<execution.state.topic>-r<idx>`，result topic 为 result 的 store。同一规则多个 result 会各自计算一份独立状态（尚未共享多 sink）。
+  - 每条规则必须被至少一个 result 引用，未引用规则在 plan 期拒绝。
+  - `flow plan` 打印每个 task；`flow apply` 在 flow record 中记录 `computes`；`flow run` 监督所有 compute 与 dispatch 子进程。
+  - 示例与门禁：`scripts/e2e-p73-flow-orchestration.sh`（同一 source + 两规则 + 三结果：hot-a/hot-b 同规则、hotter-a 另一规则）。
+
 ## 3. 结果保存与事件
 
 - **结果日志是唯一真相**：计算结果写入 `store.name` 指向的 topic（append-only，不压实），每条是 `FIRING` 或 `RESOLVED` 事件。

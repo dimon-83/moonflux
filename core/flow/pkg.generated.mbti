@@ -9,12 +9,15 @@ import {
 // Values
 pub fn compile_flow(String) -> Result[CompiledFlow, Array[FlowIssue]]
 
+pub fn compile_flow_tasks(String) -> Result[Array[CompiledFlow], Array[FlowIssue]]
+
 // Errors
 type FlowFailure
 
 // Types and methods
 pub(all) struct CompiledFlow {
   id : String
+  task_name : String
   title : String
   source : @json.Json
   extra_sources : @json.Json

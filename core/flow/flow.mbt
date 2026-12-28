@@ -39,6 +39,9 @@ pub(all) struct CompiledSubscription {
 ///|
 pub(all) struct CompiledFlow {
   id : String
+  /// Task name: the flow id for the legacy single-task shape, or
+  /// `<flow-id>-r<index>` for the multi-rule/multi-result shape.
+  task_name : String
   title : String
   source : Json
   /// Extra source name -> connector JSON (join right inputs); empty object when none.
@@ -1035,6 +1038,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   ]
   CompiledFlow::{
     id,
+    task_name: id,
     title,
     source: primary.connector,
     extra_sources: Json::object(extra_sources),
@@ -1049,8 +1053,180 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
 }
 
 ///|
-pub fn compile_flow(text : String) -> Result[CompiledFlow, Array[FlowIssue]] {
-  Ok(compile_flow_inner(text)) catch {
+fn clone_json_map(src : Map[String, Json]) -> Map[String, Json] {
+  let out : Map[String, Json] = {}
+  for k, v in src {
+    out[k] = v
+  }
+  out
+}
+
+///|
+/// Multi-rule / multi-result FlowSpec: when `steps` is absent, every result
+/// declares `input` naming a rule; each result compiles (through the legacy
+/// single-task compiler) into its own compute task with a derived task name,
+/// data topic and state topic. Rules are independent; each result has one
+/// store (its own result topic) and its own subscriptions.
+fn compile_flow_tasks_inner(
+  text : String,
+) -> Array[CompiledFlow] raise FlowFailure {
+  let root = @json.parse(text) catch {
+    e => raise FlowFailure::FlowFailure(issue("$", "invalid-json", "\{e}"))
+  }
+  let top = match root {
+    Object(obj) => obj
+    _ => fail_flow("$", "bad-type", "document must be a JSON object")
+  }
+  if top.contains("steps") {
+    return [compile_flow_inner(text)]
+  }
+  let flow_id = req_string(top, "id", "$")
+  if !valid_flow_id(flow_id) {
+    fail_flow(
+      "id", "bad-name", "must be a DNS-1123 label ([a-z0-9]([-a-z0-9]*[a-z0-9])?, max 63)",
+    )
+  }
+  let rules = req_object(top, "rules", "$")
+  let results = req_object(top, "results", "$")
+  if rules.length() == 0 {
+    fail_flow("rules", "missing-field", "at least one rule is required")
+  }
+  if results.length() == 0 {
+    fail_flow("results", "missing-field", "at least one result is required")
+  }
+  let execution = req_object(top, "execution", "$")
+  let state_obj = req_object(execution, "state", "execution")
+  let base_state = req_string(state_obj, "topic", "execution.state")
+  let result_names : Array[String] = []
+  for name, _ in results {
+    result_names.push(name)
+  }
+  result_names.sort_by(fn(a, b) { a.compare(b) })
+  let used_rules : Map[String, Bool] = {}
+  let tasks : Array[CompiledFlow] = []
+  for idx, result_name in result_names {
+    if !valid_flow_id(result_name) {
+      fail_flow(
+        "results.\{result_name}",
+        "bad-name",
+        "multi-result names must be DNS-1123 labels ([a-z0-9]([-a-z0-9]*[a-z0-9])?, max 63)",
+      )
+    }
+    let result_obj = match results.get(result_name) {
+      Some(Object(obj)) => obj
+      _ => fail_flow("results.\{result_name}", "bad-type", "must be an object")
+    }
+    let input = req_string(result_obj, "input", "results.\{result_name}")
+    let rule_obj = match rules.get(input) {
+      Some(Object(obj)) => obj
+      None =>
+        fail_flow(
+          "results.\{result_name}.input",
+          "bad-value",
+          "input must name a declared rule",
+        )
+      _ => fail_flow("rules.\{input}", "bad-type", "must be an object")
+    }
+    used_rules[input] = true
+    let task_name = "\{flow_id}-r\{idx}"
+    if !valid_flow_id(task_name) {
+      fail_flow(
+        "id", "bad-name", "flow id is too long for a multi-result task name (needs room for -rN)",
+      )
+    }
+    let derived_state = "\{base_state}-r\{idx}"
+    if !@spec.valid_topic_name(derived_state) {
+      fail_flow(
+        "execution.state.topic",
+        "bad-name",
+        "derived state topic '\{derived_state}' is not a valid topic name",
+      )
+    }
+    let res_clean : Map[String, Json] = {}
+    for k, v in result_obj {
+      if k != "input" {
+        res_clean[k] = v
+      }
+    }
+    let exec_clean = clone_json_map(execution)
+    let state_clean = clone_json_map(state_obj)
+    state_clean["topic"] = Json::string(derived_state)
+    exec_clean["state"] = Json::object(state_clean)
+    let rule_only : Map[String, Json] = {}
+    rule_only[input] = Json::object(rule_obj)
+    let step : Map[String, Json] = {}
+    step["id"] = Json::string(result_name)
+    step["rule"] = Json::string(input)
+    let result_only : Map[String, Json] = {}
+    result_only[result_name] = Json::object(res_clean)
+    let doc : Map[String, Json] = {}
+    for k, v in top {
+      match k {
+        "id" | "rules" | "steps" | "results" | "execution" => ()
+        _ => doc[k] = v
+      }
+    }
+    doc["id"] = Json::string(task_name)
+    doc["rules"] = Json::object(rule_only)
+    doc["steps"] = Json::array([Json::object(step)])
+    doc["results"] = Json::object(result_only)
+    doc["execution"] = Json::object(exec_clean)
+    let task = compile_flow_inner(Json::object(doc).stringify())
+    tasks.push(CompiledFlow::{
+      id: flow_id,
+      task_name,
+      title: task.title,
+      source: task.source,
+      extra_sources: task.extra_sources,
+      pre_transforms: task.pre_transforms,
+      data_topic: task.data_topic,
+      state_topic: task.state_topic,
+      result_topic: task.result_topic,
+      result_key: task.result_key,
+      transforms: task.transforms,
+      subscriptions: task.subscriptions,
+    })
+  }
+  for name, _ in rules {
+    if !(used_rules.get(name) == Some(true)) {
+      fail_flow(
+        "rules.\{name}",
+        "bad-value",
+        "rule has no result whose input names it",
+      )
+    }
+  }
+  tasks
+}
+
+///|
+/// Compile a FlowSpec into its compute tasks. Legacy `steps` flows produce one
+/// task; multi-rule/multi-result flows produce one task per result.
+pub fn compile_flow_tasks(
+  text : String,
+) -> Result[Array[CompiledFlow], Array[FlowIssue]] {
+  Ok(compile_flow_tasks_inner(text)) catch {
     FlowFailure::FlowFailure(errors) => Err(errors)
+  }
+}
+
+///|
+/// Legacy single-task entry: returns the only task, or an error explaining
+/// that the flow has several tasks. CLI uses `compile_flow_tasks`.
+pub fn compile_flow(text : String) -> Result[CompiledFlow, Array[FlowIssue]] {
+  match compile_flow_tasks(text) {
+    Ok(tasks) =>
+      if tasks.length() == 1 {
+        Ok(tasks[0])
+      } else {
+        Err([
+          FlowIssue::{
+            path: "$",
+            code: "multi-task",
+            message: "flow has \{tasks.length()} compute tasks; use compile_flow_tasks",
+          },
+        ])
+      }
+    Err(e) => Err(e)
   }
 }

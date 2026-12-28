@@ -338,6 +338,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p71-topic-join.sh" scripts/e2e-p71-topic-join.sh
   # mbel-record runtime error policy: dead-letter envelope vs default fail-closed
   step "e2e-p72-dead-letter.sh" scripts/e2e-p72-dead-letter.sh
+  # FlowSpec multi-rule/multi-result orchestration (one task per result)
+  step "e2e-p73-flow-orchestration.sh" scripts/e2e-p73-flow-orchestration.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

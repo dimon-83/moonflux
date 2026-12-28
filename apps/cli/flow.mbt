@@ -49,7 +49,35 @@ fn flow_read_compiled(path : String) -> @flow.CompiledFlow {
 }
 
 ///|
+fn flow_read_tasks(path : String) -> Array[@flow.CompiledFlow] {
+  let bytes = match @fs.read_file(path) {
+    Ok(bytes) => bytes
+    Err(e) => fail("flow: read \{path}: \{e}")
+  }
+  let text = @utf8.decode_lossy(bytes[0:bytes.length()])
+  match @flow.compile_flow_tasks(text) {
+    Ok(tasks) => tasks
+    Err(issues) => {
+      let sb = StringBuilder::new()
+      sb.write_string("flow: \{path}: \{issues.length()} issue(s):\n")
+      for issue in issues {
+        sb.write_string("  \{issue.path}: [\{issue.code}] \{issue.message}\n")
+      }
+      fail(sb.to_string())
+    }
+  }
+}
+
+///|
 priv struct BuiltFlow {
+  computes : Array[(String, String)]
+  dispatches : Array[(String, String)]
+  operators : Array[Json]
+}
+
+///|
+priv struct BuiltTask {
+  task_name : String
   compute_json : String
   dispatches : Array[(String, String)]
   operators : Array[Json]
@@ -61,7 +89,11 @@ fn flow_dispatch_name(flow_id : String, index : Int32) -> String {
 }
 
 ///|
-fn flow_build(flow : @flow.CompiledFlow, expand_headers : Bool) -> BuiltFlow {
+fn flow_build_one(
+  flow : @flow.CompiledFlow,
+  expand_headers : Bool,
+  dispatch_base : Int32,
+) -> BuiltTask {
   let transforms : Array[Json] = []
   let operators : Array[Json] = []
   // FlowSpec-level mbel-record/join transforms run before the compiled rule
@@ -109,7 +141,7 @@ fn flow_build(flow : @flow.CompiledFlow, expand_headers : Bool) -> BuiltFlow {
   state["topic"] = Json::string(flow.state_topic)
   spec["state"] = Json::object(state)
   let meta : Map[String, Json] = {}
-  meta["name"] = Json::string(flow.id)
+  meta["name"] = Json::string(flow.task_name)
   let doc : Map[String, Json] = {}
   doc["apiVersion"] = Json::string("moonflux.io/v1alpha1")
   doc["kind"] = Json::string("Pipeline")
@@ -119,7 +151,7 @@ fn flow_build(flow : @flow.CompiledFlow, expand_headers : Bool) -> BuiltFlow {
   // ---- one dispatch task per webhook subscription ----
   let dispatches : Array[(String, String)] = []
   for i, sub in flow.subscriptions {
-    let name = flow_dispatch_name(flow.id, i)
+    let name = flow_dispatch_name(flow.id, dispatch_base + i)
     let dspec : Map[String, Json] = {}
     let dsource : Map[String, Json] = {}
     dsource["type"] = Json::string("topic")
@@ -138,17 +170,18 @@ fn flow_build(flow : @flow.CompiledFlow, expand_headers : Bool) -> BuiltFlow {
     let expanded_headers : Map[String, Json] = {}
     match sub.headers {
       Object(headers) =>
-        for name, value in headers {
+        for header_name, value in headers {
           match value {
             String(text) =>
               if expand_headers {
-                match expand_env(text, "flow subscription header \{name}") {
+                match
+                  expand_env(text, "flow subscription header \{header_name}") {
                   Ok(expanded) =>
-                    expanded_headers[name] = Json::string(expanded)
+                    expanded_headers[header_name] = Json::string(expanded)
                   Err(e) => fail("flow: \{e}")
                 }
               } else {
-                expanded_headers[name] = Json::string(text)
+                expanded_headers[header_name] = Json::string(text)
               }
             _ => ()
           }
@@ -169,57 +202,88 @@ fn flow_build(flow : @flow.CompiledFlow, expand_headers : Bool) -> BuiltFlow {
     ddoc["spec"] = Json::object(dspec)
     dispatches.push((name, Json::object(ddoc).stringify()))
   }
-  BuiltFlow::{ compute_json, dispatches, operators, }
+  BuiltTask::{ task_name: flow.task_name, compute_json, dispatches, operators, }
+}
+
+///|
+fn flow_build(
+  tasks : Array[@flow.CompiledFlow],
+  expand_headers : Bool,
+) -> BuiltFlow {
+  let computes : Array[(String, String)] = []
+  let dispatches : Array[(String, String)] = []
+  let operators : Array[Json] = []
+  let mut dispatch_base = 0
+  for flow in tasks {
+    let one = flow_build_one(flow, expand_headers, dispatch_base)
+    computes.push((one.task_name, one.compute_json))
+    for d in one.dispatches {
+      dispatches.push(d)
+    }
+    for o in one.operators {
+      operators.push(o)
+    }
+    dispatch_base = dispatch_base + flow.subscriptions.length()
+  }
+  BuiltFlow::{ computes, dispatches, operators, }
 }
 
 ///|
 fn flow_plan(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   let path = flags.require("file")
-  let flow = flow_read_compiled(path)
-  let built = flow_build(flow, false)
-  println("flow        \{flow.id} (\{flow.title})  mode=stream")
-  println("source      \{flow.source.stringify()} -> topic \{flow.data_topic}")
-  match flow.extra_sources {
-    Object(m) =>
-      for name, connector in m {
-        println("extra       \{name}: \{connector.stringify()}")
+  let tasks = flow_read_tasks(path)
+  let built = flow_build(tasks, false)
+  let first = tasks[0]
+  println("flow        \{first.id} (\{first.title})  mode=stream")
+  let mut dispatch_base = 0
+  for task in tasks {
+    if tasks.length() > 1 {
+      println("task        \{task.task_name}")
+    }
+    println(
+      "source      \{task.source.stringify()} -> topic \{task.data_topic}",
+    )
+    match task.extra_sources {
+      Object(m) =>
+        for name, connector in m {
+          println("extra       \{name}: \{connector.stringify()}")
+        }
+      _ => ()
+    }
+    for t in task.pre_transforms {
+      println("pre         \{t.stringify()}")
+    }
+    for t in task.transforms {
+      let entry = match operator_catalog_find("\{t.operator_id}@\{t.version}") {
+        Ok(entry) => entry
+        Err(e) => fail("flow: \{e}")
       }
-    _ => ()
-  }
-  for t in flow.pre_transforms {
-    println("pre         \{t.stringify()}")
+      let module = match operator_wasm_path(entry) {
+        Ok(module) => module
+        Err(e) => fail("flow: \{e}")
+      }
+      println(
+        "            \{t.operator_id}@\{t.version} -> \{module}\n              config=\{t.config.stringify()}",
+      )
+    }
+    println("state       \{task.state_topic} (compacted keyed state)")
+    println(
+      "result      \{task.result_key} -> topic \{task.result_topic} (append-only result log)",
+    )
+    for i, sub in task.subscriptions {
+      println(
+        "dispatch    \{flow_dispatch_name(task.id, dispatch_base + i)} -> webhook \{sub.url}",
+      )
+    }
+    if task.subscriptions.length() == 0 {
+      println("dispatch    (none)")
+    }
+    dispatch_base = dispatch_base + task.subscriptions.length()
   }
   for op in built.operators {
-    println("transform   \{operator_catalog_string(op, "id")}")
+    let _ = operator_catalog_string(op, "id")
   }
-  // Resolve again for module paths in the human-readable plan.
-  for t in flow.transforms {
-    let entry = match operator_catalog_find("\{t.operator_id}@\{t.version}") {
-      Ok(entry) => entry
-      Err(e) => fail("flow: \{e}")
-    }
-    let module = match operator_wasm_path(entry) {
-      Ok(module) => module
-      Err(e) => fail("flow: \{e}")
-    }
-    println(
-      "            \{t.operator_id}@\{t.version} -> \{module}\n              config=\{t.config.stringify()}",
-    )
-  }
-  println("state       \{flow.state_topic} (compacted keyed state)")
-  println(
-    "result      \{flow.result_key} -> topic \{flow.result_topic} (append-only result log)",
-  )
-  for i, sub in flow.subscriptions {
-    println(
-      "dispatch    \{flow_dispatch_name(flow.id, i)} -> webhook \{sub.url}",
-    )
-  }
-  if flow.subscriptions.length() == 0 {
-    println("dispatch    (none)")
-  }
-  let _ = built
   cli_exit(0)
 }
 
@@ -305,8 +369,9 @@ fn flow_apply(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   let path = flags.require("file")
   let flags_data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
-  let flow = flow_read_compiled(path)
-  let built = flow_build(flow, true)
+  let tasks = flow_read_tasks(path)
+  let flow = tasks[0]
+  let built = flow_build(tasks, true)
   let store = file_metadata_store(flags_data_dir)
   let existing = load_task_set(flags_data_dir)
   let now = @env.now().reinterpret_as_int64()
@@ -328,11 +393,42 @@ fn flow_apply(argv : Array[String]) -> Unit {
         _ => []
       }
   }
-  let new_names : Array[String] = [flow.id]
+  let old_computes : Array[String] = match old {
+    None => [flow.id]
+    Some(record) =>
+      match record.value("computes") {
+        Some(Array(items)) => {
+          let names : Array[String] = []
+          for item in items {
+            match item {
+              String(name) => names.push(name)
+              _ => ()
+            }
+          }
+          if names.length() == 0 {
+            [flow.id]
+          } else {
+            names
+          }
+        }
+        _ =>
+          match record.value("compute") {
+            Some(String(name)) => [name]
+            _ => [flow.id]
+          }
+      }
+  }
+  let new_names : Array[String] = []
+  for c in built.computes {
+    new_names.push(c.0)
+  }
   for d in built.dispatches {
     new_names.push(d.0)
   }
-  let removed : Array[String] = [flow.id]
+  let removed : Array[String] = []
+  for name in old_computes {
+    removed.push(name)
+  }
   for name in old_dispatches {
     removed.push(name)
   }
@@ -343,9 +439,9 @@ fn flow_apply(argv : Array[String]) -> Unit {
     }
     merged.push(t)
   }
-  merged.push(
-    flow_task_from_json(store, flags_data_dir, flow.id, built.compute_json, now),
-  )
+  for c in built.computes {
+    merged.push(flow_task_from_json(store, flags_data_dir, c.0, c.1, now))
+  }
   for d in built.dispatches {
     merged.push(flow_task_from_json(store, flags_data_dir, d.0, d.1, now))
   }
@@ -379,15 +475,25 @@ fn flow_apply(argv : Array[String]) -> Unit {
   record["id"] = Json::string(flow.id)
   record["title"] = Json::string(flow.title)
   record["revision"] = Json::number(revision.to_double())
+  let compute_names : Array[Json] = []
+  for c in built.computes {
+    compute_names.push(Json::string(c.0))
+  }
   record["compute"] = Json::string(flow.id)
+  record["computes"] = Json::array(compute_names)
   record["dispatches"] = Json::array(dispatch_jsons)
   record["data_topic"] = Json::string(flow.data_topic)
   record["state_topic"] = Json::string(flow.state_topic)
   record["result_topic"] = Json::string(flow.result_topic)
   record["operators"] = Json::array(built.operators)
   flow_record_write(flags_data_dir, Json::object(record))
+  let compute_text = if built.computes.length() == 1 {
+    built.computes[0].0
+  } else {
+    "\{built.computes.length()} compute tasks"
+  }
   println(
-    "applied flow \{flow.id} revision \{revision}: compute task \{flow.id}, \{built.dispatches.length()} dispatch task(s), \{merged.length()} task(s) in the set -> \{topology_path(flags_data_dir)}",
+    "applied flow \{flow.id} revision \{revision}: compute task \{compute_text}, \{built.dispatches.length()} dispatch task(s), \{merged.length()} task(s) in the set -> \{topology_path(flags_data_dir)}",
   )
   cli_exit(0)
 }
@@ -478,6 +584,27 @@ fn flow_run(argv : Array[String]) -> Unit {
         "flow run: no applied flow '\{name}' under \{data_dir}; run: moonflux flow apply -f <flow.json>",
       )
   }
+  let computes : Array[String] = match record.value("computes") {
+    Some(Array(items)) => {
+      let names : Array[String] = []
+      for item in items {
+        match item {
+          String(text) => names.push(text)
+          _ => ()
+        }
+      }
+      if names.length() == 0 {
+        [name]
+      } else {
+        names
+      }
+    }
+    _ =>
+      match record.value("compute") {
+        Some(String(text)) => [text]
+        _ => [name]
+      }
+  }
   let dispatches : Array[String] = match record.value("dispatches") {
     Some(Array(items)) => {
       let names : Array[String] = []
@@ -508,8 +635,10 @@ fn flow_run(argv : Array[String]) -> Unit {
   cli_install_term_handler()
   let pids : Array[Int32] = []
   let live : Array[Bool] = []
-  pids.push(flow_spawn_task(cli, name, data_dir, false, log_dir))
-  live.push(true)
+  for c in computes {
+    pids.push(flow_spawn_task(cli, c, data_dir, false, log_dir))
+    live.push(true)
+  }
   for d in dispatches {
     pids.push(flow_spawn_task(cli, d, data_dir, true, log_dir))
     live.push(true)

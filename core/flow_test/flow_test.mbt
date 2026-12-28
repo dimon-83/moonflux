@@ -250,3 +250,114 @@ test "multiple sources require the rule input to name a declared source" {
     Ok(_) => abort("rule input naming no source accepted")
   }
 }
+
+///|
+fn multi_fixture() -> String {
+  (
+    #|{
+    #|  "version": 1,
+    #|  "id": "multi",
+    #|  "mode": "stream",
+    #|  "schemas": {
+    #|    "Sample": {"fields": {"point": {"type": "string"}, "value": {"type": "float"}, "ts": {"type": "datetime"}}},
+    #|    "Alert": {"key": "alertId", "fields": {
+    #|      "alertId": {"type": "string"}, "type": {"type": "string"}, "point": {"type": "string"},
+    #|      "status": {"type": "string"}, "value": {"type": "float"}, "threshold": {"type": "float"},
+    #|      "count": {"type": "int"}, "firstAt": {"type": "datetime"}, "lastAt": {"type": "datetime"}
+    #|    }}
+    #|  },
+    #|  "sources": {
+    #|    "samples": {"connector": {"type": "file", "path": "in.jsonl"}, "schema": "Sample", "key": ["point"], "eventTime": "ts", "timeFormat": "epoch_ms"}
+    #|  },
+    #|  "rules": {
+    #|    "hot": {"kind": "consecutive", "input": "samples", "condition": {"field": "value", "op": "gt", "value": 10},
+    #|      "by": ["point"], "bucket": 1000, "count": 2, "gap": "break", "late": "reject",
+    #|      "emits": {"firing": {"event": "HOT", "status": "FIRING", "schema": "Alert"}, "resolved": {"event": "COOL", "status": "RESOLVED", "schema": "Alert"}}},
+    #|    "hotter": {"kind": "consecutive", "input": "samples", "condition": {"field": "value", "op": "gt", "value": 20},
+    #|      "by": ["point"], "bucket": 1000, "count": 2, "gap": "break", "late": "reject",
+    #|      "emits": {"firing": {"event": "HOTTER", "status": "FIRING", "schema": "Alert"}, "resolved": {"event": "COOLER", "status": "RESOLVED", "schema": "Alert"}}}
+    #|  },
+    #|  "results": {
+    #|    "hot-a": {"input": "hot", "schema": "Alert", "key": "alertId", "store": [{"type": "topic", "name": "multi.hot.a"}]},
+    #|    "hot-b": {"input": "hot", "schema": "Alert", "key": "alertId", "store": [{"type": "topic", "name": "multi.hot.b"}]},
+    #|    "hotter-a": {"input": "hotter", "schema": "Alert", "key": "alertId", "store": [{"type": "topic", "name": "multi.hotter.a"}]}
+    #|  },
+    #|  "execution": {"state": {"topic": "multi.state"}}
+    #|}
+  )
+}
+
+///|
+test "multi-rule/multi-result flow compiles one task per result with derived topics" {
+  match @flow.compile_flow_tasks(multi_fixture()) {
+    Ok(tasks) => {
+      assert_eq(tasks.length(), 3)
+      let names : Array[String] = []
+      for t in tasks {
+        assert_eq(t.id, "multi")
+        names.push(t.task_name)
+        assert_true(t.state_topic.has_prefix("multi.state-r"))
+      }
+      assert_eq(names, ["multi-r0", "multi-r1", "multi-r2"])
+      // sorted result names: hot-a, hot-b, hotter-a
+      assert_eq(tasks[0].result_topic, "multi.hot.a")
+      assert_eq(tasks[1].result_topic, "multi.hot.b")
+      assert_eq(tasks[2].result_topic, "multi.hotter.a")
+      assert_eq(tasks[0].data_topic, "multi-r0-in")
+      assert_true(tasks[0].state_topic != tasks[1].state_topic)
+      // legacy single-task entry refuses a multi-task flow
+      assert_true(@flow.compile_flow(multi_fixture()) is Err(_))
+    }
+    Err(_) => abort("multi flow rejected")
+  }
+}
+
+///|
+test "multi-result flow rejects missing/unknown input and unused rules" {
+  let missing_input = multi_fixture().replace(
+    old="\"input\": \"hot\", ",
+    new="",
+  )
+  match @flow.compile_flow_tasks(missing_input) {
+    Err(issues) =>
+      assert_true(
+        issues
+        .iter()
+        .any(fn(i) {
+          i.path.contains("results.hot-a.input") && i.code == "missing-field"
+        }),
+      )
+    Ok(_) => abort("result without input accepted")
+  }
+  let unknown = multi_fixture().replace(
+    old="\"input\": \"hotter\"",
+    new="\"input\": \"missing\"",
+  )
+  match @flow.compile_flow_tasks(unknown) {
+    Err(issues) =>
+      assert_true(
+        issues
+        .iter()
+        .any(fn(i) {
+          i.path.contains("results.hotter-a.input") &&
+          i.message.contains("declared rule")
+        }),
+      )
+    Ok(_) => abort("result with unknown input accepted")
+  }
+  let unused = multi_fixture().replace(
+    old="\"input\": \"hotter\"",
+    new="\"input\": \"hot\"",
+  )
+  match @flow.compile_flow_tasks(unused) {
+    Err(issues) =>
+      assert_true(
+        issues
+        .iter()
+        .any(fn(i) {
+          i.path == "rules.hotter" && i.message.contains("no result")
+        }),
+      )
+    Ok(_) => abort("unused rule accepted")
+  }
+}
