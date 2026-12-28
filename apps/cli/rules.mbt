@@ -361,6 +361,43 @@ fn apply_nodes(
   finish_joins : Bool,
   pipeline_name : String,
 ) -> Result[AppliedBatch, String] {
+  apply_nodes_watermark(
+    nodes,
+    records,
+    state,
+    join_rights,
+    finish_joins,
+    pipeline_name,
+    None,
+    false,
+  )
+}
+
+///|
+/// Same as apply_nodes, plus the explicit watermark / end-of-input channel.
+/// `watermark` is an epoch-ms watermark injected after each stateful node's
+/// normal records; `finish_windows` asks watermark-capable stateful nodes to
+/// close every open time window. Guests without the capability never see the
+/// control record.
+fn apply_nodes_watermark(
+  nodes : Array[CompiledNode],
+  records : Array[@protocol.Record],
+  state : StateContext?,
+  join_rights : Map[String, Array[@protocol.Record]]?,
+  finish_joins : Bool,
+  pipeline_name : String,
+  watermark : Int64?,
+  finish_windows : Bool,
+) -> Result[AppliedBatch, String] {
+  // The watermark control record is host-injected only. A pipeline record with
+  // its reserved key must not be able to spoof a watermark.
+  for r in records {
+    if @utf8.decode_lossy(r.key[0:r.key.length()]) == @operator.WATERMARK_KEY {
+      return Err(
+        "record key '\{@operator.WATERMARK_KEY}' is reserved for the watermark channel",
+      )
+    }
+  }
   // every stateful node's writes for this batch, committed in ONE append at
   // the end (P36): two appends would mean a crash could leave half a batch's
   // state written, and "one batch is one transaction" (decision 60) would be
@@ -482,6 +519,41 @@ fn apply_nodes(
               collected = collected + out
             }
             Err(e) => return Err("wasm: \{e}")
+          }
+        }
+        if instance.has_watermark && (watermark is Some(_) || finish_windows) {
+          let wm_text = if finish_windows {
+            "{\"finish\":true}"
+          } else {
+            match watermark {
+              Some(ts) => "{\"watermark\":" + ts.to_string() + "}"
+              None => ""
+            }
+          }
+          if wm_text.length() > 0 {
+            let wm_rec = @protocol.Record::{
+              timestamp: 0L,
+              key: @utf8.encode(@operator.WATERMARK_KEY),
+              value: @utf8.encode(wm_text),
+              headers: [],
+            }
+            let payload = @operator.encode_state_payload(
+              ctx.watermark_entries(),
+              [wm_rec],
+            )
+            match (instance.process_state)(payload) {
+              Ok((updates, out)) => {
+                let entries = match ctx.stage(updates) {
+                  Ok(entries) => entries
+                  Err(e) => return Err(e)
+                }
+                for e in entries {
+                  staged.push(e)
+                }
+                collected = collected + out
+              }
+              Err(e) => return Err("wasm: \{e}")
+            }
           }
         }
         current = collected

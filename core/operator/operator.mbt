@@ -205,6 +205,22 @@ pub const EXPORT_STATE_ABI_VERSION = "mf_op_state_abi_version"
 pub const EXPORT_STATE_APPLY = "mf_op_state_apply"
 
 ///|
+/// Additive watermark/end-of-input capability. A guest that understands the
+/// explicit watermark control record (currently std.aggregate) exports
+/// `mf_op_watermark_abi_version`; the host only sends it the control record
+/// when this probe is present. The record travels through the existing
+/// state ABI so old guests never see it.
+pub const WATERMARK_ABI_VERSION = 1
+
+///|
+pub const EXPORT_WATERMARK_ABI_VERSION = "mf_op_watermark_abi_version"
+
+///|
+/// Reserved record key for the explicit watermark control event. The value is
+/// `{"watermark": <epoch_ms>}` or `{"finish": true}` (end-of-input).
+pub const WATERMARK_KEY = "__moonflux_host__/watermark"
+
+///|
 /// One keyed state entry. Both sides are opaque bytes: the host moves
 /// them and never interprets a value, exactly as it treats a record.
 #derive(Debug, Eq)
@@ -393,6 +409,10 @@ pub(all) struct OperatorInstance {
   /// True when the module exports the v3 stateful pair (T114). The host
   /// picks the entry point from this fact, never from a guess.
   has_state : Bool
+  /// True when the guest advertises the optional watermark/end-of-input
+  /// capability (mf_op_watermark_abi_version). Old guests keep false and are
+  /// never handed the control record.
+  has_watermark : Bool
   /// The v3 stateful entry: the host hands it a v3 payload (state prefix
   /// + batch frame) and gets the answer payload back. When `has_state` is
   /// false this refuses by name, so a host that calls it anyway gets a
@@ -419,6 +439,7 @@ pub fn passthrough_engine() -> OperatorEngine {
       Ok(OperatorInstance::{
         scalar_eval: None,
         has_state: false,
+        has_watermark: false,
         process_state: fn(_payload) {
           Err(
             InvalidSpec(
@@ -464,6 +485,7 @@ pub fn fn_engine(
       Ok(OperatorInstance::{
         scalar_eval: None,
         has_state: false,
+        has_watermark: false,
         process_state: fn(_payload) {
           Err(
             InvalidSpec(

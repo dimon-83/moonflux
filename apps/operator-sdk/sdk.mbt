@@ -31,6 +31,13 @@ pub(all) struct GuestStatefulOperator {
 }
 
 ///|
+/// Optional capability: the guest understands the explicit watermark control
+/// record (mf_op_watermark_abi_version). Aggregate implements it.
+pub fn watermark_abi_version() -> Int32 {
+  @operator.WATERMARK_ABI_VERSION
+}
+
+///|
 /// ABI entry: the state ABI this SDK implements (drives
 /// mf_op_state_abi_version).
 pub fn state_abi_version() -> Int32 {

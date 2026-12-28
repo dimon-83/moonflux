@@ -160,6 +160,23 @@ pub fn operator_engine(
             Err(@operator.InvalidSpec("module has no state exports (ABI v3)"))
           }
       }
+      // Optional watermark/end-of-input capability. Probe only; the control
+      // record itself rides the existing state payload.
+      let wm_out : FixedArray[Int32] = FixedArray::make(1, 0)
+      let mut has_watermark = false
+      if we_watermark_version(session.handle, wm_out, err, err.length()) == 0 &&
+        wm_out[0] > 0 {
+        if wm_out[0] == @operator.WATERMARK_ABI_VERSION {
+          has_watermark = true
+        } else {
+          we_session_free(session.handle)
+          return Err(
+            @operator.InvalidSpec(
+              "watermark ABI version \{wm_out[0]} (host speaks \{@operator.WATERMARK_ABI_VERSION})",
+            ),
+          )
+        }
+      }
       // The wall clock lives here, in the adapter, and it is used for
       // *reporting* only: the enforceable budget is fuel, because fuel
       // is reproducible and a clock is not (README 决策 33).
@@ -168,6 +185,7 @@ pub fn operator_engine(
         abi_version: out[0],
         scalar_eval: scalar,
         has_state: state is Some(_),
+        has_watermark,
         process_state: state_entry,
         process: fn(records) {
           let started = @env.now().reinterpret_as_int64()

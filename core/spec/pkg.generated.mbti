@@ -57,6 +57,8 @@ pub(all) struct PipelineSpec {
   sinks : Array[SinkSpec]
   dead_letter : String?
   state : String?
+  watermark_idle_ms : Int64?
+  watermark_eof_flush : Bool
 }
 
 #derive(Eq, Show, @debug.Debug)

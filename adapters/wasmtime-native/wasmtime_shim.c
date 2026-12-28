@@ -113,6 +113,8 @@ typedef struct mf_session {
      from what it found. */
   int has_state;
   wasmtime_func_t f_state_version;
+  int has_watermark;
+  wasmtime_func_t f_watermark_version;
   wasmtime_func_t f_state_apply;
 } mf_session_t;
 
@@ -375,6 +377,19 @@ void *mf_we_session_new(const uint8_t *wasm, int wasm_len, char *err,
     s->f_state_apply = eval_item.of.func;
     s->has_state = 1;
   }
+  /* Optional watermark/end-of-input capability: the guest advertises it by
+     exporting mf_op_watermark_abi_version. Absence is a fact, not an error. */
+  s->has_watermark = 0;
+  if (mf_get_extern(ctx, &s->instance, "mf_op_watermark_abi_version",
+                    &ver_item)) {
+    if (ver_item.kind != WASMTIME_EXTERN_FUNC) {
+      snprintf(err, err_len, "watermark export is present but not a function");
+      mf_we_session_free(s);
+      return NULL;
+    }
+    s->f_watermark_version = ver_item.of.func;
+    s->has_watermark = 1;
+  }
   /* the linear memory export */
   wasmtime_extern_t mem_item;
   if (!mf_get_extern(ctx, &s->instance, "memory", &mem_item)) {
@@ -573,6 +588,16 @@ int mf_we_state_version(void *session, int32_t *out, char *err,
     return 1; /* no state exports: not an error, a fact */
   }
   return mf_call_0_1(s, &s->f_state_version, out, err, err_len);
+}
+
+/* Optional watermark capability version, or 1 when absent (a fact). */
+int mf_we_watermark_version(void *session, int32_t *out, char *err,
+                            int err_len) {
+  mf_session_t *s = (mf_session_t *)session;
+  if (!s->has_watermark) {
+    return 1; /* no watermark export: not an error, a fact */
+  }
+  return mf_call_0_1(s, &s->f_watermark_version, out, err, err_len);
 }
 
 /* ABI v3 (T114): one stateful call. The caller installs fuel first, then

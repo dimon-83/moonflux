@@ -155,6 +155,16 @@ pub extern "C" fn we_state_version(
 ) -> Int32 = "mf_we_state_version"
 
 ///|
+/// Optional watermark capability probe: guest's watermark ABI version.
+#borrow(out, err)
+pub extern "C" fn we_watermark_version(
+  session : Int64,
+  out : FixedArray[Int32],
+  err : FixedArray[Byte],
+  err_len : Int32,
+) -> Int32 = "mf_we_watermark_version"
+
+///|
 /// ABI v3 (T114): one stateful call over the payload already written at
 /// `ptr`. The guest returns the answer pointer, exactly like
 /// we_process.

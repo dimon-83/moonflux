@@ -57,6 +57,8 @@ pub fn uppercase() -> GuestOperator
 
 pub fn uppercase_str(String) -> String
 
+pub fn watermark_abi_version() -> Int32
+
 // Errors
 
 // Types and methods

@@ -1578,6 +1578,110 @@ fn feed_row(
 }
 
 ///|
+/// Parses the reserved control record value: (is_finish, watermark_ms).
+fn parse_watermark(value : Bytes) -> Result[(Bool, Int64), String] {
+  let text = @utf8.decode_lossy(value[0:value.length()])
+  let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
+    Ok(json) => json
+    Err(e) => return Err("watermark record is not JSON: \{e}")
+  }
+  let obj = match parsed {
+    Object(obj) => obj
+    _ => return Err("watermark record must be a JSON object")
+  }
+  match obj.get("finish") {
+    Some(True) => Ok((true, 0L))
+    _ =>
+      match obj.get("watermark") {
+        Some(Number(n, ..)) => Ok((false, n.to_int64()))
+        _ =>
+          Err(
+            "watermark record needs \"watermark\" (number) or \"finish\":true",
+          )
+      }
+  }
+}
+
+///|
+/// Advances one group's state through an explicit watermark or finish signal.
+/// Time windows close when their end <= watermark; finish closes every open
+/// time window (session end = min(last+gap, start+max)). Count windows keep
+/// their row state; sliding windows drop rows outside the watermark horizon.
+fn apply_watermark(
+  cfg : AggConfig,
+  ks : KeyState,
+  group : String,
+  finish : Bool,
+  watermark : Int64,
+  out : Array[@protocol.Record],
+  r : @protocol.Record,
+) -> Result[Unit, String] {
+  if cfg.window == "count" {
+    return Ok(())
+  }
+  if finish {
+    for w in ks.wins {
+      let mut end = w.end
+      if cfg.window == "session" {
+        let gap_end = w.last_ts + cfg.gap_ms
+        let max_end = w.start + cfg.max_ms
+        end = if gap_end < max_end { gap_end } else { max_end }
+      }
+      w.end = end
+      emit_window(cfg, group, w, out, r)
+    }
+    ks.wins = []
+    ks.events = []
+    ks.event_ts = []
+    return Ok(())
+  }
+  if watermark > ks.wm {
+    ks.wm = watermark
+  }
+  match cfg.window {
+    "tumbling" | "hopping" => {
+      let remaining : Array[Win] = []
+      for w in ks.wins {
+        if w.end <= ks.wm {
+          emit_window(cfg, group, w, out, r)
+        } else {
+          remaining.push(w)
+        }
+      }
+      ks.wins = remaining
+    }
+    "session" =>
+      if ks.wins.length() > 0 {
+        let w = ks.wins[0]
+        let mut close_end = -1L
+        if ks.wm >= w.start + cfg.max_ms {
+          close_end = w.start + cfg.max_ms
+        } else if ks.wm >= w.last_ts + cfg.gap_ms {
+          close_end = w.last_ts + cfg.gap_ms
+        }
+        if close_end >= 0L {
+          w.end = close_end
+          emit_window(cfg, group, w, out, r)
+          ks.wins = []
+        }
+      }
+    "sliding" => {
+      let start = if ks.wm >= cfg.window_ms {
+        ks.wm - cfg.window_ms
+      } else {
+        0L
+      }
+      while ks.event_ts.length() > 0 && ks.event_ts[0] < start {
+        let _ = ks.event_ts.remove(0)
+        let _ = ks.events.remove(0)
+      }
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+///|
 pub fn mf_op_abi_version() -> Int32 {
   @sdk.abi_version()
 }
@@ -1636,6 +1740,11 @@ pub fn mf_op_last_error() -> Bytes {
 }
 
 ///|
+pub fn mf_op_watermark_abi_version() -> Int32 {
+  @sdk.watermark_abi_version()
+}
+
+///|
 pub fn mf_op_state_abi_version() -> Int32 {
   @sdk.state_abi_version()
 }
@@ -1653,6 +1762,7 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
         return Err("aggregate is not configured (aggregates is required)")
       }
       let states : Map[String, KeyState] = {}
+      let state_keys : Array[String] = []
       for entry in state_in {
         let key = match
           (Ok(@utf8.decode(entry.key[0:entry.key.length()])) catch {
@@ -1669,7 +1779,10 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
           Err(_) => return Err("state value for \{key} is not UTF-8 text")
         }
         match parse_state(cfg, value) {
-          Ok(ks) => states[key] = ks
+          Ok(ks) => {
+            states[key] = ks
+            state_keys.push(key)
+          }
           Err(e) => return Err("state for \{key}: \{e}")
         }
       }
@@ -1689,6 +1802,27 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
         }
         if !json_safe(group) {
           return Err("record key is not JSON-safe text")
+        }
+        if group == @operator.WATERMARK_KEY {
+          let (finish, wm) = match parse_watermark(r.value) {
+            Ok(pair) => pair
+            Err(e) => return Err(e)
+          }
+          for key in state_keys {
+            let ks = states[key]
+            match apply_watermark(cfg, ks, key, finish, wm, out, r) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            match touched_set.get(key) {
+              Some(_) => ()
+              None => {
+                touched_set[key] = true
+                touched.push(key)
+              }
+            }
+          }
+          continue
         }
         let rows = match rows_of(cfg, r.value) {
           Ok(rows) => rows

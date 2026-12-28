@@ -21,6 +21,8 @@
 
 未知字段一律拒绝（`unknown-field`）；错误通过 `flow plan` 以路径 + code + message 报出，非零退出。
 
+**聚合水位配置边界**：PipelineSpec 已支持顶层 `watermark`（`idle_ms` 宿主空闲水位 / `eof_flush` 有限输入结束关闭窗口，决策 165），FlowSpec 目前尚未暴露该配置；FlowSpec `aggregate` 规则当前沿用数据驱动关闭（无 idle 定时器）。
+
 ## 2. 规则 → 算子编译
 
 编译是纯函数（`core/flow`），结果是确定的算子 `id@version` + config 列表；宿主再用 `apps/operator-*/operator.json` 生成的嵌入式 catalog 解析到 wasm，并把模块路径记录进生成的运行时任务。

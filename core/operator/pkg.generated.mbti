@@ -25,6 +25,8 @@ pub const EXPORT_STATE_ABI_VERSION : String = "mf_op_state_abi_version"
 
 pub const EXPORT_STATE_APPLY : String = "mf_op_state_apply"
 
+pub const EXPORT_WATERMARK_ABI_VERSION : String = "mf_op_watermark_abi_version"
+
 pub const SCALAR_ABI_VERSION : Int32 = 1
 
 pub const SCALAR_ERR_EVAL : Int64 = -1
@@ -32,6 +34,10 @@ pub const SCALAR_ERR_EVAL : Int64 = -1
 pub const SCALAR_ERR_REQUEST : Int64 = -2
 
 pub const STATE_ABI_VERSION : Int32 = 1
+
+pub const WATERMARK_ABI_VERSION : Int32 = 1
+
+pub const WATERMARK_KEY : String = "__moonflux_host__/watermark"
 
 pub fn call_timeout_hint_ms(BudgetTier) -> Int32
 
@@ -99,6 +105,7 @@ pub(all) struct OperatorInstance {
   last_call_ms : () -> Int32?
   scalar_eval : ((String, Array[ScalarValue]) -> Result[ScalarValue, OperatorError])?
   has_state : Bool
+  has_watermark : Bool
   process_state : (Bytes) -> Result[(Array[StateEntry], Array[@protocol.Record]), OperatorError]
   close : () -> Unit
 }

@@ -362,6 +362,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p88-flow-group-source.sh" scripts/e2e-p88-flow-group-source.sh
   # aggregate sliding window + collect/stddev + FlowSpec mapping
   step "e2e-p89-aggregate-sliding-ops.sh" scripts/e2e-p89-aggregate-sliding-ops.sh
+  # explicit watermark channel: EOF flush and host idle watermark
+  step "e2e-p90-watermark-close.sh" scripts/e2e-p90-watermark-close.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

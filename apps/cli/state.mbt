@@ -236,6 +236,29 @@ fn StateContext::entries_with_prefix(
 }
 
 ///|
+/// All non-host state entries, sorted by key, for delivering an explicit
+/// watermark to a watermark-capable stateful node (the node needs the state of
+/// every window key it may close). Host-reserved keys and the progress marker
+/// are excluded; they are not operator state.
+fn StateContext::watermark_entries(
+  self : StateContext,
+) -> Array[@operator.StateEntry] {
+  let pairs : Array[(String, Bytes)] = []
+  for key, value in self.view {
+    if !key.has_prefix(HOST_STATE_PREFIX) && key != STATE_PROGRESS_KEY {
+      pairs.push((key, value))
+    }
+  }
+  pairs.sort_by(fn(a, b) { a.0.compare(b.0) })
+  let out : Array[@operator.StateEntry] = []
+  for pair in pairs {
+    let (key, value) = pair
+    out.push(@operator.StateEntry::{ key: @utf8.encode(key), value, })
+  }
+  out
+}
+
+///|
 /// The key a RUNNER reserves to record how far its input has been folded into
 /// this state (P36). The state topic is the durable truth about the state; a
 /// restart that wants to continue rather than replay needs one more durable

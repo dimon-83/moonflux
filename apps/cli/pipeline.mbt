@@ -830,6 +830,10 @@ fn group_source_loop(
       None => ()
     }
     if !read_any {
+      match delivery.maybe_idle_watermark() {
+        Ok(_) => ()
+        Err(e) => fail(e)
+      }
       if idle {
         cli_sleep_ms(200)
       }
@@ -954,6 +958,10 @@ fn cluster_topic_source_loop(
     }
     let has_window = window.entries.length() > 0 && window.scan_end > cursor
     if !has_window && rights.length() == 0 {
+      match delivery.maybe_idle_watermark() {
+        Ok(_) => ()
+        Err(e) => fail(e)
+      }
       match session {
         Some(run) => run.idle(now_ms(), cursor)
         None => ()
@@ -1090,6 +1098,10 @@ fn topic_source_loop(
     if !has_main && !any_rights {
       // Caught up and no right-side input either. The writer is another
       // process, so drop and re-open the follower handle before sleeping.
+      match delivery.maybe_idle_watermark() {
+        Ok(_) => ()
+        Err(e) => fail(e)
+      }
       match session {
         Some(run) => run.idle(now_ms(), cursor)
         None => ()
@@ -2090,6 +2102,7 @@ priv struct BatchDelivery {
   sinks : Array[@connectors.Sink]
   plane : RuntimePlane
   sink_retries : Array[RetryState]
+  mut last_activity_ms : Int64
 }
 
 ///|
@@ -2104,7 +2117,15 @@ fn BatchDelivery::new(
   for _ in sinks {
     retries.push(RetryState::new())
   }
-  BatchDelivery::{ chain, state, applied, sinks, plane, sink_retries: retries, }
+  BatchDelivery::{
+    chain,
+    state,
+    applied,
+    sinks,
+    plane,
+    sink_retries: retries,
+    last_activity_ms: now_ms(),
+  }
 }
 
 ///|
@@ -2146,13 +2167,15 @@ fn BatchDelivery::deliver(
   finish : Bool,
 ) -> Result[Bool, String] {
   let batch = match
-    apply_nodes(
+    apply_nodes_watermark(
       self.chain,
       pulled,
       self.state,
       Some(rights),
       finish,
       self.applied.pipeline,
+      None,
+      finish && self.applied.spec.watermark_eof_flush,
     ) {
     Ok(batch) => batch
     Err(e) => return Err("transform: \{e}")
@@ -2181,6 +2204,62 @@ fn BatchDelivery::deliver(
     Err(e) => return Err("state: \{e}")
   }
   confirm_extra_feeds(feeds)
+  self.last_activity_ms = now_ms()
+  Ok(true)
+}
+
+///|
+/// Host idle watermark policy. When the spec declares `watermark.idle_ms` and
+/// no batch has been delivered for that long, emit an explicit watermark at
+/// the host's wall clock and deliver whatever the chain produces. Only
+/// watermark-capable stateful guests see the control record; the kernel and
+/// operators still never read a clock.
+fn BatchDelivery::maybe_idle_watermark(
+  self : BatchDelivery,
+) -> Result[Bool, String] {
+  let idle_ms = match self.applied.spec.watermark_idle_ms {
+    Some(ms) => ms
+    None => return Ok(false)
+  }
+  let now = now_ms()
+  if now - self.last_activity_ms < idle_ms {
+    return Ok(false)
+  }
+  self.last_activity_ms = now
+  let batch = match
+    apply_nodes_watermark(
+      self.chain,
+      [],
+      self.state,
+      Some(Map([])),
+      false,
+      self.applied.pipeline,
+      Some(now),
+      false,
+    ) {
+    Ok(batch) => batch
+    Err(e) => return Err("transform: \{e}")
+  }
+  if batch.dead_letters.length() > 0 {
+    let dlq = match self.applied.spec.dead_letter {
+      Some(topic) => topic
+      None =>
+        return Err("internal: dead-letter records without spec.dead_letter")
+    }
+    match self.plane.write_dead_letters(dlq, batch.dead_letters) {
+      Ok(_) => ()
+      Err(e) => return Err("dead_letter: \{e}")
+    }
+  }
+  if batch.records.length() > 0 {
+    if !self.flush_sinks(batch.records) {
+      return Ok(false)
+    }
+  }
+  match commit_state(self.state, batch.staged, None) {
+    Ok(_) => ()
+    Err(e) => return Err("state: \{e}")
+  }
   Ok(true)
 }
 
@@ -2522,12 +2601,6 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   let extra_done : Map[String, Bool] = {}
   let source_retry = RetryState::new()
   let mut main_done = false
-  let mut has_join = false
-  for node in chain {
-    if node is Join(_, _, _) {
-      has_join = true
-    }
-  }
   while true {
     if cli_term_requested() != 0 {
       break
@@ -2562,6 +2635,10 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       break
     }
     if main_records.length() == 0 && !any_rights {
+      match delivery.maybe_idle_watermark() {
+        Ok(_) => ()
+        Err(e) => fail(e)
+      }
       match session {
         Some(run) => run.idle(now_ms(), -1L)
         None => ()
@@ -2596,9 +2673,10 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       None => ()
     }
   }
-  // Flush outer-join unmatched rows at the end of finite inputs (not on a
-  // signal: a stopped run must not invent rows for a window that did not end).
-  if has_join && cli_term_requested() == 0 {
+  // End-of-input: close join buffers and watermark-capable time windows.
+  // Not on a signal: a stopped run must not invent rows for a window that did
+  // not end.
+  if cli_term_requested() == 0 {
     let empty_rights : Map[String, Array[@protocol.Record]] = {}
     let _ = match delivery.deliver([], empty_rights, [], None, true) {
       Ok(_) => ()

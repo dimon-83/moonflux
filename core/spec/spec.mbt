@@ -640,6 +640,14 @@ pub(all) struct PipelineSpec {
   /// state, and a stateful module in the chain is then refused at apply
   /// time rather than silently running without it (P30/T114).
   state : String?
+  /// Optional host watermark policy: emit an explicit watermark after this
+  /// many idle milliseconds. The host clock is used only here, never in the
+  /// core or an operator.
+  watermark_idle_ms : Int64?
+  /// Explicit end-of-input flush: close all open time windows when finite
+  /// inputs are exhausted. Off by default so existing streaming/file semantics
+  /// stay unchanged until the spec asks for it.
+  watermark_eof_flush : Bool
 }
 
 ///|
@@ -1165,7 +1173,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
           body,
           [
             "source", "sources", "transforms", "topic", "sink", "sinks", "state",
-            "dead_letter",
+            "dead_letter", "watermark",
           ],
           errors,
         )
@@ -1184,7 +1192,18 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
       (
         Some(name),
         Some(
-          (source, sources, transforms, topic, sink, sinks, state, dead_letter),
+          (
+            source,
+            sources,
+            transforms,
+            topic,
+            sink,
+            sinks,
+            state,
+            dead_letter,
+            watermark_idle_ms,
+            watermark_eof_flush,
+          ),
         ),
       ) => {
         if state is None &&
@@ -1221,6 +1240,8 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             sinks,
             state,
             dead_letter,
+            watermark_idle_ms,
+            watermark_eof_flush,
           })
         } else {
           Err(errors)
@@ -1816,7 +1837,84 @@ fn parse_body(
   Array[SinkSpec],
   String?,
   String?,
+  Int64?,
+  Bool,
 )? {
+  let watermark_idle_ms : Int64? = match body.get("watermark") {
+    None => None
+    Some(Object(w)) => {
+      reject_unknown_keys(
+        "$.spec.watermark",
+        w,
+        ["idle_ms", "eof_flush"],
+        errors,
+      )
+      let idle = match w.get("idle_ms") {
+        None => None
+        Some(Number(n, ..)) => {
+          let i = n.to_int64()
+          if i <= 0L || i.to_double() != n {
+            errors.push(SpecError::{
+              path: "$.spec.watermark.idle_ms",
+              code: "bad-value",
+              message: "idle_ms must be a positive integer",
+            })
+            None
+          } else {
+            Some(i)
+          }
+        }
+        Some(_) => {
+          errors.push(SpecError::{
+            path: "$.spec.watermark.idle_ms",
+            code: "bad-type",
+            message: "idle_ms must be a number",
+          })
+          None
+        }
+      }
+      idle
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "$.spec.watermark",
+        code: "bad-type",
+        message: "must be an object {\"idle_ms\": <positive integer>, \"eof_flush\": <bool>}",
+      })
+      None
+    }
+  }
+  let watermark_eof_flush : Bool = match body.get("watermark") {
+    Some(Object(w)) =>
+      match w.get("eof_flush") {
+        None => false
+        Some(True) => true
+        Some(False) => false
+        Some(_) => {
+          errors.push(SpecError::{
+            path: "$.spec.watermark.eof_flush",
+            code: "bad-type",
+            message: "eof_flush must be a boolean",
+          })
+          false
+        }
+      }
+    _ => false
+  }
+  match body.get("watermark") {
+    Some(Object(w)) =>
+      if watermark_idle_ms is None &&
+        !watermark_eof_flush &&
+        !w.contains("idle_ms") {
+        // A watermark object with neither key is a typo, not a policy.
+        errors.push(SpecError::{
+          path: "$.spec.watermark",
+          code: "missing-field",
+          message: "watermark requires idle_ms or eof_flush:true",
+        })
+      }
+    _ => ()
+  }
   // source
   let source : SourceSpec? = match body.get("source") {
     Some(Object(src)) => parse_source_object(src, "$.spec.source", errors)
@@ -2494,7 +2592,10 @@ fn parse_body(
         None => ()
       }
       Some(
-        (source, sources, transforms, topic, sink, sinks, state, dead_letter),
+        (
+          source, sources, transforms, topic, sink, sinks, state, dead_letter, watermark_idle_ms,
+          watermark_eof_flush,
+        ),
       )
     }
     (_, _, _) => None
