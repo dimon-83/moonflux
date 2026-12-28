@@ -1026,71 +1026,100 @@ fn topic_source_loop(
       None => fail("--resume without a state context")
     }
   }
+  let extra_sources = match build_extra_feeds(applied, state, data_dir) {
+    Ok(feeds) => feeds
+    Err(e) => fail(e)
+  }
+  let extra_done : Map[String, Bool] = {}
   while true {
     if cli_term_requested() != 0 {
       break
     }
+    let rights : Map[String, Array[@protocol.Record]] = {}
+    let mut any_rights = false
+    for _, pair in extra_sources {
+      let (extra_name, feed) = pair
+      if !(extra_done.get(extra_name) is Some(true)) {
+        match (feed.pull)() {
+          Ok(Records(rs)) =>
+            if rs.length() > 0 {
+              rights[extra_name] = rs
+              any_rights = true
+            }
+          Ok(Quiet) => ()
+          Ok(Exhausted) => extra_done[extra_name] = true
+          Err(e) =>
+            if feed.retryable {
+              warn("warning: source \{extra_name}: \{e}; will retry\n")
+            } else {
+              fail("source \{extra_name}: \{e}")
+            }
+        }
+      }
+    }
     let end = log.high_watermark()
-    if cursor >= end {
-      // Caught up. The writer is another process, so this handle cannot
-      // learn about new bytes: drop it and open again (see
-      // open_topic_log_shared — a cached follower handle is the bug this
-      // function exists to avoid).
-      // A relay whose input is quiet is ALIVE, and must say so: without this
-      // heartbeat the liveness window reaps it as offline (decision 105).
+    let entries : Array[@log.LogEntry] = if cursor < end {
+      match log.read(cursor, topic_source_window) {
+        Ok(entries) => entries
+        Err(e) => fail("topic source \{name}: \{e}")
+      }
+    } else {
+      []
+    }
+    let has_main = entries.length() > 0
+    if !has_main && !any_rights {
+      // Caught up and no right-side input either. The writer is another
+      // process, so drop and re-open the follower handle before sleeping.
       match session {
         Some(run) => run.idle(now_ms(), cursor)
         None => ()
       }
       cli_sleep_ms(topic_source_poll_ms())
-      log = match open_topic_log_shared(data_dir, name) {
-        Ok(log) => log
-        Err(e) => fail("topic source \{name}: \{e}")
+      if cursor >= end {
+        log = match open_topic_log_shared(data_dir, name) {
+          Ok(log) => log
+          Err(e) => fail("topic source \{name}: \{e}")
+        }
       }
-      continue
-    }
-    let entries = match log.read(cursor, topic_source_window) {
-      Ok(entries) => entries
-      Err(e) => fail("topic source \{name}: \{e}")
-    }
-    if entries.length() == 0 {
-      match session {
-        Some(run) => run.idle(now_ms(), cursor)
-        None => ()
-      }
-      cli_sleep_ms(50)
       continue
     }
     let pulled : Array[@protocol.Record] = []
     for entry in entries {
       pulled.push(entry.record)
     }
-    let next_cursor = entries[entries.length() - 1].offset + 1
+    let next_cursor = if has_main {
+      entries[entries.length() - 1].offset + 1
+    } else {
+      cursor
+    }
     // The progress marker is the RESUME feature's bookkeeping, so it exists
-    // exactly when resume is in use: a plain run must not add a bookkeeping
-    // key to the user's state topic. Measured — examples/sdf/16-word-probe's
-    // expected state gained exactly one unexpected entry, and the example was
-    // right: a run that never asked for continuity should not cause a key to
-    // appear in the user's data.
-    let progress = if resume { Some(next_cursor) } else { None }
+    // exactly when resume is in use and only when the main topic advanced.
+    let progress = if resume && has_main { Some(next_cursor) } else { None }
     let batch = match
-      apply_nodes(chain, pulled, state, None, false, applied.pipeline) {
+      apply_nodes(chain, pulled, state, Some(rights), false, applied.pipeline) {
       Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
-    match (sink.flush)(batch.records) {
-      Ok(_) => ()
-      Err(e) => fail("sink \{sink.name}: \{e}")
+    if batch.records.length() > 0 {
+      match (sink.flush)(batch.records) {
+        Ok(_) => ()
+        Err(e) => fail("sink \{sink.name}: \{e}")
+      }
+    }
+    for e in extra_cursor_entries(extra_sources, applied.pipeline) {
+      batch.staged.push(e)
     }
     match commit_state(state, batch.staged, progress) {
       Ok(_) => ()
       Err(e) => fail("state: \{e}")
     }
-    cursor = next_cursor
-    // the batch is the run's own record, and the report rides it (P37-2)
-    match session {
-      Some(run) => run.batch(next_cursor, now_ms())
-      None => ()
+    confirm_extra_feeds(extra_sources)
+    if has_main {
+      cursor = next_cursor
+      match session {
+        Some(run) => run.batch(next_cursor, now_ms())
+        None => ()
+      }
     }
   }
   match session {
@@ -1228,6 +1257,215 @@ fn extra_source_of(
       Err(
         "topic/group sources are only supported as the primary source; use file/http/stdin/mqtt/kafka for a join input",
       )
+  }
+}
+
+///|
+priv struct TopicExtraCell {
+  mut log : @log.SegmentedLog
+  mut cursor : Int64
+  mut pending : Int64?
+  topic : String
+  data_dir : String
+}
+
+///|
+/// One extra (right-side) input of a pipeline run: a connector, a local topic
+/// log, or (later) a group member, behind one pull contract. Topic feeds hold
+/// their pending cursor so the loop can commit it with the batch's state only
+/// after the sink flush succeeds; then confirm moves the in-memory cursor.
+priv struct ExtraFeed {
+  name : String
+  retryable : Bool
+  pull : () -> Result[@connectors.SourcePull, String]
+  cell : TopicExtraCell?
+}
+
+///|
+fn extra_cursor_key(pipeline : String, name : String) -> String {
+  "__moonflux_host__/source/\{pipeline}/\{name}"
+}
+
+///|
+fn connector_feed(name : String, src : @connectors.Source) -> ExtraFeed {
+  ExtraFeed::{
+    name,
+    retryable: src.retryable,
+    pull: fn() { (src.pull)() },
+    cell: None,
+  }
+}
+
+///|
+fn parse_topic_extra_cursor(
+  from : String,
+  log : @log.SegmentedLog,
+) -> Result[Int64, String] {
+  match from {
+    "beginning" => Ok(log.first_offset())
+    "end" => Ok(log.high_watermark())
+    _ =>
+      if from.has_prefix("offset:") {
+        let text = from[7:from.length()].to_owned()
+        match (Ok(@string.parse_int(text)) catch { e => Err(e) }) {
+          Ok(n) => Ok(n.to_int64())
+          Err(_) => Err("from=\"\{from}\" is not a position")
+        }
+      } else {
+        Err("from=\"\{from}\" is not a position")
+      }
+  }
+}
+
+///|
+fn build_extra_feed(
+  name : String,
+  spec : @spec.SourceSpec,
+  state : StateContext?,
+  data_dir : String,
+  pipeline : String,
+  now : Int64,
+) -> Result[ExtraFeed, String] {
+  match spec {
+    TopicSource(topic, from) => {
+      let log = match open_topic_log_shared(data_dir, topic) {
+        Ok(log) => log
+        Err(e) => return Err("topic source \{topic}: \{e}")
+      }
+      let key = extra_cursor_key(pipeline, name)
+      let initial = match state {
+        Some(ctx) =>
+          match ctx.value(key) {
+            Some(value) => {
+              let text = @utf8.decode_lossy(value[0:value.length()])
+              match (Ok(@string.parse_int(text)) catch { e => Err(e) }) {
+                Ok(n) => n.to_int64()
+                Err(_) =>
+                  return Err(
+                    "extra topic source \{name}: saved cursor is not a number",
+                  )
+              }
+            }
+            None =>
+              match parse_topic_extra_cursor(from, log) {
+                Ok(c) => c
+                Err(e) => return Err("extra topic source \{name}: \{e}")
+              }
+          }
+        None =>
+          match parse_topic_extra_cursor(from, log) {
+            Ok(c) => c
+            Err(e) => return Err("extra topic source \{name}: \{e}")
+          }
+      }
+      let cell = TopicExtraCell::{
+        log,
+        cursor: initial,
+        pending: None,
+        topic,
+        data_dir,
+      }
+      let pull = fn() {
+        if cell.pending is Some(_) {
+          // one batch at a time: the previous batch has not been committed yet
+          return Ok(@connectors.Quiet)
+        }
+        if cell.cursor >= cell.log.high_watermark() {
+          match open_topic_log_shared(cell.data_dir, cell.topic) {
+            Ok(log) => cell.log = log
+            Err(e) => return Err("topic source \{cell.topic}: \{e}")
+          }
+        }
+        if cell.cursor >= cell.log.high_watermark() {
+          return Ok(@connectors.Quiet)
+        }
+        let entries = match cell.log.read(cell.cursor, topic_source_window) {
+          Ok(entries) => entries
+          Err(e) => return Err("topic source \{cell.topic}: \{e}")
+        }
+        if entries.length() == 0 {
+          return Ok(@connectors.Quiet)
+        }
+        let pulled : Array[@protocol.Record] = []
+        for entry in entries {
+          pulled.push(entry.record)
+        }
+        cell.pending = Some(entries[entries.length() - 1].offset + 1L)
+        Ok(@connectors.Records(pulled))
+      }
+      Ok(ExtraFeed::{ name, retryable: false, pull, cell: Some(cell), })
+    }
+    GroupSource(_, _) =>
+      Err(
+        "group extra sources are not supported yet; use a topic or connector extra source",
+      )
+    _ => {
+      let src = match extra_source_of(spec, now) {
+        Ok(src) => src
+        Err(e) => return Err(e)
+      }
+      Ok(connector_feed(name, src))
+    }
+  }
+}
+
+///|
+fn build_extra_feeds(
+  applied : Applied,
+  state : StateContext?,
+  data_dir : String,
+) -> Result[Array[(String, ExtraFeed)], String] {
+  let now = @env.now().reinterpret_as_int64()
+  let out : Array[(String, ExtraFeed)] = []
+  for _, pair in applied.spec.sources {
+    let (name, spec) = pair
+    match build_extra_feed(name, spec, state, data_dir, applied.pipeline, now) {
+      Ok(feed) => out.push((name, feed))
+      Err(e) => return Err("source \{name}: \{e}")
+    }
+  }
+  Ok(out)
+}
+
+///|
+fn extra_cursor_entries(
+  feeds : Array[(String, ExtraFeed)],
+  pipeline : String,
+) -> Array[@operator.StateEntry] {
+  let out : Array[@operator.StateEntry] = []
+  for _, pair in feeds {
+    let (name, feed) = pair
+    match feed.cell {
+      Some(cell) =>
+        match cell.pending {
+          Some(next) =>
+            out.push(@operator.StateEntry::{
+              key: @utf8.encode(extra_cursor_key(pipeline, name)),
+              value: @utf8.encode(next.to_string()),
+            })
+          None => ()
+        }
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+fn confirm_extra_feeds(feeds : Array[(String, ExtraFeed)]) -> Unit {
+  for _, pair in feeds {
+    let (_, feed) = pair
+    match feed.cell {
+      Some(cell) =>
+        match cell.pending {
+          Some(next) => {
+            cell.cursor = next
+            cell.pending = None
+          }
+          None => ()
+        }
+      None => ()
+    }
   }
 }
 
@@ -1445,6 +1683,21 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     TopicSource(_, from) => Some(from)
     _ => None
   }
+  // Join with group or cluster-topic sources still needs the group/cluster
+  // feed abstraction; refuse it by name instead of failing mid-batch. Local
+  // topic primary sources and topic/connector extra sources are supported.
+  let mut chain_has_join = false
+  for node in chain {
+    if node is Join(_, _, _) {
+      chain_has_join = true
+    }
+  }
+  if chain_has_join &&
+    (group_source is Some(_) || (topic_source is Some(_) && cluster_data)) {
+    fail(
+      "join with group or cluster topic sources is not supported yet; use a local topic or connector primary source",
+    )
+  }
   let source : @connectors.Source? = match applied.spec.source {
     // A group source reads the CLUSTER at the group's committed offsets; there is
     // no connector to pull from (same shape as a topic source).
@@ -1597,6 +1850,11 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       )
     None => ()
   }
+  // A topic/group source loop owns the process until it is stopped or (for
+  // group) fails; the connector loop below is only for connector primaries.
+  if group_source is Some(_) || topic_source is Some(_) {
+    cli_exit(0)
+  }
   let source = match source {
     Some(source) => source
     None => fail("a topic or group source has no connector to pull from")
@@ -1609,13 +1867,9 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Ok(log) => log
     Err(e) => fail(e)
   }
-  let extra_sources : Array[(String, @connectors.Source)] = []
-  for _, pair in applied.spec.sources {
-    let (name, spec) = pair
-    match extra_source_of(spec, now) {
-      Ok(src) => extra_sources.push((name, src))
-      Err(e) => fail("source \{name}: \{e}")
-    }
+  let extra_sources = match build_extra_feeds(applied, state, data_dir) {
+    Ok(feeds) => feeds
+    Err(e) => fail(e)
   }
   let extra_done : Map[String, Bool] = {}
   let source_retry = RetryState::new()
@@ -1634,9 +1888,9 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     let rights : Map[String, Array[@protocol.Record]] = {}
     let mut any_rights = false
     for _, pair in extra_sources {
-      let (name, esrc) = pair
+      let (name, feed) = pair
       if !(extra_done.get(name) is Some(true)) {
-        match (esrc.pull)() {
+        match (feed.pull)() {
           Ok(Records(rs)) =>
             if rs.length() > 0 {
               rights[name] = rs
@@ -1645,7 +1899,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
           Ok(Quiet) => ()
           Ok(Exhausted) => extra_done[name] = true
           Err(e) =>
-            if esrc.retryable {
+            if feed.retryable {
               warn("warning: source \{name}: \{e}; will retry\n")
             } else {
               fail("source \{name}: \{e}")
@@ -1712,10 +1966,14 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         break
       }
     }
+    for e in extra_cursor_entries(extra_sources, applied.pipeline) {
+      batch.staged.push(e)
+    }
     match commit_state(state, batch.staged, None) {
       Ok(_) => ()
       Err(e) => fail("state: \{e}")
     }
+    confirm_extra_feeds(extra_sources)
     match session {
       Some(run) => run.batch(-1L, now_ms())
       None => ()

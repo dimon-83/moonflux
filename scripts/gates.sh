@@ -334,6 +334,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p69-commit-order.sh" scripts/e2e-p69-commit-order.sh
   # durable join state: join buffers survive a pipeline run boundary via the state topic
   step "e2e-p70-join-state.sh" scripts/e2e-p70-join-state.sh
+  # topic primary + topic extra source join with durable cursor/state across runs
+  step "e2e-p71-topic-join.sh" scripts/e2e-p71-topic-join.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

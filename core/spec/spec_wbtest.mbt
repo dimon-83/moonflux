@@ -229,18 +229,23 @@ test "join rejects a missing right source, bad how and missing on" {
 }
 
 ///|
-test "an extra source may not be a topic or group source" {
-  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"topic\",\"name\":\"t2\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
-  match parse_spec(text) {
+test "an extra topic source is allowed and a group extra source is refused" {
+  let topic_text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"topic\",\"name\":\"t2\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"join-state\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(topic_text) {
+    Ok(_) => ()
+    Err(errors) => abort("topic extra source rejected: \{errors}")
+  }
+  let group_text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"group\",\"name\":\"t2\",\"group\":\"g\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"join-state\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(group_text) {
     Err(errors) =>
       assert_true(
         errors
         .iter()
         .any(fn(e) {
-          e.message.contains("extra sources must be connector sources")
+          e.message.contains("group extra sources are not supported yet")
         }),
       )
-    Ok(_) => abort("topic extra source accepted")
+    Ok(_) => abort("group extra source accepted")
   }
 }
 

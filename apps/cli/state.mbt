@@ -131,6 +131,12 @@ fn StateContext::entries_for(
 }
 
 ///|
+/// One host-owned state value by key (used to restore extra topic cursors).
+fn StateContext::value(self : StateContext, key : String) -> Bytes? {
+  self.view.get(key)
+}
+
+///|
 /// Host-owned state entries under a prefix, sorted by key (deterministic
 /// restore). Used by durable join buffers and other host state; the view is
 /// already the compacted state topic replayed at open.

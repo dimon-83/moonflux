@@ -1660,11 +1660,11 @@ fn parse_body(
               match parse_source_object(src, "$.spec.sources.\{name}", errors) {
                 Some(spec) =>
                   match spec {
-                    TopicSource(_, _) | GroupSource(_, _) =>
+                    GroupSource(_, _) =>
                       errors.push(SpecError::{
                         path: "$.spec.sources.\{name}",
                         code: "bad-value",
-                        message: "extra sources must be connector sources (topic/group are only the primary source)",
+                        message: "group extra sources are not supported yet; use topic or a connector",
                       })
                     _ => out.push((name, spec))
                   }
