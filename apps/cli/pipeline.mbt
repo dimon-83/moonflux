@@ -726,9 +726,8 @@ fn group_source_loop(
       for entry in window.entries {
         pulled.push(entry.record)
       }
-      let out_records = match
-        apply_nodes(chain, pulled, state, None, None, false) {
-        Ok(out) => out
+      let batch = match apply_nodes(chain, pulled, state, None, false) {
+        Ok(batch) => batch
         Err(e) => {
           consumer.close()
           fail("transform: \{e}")
@@ -739,7 +738,7 @@ fn group_source_loop(
         if cli_term_requested() != 0 {
           break
         }
-        match (sink.flush)(out_records) {
+        match (sink.flush)(batch.records) {
           Ok(_) => {
             sink_retry.recovered("sink \{sink.name}")
             flushed = true
@@ -749,9 +748,13 @@ fn group_source_loop(
       }
       consumer.close()
       if !flushed {
-        // stopping: do NOT advance past work that was not delivered. The commit
-        // below only ever moves to what this loop has actually flushed.
+        // stopping: do NOT advance past work that was not delivered. State and
+        // the group cursor are committed only after the sink flush succeeded.
         break
+      }
+      match commit_state(state, batch.staged, None) {
+        Ok(_) => ()
+        Err(e) => fail("state: \{e}")
       }
       cursor.committed = cursor.next
       cursor.next = window.scan_end
@@ -913,28 +916,34 @@ fn cluster_topic_source_loop(
     for entry in window.entries {
       pulled.push(entry.record)
     }
-    let out_records = match
-      apply_nodes(chain, pulled, state, None, None, false) {
-      Ok(out) => out
+    let batch = match apply_nodes(chain, pulled, state, None, false) {
+      Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
     // The same batch is retried until it goes out (a dropped batch is a silently
     // lost alert) — but a STOP is still a stop: without this check a run stuck on
     // a dead sink could only be killed, and would end `offline` instead of
     // `stopped` (P37-2). Ending here loses nothing: the source topic still holds
-    // the batch.
+    // the batch, and state is not committed until the flush succeeds.
     let mut flushed = false
     while !flushed {
       if cli_term_requested() != 0 {
         break
       }
-      match (sink.flush)(out_records) {
+      match (sink.flush)(batch.records) {
         Ok(_) => {
           sink_retry.recovered("sink \{sink.name}")
           flushed = true
         }
         Err(e) => sink_retry.wait("sink \{sink.name}", e)
       }
+    }
+    if !flushed {
+      break
+    }
+    match commit_state(state, batch.staged, None) {
+      Ok(_) => ()
+      Err(e) => fail("state: \{e}")
     }
     cursor = window.scan_end
     match session {
@@ -1062,14 +1071,17 @@ fn topic_source_loop(
     // right: a run that never asked for continuity should not cause a key to
     // appear in the user's data.
     let progress = if resume { Some(next_cursor) } else { None }
-    let out_records = match
-      apply_nodes(chain, pulled, state, progress, None, false) {
-      Ok(out) => out
+    let batch = match apply_nodes(chain, pulled, state, None, false) {
+      Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
-    match (sink.flush)(out_records) {
+    match (sink.flush)(batch.records) {
       Ok(_) => ()
       Err(e) => fail("sink \{sink.name}: \{e}")
+    }
+    match commit_state(state, batch.staged, progress) {
+      Ok(_) => ()
+      Err(e) => fail("state: \{e}")
     }
     cursor = next_cursor
     // the batch is the run's own record, and the report rides it (P37-2)
@@ -1146,6 +1158,25 @@ fn RetryState::recovered(self : RetryState, what : String) -> Unit {
 /// The connector source for an extra join input. Topic/group sources are the
 /// primary pipeline input only (their run loops own those offsets), so a
 /// spec.sources entry naming one is refused here with a reason.
+fn commit_state(
+  state : StateContext?,
+  staged : Array[@operator.StateEntry],
+  progress : Int64?,
+) -> Result[Unit, String] {
+  match state {
+    Some(ctx) => ctx.commit(staged, progress)
+    None =>
+      if staged.length() > 0 {
+        Err(
+          "state was staged without a state topic; this is a host bug, not a spec error",
+        )
+      } else {
+        Ok(())
+      }
+  }
+}
+
+///|
 fn extra_source_of(
   spec : @spec.SourceSpec,
   now : Int64,
@@ -1631,15 +1662,18 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         pulled.push(entry.record)
       }
     }
-    let out_records = match
-      apply_nodes(chain, pulled, state, None, Some(rights), false) {
-      Ok(out) => out
+    let batch = match apply_nodes(chain, pulled, state, Some(rights), false) {
+      Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
-    if out_records.length() > 0 {
-      if !flush_batch(sink, out_records, sink_retry) {
+    if batch.records.length() > 0 {
+      if !flush_batch(sink, batch.records, sink_retry) {
         break
       }
+    }
+    match commit_state(state, batch.staged, None) {
+      Ok(_) => ()
+      Err(e) => fail("state: \{e}")
     }
     match session {
       Some(run) => run.batch(-1L, now_ms())
@@ -1650,13 +1684,20 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   // signal: a stopped run must not invent rows for a window that did not end).
   if has_join && cli_term_requested() == 0 {
     let empty_rights : Map[String, Array[@protocol.Record]] = {}
-    let out_records = match
-      apply_nodes(chain, [], state, None, Some(empty_rights), true) {
-      Ok(out) => out
+    let batch = match apply_nodes(chain, [], state, Some(empty_rights), true) {
+      Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
-    if out_records.length() > 0 {
-      let _ = flush_batch(sink, out_records, sink_retry)
+    let flushed = if batch.records.length() > 0 {
+      flush_batch(sink, batch.records, sink_retry)
+    } else {
+      true
+    }
+    if flushed {
+      match commit_state(state, batch.staged, None) {
+        Ok(_) => ()
+        Err(e) => fail("state: \{e}")
+      }
     }
   }
   // the graceful ending. Two reasons reach here, and the run log records which:

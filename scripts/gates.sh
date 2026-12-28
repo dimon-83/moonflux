@@ -330,6 +330,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p67-join.sh" scripts/e2e-p67-join.sh
   # FlowSpec M3: multi-source + join/mbel-record pre-transforms -> consecutive rule
   step "e2e-p68-flow-multi.sh" scripts/e2e-p68-flow-multi.sh
+  # sink-first commit order: state is not committed when the sink flush fails
+  step "e2e-p69-commit-order.sh" scripts/e2e-p69-commit-order.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

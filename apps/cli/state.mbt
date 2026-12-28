@@ -209,11 +209,11 @@ fn StateContext::stage(
 /// node in the chain staged, plus the runner's progress marker when there is
 /// one (a topic source has offsets; a file has none).
 ///
-/// The marker is written last, in the same frame as the state it describes. A
-/// crash before the append loses the whole batch (and `--resume` re-reads it);
-/// a crash after it loses nothing. That is the exactly-once-ish boundary this
-/// feature can honestly claim: not a transaction log, but one frame whose
-/// contents agree with each other.
+/// Commit happens only AFTER the sink flush succeeded (sink-first, at-least-once,
+/// README decision 145). The marker is written last, in the same frame as the
+/// state it describes. A crash before the append replays the batch and may
+/// duplicate output; a crash after it has output and state both durable. That
+/// is the boundary this feature can honestly claim, not exactly-once.
 fn StateContext::commit(
   self : StateContext,
   entries : Array[@operator.StateEntry],

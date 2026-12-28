@@ -172,4 +172,4 @@ DLQ topic 中一条记录：
 | B（P1，编排） | §2 多规则/多结果/多 sink、旧 steps 兼容、规则经结果 topic 串联 | 同源两规则、同规则两结果、链式编排门禁 + p61/p68 回归 |
 | C（P1，dead-letter） | §4 配置、DLQ 格式、按记录隔离、写入失败整批失败 | 坏/好混合批、过滤不进 DLQ、DLQ 失败 fail-closed、配置冲突拒绝 |
 
-每阶段完成后更新 `docs/feature-matrix.md`、README 决策记录与对应操作文档；持久 join 的交付口径（commit 与 sink 顺序）在动工前再确认一次，不允许实现中默默改变既有状态提交顺序。
+每阶段完成后更新 `docs/feature-matrix.md`、README 决策记录与对应操作文档。状态提交与 sink 顺序已确认采用 **B（sink flush 成功后再提交，至少一次）**，见 README 决策 145；后续持久 join 与多 sink 实现沿用同一口径。

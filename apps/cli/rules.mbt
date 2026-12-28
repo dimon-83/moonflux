@@ -340,14 +340,22 @@ fn op_batches(
 const DEFAULT_OP_BATCH_RECORDS : Int32 = 128
 
 ///|
+/// The result of applying a chain to one batch before the sink flush: the
+/// records to emit and the state updates to commit only after that flush
+/// succeeds (sink-first, at-least-once).
+priv struct AppliedBatch {
+  records : Array[@protocol.Record]
+  staged : Array[@operator.StateEntry]
+}
+
+///|
 fn apply_nodes(
   nodes : Array[CompiledNode],
   records : Array[@protocol.Record],
   state : StateContext?,
-  progress : Int64?,
   join_rights : Map[String, Array[@protocol.Record]]?,
   finish_joins : Bool,
-) -> Result[Array[@protocol.Record], String] {
+) -> Result[AppliedBatch, String] {
   // every stateful node's writes for this batch, committed in ONE append at
   // the end (P36): two appends would mean a crash could leave half a batch's
   // state written, and "one batch is one transaction" (decision 60) would be
@@ -533,22 +541,15 @@ fn apply_nodes(
       }
     }
   }
-  // one append for the whole batch: the state every stateful node staged,
-  // plus (for a topic source) the input offset this batch absorbed
-  match state {
-    Some(ctx) =>
-      match ctx.commit(staged, progress) {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
-    None =>
-      if staged.length() > 0 {
-        return Err(
-          "state was staged without a state topic; this is a host bug, not a spec error",
-        )
-      }
+  if state is None && staged.length() > 0 {
+    return Err(
+      "state was staged without a state topic; this is a host bug, not a spec error",
+    )
   }
-  Ok(current)
+  // The caller commits these entries only after the sink flush succeeded
+  // (sink-first, at-least-once): a crash before the commit replays the batch
+  // and may duplicate output, but does not lose an output whose state advanced.
+  Ok(AppliedBatch::{ records: current, staged, })
 }
 
 ///|

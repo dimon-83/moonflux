@@ -966,9 +966,8 @@ fn frame_window(
   let mut records = 0
   let mut scan_end = from
   for entry in entries {
-    let out_one = match
-      apply_nodes(chain, [entry.record], None, None, None, false) {
-      Ok(out_one) => out_one
+    let out_one = match apply_nodes(chain, [entry.record], None, None, false) {
+      Ok(batch) => batch.records
       Err(e) => return Err((@client.ERR_TRANSFORM, "transform: \{e}"))
     }
     let mut added = 0
