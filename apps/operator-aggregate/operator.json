@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "abi": 3,
   "category": "stateful",
-  "summary": "event-time tumbling-window aggregate (count/sum/avg/min/max)",
+  "summary": "windowed aggregate (tumbling/hopping/session/count)",
   "package": "apps/operator-aggregate",
   "artifact": "operator-aggregate.wasm",
   "state": {
