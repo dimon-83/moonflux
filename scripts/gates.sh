@@ -352,6 +352,10 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p83-group-extra-join.sh" scripts/e2e-p83-group-extra-join.sh
   # cluster topic/group primary join with remote state on the cluster
   step "e2e-p84-cluster-primary-join.sh" scripts/e2e-p84-cluster-primary-join.sh
+  # cluster topic extra feed (leader fetch, state cursor) and cluster DLQ
+  step "e2e-p85-cluster-topic-extra-dlq.sh" scripts/e2e-p85-cluster-topic-extra-dlq.sh
+  # cluster topic extra feed reconnects after a leader failover
+  step "e2e-p86-cluster-topic-extra-failover.sh" scripts/e2e-p86-cluster-topic-extra-failover.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

@@ -1365,6 +1365,18 @@ priv struct TopicExtraCell {
 }
 
 ///|
+/// Cursor/pending state of one cluster-topic extra feed. Reads go straight to
+/// the leader (partition 0) — no local copy; the cursor is staged into the
+/// state topic like the local topic extra feed.
+priv struct ClusterTopicExtraCell {
+  sc : String
+  link : PeerLink
+  topic : String
+  mut cursor : Int64
+  mut pending : Int64?
+}
+
+///|
 /// State of one group extra source: a group member whose committed offsets
 /// live in the coordinator. The batch cursor only advances in memory; the
 /// coordinator commit happens after the sink flush and state commit.
@@ -1686,6 +1698,157 @@ fn build_group_extra_feed(
 }
 
 ///|
+fn build_cluster_topic_extra_feed(
+  name : String,
+  topic : String,
+  from : String,
+  state : StateContext?,
+  pipeline : String,
+  plane : RuntimePlane,
+) -> Result[SourceFeed, String] {
+  let sc = match plane.control {
+    Some(sc) => sc
+    None =>
+      return Err(
+        "cluster topic extra source \{name} needs a control plane (--control)",
+      )
+  }
+  let link = plane.link
+  let leader = match leader_address(sc, topic, 0, link) {
+    Ok(addr) => addr
+    Err(e) => return Err("topic extra source \{name}: \{e}")
+  }
+  if leader.length() == 0 {
+    return Err(
+      "topic extra source \{name}: no data node hosts \{topic} yet — declare the topic and start a data node",
+    )
+  }
+  let from_cursor = match from {
+    "beginning" => 0L
+    "end" =>
+      match watermarks_of(leader, topic, 0, link) {
+        Ok((_, leo)) => leo
+        Err(e) => return Err("topic extra source \{name}: \{e}")
+      }
+    _ =>
+      if from.has_prefix("offset:") {
+        let text = from[7:from.length()].to_owned()
+        match (Ok(@string.parse_int(text)) catch { e => Err(e) }) {
+          Ok(n) => n.to_int64()
+          Err(_) =>
+            return Err(
+              "topic extra source \{name}: from=\"\{from}\" is not a position",
+            )
+        }
+      } else {
+        return Err(
+          "topic extra source \{name}: from=\"\{from}\" is not a position",
+        )
+      }
+  }
+  let key = extra_cursor_key(pipeline, name)
+  let initial = match state {
+    Some(ctx) =>
+      match ctx.value(key) {
+        Some(value) => {
+          let text = @utf8.decode_lossy(value[0:value.length()])
+          match (Ok(@string.parse_int(text)) catch { e => Err(e) }) {
+            Ok(n) => n.to_int64()
+            Err(_) =>
+              return Err(
+                "extra topic source \{name}: saved cursor is not a number",
+              )
+          }
+        }
+        None => from_cursor
+      }
+    None => from_cursor
+  }
+  let cell = ClusterTopicExtraCell::{
+    sc,
+    link,
+    topic,
+    cursor: initial,
+    pending: None,
+  }
+  let pull = fn() {
+    if cell.pending is Some(_) {
+      return Ok(@connectors.Quiet)
+    }
+    let leader = match leader_address(cell.sc, cell.topic, 0, cell.link) {
+      Ok(addr) => addr
+      Err(e) => return Err("topic extra source \{cell.topic}: \{e}")
+    }
+    if leader.length() == 0 {
+      return Err("topic extra source \{cell.topic}: no data node hosts it yet")
+    }
+    let (host, port) = parse_listen_addr(leader)
+    let consumer = match
+      connect_consumer_transport_timeout(
+        host,
+        port,
+        cell.link.token,
+        cell.link.tls,
+        2000,
+      ) {
+      Ok(c) => c
+      Err(e) =>
+        return Err("topic extra source \{cell.topic}: connect \{leader}: \{e}")
+    }
+    let window = match
+      consumer.fetch_partition_window(
+        cell.topic,
+        0,
+        cell.cursor,
+        topic_source_window,
+      ) {
+      Ok(window) => window
+      Err(e) => {
+        consumer.close()
+        return Err("topic extra source \{cell.topic}: fetch: \{e}")
+      }
+    }
+    consumer.close()
+    if window.entries.length() == 0 || window.scan_end <= cell.cursor {
+      return Ok(@connectors.Quiet)
+    }
+    let pulled : Array[@protocol.Record] = []
+    for entry in window.entries {
+      pulled.push(entry.record)
+    }
+    cell.pending = Some(window.scan_end)
+    Ok(@connectors.Records(pulled))
+  }
+  Ok(SourceFeed::{
+    name,
+    retryable: true,
+    pull,
+    staged: fn() {
+      let out : Array[@operator.StateEntry] = []
+      match cell.pending {
+        Some(next) =>
+          out.push(@operator.StateEntry::{
+            key: @utf8.encode(extra_cursor_key(pipeline, name)),
+            value: @utf8.encode(next.to_string()),
+          })
+        None => ()
+      }
+      out
+    },
+    confirm: fn() {
+      match cell.pending {
+        Some(next) => {
+          cell.cursor = next
+          cell.pending = None
+        }
+        None => ()
+      }
+    },
+    close: fn() { () },
+  })
+}
+
+///|
 fn build_extra_feed(
   name : String,
   spec : @spec.SourceSpec,
@@ -1697,8 +1860,8 @@ fn build_extra_feed(
   match spec {
     TopicSource(topic, from) => {
       if plane.cluster_data {
-        return Err(
-          "topic extra sources in cluster-data mode are not supported yet; use a connector or group extra source",
+        return build_cluster_topic_extra_feed(
+          name, topic, from, state, pipeline, plane,
         )
       }
       let log = match open_topic_log_shared(plane.data_dir, topic) {
@@ -1945,11 +2108,20 @@ fn RuntimePlane::write_dead_letters(
   records : Array[@protocol.Record],
 ) -> Result[Unit, String] {
   if self.cluster_data {
-    return Err(
-      "dead-letter writing in cluster-data mode is not supported yet; it needs a cluster topic writer",
-    )
+    let sc = match self.control {
+      Some(sc) => sc
+      None =>
+        return Err(
+          "dead-letter writing in cluster-data mode needs a control plane",
+        )
+    }
+    match append_to_cluster(sc, topic, records, self.link) {
+      Ok(_) => Ok(())
+      Err(e) => Err("dead-letter topic \{topic}: \{e}")
+    }
+  } else {
+    write_dead_letters(self.data_dir, topic, records)
   }
-  write_dead_letters(self.data_dir, topic, records)
 }
 
 ///|
@@ -2184,12 +2356,6 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   let topic_source : String? = match applied.spec.source {
     TopicSource(_, from) => Some(from)
     _ => None
-  }
-  if applied.spec.dead_letter is Some(_) &&
-    (group_source is Some(_) || cluster_data) {
-    fail(
-      "dead_letter is not supported with group or cluster sources yet; it needs a local data directory",
-    )
   }
   let source : @connectors.Source? = match applied.spec.source {
     // A group source reads the CLUSTER at the group's committed offsets; there is

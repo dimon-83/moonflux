@@ -340,6 +340,44 @@ fn connect_consumer_transport(
 }
 
 ///|
+/// A consumer with a read deadline on every request. Used by the cluster
+/// topic feed so a paused/dead leader fails the fetch instead of hanging the
+/// run; the caller retries and re-resolves the leader on its next round.
+fn connect_consumer_transport_timeout(
+  host : String,
+  port : Int32,
+  token : String?,
+  tls : TlsOptions?,
+  timeout_ms : Int32,
+) -> Result[@client.Consumer, @client.ClientError] {
+  match tls {
+    None => {
+      let conn = match @native.tcp_with_timeout(host, port, timeout_ms) {
+        Ok(conn) => conn
+        Err(e) => return Err(@client.Transport(e))
+      }
+      @client.Consumer::from_conn_with(conn, token)
+    }
+    Some(options) => {
+      let conn = match
+        @native.tls_conn_with_timeout(
+          host,
+          port,
+          options.ca,
+          options.cert,
+          options.key,
+          CLIENT_HANDSHAKE_TIMEOUT_MS,
+          timeout_ms,
+        ) {
+        Ok(conn) => conn
+        Err(e) => return Err(@client.Transport(e))
+      }
+      @client.Consumer::from_conn_with(conn, token)
+    }
+  }
+}
+
+///|
 /// A producer over either transport.
 fn connect_producer_transport(
   host : String,
