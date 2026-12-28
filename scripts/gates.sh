@@ -356,6 +356,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p85-cluster-topic-extra-dlq.sh" scripts/e2e-p85-cluster-topic-extra-dlq.sh
   # cluster topic extra feed reconnects after a leader failover
   step "e2e-p86-cluster-topic-extra-failover.sh" scripts/e2e-p86-cluster-topic-extra-failover.sh
+  # fanout retry only re-flushes failed sinks per batch
+  step "e2e-p87-fanout-retry.sh" scripts/e2e-p87-fanout-retry.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

@@ -623,7 +623,7 @@ fn watermarks_of(
 /// member that stops speaking is swept and loses its partitions).
 fn group_source_loop(
   applied : Applied,
-  sink : @connectors.Sink,
+  sinks : Array[@connectors.Sink],
   chain : Array[CompiledNode],
   state : StateContext?,
   sc : String,
@@ -688,7 +688,7 @@ fn group_source_loop(
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
-  let delivery = BatchDelivery::new(chain, state, applied, sink, plane)
+  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
   let extra_done : Map[String, Bool] = {}
   let commit_ms = 1000L
   let mut last_beat = now_ms()
@@ -869,7 +869,7 @@ fn group_source_loop(
 ///     connection to serve.
 fn cluster_topic_source_loop(
   applied : Applied,
-  sink : @connectors.Sink,
+  sinks : Array[@connectors.Sink],
   chain : Array[CompiledNode],
   state : StateContext?,
   sc : String,
@@ -947,7 +947,7 @@ fn cluster_topic_source_loop(
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
-  let delivery = BatchDelivery::new(chain, state, applied, sink, plane)
+  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
   let extra_done : Map[String, Bool] = {}
   while cli_term_requested() == 0 {
     let rights = pull_extra_rights(extra_sources, extra_done)
@@ -1013,7 +1013,7 @@ fn cluster_topic_source_loop(
 /// stopped, which is what a relay's second half has to do.
 fn topic_source_loop(
   applied : Applied,
-  sink : @connectors.Sink,
+  sinks : Array[@connectors.Sink],
   chain : Array[CompiledNode],
   state : StateContext?,
   data_dir : String,
@@ -1073,7 +1073,7 @@ fn topic_source_loop(
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
-  let delivery = BatchDelivery::new(chain, state, applied, sink, plane)
+  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
   let extra_done : Map[String, Bool] = {}
   while true {
     if cli_term_requested() != 0 {
@@ -2046,22 +2046,38 @@ fn pull_extra_rights(
 }
 
 ///|
-fn flush_batch(
-  sink : @connectors.Sink,
+/// Flushes one batch to every sink. Progress is per sink for this batch: a
+/// sink that already succeeded is never called again while retrying the ones
+/// that failed. The returned false only means the run was asked to stop while
+/// a sink was still retrying, so the caller must not commit state/progress.
+fn BatchDelivery::flush_sinks(
+  self : BatchDelivery,
   records : Array[@protocol.Record],
-  retry : RetryState,
 ) -> Bool {
-  let mut flushed = false
-  while !flushed {
+  if records.length() == 0 {
+    return true
+  }
+  let done : Array[Bool] = []
+  for _ in self.sinks {
+    done.push(false)
+  }
+  let mut remaining = self.sinks.length()
+  while remaining > 0 {
     if cli_term_requested() != 0 {
       return false
     }
-    match (sink.flush)(records) {
-      Ok(_) => {
-        retry.recovered("sink \{sink.name}")
-        flushed = true
+    for i, sink in self.sinks {
+      if done[i] {
+        continue
       }
-      Err(e) => retry.wait("sink \{sink.name}", e)
+      match (sink.flush)(records) {
+        Ok(_) => {
+          self.sink_retries[i].recovered("sink \{sink.name}")
+          done[i] = true
+          remaining = remaining - 1
+        }
+        Err(e) => self.sink_retries[i].wait("sink \{sink.name}", e)
+      }
     }
   }
   true
@@ -2075,9 +2091,9 @@ priv struct BatchDelivery {
   chain : Array[CompiledNode]
   state : StateContext?
   applied : Applied
-  sink : @connectors.Sink
+  sinks : Array[@connectors.Sink]
   plane : RuntimePlane
-  sink_retry : RetryState
+  sink_retries : Array[RetryState]
 }
 
 ///|
@@ -2085,17 +2101,14 @@ fn BatchDelivery::new(
   chain : Array[CompiledNode],
   state : StateContext?,
   applied : Applied,
-  sink : @connectors.Sink,
+  sinks : Array[@connectors.Sink],
   plane : RuntimePlane,
 ) -> BatchDelivery {
-  BatchDelivery::{
-    chain,
-    state,
-    applied,
-    sink,
-    plane,
-    sink_retry: RetryState::new(),
+  let retries : Array[RetryState] = []
+  for _ in sinks {
+    retries.push(RetryState::new())
   }
+  BatchDelivery::{ chain, state, applied, sinks, plane, sink_retries: retries, }
 }
 
 ///|
@@ -2160,7 +2173,7 @@ fn BatchDelivery::deliver(
     }
   }
   if batch.records.length() > 0 {
-    if !flush_batch(self.sink, batch.records, self.sink_retry) {
+    if !self.flush_sinks(batch.records) {
       return Ok(false)
     }
   }
@@ -2400,25 +2413,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       Err(e) => fail(e)
     }
   }
-  let sink = if sink_items.length() == 1 {
-    sink_items[0]
-  } else {
-    @connectors.Sink::{
-      name: "fanout(\{sink_items.length()})",
-      flush: fn(records) {
-        if records.length() == 0 {
-          return Ok(())
-        }
-        for item in sink_items {
-          match (item.flush)(records) {
-            Ok(_) => ()
-            Err(e) => return Err("\{item.name}: \{e}")
-          }
-        }
-        Ok(())
-      },
-    }
-  }
+  let sinks = sink_items
   // 4. state (P30/T114): a pipeline that declares a state topic gets a
   // view of it, rebuilt by replay before the first batch. The topic is the
   // truth; the view is a cache (docs/operator-abi-v3-state.md).
@@ -2470,7 +2465,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
           // wins) or it has none. An operator who wants a different first start
           // commits it once with `group commit`.
           group_source_loop(
-            applied, sink, chain, state, sc, sink_link, group, "beginning", session,
+            applied, sinks, chain, state, sc, sink_link, group, "beginning", session,
             data_dir,
           )
         None => fail("group source: cluster mode without a control plane")
@@ -2488,14 +2483,14 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       match control {
         Some(sc) =>
           cluster_topic_source_loop(
-            applied, sink, chain, state, sc, sink_link, from, session, data_dir,
+            applied, sinks, chain, state, sc, sink_link, from, session, data_dir,
             resume,
           )
         None => fail("topic source: cluster mode without a control plane")
       }
     Some(from) =>
       topic_source_loop(
-        applied, sink, chain, state, data_dir, from, resume, session, control, sink_link,
+        applied, sinks, chain, state, data_dir, from, resume, session, control, sink_link,
       )
     None => ()
   }
@@ -2526,7 +2521,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
-  let delivery = BatchDelivery::new(chain, state, applied, sink, plane)
+  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
   let extra_done : Map[String, Bool] = {}
   let source_retry = RetryState::new()
   let mut main_done = false
