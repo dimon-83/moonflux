@@ -33,7 +33,11 @@ pub fn compile_join(String, String, String?, Int64, String?, String?, String?, S
 
 pub fn compile_record(String?, Array[(String, String)], String?, String?, Array[RuleFunction]) -> Result[RecordTransform, String]
 
+pub fn compile_record_with_error(String?, Array[(String, String)], String?, String?, Array[RuleFunction], String) -> Result[RecordTransform, String]
+
 pub fn compile_with(String, Array[RuleFunction]) -> Result[Transform, String]
+
+pub fn dead_letter_record(String, Int32, String, @protocol.Record) -> @protocol.Record
 
 pub fn join_collect_updates(JoinTransform, JoinState, String, Int32) -> Result[Array[(String, Bytes)], String]
 
@@ -50,6 +54,8 @@ pub fn join_restore(JoinTransform, JoinState, String, Int32, Array[(String, Byte
 pub fn join_state_prefix(String, Int32) -> String
 
 pub fn new_join_state() -> JoinState
+
+pub fn record_on_error(RecordTransform) -> String
 
 pub fn validate_functions(Array[RuleFunction]) -> Result[Unit, String]
 
@@ -95,6 +101,7 @@ pub struct RecordTransform {
   unnest : Transform?
   key : Transform?
   project : Array[(String, Transform)]
+  on_error : String
 }
 
 #derive(Eq, Show, @debug.Debug)

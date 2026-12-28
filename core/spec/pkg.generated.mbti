@@ -54,6 +54,7 @@ pub(all) struct PipelineSpec {
   transforms : Array[TransformSpec]
   topic : TopicSpec
   sink : SinkSpec
+  dead_letter : String?
   state : String?
 }
 
@@ -64,6 +65,7 @@ pub(all) struct RecordSpec {
   unnest : String?
   key : String?
   functions : String
+  on_error : String
 }
 
 #derive(Eq, Show, @debug.Debug)

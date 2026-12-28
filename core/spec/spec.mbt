@@ -488,6 +488,9 @@ pub(all) struct RecordSpec {
   key : String?
   /// Optional function-set name, like ExprTransform's second field.
   functions : String
+  /// "fail" (default, whole batch fails) or "dead_letter" (bad records are
+  /// written to spec.dead_letter.topic and good records continue).
+  on_error : String
 }
 
 ///|
@@ -625,6 +628,9 @@ pub(all) struct PipelineSpec {
   transforms : Array[TransformSpec]
   topic : TopicSpec
   sink : SinkSpec
+  /// Optional dead-letter topic (the mbel-record on_error="dead_letter"
+  /// destination). Validated distinct from data/state/sink topics.
+  dead_letter : String?
   /// The topic a stateful operator node keeps its state in: a keyed log
   /// the host caches and compacts, never a second source of truth
   /// (docs/operator-abi-v3-state.md). None means the spec declares no
@@ -825,6 +831,30 @@ fn parse_record_spec(
       ""
     }
   }
+  let on_error = match t.get("on_error") {
+    None => "fail"
+    Some(String(s)) =>
+      if s == "fail" || s == "dead_letter" {
+        s
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.on_error",
+          code: "bad-value",
+          message: "on_error must be fail or dead_letter",
+        })
+        valid = false
+        "fail"
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.on_error",
+        code: "bad-type",
+        message: "on_error must be a string",
+      })
+      valid = false
+      "fail"
+    }
+  }
   if valid &&
     filter is None &&
     project.length() == 0 &&
@@ -838,7 +868,7 @@ fn parse_record_spec(
     valid = false
   }
   if valid {
-    Some(RecordSpec::{ filter, project, unnest, key, functions, })
+    Some(RecordSpec::{ filter, project, unnest, key, functions, on_error, })
   } else {
     None
   }
@@ -1130,7 +1160,9 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
         reject_unknown_keys(
           "$.spec",
           body,
-          ["source", "sources", "transforms", "topic", "sink", "state"],
+          [
+            "source", "sources", "transforms", "topic", "sink", "state", "dead_letter",
+          ],
           errors,
         )
         parse_body(body, errors)
@@ -1145,13 +1177,31 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
       }
     }
     match (name, parsed_body) {
-      (Some(name), Some((source, sources, transforms, topic, sink, state))) => {
+      (
+        Some(name),
+        Some((source, sources, transforms, topic, sink, state, dead_letter)),
+      ) => {
         if state is None &&
           transforms.iter().any(fn(t) { t is JoinTransform(_) }) {
           errors.push(SpecError::{
             path: "$.spec.state",
             code: "missing-field",
             message: "join transforms require a state topic (join state is persisted there)",
+          })
+        }
+        let uses_dlq = transforms
+          .iter()
+          .any(fn(t) {
+            match t {
+              RecordTransform(r) => r.on_error == "dead_letter"
+              _ => false
+            }
+          })
+        if uses_dlq && dead_letter is None {
+          errors.push(SpecError::{
+            path: "$.spec.dead_letter",
+            code: "missing-field",
+            message: "mbel-record on_error=\"dead_letter\" requires spec.dead_letter.topic",
           })
         }
         if errors.is_empty() {
@@ -1163,6 +1213,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             topic,
             sink,
             state,
+            dead_letter,
           })
         } else {
           Err(errors)
@@ -1618,6 +1669,7 @@ fn parse_body(
   TopicSpec,
   SinkSpec,
   String?,
+  String?,
 )? {
   // source
   let source : SourceSpec? = match body.get("source") {
@@ -1704,11 +1756,23 @@ fn parse_body(
             [
               "type", "expr", "functions", "module", "config", "function", "pattern",
               "invert", "method", "url", "body", "headers", "mode", "cassette", "timeout_ms",
-              "filter", "project", "unnest", "key", "right", "how", "on", "window_ms",
-              "left_time_field", "right_time_field", "time_format", "left_key", "right_key",
+              "filter", "project", "unnest", "key", "on_error", "right", "how", "on",
+              "window_ms", "left_time_field", "right_time_field", "time_format",
+              "left_key", "right_key",
             ],
             errors,
           )
+          match t.get("type") {
+            Some(String("mbel-record")) => ()
+            _ =>
+              if t.contains("on_error") {
+                errors.push(SpecError::{
+                  path: "\{path}.on_error",
+                  code: "unknown-field",
+                  message: "on_error is only supported on mbel-record transforms",
+                })
+              }
+          }
           match t.get("type") {
             Some(String("expr")) =>
               match t.get("expr") {
@@ -2275,8 +2339,85 @@ fn parse_body(
   match (source, topic, sink) {
     (Some(source), Some(topic), Some(sink)) => {
       let state = parse_state(body, topic, errors)
+      let dead_letter = match body.get("dead_letter") {
+        None => None
+        Some(Object(o)) => {
+          reject_unknown_keys("$.spec.dead_letter", o, ["topic"], errors)
+          match o.get("topic") {
+            Some(String(name)) =>
+              if !valid_topic_name(name) {
+                errors.push(SpecError::{
+                  path: "$.spec.dead_letter.topic",
+                  code: "bad-name",
+                  message: "must be 1..128 of [a-z0-9._-] (ASCII)",
+                })
+                None
+              } else {
+                Some(name)
+              }
+            Some(_) => {
+              errors.push(SpecError::{
+                path: "$.spec.dead_letter.topic",
+                code: "bad-type",
+                message: "must be a string topic name",
+              })
+              None
+            }
+            None => {
+              errors.push(SpecError::{
+                path: "$.spec.dead_letter.topic",
+                code: "missing-field",
+                message: "dead_letter requires a topic",
+              })
+              None
+            }
+          }
+        }
+        Some(_) => {
+          errors.push(SpecError::{
+            path: "$.spec.dead_letter",
+            code: "bad-type",
+            message: "must be an object {\"topic\": \"...\"}",
+          })
+          None
+        }
+      }
       check_topic_wiring(source, topic, sink, state, errors)
-      Some((source, sources, transforms, topic, sink, state))
+      match dead_letter {
+        Some(dlq) =>
+          if dlq == topic.name {
+            errors.push(SpecError::{
+              path: "$.spec.dead_letter.topic",
+              code: "bad-value",
+              message: "dead-letter topic must differ from the data topic",
+            })
+          } else {
+            match state {
+              Some(st) =>
+                if dlq == st {
+                  errors.push(SpecError::{
+                    path: "$.spec.dead_letter.topic",
+                    code: "bad-value",
+                    message: "dead-letter topic must differ from the state topic",
+                  })
+                }
+              None => ()
+            }
+            match sink {
+              TopicSink(name) =>
+                if dlq == name {
+                  errors.push(SpecError::{
+                    path: "$.spec.dead_letter",
+                    code: "bad-value",
+                    message: "dead-letter topic must differ from the sink topic",
+                  })
+                }
+              _ => ()
+            }
+          }
+        None => ()
+      }
+      Some((source, sources, transforms, topic, sink, state, dead_letter))
     }
     (_, _, _) => None
   }

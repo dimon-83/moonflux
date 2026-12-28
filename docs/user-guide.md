@@ -109,6 +109,8 @@ JSON
 | `spec.sources.<name>` | 可选命名附加源（join 右输入），连接器源 file/http/stdin/mqtt/kafka；传 `sources: {name: {...}}` |
 | `spec.transforms[].type="mbel-record"` | 记录级 mbel：`filter`/`project`/`unnest`/`key`，可选 `functions`；上下文 `payload`/`meta`/`item` |
 | `spec.transforms[].type="join"` | 双输入窗口连接：`right`（sources 名）、`how`（inner/left/right/full/cross）、`on`、`window_ms`、可选 `left_time_field`/`right_time_field`/`time_format`/`functions`；输出 `{"left":…,"right":…}` |
+| `spec.dead_letter.topic` | 可选 dead-letter topic；`mbel-record` 的 `on_error:"dead_letter"` 需要它，且必须区别于数据/状态/sink topic |
+| `mbel-record.on_error` | `fail`（缺省，整批失败）或 `dead_letter`（坏记录写 DLQ envelope，好记录继续；`filter=false`/空数组不算错误） |
 | `spec.topic.name` | 主题名（白名单校验，`core/spec::valid_topic_name`） |
 | `spec.sink.type` | `stdout` · `http`（配 `url`） |
 

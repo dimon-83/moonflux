@@ -162,12 +162,13 @@ fn compile_node(
         Err(e) => return Err(e)
       }
       match
-        @transform.compile_record(
+        @transform.compile_record_with_error(
           spec.filter,
           spec.project,
           spec.unnest,
           spec.key,
           functions,
+          spec.on_error,
         ) {
         Ok(compiled) => Ok(Record(compiled))
         Err(e) => Err("mbel-record: \{e}")
@@ -348,6 +349,7 @@ const DEFAULT_OP_BATCH_RECORDS : Int32 = 128
 priv struct AppliedBatch {
   records : Array[@protocol.Record]
   staged : Array[@operator.StateEntry]
+  dead_letters : Array[@protocol.Record]
 }
 
 ///|
@@ -364,6 +366,7 @@ fn apply_nodes(
   // state written, and "one batch is one transaction" (decision 60) would be
   // a claim the code does not keep
   let staged : Array[@operator.StateEntry] = []
+  let dead_letters : Array[@protocol.Record] = []
   let mut current = records
   for idx, node in nodes {
     match node {
@@ -385,7 +388,14 @@ fn apply_nodes(
               for row in rows {
                 out.push(row)
               }
-            Err(e) => return Err("mbel-record: \{e}")
+            Err(e) =>
+              if @transform.record_on_error(rt) == "dead_letter" {
+                dead_letters.push(
+                  @transform.dead_letter_record(pipeline_name, idx, e, r),
+                )
+              } else {
+                return Err("mbel-record: \{e}")
+              }
           }
         }
         current = out
@@ -567,7 +577,7 @@ fn apply_nodes(
   // The caller commits these entries only after the sink flush succeeded
   // (sink-first, at-least-once): a crash before the commit replays the batch
   // and may duplicate output, but does not lose an output whose state advanced.
-  Ok(AppliedBatch::{ records: current, staged, })
+  Ok(AppliedBatch::{ records: current, staged, dead_letters, })
 }
 
 ///|

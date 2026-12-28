@@ -1,6 +1,6 @@
 # 持久 join、多规则编排、topic 附加源与 dead-letter 方案
 
-> **定位**：针对 M1–M3 落地后评审出的四项缺口给出统一方案：持久 join 状态、eKuiper 常见的多规则/多结果/流水线编排、topic/group 作为附加源、`mbel-record` 运行期错误策略（dead-letter）。**状态**：部分落地——§1 持久 join 状态已实现（README 决策 146，门禁 `e2e-p70-join-state.sh`）；§3 的本地 topic 主源/附加源 join 与附加 topic 游标持久化已实现（决策 147，门禁 `e2e-p71-topic-join.sh`），group 附加源与 cluster topic/group 主源 join 尚未实现；§2/§4 尚未实现；日期 2026-12-28。**规约依据**：AGENTS.md §5（内核红线）、§8.1（算子沙箱/状态均走状态主题）、§10（文档与留痕）。**边界**：本文不新增 ABI；状态存储只用既有状态主题（键控压实日志）。
+> **定位**：针对 M1–M3 落地后评审出的四项缺口给出统一方案：持久 join 状态、eKuiper 常见的多规则/多结果/流水线编排、topic/group 作为附加源、`mbel-record` 运行期错误策略（dead-letter）。**状态**：部分落地——§1 持久 join 状态已实现（决策 146，门禁 `e2e-p70-join-state.sh`）；§3 的本地 topic 主源/附加源 join 与附加 topic 游标持久化已实现（决策 147，门禁 `e2e-p71-topic-join.sh`），group 附加源与 cluster topic/group 主源 join 尚未实现；§4 mbel-record dead-letter 已实现（决策 148，门禁 `e2e-p72-dead-letter.sh`）；§2 多规则/多结果编排尚未实现；日期 2026-12-28。**规约依据**：AGENTS.md §5（内核红线）、§8.1（算子沙箱/状态均走状态主题）、§10（文档与留痕）。**边界**：本文不新增 ABI；状态存储只用既有状态主题（键控压实日志）。
 
 ## 0. 决策摘要
 
@@ -145,15 +145,15 @@ DLQ topic 中一条记录：
   "transform": "mbel-record#<index>",
   "error": "<有界错误文本>",
   "record": {
-    "key": "<原始 key 文本（非 UTF-8 用 base64 标记）>",
+    "key_b64": "<原始 key 字节 base64>",
     "timestamp": 1234567890,
-    "headers": [["name", "value"]],
-    "value": "<原始 value 文本（截断上限与错误文本一致时标明 truncated）>"
+    "headers": [["<name b64>", "<value b64>"]],
+    "value_b64": "<原始 value 字节 base64>"
   }
 }
 ```
 
-- DLQ 记录的 key 使用原记录 key（供按 key 排查），timestamp 使用原记录 timestamp；value 为该 JSON envelope。列对齐与 offset 不由 DLQ 承担（DLQ 是诊断/重放输入，不替代来源日志）。
+- 实际实现（README 决策 148）用 `key_b64`/`value_b64` 与 base64 header 对，保证非 UTF-8 字节无损；DLQ 记录的 key 使用原记录 key，timestamp 使用原记录 timestamp，value 为该 JSON envelope。列对齐与 offset 不由 DLQ 承担（DLQ 是诊断/重放输入，不替代来源日志）。
 - 提供 `moonflux consume --topic <dlq> --from 0` 检查；保留/压实策略由运维按主题配置。
 
 ### 4.4 门禁（立项验收）

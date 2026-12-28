@@ -16,6 +16,7 @@ pub struct RecordTransform {
   unnest : Transform?
   key : Transform?
   project : Array[(String, Transform)]
+  on_error : String
 }
 
 ///|
@@ -138,6 +139,21 @@ pub fn compile_record(
   key : String?,
   functions : Array[RuleFunction],
 ) -> Result[RecordTransform, String] {
+  compile_record_with_error(filter, project, unnest, key, functions, "fail")
+}
+
+///|
+pub fn compile_record_with_error(
+  filter : String?,
+  project : Array[(String, String)],
+  unnest : String?,
+  key : String?,
+  functions : Array[RuleFunction],
+  on_error : String,
+) -> Result[RecordTransform, String] {
+  if on_error != "fail" && on_error != "dead_letter" {
+    return Err("on_error must be fail or dead_letter")
+  }
   let engine = match engine_with_functions(functions) {
     Ok(engine) => engine
     Err(e) => return Err(e)
@@ -180,7 +196,52 @@ pub fn compile_record(
     unnest: compiled_unnest,
     key: compiled_key,
     project: compiled_project,
+    on_error,
   })
+}
+
+///|
+pub fn record_on_error(rt : RecordTransform) -> String {
+  rt.on_error
+}
+
+///|
+/// Build the dead-letter record for a failed mbel-record row. The original
+/// record's bytes are base64-encoded so the DLQ is lossless; the envelope is
+/// the DLQ record's value and the original key/timestamp/headers are kept.
+pub fn dead_letter_record(
+  pipeline : String,
+  node_index : Int32,
+  error : String,
+  record : @protocol.Record,
+) -> @protocol.Record {
+  let headers : Array[Json] = []
+  for pair in record.headers {
+    let (k, v) = pair
+    headers.push(
+      Json::array([
+        Json::string(@mbel_builtin.encode64_bytes(k)),
+        Json::string(@mbel_builtin.encode64_bytes(v)),
+      ]),
+    )
+  }
+  let rec : Map[String, Json] = {}
+  rec["key_b64"] = Json::string(@mbel_builtin.encode64_bytes(record.key))
+  rec["timestamp"] = Json::number(record.timestamp.to_double())
+  rec["headers"] = Json::array(headers)
+  rec["value_b64"] = Json::string(@mbel_builtin.encode64_bytes(record.value))
+  let m : Map[String, Json] = {}
+  m["version"] = Json::number(1.0)
+  m["pipeline"] = Json::string(pipeline)
+  m["transform"] = Json::string("mbel-record#\{node_index}")
+  m["error"] = Json::string(bounded(error))
+  m["record"] = Json::object(rec)
+  @protocol.Record::{
+    timestamp: record.timestamp,
+    key: record.key,
+    value: @utf8.encode(Json::object(m).stringify()),
+    headers: record.headers,
+  }
 }
 
 ///|

@@ -706,3 +706,59 @@ test "join requires a state topic" {
     Ok(_) => abort("join without state topic accepted")
   }
 }
+
+///|
+test "mbel-record on_error=dead_letter requires and validates dead_letter.topic" {
+  let base = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"st\"},\"transforms\":[{\"type\":\"mbel-record\",\"filter\":\"payload.ok\",\"on_error\":\"dead_letter\"}],\"dead_letter\":{\"topic\":\"t.dlq\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(base) {
+    Ok(spec) => {
+      assert_eq(spec.dead_letter, Some("t.dlq"))
+      match spec.transforms[0] {
+        RecordTransform(r) => assert_eq(r.on_error, "dead_letter")
+        _ => abort("expected RecordTransform")
+      }
+    }
+    Err(errors) => abort("dead-letter spec rejected: \{errors}")
+  }
+  let missing = base.replace(
+    old=",\"dead_letter\":{\"topic\":\"t.dlq\"}",
+    new="",
+  )
+  match parse_spec(missing) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) { e.message.contains("requires spec.dead_letter.topic") }),
+      )
+    Ok(_) => abort("dead_letter without a topic accepted")
+  }
+  let same_state = base.replace(old="t.dlq", new="st")
+  match parse_spec(same_state) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) { e.message.contains("must differ from the state topic") }),
+      )
+    Ok(_) => abort("dead-letter topic equal to state topic accepted")
+  }
+  let bad_on_error = base.replace(old="dead_letter", new="drop")
+  match parse_spec(bad_on_error) {
+    Err(errors) =>
+      assert_true(errors.iter().any(fn(e) { e.code == "bad-value" }))
+    Ok(_) => abort("unknown on_error value accepted")
+  }
+  let expr_on_error = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"t\"},\"transforms\":[{\"type\":\"expr\",\"expr\":\"upper(value)\",\"on_error\":\"dead_letter\"}],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(expr_on_error) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) {
+          e.message.contains("on_error is only supported on mbel-record")
+        }),
+      )
+    Ok(_) => abort("on_error accepted on expr")
+  }
+}

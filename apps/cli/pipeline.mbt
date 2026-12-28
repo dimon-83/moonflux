@@ -1100,6 +1100,16 @@ fn topic_source_loop(
       Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
+    if batch.dead_letters.length() > 0 {
+      let dlq = match applied.spec.dead_letter {
+        Some(topic) => topic
+        None => fail("internal: dead-letter records without spec.dead_letter")
+      }
+      match write_dead_letters(data_dir, dlq, batch.dead_letters) {
+        Ok(_) => ()
+        Err(e) => fail("dead_letter: \{e}")
+      }
+    }
     if batch.records.length() > 0 {
       match (sink.flush)(batch.records) {
         Ok(_) => ()
@@ -1219,6 +1229,25 @@ fn load_join_states(
       }
       Ok(())
     }
+  }
+}
+
+///|
+fn write_dead_letters(
+  data_dir : String,
+  topic : String,
+  records : Array[@protocol.Record],
+) -> Result[Unit, String] {
+  if records.length() == 0 {
+    return Ok(())
+  }
+  let log = match open_topic_log(data_dir, topic) {
+    Ok(log) => log
+    Err(e) => return Err("dead-letter topic \{topic}: \{e}")
+  }
+  match log.append(records) {
+    Ok(_) => Ok(())
+    Err(e) => Err("dead-letter topic \{topic}: \{e}")
   }
 }
 
@@ -1698,6 +1727,12 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       "join with group or cluster topic sources is not supported yet; use a local topic or connector primary source",
     )
   }
+  if applied.spec.dead_letter is Some(_) &&
+    (group_source is Some(_) || cluster_data) {
+    fail(
+      "dead_letter is not supported with group or cluster sources yet; it needs a local data directory",
+    )
+  }
   let source : @connectors.Source? = match applied.spec.source {
     // A group source reads the CLUSTER at the group's committed offsets; there is
     // no connector to pull from (same shape as a topic source).
@@ -1961,6 +1996,16 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
+    if batch.dead_letters.length() > 0 {
+      let dlq = match applied.spec.dead_letter {
+        Some(topic) => topic
+        None => fail("internal: dead-letter records without spec.dead_letter")
+      }
+      match write_dead_letters(data_dir, dlq, batch.dead_letters) {
+        Ok(_) => ()
+        Err(e) => fail("dead_letter: \{e}")
+      }
+    }
     if batch.records.length() > 0 {
       if !flush_batch(sink, batch.records, sink_retry) {
         break
@@ -1987,6 +2032,16 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       apply_nodes(chain, [], state, Some(empty_rights), true, applied.pipeline) {
       Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
+    }
+    if batch.dead_letters.length() > 0 {
+      let dlq = match applied.spec.dead_letter {
+        Some(topic) => topic
+        None => fail("internal: dead-letter records without spec.dead_letter")
+      }
+      match write_dead_letters(data_dir, dlq, batch.dead_letters) {
+        Ok(_) => ()
+        Err(e) => fail("dead_letter: \{e}")
+      }
     }
     let flushed = if batch.records.length() > 0 {
       flush_batch(sink, batch.records, sink_retry)

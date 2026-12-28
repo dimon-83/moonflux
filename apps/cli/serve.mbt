@@ -966,11 +966,20 @@ fn frame_window(
   let mut records = 0
   let mut scan_end = from
   for entry in entries {
-    let out_one = match
+    let batch = match
       apply_nodes(chain, [entry.record], None, None, false, "") {
-      Ok(batch) => batch.records
+      Ok(batch) => batch
       Err(e) => return Err((@client.ERR_TRANSFORM, "transform: \{e}"))
     }
+    if batch.dead_letters.length() > 0 {
+      return Err(
+        (
+          @client.ERR_TRANSFORM,
+          "transform: mbel-record dead-letter is not supported on the serve read path",
+        ),
+      )
+    }
+    let out_one = batch.records
     let mut added = 0
     for record in out_one {
       added += @protocol.record_wire_size(record)
