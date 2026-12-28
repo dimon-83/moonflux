@@ -19,6 +19,12 @@
 const DEFAULT_STATE_VIEW_KEYS : Int32 = 100000
 
 ///|
+/// Keys under this prefix are host-owned (durable join buffers, source cursors,
+/// etc.). Guests may read their own business keys only and must never forge or
+/// delete host state.
+const HOST_STATE_PREFIX : String = "__moonflux_host__/"
+
+///|
 fn state_view_cap() -> Int32 {
   match @env.get_env_var("MOONFLUX_STATE_KEYS") {
     Some(text) =>
@@ -125,6 +131,24 @@ fn StateContext::entries_for(
 }
 
 ///|
+/// Host-owned state entries under a prefix, sorted by key (deterministic
+/// restore). Used by durable join buffers and other host state; the view is
+/// already the compacted state topic replayed at open.
+fn StateContext::entries_with_prefix(
+  self : StateContext,
+  prefix : String,
+) -> Array[(String, Bytes)] {
+  let out : Array[(String, Bytes)] = []
+  for key, value in self.view {
+    if key.has_prefix(prefix) {
+      out.push((key, value))
+    }
+  }
+  out.sort_by(fn(a, b) { a.0.compare(b.0) })
+  out
+}
+
+///|
 /// The key a RUNNER reserves to record how far its input has been folded into
 /// this state (P36). The state topic is the durable truth about the state; a
 /// restart that wants to continue rather than replay needs one more durable
@@ -181,6 +205,11 @@ fn StateContext::stage(
     if key == STATE_PROGRESS_KEY {
       return Err(
         "the operator returned a state entry for \{STATE_PROGRESS_KEY}, which this runner reserves for its own progress",
+      )
+    }
+    if key.has_prefix(HOST_STATE_PREFIX) {
+      return Err(
+        "the operator returned host-reserved state key '\{key}'; guests cannot write \{HOST_STATE_PREFIX}* state",
       )
     }
     // a tombstone for a key we never held does not add a live key

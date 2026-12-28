@@ -28,6 +28,8 @@ fn make_join(how : String, on : String?, window_ms : Int64) -> JoinTransform {
       how,
       on,
       window_ms,
+      None,
+      None,
       Some("ts"),
       Some("ts"),
       "epoch_ms",
@@ -158,6 +160,8 @@ test "join: ISO-8601 time fields are parsed" {
       "inner",
       Some("true"),
       1000L,
+      None,
+      None,
       Some("ts"),
       Some("ts"),
       "iso8601",
@@ -185,4 +189,139 @@ test "join: malformed record and missing time field fail closed" {
   assert_true(
     join_ingest_both(jt, st, [join_rec("{\"id\":\"a\"}")], []) is Err(_),
   )
+}
+
+///|
+test "join: key buckets isolate matches and state round-trips through the host encoding" {
+  let jt = match
+    compile_join(
+      "rights",
+      "left",
+      Some("true"),
+      1000L,
+      Some("payload.id"),
+      Some("payload.id"),
+      Some("ts"),
+      Some("ts"),
+      "epoch_ms",
+      [],
+    ) {
+    Ok(jt) => jt
+    Err(e) => abort("compile_join: \{e}")
+  }
+  let st = new_join_state()
+  let rights = [
+    join_rec("{\"id\":\"a\",\"ts\":1500}"),
+    join_rec("{\"id\":\"b\",\"ts\":1500}"),
+  ]
+  let _ = match join_ingest_right(jt, st, rights) {
+    Ok(out) => out
+    Err(e) => abort("ingest right: \{e}")
+  }
+  let entries = match join_collect_updates(jt, st, "p", 0) {
+    Ok(entries) => entries
+    Err(e) => abort("collect: \{e}")
+  }
+  assert_true(entries.length() > 0)
+  // restore into a fresh state: the previous in-memory buckets are gone
+  let st2 = new_join_state()
+  match join_restore(jt, st2, "p", 0, entries) {
+    Ok(_) => ()
+    Err(e) => abort("restore: \{e}")
+  }
+  let left = [
+    join_rec("{\"id\":\"a\",\"ts\":1000}"),
+    join_rec("{\"id\":\"b\",\"ts\":1000}"),
+    join_rec("{\"id\":\"c\",\"ts\":2500}"),
+  ]
+  let out = match join_ingest_left(jt, st2, left) {
+    Ok(out) => out
+    Err(e) => abort("ingest left after restore: \{e}")
+  }
+  assert_eq(out.length(), 2)
+  let finish = match join_finish(jt, st2) {
+    Ok(out) => out
+    Err(e) => abort("finish: \{e}")
+  }
+  // c has no right partner (different bucket), so left join emits it unmatched
+  assert_eq(finish.length(), 1)
+  let after = match join_collect_updates(jt, st2, "p", 0) {
+    Ok(entries) => entries
+    Err(e) => abort("collect after finish: \{e}")
+  }
+  assert_true(after.iter().any(fn(p) { p.1.length() == 0 }))
+}
+
+///|
+test "join: restoring state under a different configuration is refused" {
+  let jt = match
+    compile_join(
+      "rights",
+      "left",
+      Some("true"),
+      1000L,
+      Some("payload.id"),
+      Some("payload.id"),
+      Some("ts"),
+      Some("ts"),
+      "epoch_ms",
+      [],
+    ) {
+    Ok(jt) => jt
+    Err(e) => abort("compile_join: \{e}")
+  }
+  let st = new_join_state()
+  let _ = match
+    join_ingest_right(jt, st, [join_rec("{\"id\":\"a\",\"ts\":1500}")]) {
+    Ok(out) => out
+    Err(e) => abort("ingest right: \{e}")
+  }
+  let entries = match join_collect_updates(jt, st, "p", 0) {
+    Ok(entries) => entries
+    Err(e) => abort("collect: \{e}")
+  }
+  let other = match
+    compile_join(
+      "rights",
+      "inner",
+      Some("true"),
+      2000L,
+      Some("payload.id"),
+      Some("payload.id"),
+      Some("ts"),
+      Some("ts"),
+      "epoch_ms",
+      [],
+    ) {
+    Ok(jt) => jt
+    Err(e) => abort("compile_join other: \{e}")
+  }
+  match join_restore(other, new_join_state(), "p", 0, entries) {
+    Ok(_) => abort("state under another config was accepted")
+    Err(e) => assert_true(e.contains("different configuration"))
+  }
+}
+
+///|
+test "join: a non-string key expression fails closed" {
+  let jt = match
+    compile_join(
+      "rights",
+      "inner",
+      Some("true"),
+      1000L,
+      Some("payload.missing"),
+      Some("payload.missing"),
+      Some("ts"),
+      Some("ts"),
+      "epoch_ms",
+      [],
+    ) {
+    Ok(jt) => jt
+    Err(e) => abort("compile_join: \{e}")
+  }
+  match join_ingest_left(jt, new_join_state(), [join_rec("{\"ts\":1000}")]) {
+    Ok(_) => abort("missing key expression should fail")
+    Err(e) => assert_true(e.contains("left_key"))
+  }
 }

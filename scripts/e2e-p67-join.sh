@@ -67,6 +67,7 @@ spec = {
         "source": {"type": "file", "path": work + "/left.jsonl"},
         "sources": {"rights": json.loads(right_src)},
         "topic": {"name": name + "-events"},
+        "state": {"topic": name + "-state"},
         "transforms": [join, project],
         "sink": {"type": "stdout"},
     },

@@ -459,6 +459,10 @@ pub(all) struct JoinSpec {
   on : String?
   /// Event-time pairing window in milliseconds (absolute difference).
   window_ms : Int64
+  /// Optional per-side expressions producing the join partition key; equal
+  /// keys share one persisted state bucket (constant "" when omitted).
+  left_key : String?
+  right_key : String?
   left_time_field : String?
   right_time_field : String?
   /// epoch_ms | iso8601 (for time fields; default epoch_ms).
@@ -988,6 +992,8 @@ fn parse_join_spec(
   }
   let left_time_field = optional_field("left_time_field")
   let right_time_field = optional_field("right_time_field")
+  let left_key = optional_field("left_key")
+  let right_key = optional_field("right_key")
   let time_format = match t.get("time_format") {
     None => "epoch_ms"
     Some(String(s)) =>
@@ -1042,6 +1048,8 @@ fn parse_join_spec(
       how,
       on,
       window_ms,
+      left_key,
+      right_key,
       left_time_field,
       right_time_field,
       time_format,
@@ -1137,7 +1145,15 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
       }
     }
     match (name, parsed_body) {
-      (Some(name), Some((source, sources, transforms, topic, sink, state))) =>
+      (Some(name), Some((source, sources, transforms, topic, sink, state))) => {
+        if state is None &&
+          transforms.iter().any(fn(t) { t is JoinTransform(_) }) {
+          errors.push(SpecError::{
+            path: "$.spec.state",
+            code: "missing-field",
+            message: "join transforms require a state topic (join state is persisted there)",
+          })
+        }
         if errors.is_empty() {
           Ok(PipelineSpec::{
             metadata_name: name,
@@ -1151,6 +1167,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
         } else {
           Err(errors)
         }
+      }
       (_, _) => Err(errors)
     }
   } else {
@@ -1688,7 +1705,7 @@ fn parse_body(
               "type", "expr", "functions", "module", "config", "function", "pattern",
               "invert", "method", "url", "body", "headers", "mode", "cassette", "timeout_ms",
               "filter", "project", "unnest", "key", "right", "how", "on", "window_ms",
-              "left_time_field", "right_time_field", "time_format",
+              "left_time_field", "right_time_field", "time_format", "left_key", "right_key",
             ],
             errors,
           )

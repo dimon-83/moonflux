@@ -184,6 +184,8 @@ fn compile_node(
           spec.how,
           spec.on,
           spec.window_ms,
+          spec.left_key,
+          spec.right_key,
           spec.left_time_field,
           spec.right_time_field,
           spec.time_format,
@@ -355,6 +357,7 @@ fn apply_nodes(
   state : StateContext?,
   join_rights : Map[String, Array[@protocol.Record]]?,
   finish_joins : Bool,
+  pipeline_name : String,
 ) -> Result[AppliedBatch, String] {
   // every stateful node's writes for this batch, committed in ONE append at
   // the end (P36): two appends would mean a crash could leave half a batch's
@@ -362,7 +365,7 @@ fn apply_nodes(
   // a claim the code does not keep
   let staged : Array[@operator.StateEntry] = []
   let mut current = records
-  for node in nodes {
+  for idx, node in nodes {
     match node {
       Mbel(t) => {
         let out : Array[@protocol.Record] = []
@@ -387,7 +390,7 @@ fn apply_nodes(
         }
         current = out
       }
-      Join(right, jt, js) =>
+      Join(right, jt, js) => {
         match join_rights {
           None =>
             return Err(
@@ -423,6 +426,21 @@ fn apply_nodes(
               current = out
             }
         }
+        // Durable join state: serialize this node's dirty host-reserved keys;
+        // they join the batch's staged entries and are committed only after
+        // the sink flush succeeds (sink-first, at-least-once).
+        match @transform.join_collect_updates(jt, js, pipeline_name, idx) {
+          Ok(updates) =>
+            for pair in updates {
+              let (key, value) = pair
+              staged.push(@operator.StateEntry::{
+                key: @utf8.encode(key),
+                value,
+              })
+            }
+          Err(e) => return Err("join state: \{e}")
+        }
+      }
       Stateful(instance) => {
         let ctx = match state {
           Some(ctx) => ctx

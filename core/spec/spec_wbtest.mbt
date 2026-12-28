@@ -161,7 +161,7 @@ test "mbel-record rejects an empty node and bad field shapes" {
 
 ///|
 test "join transform parses with a declared extra source" {
-  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"file\",\"path\":\"right.jsonl\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"left\",\"on\":\"left.payload.id == right.payload.id\",\"window_ms\":1000,\"left_time_field\":\"ts\",\"right_time_field\":\"ts\"}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"file\",\"path\":\"right.jsonl\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"left\",\"on\":\"left.payload.id == right.payload.id\",\"window_ms\":1000,\"left_time_field\":\"ts\",\"right_time_field\":\"ts\"}],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"join-state\"},\"sink\":{\"type\":\"stdout\"}}}"
   match parse_spec(text) {
     Ok(spec) => {
       assert_eq(spec.sources.length(), 1)
@@ -187,7 +187,7 @@ test "join transform parses with a declared extra source" {
 
 ///|
 test "join rejects a missing right source, bad how and missing on" {
-  let base = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"file\",\"path\":\"right.jsonl\"}},\"transforms\":[%s],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  let base = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"file\",\"path\":\"right.jsonl\"}},\"transforms\":[%s],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"join-state\"},\"sink\":{\"type\":\"stdout\"}}}"
   let bad_right = base.replace(
     old="%s",
     new="{\"type\":\"join\",\"right\":\"nope\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}",
@@ -682,5 +682,22 @@ test "expand_points: duplicate names, unknown placeholders and nameless points a
   match expand_points("{" + base + ",\"points\":[{ \"point\":\"p\"}]}") {
     Ok(_) => abort("a point with no task name was accepted")
     Err(errors) => assert_eq(errors[0].code, "missing")
+  }
+}
+
+///|
+test "join requires a state topic" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"file\",\"path\":\"right.jsonl\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) {
+          e.path == "$.spec.state" &&
+          e.message.contains("join transforms require a state topic")
+        }),
+      )
+    Ok(_) => abort("join without state topic accepted")
   }
 }

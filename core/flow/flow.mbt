@@ -567,6 +567,11 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     let psink : Map[String, Json] = {}
     psink["type"] = Json::string("stdout")
     pspec["sink"] = Json::object(psink)
+    // join state is durable, so the synthetic pipeline declares a dummy state
+    // topic (FlowSpec itself requires execution.state.topic separately)
+    let pstate : Map[String, Json] = {}
+    pstate["topic"] = Json::string("flow-validation-state")
+    pspec["state"] = Json::object(pstate)
     pdoc["spec"] = Json::object(pspec)
     match @spec.parse_spec(Json::object(pdoc).stringify()) {
       Ok(_) => ()

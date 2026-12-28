@@ -726,7 +726,8 @@ fn group_source_loop(
       for entry in window.entries {
         pulled.push(entry.record)
       }
-      let batch = match apply_nodes(chain, pulled, state, None, false) {
+      let batch = match
+        apply_nodes(chain, pulled, state, None, false, applied.pipeline) {
         Ok(batch) => batch
         Err(e) => {
           consumer.close()
@@ -916,7 +917,8 @@ fn cluster_topic_source_loop(
     for entry in window.entries {
       pulled.push(entry.record)
     }
-    let batch = match apply_nodes(chain, pulled, state, None, false) {
+    let batch = match
+      apply_nodes(chain, pulled, state, None, false, applied.pipeline) {
       Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
@@ -1071,7 +1073,8 @@ fn topic_source_loop(
     // right: a run that never asked for continuity should not cause a key to
     // appear in the user's data.
     let progress = if resume { Some(next_cursor) } else { None }
-    let batch = match apply_nodes(chain, pulled, state, None, false) {
+    let batch = match
+      apply_nodes(chain, pulled, state, None, false, applied.pipeline) {
       Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
@@ -1158,6 +1161,39 @@ fn RetryState::recovered(self : RetryState, what : String) -> Unit {
 /// The connector source for an extra join input. Topic/group sources are the
 /// primary pipeline input only (their run loops own those offsets), so a
 /// spec.sources entry naming one is refused here with a reason.
+fn load_join_states(
+  chain : Array[CompiledNode],
+  state : StateContext?,
+  pipeline : String,
+) -> Result[Unit, String] {
+  match state {
+    None => {
+      for node in chain {
+        if node is Join(_, _, _) {
+          return Err(
+            "join transforms require a state topic so their buffers survive a run boundary",
+          )
+        }
+      }
+      Ok(())
+    }
+    Some(ctx) => {
+      for idx, node in chain {
+        if node is Join(_, jt, js) {
+          let prefix = @transform.join_state_prefix(pipeline, idx)
+          let entries = ctx.entries_with_prefix(prefix)
+          match @transform.join_restore(jt, js, pipeline, idx, entries) {
+            Ok(_) => ()
+            Err(e) => return Err("join state: \{e}")
+          }
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+///|
 fn commit_state(
   state : StateContext?,
   staged : Array[@operator.StateEntry],
@@ -1521,6 +1557,10 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         Err(e) => fail("state \{topic}: \{e}")
       }
   }
+  match load_join_states(chain, state, applied.pipeline) {
+    Ok(_) => ()
+    Err(e) => fail(e)
+  }
   match group_source {
     Some(group) if cluster_data =>
       match control {
@@ -1662,7 +1702,8 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         pulled.push(entry.record)
       }
     }
-    let batch = match apply_nodes(chain, pulled, state, Some(rights), false) {
+    let batch = match
+      apply_nodes(chain, pulled, state, Some(rights), false, applied.pipeline) {
       Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
@@ -1684,7 +1725,8 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   // signal: a stopped run must not invent rows for a window that did not end).
   if has_join && cli_term_requested() == 0 {
     let empty_rights : Map[String, Array[@protocol.Record]] = {}
-    let batch = match apply_nodes(chain, [], state, Some(empty_rights), true) {
+    let batch = match
+      apply_nodes(chain, [], state, Some(empty_rights), true, applied.pipeline) {
       Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }

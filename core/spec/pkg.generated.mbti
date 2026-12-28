@@ -38,6 +38,8 @@ pub(all) struct JoinSpec {
   how : String
   on : String?
   window_ms : Int64
+  left_key : String?
+  right_key : String?
   left_time_field : String?
   right_time_field : String?
   time_format : String

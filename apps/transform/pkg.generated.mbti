@@ -15,6 +15,8 @@ pub const BUDGET_MAX_NODES : Int32 = 10000
 
 pub const BUDGET_MAX_STEPS : Int32 = 100000
 
+pub const JOIN_STATE_ROOT : String = "__moonflux_host__/join/"
+
 pub const MAX_ERROR_CHARS : Int32 = 512
 
 pub fn apply(Transform, @protocol.Record) -> Result[@protocol.Record, String]
@@ -27,11 +29,13 @@ pub fn check_purity(String) -> Result[Unit, String]
 
 pub fn compile(String) -> Result[Transform, String]
 
-pub fn compile_join(String, String, String?, Int64, String?, String?, String, Array[RuleFunction]) -> Result[JoinTransform, String]
+pub fn compile_join(String, String, String?, Int64, String?, String?, String?, String?, String, Array[RuleFunction]) -> Result[JoinTransform, String]
 
 pub fn compile_record(String?, Array[(String, String)], String?, String?, Array[RuleFunction]) -> Result[RecordTransform, String]
 
 pub fn compile_with(String, Array[RuleFunction]) -> Result[Transform, String]
+
+pub fn join_collect_updates(JoinTransform, JoinState, String, Int32) -> Result[Array[(String, Bytes)], String]
 
 pub fn join_finish(JoinTransform, JoinState) -> Result[Array[@protocol.Record], String]
 
@@ -41,6 +45,10 @@ pub fn join_ingest_left(JoinTransform, JoinState, Array[@protocol.Record]) -> Re
 
 pub fn join_ingest_right(JoinTransform, JoinState, Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
 
+pub fn join_restore(JoinTransform, JoinState, String, Int32, Array[(String, Bytes)]) -> Result[Unit, String]
+
+pub fn join_state_prefix(String, Int32) -> String
+
 pub fn new_join_state() -> JoinState
 
 pub fn validate_functions(Array[RuleFunction]) -> Result[Unit, String]
@@ -48,18 +56,25 @@ pub fn validate_functions(Array[RuleFunction]) -> Result[Unit, String]
 // Errors
 
 // Types and methods
+pub struct JoinBucket {
+  mut left : Array[JoinRow]
+  mut right : Array[JoinRow]
+}
+
 pub struct JoinRow {
   ts : Int64
   payload : @ast.Value
   record : @protocol.Record
   mut matched : Bool
+  bucket : String
 }
 
 pub struct JoinState {
-  mut left : Array[JoinRow]
-  mut right : Array[JoinRow]
+  mut buckets : Map[String, JoinBucket]
   mut watermark : Int64
   mut has_watermark : Bool
+  mut dirty_wm : Bool
+  mut dirty_keys : Array[String]
 }
 
 pub struct JoinTransform {
@@ -67,9 +82,12 @@ pub struct JoinTransform {
   how : String
   on : Transform?
   window_ms : Int64
+  left_key : Transform?
+  right_key : Transform?
   left_time_field : String?
   right_time_field : String?
   time_format : String
+  signature : String
 }
 
 pub struct RecordTransform {
