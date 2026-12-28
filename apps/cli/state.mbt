@@ -113,6 +113,87 @@ fn StateContext::open(
 }
 
 ///|
+/// Opens a state view from the CLUSTER's state topic (cluster-data mode has
+/// no local data dir). Replay reads partition 0 from its leader through a
+/// fresh consumer; writes go through `write_state_to_cluster`, so the node
+/// remains the only writer of its log and the state replicates normally.
+fn StateContext::open_remote(
+  sc : String,
+  topic : String,
+  link : PeerLink,
+) -> Result[StateContext, String] {
+  let leader = match leader_address(sc, topic, 0, link) {
+    Ok(addr) => addr
+    Err(e) => return Err("state \{topic}: \{e}")
+  }
+  if leader.length() == 0 {
+    return Err(
+      "state \{topic}: no data node hosts it yet — declare it and start a data node",
+    )
+  }
+  let view : Map[String, Bytes] = {}
+  let cap = state_view_cap()
+  let (host, port) = parse_listen_addr(leader)
+  let consumer = match
+    connect_consumer_transport(host, port, link.token, link.tls) {
+    Ok(consumer) => consumer
+    Err(e) => return Err("state \{topic}: connect \{leader}: \{e}")
+  }
+  let mut cursor = 0L
+  while true {
+    let window = match
+      consumer.fetch_partition_window(topic, 0, cursor, 100000) {
+      Ok(window) => window
+      Err(e) => {
+        consumer.close()
+        return Err("state \{topic}: replay: \{e}")
+      }
+    }
+    if window.entries.length() == 0 || window.scan_end <= cursor {
+      break
+    }
+    for entry in window.entries {
+      let key = match
+        (Ok(@utf8.decode(entry.record.key[0:entry.record.key.length()])) catch {
+          e => Err(e)
+        }) {
+        Ok(text) => text
+        Err(_) => {
+          consumer.close()
+          return Err(
+            "the state topic holds a non-UTF-8 key at offset \{entry.offset}; state keys are text by contract",
+          )
+        }
+      }
+      if entry.record.value.length() == 0 {
+        let _ = view.remove(key)
+      } else {
+        view[key] = entry.record.value
+      }
+      if view.length() > cap {
+        consumer.close()
+        return Err(
+          "state view is full (\{cap} keys; raise MOONFLUX_STATE_KEYS or rethink the key space) — refusing rather than evicting",
+        )
+      }
+    }
+    cursor = window.scan_end
+  }
+  consumer.close()
+  let wlink = link
+  let wtopic = topic
+  let wsc = sc
+  Ok(StateContext::{
+    data_dir: "",
+    topic,
+    view,
+    remote_write: Some(fn(records) {
+      write_state_to_cluster(wsc, wtopic, records, wlink)
+    }),
+  })
+}
+
+///|
 /// The state entries for the keys this batch touches — the input half of
 /// the v3 payload. Keys the view has never seen are simply absent.
 fn StateContext::entries_for(

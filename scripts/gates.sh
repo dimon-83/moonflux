@@ -350,6 +350,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p77-flow-aggregate.sh" scripts/e2e-p77-flow-aggregate.sh
   # group extra source (join right input) with coordinator and committed offsets
   step "e2e-p83-group-extra-join.sh" scripts/e2e-p83-group-extra-join.sh
+  # cluster topic/group primary join with remote state on the cluster
+  step "e2e-p84-cluster-primary-join.sh" scripts/e2e-p84-cluster-primary-join.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
   step "e2e-p42-docker.sh" scripts/e2e-p42-docker.sh
   step "e2e-p43-stuck.sh" scripts/e2e-p43-stuck.sh

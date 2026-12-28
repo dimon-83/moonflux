@@ -631,6 +631,7 @@ fn group_source_loop(
   group : String,
   start_from : String,
   session : RunSession?,
+  data_dir : String,
 ) -> Unit {
   let topic = applied.spec.topic.name
   let member = "task-\{applied.pipeline}-\{runner_pid()}"
@@ -677,12 +678,20 @@ fn group_source_loop(
     }
   }
   adopt_view(cursors, view, base)
+  let extra_sources = match
+    build_extra_feeds(applied, state, data_dir, Some(sc), link, true) {
+    Ok(feeds) => feeds
+    Err(e) => fail(e)
+  }
+  let extra_done : Map[String, Bool] = {}
   let sink_retry = RetryState::new()
   let commit_ms = 1000L
   let mut last_beat = now_ms()
   let mut idle = false
   while cli_term_requested() == 0 {
     let mut read_any = false
+    let rights = pull_extra_rights(extra_sources, extra_done)
+    let mut rights_used = false
     for i = 0; i < cursors.length(); i = i + 1 {
       let cursor = cursors[i]
       let leader = match
@@ -726,8 +735,22 @@ fn group_source_loop(
       for entry in window.entries {
         pulled.push(entry.record)
       }
+      let batch_rights = if !rights_used {
+        rights_used = true
+        rights
+      } else {
+        let empty : Map[String, Array[@protocol.Record]] = {}
+        empty
+      }
       let batch = match
-        apply_nodes(chain, pulled, state, None, false, applied.pipeline) {
+        apply_nodes(
+          chain,
+          pulled,
+          state,
+          Some(batch_rights),
+          false,
+          applied.pipeline,
+        ) {
         Ok(batch) => batch
         Err(e) => {
           consumer.close()
@@ -753,10 +776,14 @@ fn group_source_loop(
         // the group cursor are committed only after the sink flush succeeded.
         break
       }
+      for e in extra_cursor_entries(extra_sources, applied.pipeline) {
+        batch.staged.push(e)
+      }
       match commit_state(state, batch.staged, None) {
         Ok(_) => ()
         Err(e) => fail("state: \{e}")
       }
+      confirm_extra_feeds(extra_sources)
       cursor.committed = cursor.next
       cursor.next = window.scan_end
       read_any = true
@@ -764,6 +791,41 @@ fn group_source_loop(
         Some(run) => run.batch(cursor.next, now_ms())
         None => ()
       }
+    }
+    // Right-side records with no primary record in this round (and no primary
+    // batch above that consumed them) still go through the chain; an inner
+    // join has nothing to pair them with, a right/full join keeps the row.
+    if !rights_used && rights.length() > 0 {
+      let batch = match
+        apply_nodes(chain, [], state, Some(rights), false, applied.pipeline) {
+        Ok(batch) => batch
+        Err(e) => fail("transform: \{e}")
+      }
+      let mut flushed = false
+      while !flushed {
+        if cli_term_requested() != 0 {
+          break
+        }
+        match (sink.flush)(batch.records) {
+          Ok(_) => {
+            sink_retry.recovered("sink \{sink.name}")
+            flushed = true
+          }
+          Err(e) => sink_retry.wait("sink \{sink.name}", e)
+        }
+      }
+      if !flushed {
+        break
+      }
+      for e in extra_cursor_entries(extra_sources, applied.pipeline) {
+        batch.staged.push(e)
+      }
+      match commit_state(state, batch.staged, None) {
+        Ok(_) => ()
+        Err(e) => fail("state: \{e}")
+      }
+      confirm_extra_feeds(extra_sources)
+      read_any = true
     }
     let now = now_ms()
     if now - last_beat >= commit_ms {
@@ -828,6 +890,7 @@ fn group_source_loop(
       idle = false
     }
   }
+  close_extra_feeds(extra_sources)
   // A stop commits what was delivered and leaves the group, so the next start
   // resumes exactly there (a killed run does not get here — its last heartbeat's
   // commit is the progress, which is why the commit above happens every second).
@@ -861,6 +924,8 @@ fn cluster_topic_source_loop(
   link : PeerLink,
   from : String,
   session : RunSession?,
+  data_dir : String,
+  resume : Bool,
 ) -> Unit {
   let name = applied.spec.topic.name
   let leader = match leader_address(sc, name, 0, link) {
@@ -878,7 +943,7 @@ fn cluster_topic_source_loop(
     Ok(consumer) => consumer
     Err(e) => fail("topic source \{name}: connect \{leader}: \{e}")
   }
-  let mut cursor = match from {
+  let from_cursor = match from {
     "beginning" => 0L
     "end" =>
       // Asked of the LEADER, not of the control plane: the leader owns the
@@ -898,14 +963,44 @@ fn cluster_topic_source_loop(
       }
     }
   }
+  let mut cursor = if resume {
+    match state {
+      Some(ctx) =>
+        match ctx.progress() {
+          Some(next) => {
+            warn(
+              "resuming at the offset the state recorded: \{next} (the spec says from=\{from})\n",
+            )
+            next
+          }
+          None => {
+            warn(
+              "the state topic holds no progress marker yet; starting at the declared from=\{from}\n",
+            )
+            from_cursor
+          }
+        }
+      None => from_cursor
+    }
+  } else {
+    from_cursor
+  }
+  let extra_sources = match
+    build_extra_feeds(applied, state, data_dir, Some(sc), link, true) {
+    Ok(feeds) => feeds
+    Err(e) => fail(e)
+  }
+  let extra_done : Map[String, Bool] = {}
   let sink_retry = RetryState::new()
   while cli_term_requested() == 0 {
+    let rights = pull_extra_rights(extra_sources, extra_done)
     let window = match
       consumer.fetch_partition_window(name, 0, cursor, topic_source_window) {
       Ok(window) => window
       Err(e) => fail("topic source \{name}: fetch: \{e}")
     }
-    if window.entries.length() == 0 || window.scan_end <= cursor {
+    let has_window = window.entries.length() > 0 && window.scan_end > cursor
+    if !has_window && rights.length() == 0 {
       match session {
         Some(run) => run.idle(now_ms(), cursor)
         None => ()
@@ -914,11 +1009,13 @@ fn cluster_topic_source_loop(
       continue
     }
     let pulled : Array[@protocol.Record] = []
-    for entry in window.entries {
-      pulled.push(entry.record)
+    if has_window {
+      for entry in window.entries {
+        pulled.push(entry.record)
+      }
     }
     let batch = match
-      apply_nodes(chain, pulled, state, None, false, applied.pipeline) {
+      apply_nodes(chain, pulled, state, Some(rights), false, applied.pipeline) {
       Ok(batch) => batch
       Err(e) => fail("transform: \{e}")
     }
@@ -943,16 +1040,23 @@ fn cluster_topic_source_loop(
     if !flushed {
       break
     }
+    for e in extra_cursor_entries(extra_sources, applied.pipeline) {
+      batch.staged.push(e)
+    }
     match commit_state(state, batch.staged, None) {
       Ok(_) => ()
       Err(e) => fail("state: \{e}")
     }
-    cursor = window.scan_end
+    confirm_extra_feeds(extra_sources)
+    if has_window {
+      cursor = window.scan_end
+    }
     match session {
       Some(run) => run.batch(cursor, now_ms())
       None => ()
     }
   }
+  close_extra_feeds(extra_sources)
   consumer.close()
   let reason = if cli_term_requested() != 0 { "signal" } else { "exhausted" }
   match session {
@@ -1029,7 +1133,7 @@ fn topic_source_loop(
     }
   }
   let extra_sources = match
-    build_extra_feeds(applied, state, data_dir, control, link) {
+    build_extra_feeds(applied, state, data_dir, control, link, false) {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
@@ -1684,9 +1788,15 @@ fn build_extra_feed(
   now : Int64,
   control : String?,
   link : PeerLink,
+  cluster_data : Bool,
 ) -> Result[ExtraFeed, String] {
   match spec {
     TopicSource(topic, from) => {
+      if cluster_data {
+        return Err(
+          "topic extra sources in cluster-data mode are not supported yet; use a connector or group extra source",
+        )
+      }
       let log = match open_topic_log_shared(data_dir, topic) {
         Ok(log) => log
         Err(e) => return Err("topic source \{topic}: \{e}")
@@ -1780,6 +1890,7 @@ fn build_extra_feeds(
   data_dir : String,
   control : String?,
   link : PeerLink,
+  cluster_data : Bool,
 ) -> Result[Array[(String, ExtraFeed)], String] {
   let now = @env.now().reinterpret_as_int64()
   let out : Array[(String, ExtraFeed)] = []
@@ -1795,6 +1906,7 @@ fn build_extra_feeds(
         now,
         control,
         link,
+        cluster_data,
       ) {
       Ok(feed) => out.push((name, feed))
       Err(e) => return Err("source \{name}: \{e}")
@@ -1855,6 +1967,34 @@ fn close_extra_feeds(feeds : Array[(String, ExtraFeed)]) -> Unit {
     let (_, feed) = pair
     (feed.close)()
   }
+}
+
+///|
+/// Pulls every not-yet-exhausted extra feed once and returns this round's
+/// right-side records. A retryable failure warns; a non-retryable one fails
+/// the run by name (same policy as the connector loop's source errors).
+fn pull_extra_rights(
+  feeds : Array[(String, ExtraFeed)],
+  done : Map[String, Bool],
+) -> Map[String, Array[@protocol.Record]] {
+  let rights : Map[String, Array[@protocol.Record]] = {}
+  for _, pair in feeds {
+    let (name, feed) = pair
+    if !(done.get(name) is Some(true)) {
+      match (feed.pull)() {
+        Ok(Records(rs)) => if rs.length() > 0 { rights[name] = rs }
+        Ok(Quiet) => ()
+        Ok(Exhausted) => done[name] = true
+        Err(e) =>
+          if feed.retryable {
+            warn("warning: source \{name}: \{e}; will retry\n")
+          } else {
+            fail("source \{name}: \{e}")
+          }
+      }
+    }
+  }
+  rights
 }
 
 ///|
@@ -1982,16 +2122,6 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   // cluster. Absence of the flag is the signal, because its default
   // (".moonflux-data") would otherwise silently mean "somewhere on disk".
   let cluster_data = flags.get("data-dir") is None && control is Some(_)
-  if cluster_data && applied.spec.state is Some(_) {
-    // RESUME is bookkeeping kept in the state topic through a LOCAL data dir
-    // (docs/state-migration.md). A cluster-data run has no local dir, and
-    // pretending to resume without a marker would silently re-apply records the
-    // state already absorbed — so this mode refuses the combination by name
-    // instead of guessing.
-    fail(
-      "pipeline run: a cluster-data run (--control with no --data-dir) cannot use a state topic yet: its resume marker lives in a local data dir. Pass --data-dir, or run without a state node.",
-    )
-  }
   let revision = match load_task_set(data_dir).revision {
     Some(revision) => revision
     None => 0L
@@ -2070,21 +2200,6 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   let topic_source : String? = match applied.spec.source {
     TopicSource(_, from) => Some(from)
     _ => None
-  }
-  // Join with group or cluster-topic sources still needs the group/cluster
-  // feed abstraction; refuse it by name instead of failing mid-batch. Local
-  // topic primary sources and topic/connector extra sources are supported.
-  let mut chain_has_join = false
-  for node in chain {
-    if node is Join(_, _, _) {
-      chain_has_join = true
-    }
-  }
-  if chain_has_join &&
-    (group_source is Some(_) || (topic_source is Some(_) && cluster_data)) {
-    fail(
-      "join with a group or cluster-topic primary source is not supported yet; use a local topic/connector primary, or a group/topic extra source",
-    )
   }
   if applied.spec.dead_letter is Some(_) &&
     (group_source is Some(_) || cluster_data) {
@@ -2177,6 +2292,15 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   }
   let state = match applied.spec.state {
     None => None
+    Some(topic) if cluster_data =>
+      match control {
+        Some(sc) =>
+          match StateContext::open_remote(sc, topic, sink_link) {
+            Ok(ctx) => Some(ctx)
+            Err(e) => fail("state \{topic}: \{e}")
+          }
+        None => fail("state \{topic}: cluster-data state needs a control plane")
+      }
     Some(topic) =>
       match StateContext::open(data_dir, topic, state_writer) {
         Ok(ctx) => Some(ctx)
@@ -2197,6 +2321,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
           // commits it once with `group commit`.
           group_source_loop(
             applied, sink, chain, state, sc, sink_link, group, "beginning", session,
+            data_dir,
           )
         None => fail("group source: cluster mode without a control plane")
       }
@@ -2213,7 +2338,8 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       match control {
         Some(sc) =>
           cluster_topic_source_loop(
-            applied, sink, chain, state, sc, sink_link, from, session,
+            applied, sink, chain, state, sc, sink_link, from, session, data_dir,
+            resume,
           )
         None => fail("topic source: cluster mode without a control plane")
       }
@@ -2241,7 +2367,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Err(e) => fail(e)
   }
   let extra_sources = match
-    build_extra_feeds(applied, state, data_dir, control, sink_link) {
+    build_extra_feeds(applied, state, data_dir, control, sink_link, false) {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
