@@ -5,8 +5,9 @@
 #   1. inner join on a key expression over event-time windows (ts fields)
 #   2. full join: matched pair plus unmatched left/right rows with explicit nulls
 #   3. cross join inside the window: every pair within |dt| <= window_ms
-#   4. an undeclared right source and a group extra source are rejected at
-#      publish time (topic extras are supported and covered by e2e-p71)
+#   4. an undeclared right source is rejected at publish time; a group extra
+#      source without a control plane is rejected at run time by name
+#      (topic extras are covered by e2e-p71; group extras by e2e-p83)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -142,10 +143,10 @@ grep -q "not declared in spec.sources" "$WORK/undeclared.err" ||
 
 write_spec "$WORK/group-right.json" "p67-group-right" "inner" "true" '{"type":"group","name":"other","group":"g"}'
 if "$EXE" pipeline run --data-dir "$WORK/d4" --spec "$WORK/group-right.json" > "$WORK/group-right.out" 2> "$WORK/group-right.err"; then
-  fail "4: group extra source was accepted"
+  fail "4: group extra source without a control plane was accepted"
 fi
-grep -q "group extra sources are not supported yet" "$WORK/group-right.err" ||
+grep -q "needs a coordinator" "$WORK/group-right.err" ||
   { tail -5 "$WORK/group-right.err" >&2; fail "4: group-extra-source refusal lacks its reason"; }
-pass "4. an undeclared right source and a group extra source are refused at publish time"
+pass "4. an undeclared right source is refused at publish time; a group extra source without a coordinator is refused at run time"
 
 echo "E2E-P67-JOIN: $PASS passed"

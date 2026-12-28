@@ -980,6 +980,8 @@ fn topic_source_loop(
   from : String,
   resume : Bool,
   session : RunSession?,
+  control : String?,
+  link : PeerLink,
 ) -> Unit {
   let name = applied.spec.topic.name
   let mut log = match open_topic_log_shared(data_dir, name) {
@@ -1026,7 +1028,8 @@ fn topic_source_loop(
       None => fail("--resume without a state context")
     }
   }
-  let extra_sources = match build_extra_feeds(applied, state, data_dir) {
+  let extra_sources = match
+    build_extra_feeds(applied, state, data_dir, control, link) {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
@@ -1132,6 +1135,7 @@ fn topic_source_loop(
       }
     }
   }
+  close_extra_feeds(extra_sources)
   match session {
     Some(run) => run.stop("signal", -1L)
     None => ()
@@ -1350,6 +1354,26 @@ priv struct TopicExtraCell {
 }
 
 ///|
+/// State of one group extra source: a group member whose committed offsets
+/// live in the coordinator. The batch cursor only advances in memory; the
+/// coordinator commit happens after the sink flush and state commit.
+priv struct GroupExtraCell {
+  sc : String
+  link : PeerLink
+  group : String
+  member : String
+  join : @client.GroupJoin
+  cursors : Array[GroupCursor]
+  mut epoch : Int64
+  base : Int64
+  mut last_beat : Int64
+  mut rr : Int32
+  mut has_pending : Bool
+  mut pending_cursor : GroupCursor?
+  mut pending_next : Int64
+}
+
+///|
 /// One extra (right-side) input of a pipeline run: a connector, a local topic
 /// log, or (later) a group member, behind one pull contract. Topic feeds hold
 /// their pending cursor so the loop can commit it with the batch's state only
@@ -1359,6 +1383,8 @@ priv struct ExtraFeed {
   retryable : Bool
   pull : () -> Result[@connectors.SourcePull, String]
   cell : TopicExtraCell?
+  group : GroupExtraCell?
+  close : () -> Unit
 }
 
 ///|
@@ -1373,6 +1399,8 @@ fn connector_feed(name : String, src : @connectors.Source) -> ExtraFeed {
     retryable: src.retryable,
     pull: fn() { (src.pull)() },
     cell: None,
+    group: None,
+    close: fn() { () },
   }
 }
 
@@ -1398,6 +1426,255 @@ fn parse_topic_extra_cursor(
 }
 
 ///|
+fn group_extra_rejoin(cell : GroupExtraCell) -> Result[Unit, String] {
+  match
+    group_request(
+      cell.sc,
+      @client.CMD_GROUP_JOIN,
+      @client.encode_group_join(cell.join),
+      cell.link.token,
+    ) {
+    Ok(payload) =>
+      match @client.decode_group_view(payload) {
+        Ok(fresh) => {
+          cell.epoch = fresh.epoch
+          adopt_view(cell.cursors, fresh, cell.base)
+          warn(
+            "group extra source: generation moved to \{cell.epoch} for \{cell.group}\n",
+          )
+          Ok(())
+        }
+        Err(e) => Err("group extra source \{cell.group}: decode: \{e}")
+      }
+    Err(e) => Err("group extra source \{cell.group}: join: \{e}")
+  }
+}
+
+///|
+fn group_extra_heartbeat(cell : GroupExtraCell) -> Result[Unit, String] {
+  let beat = @client.GroupHeartbeat::{
+    group: cell.group,
+    member: cell.join.member,
+  }
+  match
+    group_request(
+      cell.sc,
+      @client.CMD_GROUP_HEARTBEAT,
+      @client.encode_group_heartbeat(beat),
+      cell.link.token,
+    ) {
+    Ok(payload) =>
+      match @client.decode_group_view(payload) {
+        Ok(fresh) => {
+          if fresh.epoch != cell.epoch {
+            cell.epoch = fresh.epoch
+            adopt_view(cell.cursors, fresh, cell.base)
+            warn(
+              "group extra source: generation moved to \{cell.epoch} for \{cell.group}: \{membership_text(cell.member, fresh.partitions)}\n",
+            )
+          }
+          let stale = commit_cursors(
+            cell.sc,
+            cell.group,
+            cell.member,
+            cell.epoch,
+            cell.cursors,
+            cell.link.token,
+          )
+          if stale {
+            match group_extra_rejoin(cell) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          Ok(())
+        }
+        Err(e) => Err("group extra source \{cell.group}: decode: \{e}")
+      }
+    Err(e) => Err("group extra source \{cell.group}: heartbeat: \{e}")
+  }
+}
+
+///|
+fn group_extra_pull(
+  cell : GroupExtraCell,
+) -> Result[@connectors.SourcePull, String] {
+  if cell.has_pending {
+    return Ok(@connectors.Quiet)
+  }
+  let now = now_ms()
+  if now - cell.last_beat >= 1000L {
+    cell.last_beat = now
+    match group_extra_heartbeat(cell) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  let n = cell.cursors.length()
+  let mut tried = 0
+  while tried < n {
+    let idx = (cell.rr.to_int() + tried) % n
+    cell.rr = (idx + 1) % n
+    tried = tried + 1
+    let cursor = cell.cursors[idx]
+    let leader = match
+      leader_address(cell.sc, cursor.topic, cursor.partition, cell.link) {
+      Ok(addr) => addr
+      Err(e) => return Err("group extra source \{cell.group}: \{e}")
+    }
+    if leader.length() == 0 {
+      continue
+    }
+    let (host, port) = parse_listen_addr(leader)
+    let consumer = match
+      connect_consumer_transport(host, port, cell.link.token, cell.link.tls) {
+      Ok(c) => c
+      Err(e) =>
+        return Err("group extra source \{cell.group}: connect \{leader}: \{e}")
+    }
+    match
+      consumer.fetch_partition_window(
+        cursor.topic,
+        cursor.partition,
+        cursor.next,
+        topic_source_window,
+      ) {
+      Ok(window) => {
+        if window.entries.length() == 0 || window.scan_end <= cursor.next {
+          consumer.close()
+          continue
+        }
+        let pulled : Array[@protocol.Record] = []
+        for entry in window.entries {
+          pulled.push(entry.record)
+        }
+        consumer.close()
+        cell.pending_cursor = Some(cursor)
+        cell.pending_next = window.scan_end
+        cell.has_pending = true
+        return Ok(@connectors.Records(pulled))
+      }
+      Err(e) => {
+        consumer.close()
+        return Err(
+          "group extra source \{cell.group}: fetch \{cursor.topic}[\{cursor.partition}]: \{e}",
+        )
+      }
+    }
+  }
+  Ok(@connectors.Quiet)
+}
+
+///|
+fn confirm_group_extra(cell : GroupExtraCell) -> Unit {
+  if !cell.has_pending {
+    return
+  }
+  match cell.pending_cursor {
+    Some(cursor) => cursor.next = cell.pending_next
+    None => ()
+  }
+  cell.has_pending = false
+  cell.pending_cursor = None
+  let stale = commit_cursors(
+    cell.sc,
+    cell.group,
+    cell.member,
+    cell.epoch,
+    cell.cursors,
+    cell.link.token,
+  )
+  if stale {
+    match group_extra_rejoin(cell) {
+      Ok(_) => ()
+      Err(e) => warn("\{e}\n")
+    }
+  }
+}
+
+///|
+fn close_group_extra(cell : GroupExtraCell) -> Unit {
+  if cell.has_pending {
+    confirm_group_extra(cell)
+  }
+  let _ = commit_cursors(
+    cell.sc,
+    cell.group,
+    cell.member,
+    cell.epoch,
+    cell.cursors,
+    cell.link.token,
+  )
+  leave_group(cell.sc, cell.group, cell.member, cell.link.token)
+}
+
+///|
+fn build_group_extra_feed(
+  name : String,
+  topic : String,
+  group : String,
+  pipeline : String,
+  control : String?,
+  link : PeerLink,
+) -> Result[ExtraFeed, String] {
+  let sc = match control {
+    Some(sc) => sc
+    None =>
+      return Err(
+        "group extra source \{name} needs a coordinator: pass --control (a group lives on the control plane)",
+      )
+  }
+  let member = "task-\{pipeline}-\{name}-\{runner_pid()}"
+  let me = @client.WireGroupMember::{
+    id: member,
+    address: "task:\{runner_pid()}",
+  }
+  let join = @client.GroupJoin::{ group, member: me, topics: [topic], }
+  let view = match
+    group_request(
+      sc,
+      @client.CMD_GROUP_JOIN,
+      @client.encode_group_join(join),
+      link.token,
+    ) {
+    Ok(payload) =>
+      match @client.decode_group_view(payload) {
+        Ok(view) => view
+        Err(e) => return Err("group extra source \{name}: join: \{e}")
+      }
+    Err(e) => return Err("group extra source \{name}: join: \{e}")
+  }
+  warn(
+    "group extra source: joined \{group} as \{member} at generation \{view.epoch}: \{membership_text(member, view.partitions)}\n",
+  )
+  let cursors : Array[GroupCursor] = []
+  adopt_view(cursors, view, 0L)
+  let cell = GroupExtraCell::{
+    sc,
+    link,
+    group,
+    member,
+    join,
+    cursors,
+    epoch: view.epoch,
+    base: 0L,
+    last_beat: now_ms(),
+    rr: 0,
+    has_pending: false,
+    pending_cursor: None,
+    pending_next: 0L,
+  }
+  Ok(ExtraFeed::{
+    name,
+    retryable: true,
+    pull: fn() { group_extra_pull(cell) },
+    cell: None,
+    group: Some(cell),
+    close: fn() { close_group_extra(cell) },
+  })
+}
+
+///|
 fn build_extra_feed(
   name : String,
   spec : @spec.SourceSpec,
@@ -1405,6 +1682,8 @@ fn build_extra_feed(
   data_dir : String,
   pipeline : String,
   now : Int64,
+  control : String?,
+  link : PeerLink,
 ) -> Result[ExtraFeed, String] {
   match spec {
     TopicSource(topic, from) => {
@@ -1473,12 +1752,17 @@ fn build_extra_feed(
         cell.pending = Some(entries[entries.length() - 1].offset + 1L)
         Ok(@connectors.Records(pulled))
       }
-      Ok(ExtraFeed::{ name, retryable: false, pull, cell: Some(cell), })
+      Ok(ExtraFeed::{
+        name,
+        retryable: false,
+        pull,
+        cell: Some(cell),
+        group: None,
+        close: fn() { () },
+      })
     }
-    GroupSource(_, _) =>
-      Err(
-        "group extra sources are not supported yet; use a topic or connector extra source",
-      )
+    GroupSource(topic, group) =>
+      build_group_extra_feed(name, topic, group, pipeline, control, link)
     _ => {
       let src = match extra_source_of(spec, now) {
         Ok(src) => src
@@ -1494,12 +1778,24 @@ fn build_extra_feeds(
   applied : Applied,
   state : StateContext?,
   data_dir : String,
+  control : String?,
+  link : PeerLink,
 ) -> Result[Array[(String, ExtraFeed)], String] {
   let now = @env.now().reinterpret_as_int64()
   let out : Array[(String, ExtraFeed)] = []
   for _, pair in applied.spec.sources {
     let (name, spec) = pair
-    match build_extra_feed(name, spec, state, data_dir, applied.pipeline, now) {
+    match
+      build_extra_feed(
+        name,
+        spec,
+        state,
+        data_dir,
+        applied.pipeline,
+        now,
+        control,
+        link,
+      ) {
       Ok(feed) => out.push((name, feed))
       Err(e) => return Err("source \{name}: \{e}")
     }
@@ -1546,6 +1842,18 @@ fn confirm_extra_feeds(feeds : Array[(String, ExtraFeed)]) -> Unit {
         }
       None => ()
     }
+    match feed.group {
+      Some(cell) => confirm_group_extra(cell)
+      None => ()
+    }
+  }
+}
+
+///|
+fn close_extra_feeds(feeds : Array[(String, ExtraFeed)]) -> Unit {
+  for _, pair in feeds {
+    let (_, feed) = pair
+    (feed.close)()
   }
 }
 
@@ -1775,7 +2083,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   if chain_has_join &&
     (group_source is Some(_) || (topic_source is Some(_) && cluster_data)) {
     fail(
-      "join with group or cluster topic sources is not supported yet; use a local topic or connector primary source",
+      "join with a group or cluster-topic primary source is not supported yet; use a local topic/connector primary, or a group/topic extra source",
     )
   }
   if applied.spec.dead_letter is Some(_) &&
@@ -1911,7 +2219,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       }
     Some(from) =>
       topic_source_loop(
-        applied, sink, chain, state, data_dir, from, resume, session,
+        applied, sink, chain, state, data_dir, from, resume, session, control, sink_link,
       )
     None => ()
   }
@@ -1932,7 +2240,8 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Ok(log) => log
     Err(e) => fail(e)
   }
-  let extra_sources = match build_extra_feeds(applied, state, data_dir) {
+  let extra_sources = match
+    build_extra_feeds(applied, state, data_dir, control, sink_link) {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
@@ -2085,6 +2394,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       }
     }
   }
+  close_extra_feeds(extra_sources)
   // the graceful ending. Two reasons reach here, and the run log records which:
   // a one-shot source ran out of records, or a signal asked the run to stop.
   // A SIGKILL never gets here — that is what makes "offline" distinct (P37-2).

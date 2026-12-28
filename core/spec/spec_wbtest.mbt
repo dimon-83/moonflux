@@ -229,7 +229,7 @@ test "join rejects a missing right source, bad how and missing on" {
 }
 
 ///|
-test "an extra topic source is allowed and a group extra source is refused" {
+test "extra topic and group sources are allowed as join inputs" {
   let topic_text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"topic\",\"name\":\"t2\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"join-state\"},\"sink\":{\"type\":\"stdout\"}}}"
   match parse_spec(topic_text) {
     Ok(_) => ()
@@ -237,15 +237,20 @@ test "an extra topic source is allowed and a group extra source is refused" {
   }
   let group_text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"group\",\"name\":\"t2\",\"group\":\"g\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"join-state\"},\"sink\":{\"type\":\"stdout\"}}}"
   match parse_spec(group_text) {
-    Err(errors) =>
+    Ok(spec) =>
       assert_true(
-        errors
+        spec.sources
         .iter()
-        .any(fn(e) {
-          e.message.contains("group extra sources are not supported yet")
+        .any(fn(pair) {
+          let (name, source) = pair
+          match source {
+            GroupSource(topic, group) =>
+              name == "rights" && topic == "t2" && group == "g"
+            _ => false
+          }
         }),
       )
-    Ok(_) => abort("group extra source accepted")
+    Err(errors) => abort("group extra source rejected: \{errors}")
   }
 }
 
