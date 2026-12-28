@@ -1176,11 +1176,6 @@ fn compile_flow_tasks_inner(
   }
   let rules = req_object(top, "rules", "$")
   let results = req_object(top, "results", "$")
-  if top.contains("dead_letter") && results.length() != 1 {
-    fail_flow(
-      "dead_letter", "unsupported", "multi-result flow does not support dead_letter yet (one result/task is required)",
-    )
-  }
   if rules.length() == 0 {
     fail_flow("rules", "missing-field", "at least one rule is required")
   }
@@ -1252,12 +1247,42 @@ fn compile_flow_tasks_inner(
     step["rule"] = Json::string(input)
     let result_only : Map[String, Json] = {}
     result_only[result_name] = Json::object(res_clean)
+    // Multi-result tasks are separate compute tasks; give each its own DLQ
+    // topic so two tasks never write the same topic log. The base topic is
+    // derived as `<base>-r<idx>` (same suffix convention as the state topic).
+    let derived_dead_letter : String? = match top.get("dead_letter") {
+      None => None
+      Some(Object(o)) =>
+        match o.get("topic") {
+          Some(String(base)) => {
+            let derived = "\{base}-r\{idx}"
+            if !@spec.valid_topic_name(derived) {
+              fail_flow(
+                "dead_letter.topic",
+                "bad-name",
+                "derived dead-letter topic '\{derived}' is not a valid topic name",
+              )
+            }
+            Some(derived)
+          }
+          _ => None
+        }
+      _ => None
+    }
     let doc : Map[String, Json] = {}
     for k, v in top {
       match k {
-        "id" | "rules" | "steps" | "results" | "execution" => ()
+        "id" | "rules" | "steps" | "results" | "execution" | "dead_letter" => ()
         _ => doc[k] = v
       }
+    }
+    match derived_dead_letter {
+      Some(topic) => {
+        let dead : Map[String, Json] = {}
+        dead["topic"] = Json::string(topic)
+        doc["dead_letter"] = Json::object(dead)
+      }
+      None => ()
     }
     doc["id"] = Json::string(task_name)
     doc["rules"] = Json::object(rule_only)

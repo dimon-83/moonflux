@@ -1,6 +1,6 @@
 # 持久 join、多规则编排、topic 附加源与 dead-letter 方案
 
-> **定位**：针对 M1–M3 落地后评审出的四项缺口给出统一方案：持久 join 状态、eKuiper 常见的多规则/多结果/流水线编排、topic/group 作为附加源、`mbel-record` 运行期错误策略（dead-letter）。**状态**：部分落地——§1 持久 join 状态已实现（决策 146，门禁 `e2e-p70-join-state.sh`）；§3 的本地 topic 主源/附加源 join 与附加 topic 游标持久化已实现（决策 147，门禁 `e2e-p71-topic-join.sh`），group 附加源与 cluster topic/group 主源 join 尚未实现；§4 mbel-record dead-letter 已实现（决策 148，门禁 `e2e-p72-dead-letter.sh`）；§2 的多规则/多结果（每 result 一个独立 compute task，决策 149，门禁 `e2e-p73-flow-orchestration.sh`）与 FlowSpec topic source / 规则经结果 topic 串联（决策 150，门禁 `e2e-p74-flow-chain.sh`）已实现；共享多 sink 与规则 kind 扩展尚未实现；日期 2026-12-28。**规约依据**：AGENTS.md §5（内核红线）、§8.1（算子沙箱/状态均走状态主题）、§10（文档与留痕）。**边界**：本文不新增 ABI；状态存储只用既有状态主题（键控压实日志）。
+> **定位**：针对 M1–M3 落地后评审出的四项缺口给出统一方案：持久 join 状态、eKuiper 常见的多规则/多结果/流水线编排、topic/group 作为附加源、`mbel-record` 运行期错误策略（dead-letter）。**状态**：部分落地——§1 持久 join 状态已实现（决策 146，门禁 `e2e-p70-join-state.sh`）；§3 的本地 topic 主源/附加源 join 与附加 topic 游标持久化已实现（决策 147，门禁 `e2e-p71-topic-join.sh`），group 附加源与 cluster topic/group 主源 join 尚未实现；§4 mbel-record dead-letter 已实现（决策 148，门禁 `e2e-p72-dead-letter.sh`）；§2 的多规则/多结果（每 result 一个独立 compute task，决策 149，门禁 `e2e-p73-flow-orchestration.sh`）与 FlowSpec topic source / 规则经结果 topic 串联（决策 150，门禁 `e2e-p74-flow-chain.sh`）已实现；多 result 的 dead_letter 已按任务派生（决策 153）；共享多 sink 与规则 kind 扩展尚未实现；日期 2026-12-28。**规约依据**：AGENTS.md §5（内核红线）、§8.1（算子沙箱/状态均走状态主题）、§10（文档与留痕）。**边界**：本文不新增 ABI；状态存储只用既有状态主题（键控压实日志）。
 
 ## 0. 决策摘要
 

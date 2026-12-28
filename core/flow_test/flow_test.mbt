@@ -383,3 +383,20 @@ test "topic source becomes the flow data topic and invalid names are rejected" {
     Ok(_) => abort("invalid topic source name accepted")
   }
 }
+
+///|
+test "multi-result tasks derive one dead-letter topic per task" {
+  let with_dlq = multi_fixture().replace(
+    old="\"execution\": {\"state\": {\"topic\": \"multi.state\"}}",
+    new="\"dead_letter\": {\"topic\": \"multi.dlq\"}, \"execution\": {\"state\": {\"topic\": \"multi.state\"}}",
+  )
+  match @flow.compile_flow_tasks(with_dlq) {
+    Ok(tasks) => {
+      assert_eq(tasks.length(), 3)
+      assert_eq(tasks[0].dead_letter, Some("multi.dlq-r0"))
+      assert_eq(tasks[1].dead_letter, Some("multi.dlq-r1"))
+      assert_eq(tasks[2].dead_letter, Some("multi.dlq-r2"))
+    }
+    Err(_) => abort("multi flow with dead_letter rejected")
+  }
+}
