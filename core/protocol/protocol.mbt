@@ -89,6 +89,61 @@ pub(all) struct Record {
 }
 
 ///|
+/// W3C Trace Context version 00: `00-<32 hex trace-id>-<16 hex parent-id>-<2 hex flags>`.
+/// Lowercase hex, non-zero trace/parent IDs. This is the one validation used
+/// at every boundary that produces or forwards a traceparent.
+pub fn valid_traceparent(text : String) -> Bool {
+  if text.length() != 55 {
+    return false
+  }
+  if text.unsafe_get(2) != '-' ||
+    text.unsafe_get(35) != '-' ||
+    text.unsafe_get(52) != '-' {
+    return false
+  }
+  let trace_text = text[3:35].to_owned()
+  let parent_text = text[36:52].to_owned()
+  let flags_text = text[53:55].to_owned()
+  if text[0:2].to_owned() != "00" {
+    return false
+  }
+  let trace = match @codec.hex_decode(trace_text) {
+    Ok(bytes) => bytes
+    Err(_) => return false
+  }
+  let parent = match @codec.hex_decode(parent_text) {
+    Ok(bytes) => bytes
+    Err(_) => return false
+  }
+  let trace_flags = match @codec.hex_decode(flags_text) {
+    Ok(bytes) => bytes
+    Err(_) => return false
+  }
+  if trace.length() != 16 || parent.length() != 8 || trace_flags.length() != 1 {
+    return false
+  }
+  // hex_decode accepts upper case; W3C traceparent is lower-case.
+  if @codec.hex_encode(trace) != trace_text ||
+    @codec.hex_encode(parent) != parent_text ||
+    @codec.hex_encode(trace_flags) != flags_text {
+    return false
+  }
+  let mut trace_nonzero = false
+  for i = 0; i < trace.length(); i = i + 1 {
+    if trace[i] != b'\x00' {
+      trace_nonzero = true
+    }
+  }
+  let mut parent_nonzero = false
+  for i = 0; i < parent.length(); i = i + 1 {
+    if parent[i] != b'\x00' {
+      parent_nonzero = true
+    }
+  }
+  trace_nonzero && parent_nonzero
+}
+
+///|
 /// A decoded batch frame: the broker-assigned base offset plus the
 /// records it carries.
 #derive(Debug, Eq, Show)

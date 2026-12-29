@@ -37,6 +37,8 @@ pub fn records_from_json(String) -> Result[Array[Record], String]
 
 pub fn split_batches(Array[Record], Int32) -> Array[Array[Record]]
 
+pub fn valid_traceparent(String) -> Bool
+
 // Errors
 #derive(Eq, @debug.Debug)
 pub(all) suberror ProtocolError {

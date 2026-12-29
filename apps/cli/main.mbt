@@ -91,7 +91,7 @@ fn usage() -> Unit {
   println("commands:")
   println("  version  — print the moonflux version")
   println(
-    "  produce  --topic T --file F [--key K | --key-separator S] [--partition N] [--data-dir D] [--remote host:port] [--wait-committed [--wait-ms N]]   (default ack: leader-local fsync, acks=1)",
+    "  produce  --topic T --file F [--key K | --key-separator S] [--partition N] [--data-dir D] [--remote host:port] [--traceparent V] [--tracestate V] [--baggage V] [--wait-committed [--wait-ms N]]   (default ack: leader-local fsync, acks=1)",
   )
   println(
     "  consume  --topic T [--from N] [--partition N] [--group G [--member M] [--follow] [--commit-ms N]] [--data-dir D] [--remote host:port]",

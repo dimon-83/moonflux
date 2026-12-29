@@ -46,6 +46,51 @@ struct Callout {
 }
 
 ///|
+/// The record headers a callout will forward: only the W3C trace-context
+/// names, each single-line, with a malformed traceparent dropped. A header
+/// already configured on the callout wins over the record's value, so an
+/// operator can pin a trace context for every outgoing request.
+fn trace_headers_from_record(
+  record_headers : Array[(Bytes, Bytes)],
+  configured : Array[(String, String)],
+) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for pair in record_headers {
+    let (key, raw) = pair
+    let name = @utf8.decode_lossy(key[0:key.length()]).to_lower()
+    if name == "traceparent" || name == "tracestate" || name == "baggage" {
+      let value = @utf8.decode_lossy(raw[0:raw.length()])
+      let mut skip = value.length() == 0
+      for i = 0; i < value.length(); i = i + 1 {
+        let ch = value.unsafe_get(i)
+        if ch == '\r' || ch == '\n' {
+          skip = true
+        }
+      }
+      if name == "traceparent" && !@protocol.valid_traceparent(value) {
+        skip = true
+      }
+      if !skip {
+        for header in configured {
+          if header.0.to_lower() == name {
+            skip = true
+          }
+        }
+        for header in out {
+          if header.0 == name {
+            skip = true
+          }
+        }
+      }
+      if !skip {
+        out.push((name, value))
+      }
+    }
+  }
+  out
+}
+
+///|
 /// Expands `${VAR}` in a header value from the environment. A missing
 /// variable is refused: sending the literal text `${OPENAI_API_KEY}` as a
 /// bearer token would look like an authentication failure and be a
@@ -485,8 +530,10 @@ fn Callout::apply(
       }
     } else {
       let body_bytes = if method == "POST" { @utf8.encode(body) } else { b"" }
+      let request_headers = self.headers +
+        trace_headers_from_record(r.headers, self.headers)
       let (status, response) = match
-        live_exchange(method, url, body_bytes, self.headers, self.timeout_ms) {
+        live_exchange(method, url, body_bytes, request_headers, self.timeout_ms) {
         Ok(pair) => pair
         Err(e) => return Err(e)
       }

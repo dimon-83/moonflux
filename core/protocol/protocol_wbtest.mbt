@@ -252,3 +252,38 @@ fn flip_byte(data : Bytes, index : Int32, replacement : Byte) -> Bytes {
   }
   out.to_bytes()
 }
+
+///|
+test "traceparent validation accepts the W3C example and rejects malformed forms" {
+  assert_true(
+    valid_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+  )
+  assert_true(
+    !valid_traceparent(
+      "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+    ),
+  )
+  assert_true(
+    !valid_traceparent(
+      "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+    ),
+  )
+  assert_true(
+    !valid_traceparent(
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+    ),
+  )
+  assert_true(
+    !valid_traceparent(
+      "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    ),
+  )
+  assert_true(
+    !valid_traceparent(
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g",
+    ),
+  )
+  assert_true(
+    !valid_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0"),
+  )
+}

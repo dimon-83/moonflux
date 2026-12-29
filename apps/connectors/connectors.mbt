@@ -300,6 +300,77 @@ pub fn stdout_sink() -> Sink {
 }
 
 ///|
+/// A trace-context value is going into an HTTP header. Empty or multi-line
+/// values are refused at this boundary; the names forwarded are a closed set.
+fn trace_context_value_ok(value : String) -> Bool {
+  if value.length() == 0 {
+    return false
+  }
+  for i = 0; i < value.length(); i = i + 1 {
+    let ch = value.unsafe_get(i)
+    if ch == '\r' || ch == '\n' {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The trace headers an HTTP sink forwards for a batch: only when every record
+/// carries the same value for that header. A batch mixing traces therefore
+/// forwards none instead of attributing all of them to the first record.
+/// Headers configured on the sink keep precedence.
+fn batch_trace_headers(
+  records : Array[@protocol.Record],
+  configured : Array[(String, String)],
+) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if records.length() == 0 {
+    return out
+  }
+  for name in ["traceparent", "tracestate", "baggage"] {
+    let mut configured_same = false
+    for header in configured {
+      if header.0.to_lower() == name {
+        configured_same = true
+      }
+    }
+    if configured_same {
+      continue
+    }
+    let mut common : String? = None
+    let mut every = true
+    for record in records {
+      let mut found : String? = None
+      for pair in record.headers {
+        let (key, raw) = pair
+        if @utf8.decode_lossy(key[0:key.length()]).to_lower() == name {
+          found = Some(@utf8.decode_lossy(raw[0:raw.length()]))
+        }
+      }
+      match found {
+        None => every = false
+        Some(value) =>
+          match common {
+            None => common = Some(value)
+            Some(previous) => if previous != value { every = false }
+          }
+      }
+    }
+    match common {
+      Some(value) =>
+        if every &&
+          trace_context_value_ok(value) &&
+          (name != "traceparent" || @protocol.valid_traceparent(value)) {
+          out.push((name, value))
+        }
+      None => ()
+    }
+  }
+  out
+}
+
+///|
 /// HTTP POST sink: newline-joined values in the request body.
 pub fn http_sink(
   url : String,
@@ -327,15 +398,15 @@ pub fn http_sink(
           }
         }
       }
-      let req_headers : Array[(String, String)] = match idem {
-        Some(v) => {
-          let extra : Array[(String, String)] = [
-            ("X-Moonflux-Idempotency-Key", v),
-          ]
-          headers + extra
-        }
-        None => headers
+      let extra : Array[(String, String)] = []
+      match idem {
+        Some(v) => extra.push(("X-Moonflux-Idempotency-Key", v))
+        None => ()
       }
+      for header in batch_trace_headers(records, headers) {
+        extra.push(header)
+      }
+      let req_headers : Array[(String, String)] = headers + extra
       match http_post(url, body.to_bytes(), req_headers, ca) {
         Ok(_) => Ok(())
         Err(e) => Err("POST \{url}: \{e}")

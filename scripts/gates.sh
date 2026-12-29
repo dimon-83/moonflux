@@ -507,6 +507,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p119-alerts.sh" scripts/e2e-p119-alerts.sh
   # tenant consumer-group isolation (join/list/describe/commit on serve and SC)
   step "e2e-p120-tenant-group-prefix.sh" scripts/e2e-p120-tenant-group-prefix.sh
+  # W3C trace context: produce -> record headers -> callout/HTTP-sink egress
+  step "e2e-p121-trace-context.sh" scripts/e2e-p121-trace-context.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

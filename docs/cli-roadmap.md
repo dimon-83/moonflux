@@ -196,6 +196,11 @@
 - 门禁 `scripts/e2e-p119-alerts.sh`（5 腿）；README 决策 204。仅 pipeline run；无时间窗、通知路由、
   跨进程聚合或状态持久化。
 
+#### 3.3.9 落地回填（2026-12-30，trace 上下文）
+
+- `produce --traceparent V / --tracestate V / --baggage V`：将 W3C trace 头写入记录 headers；traceparent 只接受 version 00、小写 hex、非零 trace/parent，tracestate/baggage 必须单行非空。非法值启动即拒绝。
+- HTTP callout 按记录转发三个 trace 头（配置头优先）；HTTP sink 仅在整批记录同名同值时转发（混合批省略）。core/protocol 提供唯一 `valid_traceparent` 校验。门禁 `scripts/e2e-p121-trace-context.sh`（4 腿）；README 决策 207。边界：无自动 span/OTLP 导出，未接 MQTT/Kafka 汇与 HTTP source。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

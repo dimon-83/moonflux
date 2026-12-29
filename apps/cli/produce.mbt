@@ -2,8 +2,68 @@
 // produce: file Source -> RecordBatch -> topic log (local or remote).
 
 ///|
+/// A trace-context header value is forwarded as an HTTP header by the
+/// callout/sink path, so a CR/LF from untrusted input must never get that
+/// far. The names are a closed set at the forwarding sites.
+fn trace_header_value_ok(value : String) -> Bool {
+  if value.length() == 0 {
+    return false
+  }
+  for i = 0; i < value.length(); i = i + 1 {
+    let ch = value.unsafe_get(i)
+    if ch == '\r' || ch == '\n' {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The trace headers a `produce` attaches to every record in its file. The
+/// caller must pass only validated values; the variants are optional.
+fn trace_context_headers(
+  flags : Flags,
+) -> Result[Array[(Bytes, Bytes)], String] {
+  let out : Array[(Bytes, Bytes)] = []
+  match flags.get("traceparent") {
+    Some(text) =>
+      if !@protocol.valid_traceparent(text) {
+        return Err(
+          "--traceparent must be W3C traceparent (00-<32 lowercase hex>-<16 lowercase hex>-<2 lowercase hex flags>)",
+        )
+      } else {
+        out.push((@utf8.encode("traceparent"), @utf8.encode(text)))
+      }
+    None => ()
+  }
+  match flags.get("tracestate") {
+    Some(text) =>
+      if !trace_header_value_ok(text) {
+        return Err("--tracestate must be a non-empty single-line value")
+      } else {
+        out.push((@utf8.encode("tracestate"), @utf8.encode(text)))
+      }
+    None => ()
+  }
+  match flags.get("baggage") {
+    Some(text) =>
+      if !trace_header_value_ok(text) {
+        return Err("--baggage must be a non-empty single-line value")
+      } else {
+        out.push((@utf8.encode("baggage"), @utf8.encode(text)))
+      }
+    None => ()
+  }
+  Ok(out)
+}
+
+///|
 fn cmd_produce(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  let trace_headers = match trace_context_headers(flags) {
+    Ok(headers) => headers
+    Err(e) => fail(e)
+  }
   let topic = flags.require("topic")
   let file = flags.require("file")
   let key_mode = match flags.get("key") {
@@ -58,10 +118,13 @@ fn cmd_produce(argv : Array[String]) -> Unit {
         tls_options(flags),
         wait_committed,
         wait_ms,
+        trace_headers,
       )
     None => {
       let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
-      produce_local(topic, file, key_mode, data_dir, wait_committed)
+      produce_local(
+        topic, file, key_mode, data_dir, wait_committed, trace_headers,
+      )
     }
   }
 }
@@ -82,6 +145,7 @@ fn unwrap_or(opt : String?, fallback : String) -> String {
 fn file_records(
   path : String,
   key_mode : @connectors.KeyMode,
+  trace_headers : Array[(Bytes, Bytes)],
 ) -> Result[Array[@protocol.Record], String] {
   let shaped = match
     @connectors.file_records_keyed(
@@ -97,7 +161,26 @@ fn file_records(
       "warning: skipped \{shaped.skipped} line(s) without the key separator\n",
     )
   }
-  Ok(shaped.records)
+  if trace_headers.length() == 0 {
+    return Ok(shaped.records)
+  }
+  let out : Array[@protocol.Record] = []
+  for record in shaped.records {
+    let headers : Array[(Bytes, Bytes)] = []
+    for header in record.headers {
+      headers.push(header)
+    }
+    for header in trace_headers {
+      headers.push(header)
+    }
+    out.push(@protocol.Record::{
+      timestamp: record.timestamp,
+      key: record.key,
+      value: record.value,
+      headers,
+    })
+  }
+  Ok(out)
 }
 
 ///|
@@ -107,8 +190,9 @@ fn produce_local(
   key_mode : @connectors.KeyMode,
   data_dir : String,
   wait_committed : Bool,
+  trace_headers : Array[(Bytes, Bytes)],
 ) -> Unit {
-  let records = match file_records(file, key_mode) {
+  let records = match file_records(file, key_mode, trace_headers) {
     Ok(records) => records
     Err(e) => fail(e)
   }
@@ -214,8 +298,9 @@ fn produce_remote(
   tls : TlsOptions?,
   wait_committed : Bool,
   wait_ms : Int32,
+  trace_headers : Array[(Bytes, Bytes)],
 ) -> Unit {
-  let records = match file_records(file, key_mode) {
+  let records = match file_records(file, key_mode, trace_headers) {
     Ok(records) => records
     Err(e) => fail(e)
   }
