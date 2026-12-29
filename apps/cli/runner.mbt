@@ -59,6 +59,29 @@ fn task_stderr_path(data_dir : String, name : String) -> String {
 }
 
 ///|
+/// The runner's own per-task log. The run-log topic is written only by the
+/// task child (single writer, P16); events the SUPERVISOR observes — notably a
+/// skipped cron tick while the previous run is still active — go here instead.
+/// `task logs` merges this file with the child stderr and the run-log.
+fn task_runner_log_path(data_dir : String, name : String) -> String {
+  "\{data_dir}/logs/\{name}.runner.log"
+}
+
+///|
+/// Appends one line to the runner-owned per-task log. Best effort: a full disk
+/// must not kill the supervisor; the failure is still visible on runner stderr.
+fn append_runner_log(data_dir : String, name : String, line : String) -> Unit {
+  let path = task_runner_log_path(data_dir, name)
+  match @fs.File::open_append(path) {
+    Ok(file) => {
+      let _ = file.write_all(@utf8.encode("\{line}\n"))
+      let _ = file.close()
+    }
+    Err(e) => warn("runner: cannot append \{path}: \{e}\n")
+  }
+}
+
+///|
 /// Whether the cluster currently has a leader for a task's run log. One control
 /// call per spawn (not per tick): spawns happen when a task starts or restarts.
 fn run_log_hosted(control : String, name : String, link : PeerLink) -> Bool {
@@ -515,9 +538,9 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             if cron_matches(cron, now_ms) {
               fired_minutes[task.name] = minute
               if child_running(children, task.name) {
-                warn(
-                  "runner: \{task.name} skipped: previous run still active (schedule \{expr})\n",
-                )
+                let line = "runner: \{task.name} skipped: previous run still active (schedule \{expr})"
+                warn("\{line}\n")
+                append_runner_log(data_dir, task.name, line)
                 continue
               }
               let policy = match flag_restart {

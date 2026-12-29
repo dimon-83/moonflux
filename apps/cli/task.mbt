@@ -33,6 +33,7 @@ fn cmd_task(argv : Array[String]) -> Unit {
       // while doing it. `cmd_consume` exits the process, so anything printed
       // after it would never appear — hence this order.
       let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
+      let mut printed_any = false
       let stderr_path = task_stderr_path(data_dir, name)
       match @fs.read_file(stderr_path) {
         Ok(bytes) => {
@@ -40,10 +41,25 @@ fn cmd_task(argv : Array[String]) -> Unit {
           if text.length() > 0 {
             println("── \{name} child stderr (\{stderr_path}) ──")
             println(text)
-            println("── run-log events (\{run_log_topic(name)}) ──")
+            printed_any = true
           }
         }
         Err(_) => ()
+      }
+      let runner_log_path = task_runner_log_path(data_dir, name)
+      match @fs.read_file(runner_log_path) {
+        Ok(bytes) => {
+          let text = @utf8.decode_lossy(bytes[0:bytes.length()])
+          if text.length() > 0 {
+            println("── \{name} runner log (\{runner_log_path}) ──")
+            println(text)
+            printed_any = true
+          }
+        }
+        Err(_) => ()
+      }
+      if printed_any {
+        println("── run-log events (\{run_log_topic(name)}) ──")
       }
       let rest : Array[String] = ["--topic", run_log_topic(name), "--from", "0"]
       match flags.get("remote") {

@@ -59,7 +59,7 @@
 
 | 场景 | 行为 |
 | :--- | :--- |
-| 上一轮仍在运行，下一匹配分钟到了 | **跳过**本轮，不排队、不并发；runner 打一行可见日志（run-log 是子进程单写者主题，runner 不另写它） |
+| 上一轮仍在运行，下一匹配分钟到了 | **跳过**本轮，不排队、不并发；runner 打一行可见日志并追加到 runner 专属的 `<data_dir>/logs/<task>.runner.log`（run-log 仍是子进程单写者主题，runner 不写它；`task logs --data-dir` 合并显示） |
 | 进程停机/重启期间错过若干分钟 | **不补跑**；恢复后等下一个匹配点 |
 | 一轮失败（源/变换/汇失败导致退出非 0） | 本轮失败如实进 run-log/运行表；下一匹配分钟重试；不在同一分钟内拉起 |
 | `task stop` / 文档 `enabled=false` | 停掉当前轮（既有 SIGTERM 优雅停），且不再触发 |
@@ -161,7 +161,7 @@ eKuiper 的 [IIoT](https://ekuiper.org/docs/zh/v2.0/usecases/iiot.html) 与 [IoV
 1. 调度判定在 runner（每个 worker 本地 UTC 时钟）而非控制面统一出触发事件——已按此实现（不新增协议命令、不主动拨号）；代价是节点时钟偏差要求 NTP。
 2. 游标跨 worker：v1 钉住 `target`；后续与控制面元数据/状态主题放在一起时，需要定义"游标写入归属"的围栏（避免旧 worker 覆盖新 worker 的游标）。
 3. HTTP 占位符转义：已按字面替换实现（与既有 `{标识符}` 约定一致）；对 `&`/空格等不安全值要求操作员选安全格式（epoch ms、ISO-8601）。需要自动编码时再加显式形式，不改变默认。
-4. S1–S4 的如实边界（不在本版）：cron **只按 UTC、分钟粒度**；**重叠跳过**只在 runner 的 stderr 记一行（run-log 是子进程单写者主题，runner 不写它）；**文件轮换只按"文件变短"检测**（未查 inode，同长度替换检测不到）；**跨 worker 游标迁移未做**；**附加源游标**在 apply 期按名拒绝（只有主源游标）；**MQTT/Kafka 源**仍拒绝 scheduled 任务（桥接进 topic 走 group）；`on_rotate:"restart"` 在截短时重读但与"文件变短"之外的轮换无缘。
+4. S1–S4 的如实边界（不在本版）：cron **只按 UTC、分钟粒度**；**重叠跳过**记在 runner 专属的 `<data_dir>/logs/<task>.runner.log` 与 runner stderr（不写 run-log；`task logs --data-dir` 合并显示，`--remote` 视图看不到）；**文件轮换只按"文件变短"检测**（未查 inode，同长度替换检测不到）；**跨 worker 游标迁移未做**；**附加源游标**在 apply 期按名拒绝（只有主源游标）；**MQTT/Kafka 源**仍拒绝 scheduled 任务（桥接进 topic 走 group）；`on_rotate:"restart"` 在截短时重读但与"文件变短"之外的轮换无缘。
 
 ---
 

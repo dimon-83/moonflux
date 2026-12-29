@@ -176,7 +176,18 @@ sleep 2
 grep -q "scheduled task waits for the next matching minute" "$WORK/runner.err" ||
   { tail -20 "$WORK/runner.err" >&2; fail "1: runner did not report the scheduled exit"; }
 kill -TERM "$RUNNER_PID" 2>/dev/null; wait "$RUNNER_PID" 2>/dev/null
-pass "1. cron: bad expression refused; current-minute schedule fired once; restart:always ignored for scheduled"
+# the supervisor's own skipped-tick record lives in a runner-owned file (the
+# run-log topic keeps its single writer: the task child), and task logs merges it
+printf 'runner: cron-job skipped: previous run still active (schedule * * * * *)\n' \
+  >> "$WORK/d-cron/logs/cron-job.runner.log"
+LOGS=$("$EXE" task logs --name cron-job --data-dir "$WORK/d-cron" 2>/dev/null)
+echo "$LOGS" | grep -q "runner log" ||
+  { echo "$LOGS" | head -8; fail "1: task logs does not show the runner log"; }
+echo "$LOGS" | grep -q "skipped: previous run still active" ||
+  { echo "$LOGS" | head -8; fail "1: task logs does not show the skipped tick"; }
+echo "$LOGS" | grep -q "run-log events" ||
+  fail "1: task logs no longer shows the run-log after adding the runner log"
+pass "1. cron: bad expression refused; current-minute schedule fired once; restart:always ignored; task logs merges runner skip log"
 
 # ---- 2. HTTP cursor: incremental field max + sink-failure safety ---------
 cat > "$WORK/http-cursor.json" <<JSON
