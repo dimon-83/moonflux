@@ -30,7 +30,7 @@ SERVE="127.0.0.1:$SERVE_PORT"
 PIDS=()
 cleanup() {
   for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
-  pkill -f "moonflux-p23-cli" 2>/dev/null || true
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
 }
 trap 'cleanup; if [ "${MOONFLUX_KEEP:-0}" = "1" ]; then echo "keeping $WORK"; else rm -rf "$WORK"; fi' EXIT
 
@@ -44,7 +44,7 @@ wait_listen() {
   return 1
 }
 
-pkill -f "moonflux-p23-cli" 2>/dev/null || true
+GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
 sleep 1
 mkdir -p "$WORK/serve" "$WORK/sc" "$WORK/spu-a"
 printf 'r0\nr1\n' > "$WORK/in.txt"

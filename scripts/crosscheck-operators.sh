@@ -42,7 +42,11 @@ python3 "$ROOT/tools/gen_operator_golden.py" --check > /dev/null \
   || fail "golden data is stale (run tools/gen_operator_golden.py)"
 
 # 1. artifacts: CLI + operator modules (WAT probe asserts the ABI surface)
-moon build --target native --release > /dev/null 2>&1 || true
+# No release build here. The CLI under test is the debug binary selected
+# above; a `moon build --target native --release` at this point produced a
+# ~1.6 GB peak on a cold cache (measured 2026-12-29, resource report) and
+# its artifact was never used by this gate. If release compile coverage is
+# wanted, it belongs in its own step where its cost is attributed.
 "$ROOT/scripts/build-operators.sh" > "$WORK/build.log" 2>&1 \
   || { cat "$WORK/build.log"; fail "build-operators.sh"; }
 

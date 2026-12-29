@@ -54,6 +54,7 @@ jobs:
     timeout-minutes: 30
     env:
       MOONFLUX_WASMTIME_LIB: /usr/local/lib/libwasmtime.so
+      MOONFLUX_GATES_RESOURCE: "1"
     steps:
       - uses: actions/checkout@v5
       - name: Install MoonBit
@@ -152,6 +153,11 @@ jobs:
     timeout-minutes: 90
     env:
       MOONFLUX_WASMTIME_LIB: /usr/local/lib/libwasmtime.so
+      MOONFLUX_GATES_RESOURCE: "1"
+      # Linux-only per-step RLIMIT_AS for the heavy E2E gates (p15/p17/p29/
+      # p42/p49); builds/tests stay uncapped, and the guard is opt-in so a
+      # platform without RLIMIT_AS never silently loses its gates.
+      MOONFLUX_GATES_HEAVY_MEM_MB: "4096"
     steps:
       - uses: actions/checkout@v5
       - name: Install MoonBit
@@ -204,7 +210,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: gates-steps-linux
-          path: /tmp/moonflux-gates.*/*.log
+          path: |
+            /tmp/moonflux-gates.*/*.log
+            /tmp/moonflux-gates.*/*.log.time
           if-no-files-found: ignore
           retention-days: 7
 
@@ -221,6 +229,7 @@ jobs:
     timeout-minutes: 90
     env:
       MOONFLUX_WASMTIME_LIB: /usr/local/lib/libwasmtime.dylib
+      MOONFLUX_GATES_RESOURCE: "1"
     steps:
       - uses: actions/checkout@v5
       - name: Install MoonBit
@@ -261,6 +270,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: gates-steps-macos
-          path: /tmp/moonflux-gates.*/*.log
+          path: |
+            /tmp/moonflux-gates.*/*.log
+            /tmp/moonflux-gates.*/*.log.time
           if-no-files-found: ignore
           retention-days: 7

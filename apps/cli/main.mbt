@@ -60,6 +60,13 @@ extern "C" fn cli_kill(pid : Int32, sig : Int32) -> Int32 = "mf_cli_kill"
 extern "C" fn cli_reap(pid : Int32) -> Int64 = "mf_cli_reap"
 
 ///|
+extern "C" fn cli_set_child_limits(
+  cpu_seconds : Int32,
+  open_files : Int32,
+  memory_mb : Int32,
+) = "mf_cli_set_child_limits"
+
+///|
 /// Writes one diagnostic line to stderr, flushed. Stdout carries data
 /// (records) in the CLI's streaming commands and is parsed by column,
 /// so anything explanatory must not land there.

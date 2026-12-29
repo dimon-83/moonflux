@@ -40,7 +40,7 @@ cleanup() {
   # both the macOS and the Linux full jobs died right after p47 — the step before
   # this gate — twice in a row.
   [ -n "$WORK" ] || return 0
-  pkill -9 -f "$WORK" 2>/dev/null
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
   sleep 0.3
   if pgrep -f "$WORK" > /dev/null 2>&1; then
     echo "WARNING: process(es) survived cleanup, still referencing $WORK:" >&2
@@ -125,7 +125,7 @@ i=0
 PID2=""
 while [ "$i" -lt 150 ]; do
   PID2=$(runs | grep "task=relay	state=running" | grep -v "pid=$PID1" | head -1 |
-    sed -E 's/.*pid=([0-9]+).*//')
+    sed -E 's/.*pid=([0-9]+).*/\1/')
   [ -n "$PID2" ] && break
   sleep 0.1
   i=$((i + 1))

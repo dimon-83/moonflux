@@ -33,7 +33,7 @@ GROUP="analytics"
 
 cleanup() {
   for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
-  pkill -f "moonflux-p22-serve-groups" 2>/dev/null || true
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
 }
 PIDS=()
 trap 'cleanup; if [ "${MOONFLUX_KEEP:-0}" = "1" ]; then echo "keeping $WORK"; else rm -rf "$WORK"; fi' EXIT
@@ -62,7 +62,7 @@ member() { # $1 = id, $2 = output file
   echo $!
 }
 
-pkill -f "moonflux-p22-serve-groups" 2>/dev/null || true
+GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
 sleep 1
 mkdir -p "$WORK/serve"
 

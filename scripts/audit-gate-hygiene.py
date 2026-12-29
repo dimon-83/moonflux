@@ -18,8 +18,10 @@ by READING the scripts:
     failure paths too, not just the happy one.
   * `wait` with no timeout and `while true` are unbounded: a gate that uses them
     can hang, and a hang is the failure this file exists to prevent.
-  * a `pkill`/`killall` pattern that is not scoped to a temp path can kill
-    something it did not start (including the tool that invoked the suite).
+  * `pkill`/`killall` match a process NAME, not ownership: even a scoped
+    pattern can hit a recycled pid, a concurrent run of the same gate, or the
+    tool that invoked the suite. A gate reaps what it started through
+    scripts/gate-reap.sh (exact path token, TERM then KILL) or a verified pid.
   * a `pkill -f "$VAR"` whose variable could be EMPTY: `pkill -f ""` matches every
     process on the machine, so such a pattern needs a guard that refuses to run
     when the variable has nothing in it. Not hypothetical tidiness - the cleanup
@@ -58,9 +60,6 @@ KILLED = re.compile(r"kill\b|pkill\b|wait\b")
 WAIT_BARE = re.compile(r"^\s*wait\s*$")
 WHILE_TRUE = re.compile(r"^\s*while\s+(true|:)\b")
 BROAD_KILL = re.compile(r"\b(pkill|killall)\b[^\n]*")
-# a kill pattern is scoped when it names this gate's own temp path: a
-# moonflux-<gate> name, /tmp, a *_DIR/*_WORK style variable, or an e2e- script
-SCOPED = re.compile(r"(moonflux-|/tmp/|\$[A-Za-z_]+|e2e-)")
 
 
 PKILL_VAR = re.compile(r"pkill\b[^\n]*?-f\s+\"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
@@ -121,14 +120,17 @@ def audit(path: pathlib.Path) -> list[str]:
                 f"{path}:{number}: `while true` — an unbounded loop in a gate can "
                 f"hang the suite; bound it by count or a deadline"
             )
-        # 3. a kill pattern that is not scoped to this gate's own temp path
+        # 3. name-based process killing is banned outright. "Scoped" by a temp
+        # path was never ownership: pkill -f is a regex over every command
+        # line, and the 2026-12-29 desktop crash came from a kill(-1) broadcast
+        # in the runner — the same class of "not actually my process" signal.
+        # Use scripts/gate-reap.sh with GATE_REAP_TARGET, or a verified pid.
         for match in BROAD_KILL.finditer(stripped):
-            command = stripped[match.start():]
-            if not SCOPED.search(command):
-                problems.append(
-                    f"{path}:{number}: unscoped `{match.group(1)}` — it can kill "
-                    f"processes this gate did not start: {line.strip()[:70]}"
-                )
+            problems.append(
+                f"{path}:{number}: `{match.group(1)}` matches by process name, not "
+                f"ownership — use scripts/gate-reap.sh (GATE_REAP_TARGET=...) or a "
+                f"verified pid: {line.strip()[:70]}"
+            )
     # 4. background processes need a cleanup trap (and some kill/wait)
     if any(BACKGROUND.search(ln.split("#", 1)[0]) for ln in lines):
         if not TRAP_EXIT.search(text):
@@ -159,6 +161,17 @@ def audit_suite(root: pathlib.Path) -> list[str]:
             f"{gates}: no `set -m` — steps no longer run in their own process "
             f"group, so a hung step can only be killed by its own pid"
         )
+    # Enabling job control inside the background subshell is too late: bash has
+    # already forked that subshell into the shell's process group. The old
+    # `( set -m; exec ... ) &` looked correct and left the child's pgid equal
+    # to the shell's, so `kill -TERM -$pid` failed. It must be enabled in the
+    # parent BEFORE the fork.
+    live_lines = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+    if re.search(r"\(\s*set -m\s*;", live_lines):
+        problems.append(
+            f"{gates}: `set -m` is inside the background subshell — it is too "
+            f"late to give the step its own process group; enable it before the fork"
+        )
     if "MOONFLUX_GATES_STEP_TIMEOUT" not in text:
         problems.append(f"{gates}: no per-step watchdog — a hung gate stalls the suite")
     if "</dev/null" not in text:
@@ -171,6 +184,7 @@ def audit_suite(root: pathlib.Path) -> list[str]:
         "scripts/gates-bg.sh",
         "scripts/resource-watch.sh",
         "scripts/run-watched.sh",
+        "scripts/gate-reap.sh",
         "scripts/audit-gate-hygiene.py",
         "AGENT.md",
     ]:
@@ -215,7 +229,7 @@ def main(argv: list[str]) -> int:
         print(f"\naudit-gate-hygiene: {len(problems)} risk(s) in {len(files)} gate(s)")
         return 1
     print(f"audit-gate-hygiene: {len(files)} gate(s) clean "
-          f"(no stdin reads, no unbounded waits/loops, no unscoped kills, "
+          f"(no stdin reads, no unbounded waits/loops, no pkill/killall, "
           f"background processes have cleanup)")
     return 0
 

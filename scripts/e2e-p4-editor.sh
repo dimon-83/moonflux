@@ -40,7 +40,7 @@ cleanup() {
   # variable. This cleanup can run on a CI runner shared with the runner
   # agent itself, so an empty pattern is a machine-wide kill.
   [ -n "$WORK" ] || return 0
-  pkill -f "$WORK" 2>/dev/null || true
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
 }
 trap cleanup EXIT
 BROKER_PORT="${MOONFLUX_P4_BROKER_PORT:-19421}"

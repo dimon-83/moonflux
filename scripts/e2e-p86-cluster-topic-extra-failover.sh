@@ -22,7 +22,7 @@ fail() { echo "E2E-P86-CLUSTER-TOPIC-EXTRA-FAILOVER FAIL: $*" >&2; exit 1; }
 pass() { echo "E2E-P86-CLUSTER-TOPIC-EXTRA-FAILOVER PASS: $*"; PASS=$((PASS + 1)); }
 cleanup() {
   [ -n "$RUN_PID" ] && kill -9 "$RUN_PID" 2>/dev/null || true
-  [ -n "$WORK" ] && { pkill -9 -f "$WORK" 2>/dev/null || true; sleep 0.2; rm -rf "$WORK"; }
+  [ -n "$WORK" ] && { GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"; sleep 0.2; rm -rf "$WORK"; }
 }
 trap cleanup EXIT
 

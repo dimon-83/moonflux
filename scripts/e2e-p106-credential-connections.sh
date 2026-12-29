@@ -38,6 +38,7 @@ PORT="$(grep "moonflux serve listening" "$WORK/serve.log" | sed -E 's/.*127\.0\.
 
 python3 - "$PORT" "$ROOT/scripts" <<'PY' || fail "1-3: per-credential connection cap behaved wrongly"
 import sys, time
+sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[2])
 import mfs_probe as p
 port = int(sys.argv[1])

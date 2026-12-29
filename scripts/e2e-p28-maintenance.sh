@@ -37,7 +37,8 @@ pass() { echo "E2E-P28 PASS: $*"; }
 PIDS=()
 cleanup() {
   for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
-  pkill -f "moonflux-p28-maintenance" 2>/dev/null || true
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
+  rm -rf "$WORK"
 }
 trap 'cleanup' EXIT
 

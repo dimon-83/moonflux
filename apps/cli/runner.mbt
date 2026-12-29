@@ -242,8 +242,35 @@ fn desired_names(
 }
 
 ///|
+/// A non-negative integer resource-limit flag for runner children (0 = no
+/// limit). Refused by name on bad input rather than silently meaning unlimited.
+fn runner_limit_flag(flags : Flags, name : String) -> Int32 {
+  match flags.get(name) {
+    None => 0
+    Some(text) =>
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
+        Ok(n) if n >= 0 => n
+        _ =>
+          fail("runner: --\{name} expects a non-negative integer, got \{text}")
+      }
+  }
+}
+
+///|
 fn cmd_runner(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  // Resource limits apply to every spawned task child (in the forked child,
+  // before exec), never to the runner process itself. 0 = unlimited.
+  let child_cpu_seconds = runner_limit_flag(flags, "max-child-cpu-seconds")
+  let child_open_files = runner_limit_flag(flags, "max-child-open-files")
+  let child_memory_mb = runner_limit_flag(flags, "max-child-memory-mb")
+  cli_set_child_limits(child_cpu_seconds, child_open_files, child_memory_mb)
+  if child_cpu_seconds > 0 || child_open_files > 0 || child_memory_mb > 0 {
+    warn(
+      "runner: task child limits: cpu=\{child_cpu_seconds}s open_files=\{child_open_files} memory=\{child_memory_mb}MB (0 = unlimited)\n",
+    )
+  }
   let data_dir = flags.require("data-dir")
   let cli = match flags.get("cli") {
     Some(p) => p
@@ -344,7 +371,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
         )
       }
       let pid = spawn_task(cli, task.name, data_dir, control, link)
-      if pid < 0 {
+      if pid <= 0 {
         fail("runner: could not spawn task \{task.name}")
       }
       warn("runner: started \{task.name} (pid \{pid})\n")
@@ -363,7 +390,14 @@ fn cmd_runner(argv : Array[String]) -> Unit {
     if cli_term_requested() != 0 {
       warn("runner: signal received, stopping \{children.length()} task(s)\n")
       for c in children {
-        let _ = cli_kill(c.pid, 15)
+        // A child that was already reaped is recorded with pid -1. Passing
+        // that to kill(2) means kill(-1, SIGTERM): a BROADCAST to every
+        // process this user may signal — including the terminal, the CI
+        // runner and the desktop client. Signal only a pid that is still a
+        // live child of ours.
+        if c.pid > 0 {
+          let _ = cli_kill(c.pid, 15)
+        }
       }
       break
     }
@@ -493,6 +527,11 @@ fn cmd_runner(argv : Array[String]) -> Unit {
     }
     for i in 0..<children.length() {
       let c = children[i]
+      // -1 is the "no live child" sentinel. waitpid(-1, …) would reap ANY
+      // child of this process, so it must never be passed back to cli_reap.
+      if c.pid <= 0 {
+        continue
+      }
       let reap = cli_reap(c.pid)
       if reap > 0L {
         let code = reap - 1L
@@ -507,7 +546,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
           }
         } else if should_restart(c.restart, code) {
           let pid = spawn_task(cli, c.name, data_dir, control, link)
-          if pid >= 0 {
+          if pid > 0 {
             warn("runner: \{c.name} exited (\{code}), restarted (pid \{pid})\n")
             children[i] = Child::{
               name: c.name,

@@ -44,7 +44,7 @@ cleanup() {
   # variable. This cleanup can run on a CI runner shared with the runner
   # agent itself, so an empty pattern is a machine-wide kill.
   [ -n "$WORK" ] || return 0
-  pkill -9 -f "$WORK" 2>/dev/null
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
   sleep 0.3
   # VERIFY the release and say so when it did not happen (iron rule 1): a
   # survivor keeps heartbeating a worker into the next run's control plane, which

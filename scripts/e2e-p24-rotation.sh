@@ -31,7 +31,7 @@ SC_PORT="${MOONFLUX_P24_SC_PORT:-19712}"
 PIDS=()
 cleanup() {
   for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
-  pkill -f "moonflux-p24-rotation" 2>/dev/null || true
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
 }
 trap 'cleanup; if [ "${MOONFLUX_KEEP:-0}" = "1" ]; then echo "keeping $WORK"; else rm -rf "$WORK"; fi' EXIT
 
@@ -70,7 +70,7 @@ gen_cert() { # $1 = ca prefix, $2 = leaf name -> CA + signed server cert
   [ -s "$WORK/$2.pem" ] || fail "certificate generation failed for $2"
 }
 
-pkill -f "moonflux-p24-rotation" 2>/dev/null || true
+GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
 sleep 1
 mkdir -p "$WORK/serve" "$WORK/sc"
 

@@ -30,7 +30,7 @@ cleanup() {
   # `pkill -f ""` matches EVERY process: refuse to run with nothing in the
   # variable. This cleanup can run on a CI runner shared with the runner agent.
   [ -n "$WORK" ] || return 0
-  pkill -9 -f "$WORK" 2>/dev/null
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
   sleep 0.3
   if pgrep -f "$WORK" > /dev/null 2>&1; then
     echo "WARNING: process(es) survived cleanup, still referencing $WORK:" >&2
@@ -115,7 +115,7 @@ grep -q "run-start" "$WORK/remote.logs" ||
 pass "2. **`task logs --remote <sc>` 读到内容**（控制面给 leader，记录在数据节点）"
 
 # ---- 3. the boundary this slice buys: the node can be gone ---------------
-pkill -9 -f "runner --data-dir $WORK/plant" 2>/dev/null
+GATE_REAP_MATCH="runner --data-dir" GATE_REAP_TARGET="$WORK/plant" "$ROOT/scripts/gate-reap.sh"
 sleep 1
 pgrep -f "runner --data-dir $WORK/plant" > /dev/null 2>&1 &&
   fail "3: the runner did not go away"

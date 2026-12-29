@@ -23,8 +23,11 @@ What that means concretely, with the failure each item has already caused here:
    Wait on a pid you started, bound every loop by count or deadline.
 3. **Never leave a child behind.** Every background process must be reaped on
    every exit path, including failure — a `trap ... EXIT` that kills what the
-   script started, scoped to the script's own temp path (an unscoped `pkill` can
-   kill something it did not start, including the tool that invoked the suite).
+   script started, scoped to the script's own temp path. Reap through
+   `scripts/gate-reap.sh` with `GATE_REAP_TARGET` (an exact path token, TERM
+   then KILL) or a verified pid; **never `pkill`/`killall`** — those match a
+   process name, not ownership, and can hit a recycled pid, a concurrent run of
+   the same gate, or the tool that invoked the suite.
    A survivor that inherited the caller's stdout keeps that pipe open, so the
    caller waits on a pipe held by a daemon it never started. That is exactly how
    "a gate hung" and "the client died" turned out to be one event. MEASURED AGAIN
@@ -55,15 +58,27 @@ What that means concretely, with the failure each item has already caused here:
    and clean up explicitly when verification fails.
 8. **Prefer bounded to patient.** A timeout is a budget: a step that hangs must
    be reaped whole (its own process group), recorded as failed, and explained.
+9. **Signal only a process you can name.** `kill(0, sig)` addresses this
+   process's whole group and `kill(-1, sig)` every process the user may signal.
+   A reaped-child sentinel of `-1` must never reach `kill(2)`. MEASURED
+   (2026-12-29): p48's final leg left the runner holding a reaped child recorded
+   as `pid=-1`; the runner's SIGTERM handler signalled every child without
+   checking `pid > 0`, so `kill(-1, 15)` broadcast SIGTERM to the user's
+   processes and killed the desktop client's renderer in the same second the
+   gate passed. Guard every signal target (`pid > 0`) at the call site and at
+   the FFI boundary; `waitpid(-1, ...)` has the same "any process" hazard for
+   reaping. Use signal 0 in tests to probe the guard without delivering a signal.
 
 **Enforced by, not by good intentions:**
 `scripts/gates-bg.sh` (fully detached launch, returns immediately),
 `scripts/resource-watch.sh` (out-of-process sampling: free memory, swap, process
 count, and the CLIENTS' resident size as well as the workload's),
 `scripts/audit-gate-hygiene.py` (static: unredirectioned `read`, unbounded waits,
-background processes without a cleanup trap, unscoped kills) and the per-step
-process group plus watchdog in `scripts/gates.sh`. The hygiene audit runs in the
-suite's static section, and both CI and the full run must stay green.
+background processes without a cleanup trap, any `pkill`/`killall`) and the
+per-step process group plus watchdog in `scripts/gates.sh`. The hygiene audit
+runs in the suite's static section, and both CI and the full run must stay green.
+The runner's positive-pid guard is pinned by `apps/cli/runner_wbtest.mbt` (signal
+0 only).
 
 ## Rule 2: documentation languages
 

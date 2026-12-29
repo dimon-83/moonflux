@@ -38,6 +38,51 @@ if [ -z "$LOGDIR" ]; then
 fi
 mkdir -p "$LOGDIR"
 
+# Report-only per-step resource accounting (off by default). `time -l` on
+# macOS/BSD, `time -v` on GNU: each step's resource record goes beside its log
+# (the gate's own log stays clean) and one RES line is printed after PASS/FAIL.
+RESOURCE="${MOONFLUX_GATES_RESOURCE:-0}"
+RESOURCE_FLAG=""
+if [ "$RESOURCE" = "1" ] && [ -x /usr/bin/time ]; then
+  if [ "$(uname -s)" = "Darwin" ]; then
+    RESOURCE_FLAG="-l"
+  else
+    RESOURCE_FLAG="-v"
+  fi
+fi
+
+# Keep the last N gate log dirs (default 20) so repeated local/CI runs do not
+# grow /tmp forever. The current run's dir is never removed.
+KEEP_LOGS="${MOONFLUX_GATES_KEEP_LOGS:-20}"
+case "$KEEP_LOGS" in
+  ''|*[!0-9]*) KEEP_LOGS=20 ;;
+esac
+if [ "$KEEP_LOGS" -gt 0 ]; then
+  kept=0
+  for old_dir in $(ls -dt /tmp/moonflux-gates.* 2>/dev/null); do
+    kept=$((kept + 1))
+    if [ "$kept" -gt "$KEEP_LOGS" ] && [ "$old_dir" != "$LOGDIR" ]; then
+      rm -rf -- "$old_dir"
+    fi
+  done
+fi
+
+report_resources() { # $1 = log path, $2 = label, $3 = elapsed seconds
+  local logfile="$1" label="$2" elapsed="$3" rss_mb=""
+  [ -n "$RESOURCE_FLAG" ] || return 0
+  [ -f "$logfile.time" ] || return 0
+  if [ "$RESOURCE_FLAG" = "-l" ]; then
+    rss_mb="$(awk '/maximum resident set size/ {printf "%.0f", $1 / 1048576}' \
+      "$logfile.time" | tail -1)"
+  else
+    rss_mb="$(awk -F: '/Maximum resident set size/ {printf "%.0f", $2 / 1024}' \
+      "$logfile.time" | tail -1)"
+  fi
+  [ -n "$rss_mb" ] &&
+    printf 'RES   %-40s %4ss  peak_rss=%sMB (report-only)\n' \
+      "$label" "$elapsed" "$rss_mb"
+}
+
 # A foreground terminal is how a caller gets exposed to every pipe a leaked gate
 # spawns (AGENT.md rule 1): the caller waits for a pipe held by a daemon it never
 # started. CI has no TTY and must keep working, so this is a nudge, not a
@@ -55,10 +100,40 @@ step() { # $1 = label, rest = command
   local slug log start elapsed
   slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-60)"
   log="$LOGDIR/$slug.log"
+  # Optional resource cap for heavy E2E gates on Linux (RLIMIT_AS is not
+  # reliably enforceable on macOS): ulimit -v in KB before exec. Opt-in via
+  # MOONFLUX_GATES_HEAVY_MEM_MB (heavy gates) or MOONFLUX_GATES_STEP_MEM_MB
+  # (all steps); no limit when unset.
+  local mem_mb="" mem_kb=""
+  case "$label" in
+    *p15-bulk* | *p17-bench* | *p29-examples* | *p42-docker* | *p49-docker-cluster*)
+      mem_mb="${MOONFLUX_GATES_HEAVY_MEM_MB:-${MOONFLUX_GATES_STEP_MEM_MB:-}}"
+      ;;
+    *)
+      mem_mb="${MOONFLUX_GATES_STEP_MEM_MB:-}"
+      ;;
+  esac
+  case "$mem_mb" in
+    ''|*[!0-9]*) mem_mb="" ;;
+  esac
+  if [ -n "$mem_mb" ] && [ "$(uname -s)" = "Linux" ]; then
+    mem_kb=$((mem_mb * 1024))
+  fi
+  local limit="${MOONFLUX_GATES_STEP_TIMEOUT:-900}"
+  case "$label" in
+    *p15-bulk* | *p17-bench* | *p29-examples* | *p42-docker* | *p49-docker-cluster*)
+      limit="${MOONFLUX_GATES_HEAVY_TIMEOUT:-600}"
+      ;;
+  esac
+  local -a run_cmd
+  if [ -n "$RESOURCE_FLAG" ]; then
+    run_cmd=(/usr/bin/time "$RESOURCE_FLAG" -o "$log.time")
+  fi
+  run_cmd+=("$@")
   if [ "$VERBOSE" = "1" ]; then
     printf '\n=== %s ===\n' "$label"
     # pipefail (set above) makes the pipeline carry the STEP's status, not tee's
-    if "$@" 2>&1 | tee "$log"; then
+    if ( if [ -n "$mem_kb" ]; then ulimit -v "$mem_kb" 2>/dev/null || true; fi; exec "${run_cmd[@]}" ) 2>&1 | tee "$log"; then
       PASSED+=("$label")
     else
       FAILED+=("$label")
@@ -73,11 +148,13 @@ step() { # $1 = label, rest = command
   #     stdin/stdout. That inheritance is how a suite run becomes a hung terminal
   #     or a crashed client — the caller waits for a pipe that a daemon it never
   #     started still holds open.
-  #   * `set -m` in the subshell + a watchdog: each step is its own process
-  #     GROUP, so a step that hangs is reaped whole (`kill -- -PID`) instead of
-  #     leaving children behind to hold the pipes the step was handed. Measured
-  #     reason: a suite run that outlived its own tool call left the caller
-  #     waiting on exactly those pipes.
+  #   * `set -m` in the PARENT around the background launch + a watchdog: bash
+  #     puts a background job into its own process group only when job control
+  #     is already enabled at launch. `( set -m; exec ... ) &` is too late —
+  #     measured: the child's pgid stayed the shell's pgid and `kill -TERM -$pid`
+  #     failed, leaving grandchildren alive on timeout. Enabling it here (then
+  #     disabling it right after the fork to suppress job-status chatter) makes
+  #     the step's pgid == its pid, so the watchdog reaps the whole tree.
   # fd 3 is the CONSOLE, deliberately opened before stdout is sent to the log file
   # (`3>&1` must come first, or 3 would point into the log too). A gate may write a
   # BOUNDED progress line to >&3 — one per leg — and it reaches the CI job log as it
@@ -86,9 +163,12 @@ step() { # $1 = label, rest = command
   # upload cannot save the evidence; three runs of the full suite died inside p48
   # leaving nothing behind. Bounded by construction: a heartbeat per leg, not a
   # transcript.
-  ( set -m; "$@" ) 3>&1 </dev/null > "$log" 2>&1 &
+  set -m
+  ( if [ -n "$mem_kb" ]; then ulimit -v "$mem_kb" 2>/dev/null || true; fi; exec "${run_cmd[@]}" ) \
+    3>&1 </dev/null > "$log" 2>&1 &
   local pid=$!
-  local waited=0 status=0 limit="${MOONFLUX_GATES_STEP_TIMEOUT:-900}"
+  set +m
+  local waited=0 status=0
   while kill -0 "$pid" 2>/dev/null; do
     if [ "$waited" -ge "$limit" ]; then
       elapsed="$(( $(date +%s) - start ))"
@@ -100,6 +180,7 @@ step() { # $1 = label, rest = command
       sleep 2
       kill -9 -"$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null
       wait "$pid" 2>/dev/null
+      [ -n "$RESOURCE_FLAG" ] && report_resources "$log" "$label" "$elapsed"
       return
     fi
     sleep 1
@@ -117,10 +198,12 @@ step() { # $1 = label, rest = command
       tail -n 1 | tr -d '\r' | cut -c1-58)"
     [ -n "$preview" ] || preview="$(tail -n 1 "$log" | tr -d '\r' | cut -c1-58)"
     printf 'PASS  %-40s %4ss  %s\n' "$label" "$elapsed" "$preview"
+    report_resources "$log" "$label" "$elapsed"
   else
     FAILED+=("$label")
     printf 'FAIL  %-40s %4ss  %s\n' "$label" "$elapsed" "$log"
     tail -n "$TAIL_LINES" "$log" | sed 's/^/      | /'
+    report_resources "$log" "$label" "$elapsed"
   fi
 }
 
@@ -398,6 +481,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p106-credential-connections.sh" scripts/e2e-p106-credential-connections.sh
   # tenant grouping: shared request/connection quotas via auth.json tenants
   step "e2e-p107-tenant-quota.sh" scripts/e2e-p107-tenant-quota.sh
+  # runner child process limits (RLIMIT_CPU / NOFILE / best-effort memory)
+  step "e2e-p108-runner-limits.sh" scripts/e2e-p108-runner-limits.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

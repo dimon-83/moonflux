@@ -203,7 +203,7 @@ done
 pass "4. the state topic replicated to node B ($REPLICA entries): the state moved as a log, not as a file"
 
 # ---- 5. kill the pipeline, add the second half, resume on node B --------
-pkill -f "pipeline run --data-dir $A_DIR" 2>/dev/null || true
+GATE_REAP_MATCH="pipeline run --data-dir" GATE_REAP_TARGET="$A_DIR" "$ROOT/scripts/gate-reap.sh"
 sleep 0.3
 printf 'epsilon\nzeta\neta\ntheta\n' > "$WORK/second.txt"
 "$EXE" produce --topic "$EVENTS" --file "$WORK/second.txt" --remote "$LEADER" > /dev/null 2>&1 ||

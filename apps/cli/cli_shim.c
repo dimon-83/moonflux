@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <string.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 
 void mf_cli_flush(void) {
   fflush(stdout);
@@ -134,6 +135,59 @@ int mf_cli_term_requested(void) { return g_term_requested; }
  * standard error goes. Redirecting stderr is how a supervised task's diagnostics
  * reach the operator: the runner keeps them per task, and `task logs` can then
  * show a task's run-log events AND what the process itself said. */
+/* Resource limits for spawned task children (0 = leave unlimited). Stored in
+ * the supervisor and applied in the FORKED CHILD before execv, so the
+ * supervisor itself is never limited. CPU and open-file limits are POSIX; the
+ * address-space limit is set where RLIMIT_AS is supported and best-effort
+ * there (some platforms treat it loosely). */
+static int32_t g_child_cpu_seconds = 0;
+static int32_t g_child_open_files = 0;
+static int32_t g_child_memory_mb = 0;
+
+void mf_cli_set_child_limits(int32_t cpu_seconds, int32_t open_files, int32_t memory_mb) {
+  g_child_cpu_seconds = cpu_seconds < 0 ? 0 : cpu_seconds;
+  g_child_open_files = open_files < 0 ? 0 : open_files;
+  g_child_memory_mb = memory_mb < 0 ? 0 : memory_mb;
+}
+
+static void mf_cli_apply_child_limits(void) {
+#ifdef RLIMIT_CPU
+  if (g_child_cpu_seconds > 0) {
+    struct rlimit rl;
+    rl.rlim_cur = (rlim_t)g_child_cpu_seconds;
+    rl.rlim_max = (rlim_t)g_child_cpu_seconds;
+    (void)setrlimit(RLIMIT_CPU, &rl);
+  }
+#endif
+#ifdef RLIMIT_NOFILE
+  if (g_child_open_files > 0) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+      rlim_t want = (rlim_t)g_child_open_files;
+      if (want > rl.rlim_max) want = rl.rlim_max;
+      rl.rlim_cur = want;
+      (void)setrlimit(RLIMIT_NOFILE, &rl);
+    }
+  }
+#endif
+#ifdef RLIMIT_AS
+  if (g_child_memory_mb > 0) {
+    struct rlimit rl;
+    rl.rlim_cur = (rlim_t)g_child_memory_mb * 1024 * 1024;
+    rl.rlim_max = (rlim_t)g_child_memory_mb * 1024 * 1024;
+    (void)setrlimit(RLIMIT_AS, &rl);
+  }
+#endif
+#ifdef RLIMIT_DATA
+  if (g_child_memory_mb > 0) {
+    struct rlimit rl;
+    rl.rlim_cur = (rlim_t)g_child_memory_mb * 1024 * 1024;
+    rl.rlim_max = (rlim_t)g_child_memory_mb * 1024 * 1024;
+    (void)setrlimit(RLIMIT_DATA, &rl);
+  }
+#endif
+}
+
 static int32_t mf_cli_spawn_common(const uint8_t *prog, const uint8_t *argv_flat,
                                    const uint8_t *stderr_path) {
   pid_t pid = fork();
@@ -141,6 +195,7 @@ static int32_t mf_cli_spawn_common(const uint8_t *prog, const uint8_t *argv_flat
     return -1;
   }
   if (pid == 0) {
+    mf_cli_apply_child_limits();
     if (stderr_path != NULL && stderr_path[0] != '\0') {
       int fd = open((const char *)stderr_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
       if (fd >= 0) {
@@ -179,12 +234,29 @@ int32_t mf_cli_spawn_to(const uint8_t *prog, const uint8_t *argv_flat,
   return mf_cli_spawn_common(prog, argv_flat, stderr_path);
 }
 
-int mf_cli_kill(int32_t pid, int sig) { return kill((pid_t)pid, sig); }
+/* Signals are for a POSITIVE child pid only. kill(0, sig) targets this
+ * process's whole group and kill(-1, sig) targets every process of the user;
+ * both are catastrophic as cleanup. The runner records a reaped child as -1,
+ * and an unguarded signal loop therefore became a user-wide SIGTERM
+ * (2026-12-29: p48's last leg killed the desktop client's renderer this way).
+ * Refuse non-positive pids at the FFI boundary so no caller can broadcast by
+ * accident. */
+int mf_cli_kill(int32_t pid, int sig) {
+  if (pid <= 0) {
+    return -1;
+  }
+  return kill((pid_t)pid, sig);
+}
 
 /* Non-blocking reap. Returns 0 while the child still runs, -1 on error, and
  * (exit_code + 1) once it has exited (so "exited with 0" is 1, which the caller
  * subtracts). Signal deaths come back as 128 + signo, like a shell. */
 int64_t mf_cli_reap(int32_t pid) {
+  /* waitpid(0|-1, …) would wait on / reap arbitrary children of this process,
+   * not the child the caller named. The sentinel is not a pid. */
+  if (pid <= 0) {
+    return -1;
+  }
   int status;
   pid_t r = waitpid((pid_t)pid, &status, WNOHANG);
   if (r == 0) {

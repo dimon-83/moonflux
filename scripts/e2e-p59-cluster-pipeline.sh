@@ -28,7 +28,7 @@ cleanup() {
   # `pkill -f ""` matches EVERY process: refuse to run with nothing in the
   # variable. This cleanup can run on a CI runner shared with the runner agent.
   [ -n "$WORK" ] || return 0
-  pkill -9 -f "$WORK" 2>/dev/null
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
   sleep 0.3
   if pgrep -f "$WORK" > /dev/null 2>&1; then
     echo "WARNING: process(es) survived cleanup, still referencing $WORK:" >&2

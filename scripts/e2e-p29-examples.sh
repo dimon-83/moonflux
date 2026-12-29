@@ -108,7 +108,7 @@ cleanup() {
   for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
   # ports are the fallback: a child that was restarted by a command
   # substitution is adopted by init and no longer reachable by pid
-  pkill -f "moonflux-p29-examples" 2>/dev/null || true
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -361,7 +361,7 @@ check "16 window close summaries" "$WORK/16.out" "$EXAMPLES/15-word-counter/expe
 [ "$(wc -l < "$WORK/16.out" | tr -d ' ')" = "2" ] ||
   fail "case 16: expected exactly two summaries (the third window never closes)"
 "$EXE" consume --topic top-words --from 0 --data-dir "$DWC" 2>/dev/null | cut -f3,4 \
-  > "$WORK/16.acc"
+  | strip_ns > "$WORK/16.acc"
 check "16 open window accumulator" "$WORK/16.acc" "$EXAMPLES/15-word-counter/expected-accumulator.txt"
 grep -q "jam:1" "$WORK/16.acc" ||
   fail "case 16: the still-open window is not in the accumulator"
