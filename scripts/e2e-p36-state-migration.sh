@@ -226,7 +226,7 @@ for _ in $(seq 1 80); do
   sleep 0.25
 done
 "$EXE" consume --topic "$STATE" --remote "$LEADER" --from 0 2>/dev/null |
-  awk -F'\t' '$3 != "__moonflux_progress__" { seen[$3] = $4 } END { for (k in seen) print k"\t"seen[k] }' | sort > "$WORK/final.txt"
+  awk -F'\t' '{ k = $3; sub(/^__moonflux_op__\/[^\/]+\/[0-9]+\//, "", k); if (k != "__moonflux_progress__") seen[k] = $4 } END { for (k in seen) print k"\t"seen[k] }' | sort > "$WORK/final.txt"
 [ "$(wc -l < "$WORK/final.txt" | tr -d ' ')" = "8" ] ||
   { cat "$WORK/final.txt"; fail "6: expected eight words in the final state (a gap would show fewer)"; }
 while read -r word count; do

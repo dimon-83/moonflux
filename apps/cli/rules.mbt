@@ -497,6 +497,8 @@ fn apply_nodes_watermark(
             )
         }
         let mut collected : Array[@protocol.Record] = []
+        // per-node state namespace: same state topic, isolated key spaces
+        let ns = op_state_prefix(pipeline_name, idx)
         for piece in op_batches(current) {
           let keys = match state_batch_keys(piece) {
             Ok(keys) => keys
@@ -504,12 +506,12 @@ fn apply_nodes_watermark(
           }
           // one piece is one transaction: state in, records and state out
           let payload = @operator.encode_state_payload(
-            ctx.entries_for(keys),
+            ctx.entries_for_scoped(keys, ns),
             piece,
           )
           match (instance.process_state)(payload) {
             Ok((updates, out)) => {
-              let entries = match ctx.stage(updates) {
+              let entries = match ctx.stage_scoped(updates, ns) {
                 Ok(entries) => entries
                 Err(e) => return Err(e)
               }
@@ -538,12 +540,12 @@ fn apply_nodes_watermark(
               headers: [],
             }
             let payload = @operator.encode_state_payload(
-              ctx.watermark_entries(),
+              ctx.watermark_entries_scoped(ns),
               [wm_rec],
             )
             match (instance.process_state)(payload) {
               Ok((updates, out)) => {
-                let entries = match ctx.stage(updates) {
+                let entries = match ctx.stage_scoped(updates, ns) {
                   Ok(entries) => entries
                   Err(e) => return Err(e)
                 }

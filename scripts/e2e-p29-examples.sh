@@ -116,6 +116,11 @@ trap cleanup EXIT
 fail() { echo "E2E-P29-EXAMPLES FAIL: $*" >&2; exit 1; }
 pass() { echo "E2E-P29-EXAMPLES PASS: $*"; }
 
+# State topics store physical keys under the per-operator namespace
+# (__moonflux_op__/<task>/<node-index>/<guest-key>); the logical state key is
+# what the example expectations freeze, so strip the namespace before compare.
+strip_ns() { sed -E 's|^__moonflux_op__/[^/]+/[0-9]+/||'; }
+
 # Bounded wait for a streaming follower to produce `want` lines, then stop it.
 # A topic source never exits (catching up is Quiet, not Exhausted), so the gate
 # has to bound its own patience instead of waiting for the process.
@@ -369,7 +374,7 @@ DWC2="$WORK/p29-wordcounter-counts"
 "$EXE" pipeline run --data-dir "$DWC2" --spec "$EXAMPLES/15-word-counter/spec-counts.json" \
   > "$WORK/17.out" 2> "$WORK/17.err" || { cat "$WORK/17.err"; fail "case 17: counting half failed"; }
 check "17 running counts" "$WORK/17.out" "$EXAMPLES/15-word-counter/expected.txt"
-"$EXE" consume --topic word-counts --from 0 --data-dir "$DWC2" 2>/dev/null | cut -f3,4 | sort \
+"$EXE" consume --topic word-counts --from 0 --data-dir "$DWC2" 2>/dev/null | cut -f3,4 | strip_ns | sort \
   > "$WORK/17.state"
 check "17 state topic per word" "$WORK/17.state" "$EXAMPLES/15-word-counter/expected-state.txt"
 "$EXE" pipeline run --data-dir "$DWC2" --spec "$EXAMPLES/15-word-counter/spec-counts.json" \
@@ -392,7 +397,7 @@ DP="$WORK/p29-wordprobe"
 
 run_until_lines "$EXAMPLES/16-word-probe/spec-count.json" "$WORK/18.counts" 23 "$DP"
 check "18 per-word stream" "$WORK/18.counts" "$EXAMPLES/16-word-probe/expected-counts-stream.txt"
-"$EXE" consume --topic count-per-word --from 0 --data-dir "$DP" 2>/dev/null | cut -f3,4 | sort \
+"$EXE" consume --topic count-per-word --from 0 --data-dir "$DP" 2>/dev/null | cut -f3,4 | strip_ns | sort \
   > "$WORK/18.state"
 check "18 per-word state" "$WORK/18.state" "$EXAMPLES/16-word-probe/expected-state.txt"
 
@@ -437,7 +442,7 @@ pass "20. every affected account's balance, byte for byte, from the reference's 
 "$EXE" consume --topic account-balance --from 0 --data-dir "$DBANK" 2>/dev/null \
   | awk -F'	' '{last[$3]=$4} END {for (k in last) print k"\t"last[k]}' | sort > "$WORK/21.final"
 check "21 final balances" "$WORK/21.final" "$EXAMPLES/17-bank-processing/expected-final-balances.txt"
-"$EXE" consume --topic account-balance --from 0 --data-dir "$DBANK" 2>/dev/null | cut -f3,4 | sort > "$WORK/21.state"
+"$EXE" consume --topic account-balance --from 0 --data-dir "$DBANK" 2>/dev/null | cut -f3,4 | strip_ns | sort > "$WORK/21.state"
 check "21 state history" "$WORK/21.state" "$EXAMPLES/17-bank-processing/expected-state.txt"
 pass "21. the state topic saw every write, and converges to 770/2610 per account"
 
@@ -506,7 +511,7 @@ pass "27. the two location pipelines are disjoint and together cover the speedin
 "$EXE" pipeline run --data-dir "$DCAR" --spec "$EXAMPLES/19-car-processing/spec-color-windows.json" \
   > "$WORK/28.windows" 2> "$WORK/28.err" || { cat "$WORK/28.err"; fail "case 28: colour windows failed"; }
 check "28 colour window stream" "$WORK/28.windows" "$EXAMPLES/19-car-processing/expected-color-windows.txt"
-"$EXE" consume --topic count-by-color --from 0 --data-dir "$DCAR" 2>/dev/null | cut -f3,4 | sort \
+"$EXE" consume --topic count-by-color --from 0 --data-dir "$DCAR" 2>/dev/null | cut -f3,4 | strip_ns | sort \
   > "$WORK/28.state"
 check "28 colour window state" "$WORK/28.state" "$EXAMPLES/19-car-processing/expected-color-state.txt"
 grep -q "@1710432" "$WORK/28.state" || fail "case 28: the window start is not in the state key"
@@ -516,13 +521,13 @@ DCARS="$WORK/p29-car-plates"
 "$EXE" pipeline run --data-dir "$DCARS" --spec "$EXAMPLES/19-car-processing/spec-licenses.json" \
   > "$WORK/29.load" 2> "$WORK/29.err" || { cat "$WORK/29.err"; fail "case 29: license load failed"; }
 check "29 registered plates" "$WORK/29.load" "$EXAMPLES/19-car-processing/expected-licenses.txt"
-"$EXE" consume --topic license-plates --from 0 --data-dir "$DCARS" 2>/dev/null | cut -f3,4 | sort \
+"$EXE" consume --topic license-plates --from 0 --data-dir "$DCARS" 2>/dev/null | cut -f3,4 | strip_ns | sort \
   > "$WORK/29.table"
 check "29 license table rows" "$WORK/29.table" "$EXAMPLES/19-car-processing/expected-license-state.txt"
 "$EXE" pipeline run --data-dir "$DCARS" --spec "$EXAMPLES/19-car-processing/spec-stolen.json" \
   > "$WORK/29.stolen" 2> "$WORK/29.stolen.err" || { cat "$WORK/29.stolen.err"; fail "case 29: stolen check failed"; }
 check "29 stolen plate" "$WORK/29.stolen" "$EXAMPLES/19-car-processing/expected-stolen.txt"
-"$EXE" consume --topic license-plates --from 0 --data-dir "$DCARS" 2>/dev/null | cut -f3,4 | sort \
+"$EXE" consume --topic license-plates --from 0 --data-dir "$DCARS" 2>/dev/null | cut -f3,4 | strip_ns | sort \
   > "$WORK/29.after"
 diff -u "$WORK/29.table" "$WORK/29.after" ||
   fail "case 29: the stolen-plate check wrote to the table it was checking"
@@ -541,7 +546,7 @@ check "30 vehicle-speed stream" "$WORK/30.stream" "$EXAMPLES/20-helsinki-transit
 grep -q "avg_speed" "$WORK/30.stream" || fail "case 30: the average field is missing"
 pass "30. the three incomplete events are dropped and the other seven get a running average per vehicle@window"
 
-"$EXE" consume --topic vehicle-speed --from 0 --data-dir "$DHEL" 2>/dev/null | cut -f3,4 | sort \
+"$EXE" consume --topic vehicle-speed --from 0 --data-dir "$DHEL" 2>/dev/null | cut -f3,4 | strip_ns | sort \
   > "$WORK/31.state"
 check "31 vehicle window state" "$WORK/31.state" "$EXAMPLES/20-helsinki-transit/expected-state.txt"
 grep -q "^1271@1748558765000	27.41,2$" "$WORK/31.state" ||
@@ -560,7 +565,7 @@ grep -q '"key":"ZoneA@' "$WORK/32.stream" || fail "case 32: the zone window key 
 grep -q '"avg_tip"' "$WORK/32.stream" || fail "case 32: the average field is missing"
 pass "32. eight trips land in their zone@30s windows and report the running average tip"
 
-"$EXE" consume --topic pu-tips --from 0 --data-dir "$DNY" 2>/dev/null | cut -f3,4 | sort \
+"$EXE" consume --topic pu-tips --from 0 --data-dir "$DNY" 2>/dev/null | cut -f3,4 | strip_ns | sort \
   > "$WORK/33.state"
 check "33 zone window state" "$WORK/33.state" "$EXAMPLES/21-ny-transit/expected-state.txt"
 grep -q "^ZoneA@1710432750000	8,2$" "$WORK/33.state" ||
@@ -606,7 +611,7 @@ grep -q "^0	{\"sensor\":\"SF\",\"temperature\":47}$" "$WORK/36.table" ||
   { cat "$WORK/36.table"; fail "case 36: the second write for id 0 did not win"; }
 pass "36. the sample data's four rows land in a three-row table, with the last write per key winning"
 
-"$EXE" consume --topic temperature --from 0 --data-dir "$DUS" 2>/dev/null | cut -f3,4 > "$WORK/37.history"
+"$EXE" consume --topic temperature --from 0 --data-dir "$DUS" 2>/dev/null | cut -f3,4 | strip_ns > "$WORK/37.history"
 check "37 write history" "$WORK/37.history" "$EXAMPLES/23-update-state/expected-state-history.txt"
 [ "$(wc -l < "$WORK/37.history" | tr -d ' ')" = "3" ] ||
   fail "case 37: expected one write per key (three), not one per record"
@@ -703,7 +708,7 @@ DDD="$WORK/p29-dedupe"
 check "42 windowed dedupe" "$WORK/42.out" "$EXAMPLES/26-dedupe/expected-windowed.txt"
 [ "$(wc -l < "$WORK/42.out" | tr -d ' ')" = "5" ] ||
   fail "case 42: expected 7 events to yield 5 (one duplicate per window dropped)"
-"$EXE" consume --topic dedupe-windowed --from 0 --data-dir "$DDD" 2>/dev/null | cut -f3,4 | sort \
+"$EXE" consume --topic dedupe-windowed --from 0 --data-dir "$DDD" 2>/dev/null | cut -f3,4 | strip_ns | sort \
   > "$WORK/42.state"
 check "42 windowed dedupe state" "$WORK/42.state" "$EXAMPLES/26-dedupe/expected-windowed-state.txt"
 grep -q "^u1@1700000020000	1$" "$WORK/42.state" ||
@@ -715,7 +720,7 @@ pass "42. dedupe kept the first record per (user, window) and the window is visi
 check "43 permanent dedupe" "$WORK/43.out" "$EXAMPLES/26-dedupe/expected-forever.txt"
 [ "$(wc -l < "$WORK/43.out" | tr -d ' ')" = "3" ] ||
   fail "case 43: without a window, the second window's repeats must also be dropped"
-"$EXE" consume --topic dedupe-forever --from 0 --data-dir "$WORK/p29-dedupe-forever" 2>/dev/null | cut -f3,4 | sort \
+"$EXE" consume --topic dedupe-forever --from 0 --data-dir "$WORK/p29-dedupe-forever" 2>/dev/null | cut -f3,4 | strip_ns | sort \
   > "$WORK/43.state"
 check "43 permanent dedupe state" "$WORK/43.state" "$EXAMPLES/26-dedupe/expected-forever-state.txt"
 "$EXE" pipeline run --data-dir "$WORK/p29-dedupe-nokey" --spec "$EXAMPLES/26-dedupe/spec-nokey.json" \

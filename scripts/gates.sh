@@ -380,6 +380,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p97-content-anchor.sh" scripts/e2e-p97-content-anchor.sh
   # versioned release archive: install, upgrade, rollback, checksum
   step "e2e-p98-release-install.sh" scripts/e2e-p98-release-install.sh
+  # per-operator state namespaces (shared state topic isolation)
+  step "e2e-p99-state-namespace.sh" scripts/e2e-p99-state-namespace.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -25,6 +25,22 @@ const DEFAULT_STATE_VIEW_KEYS : Int32 = 100000
 const HOST_STATE_PREFIX : String = "__moonflux_host__/"
 
 ///|
+/// Per-operator state namespace prefix. Guest state is stored under
+/// `<OP_STATE_PREFIX><pipeline>/<node-index>/<guest-key>` so two stateful
+/// nodes sharing a state topic (or a node whose key space overlaps another's)
+/// no longer read or overwrite each other's rows. The guest still sees its
+/// own business keys unchanged — the host adds and strips this prefix.
+const OP_STATE_PREFIX : String = "__moonflux_op__/"
+
+///|
+/// The namespace for one stateful node: pipeline (task) name + chain index.
+/// Stable for a given applied chain; reordering stateful nodes is a state
+/// migration, not a silent reinterpretation.
+fn op_state_prefix(pipeline_name : String, node_index : Int32) -> String {
+  "\{OP_STATE_PREFIX}\{pipeline_name}/\{node_index}/"
+}
+
+///|
 fn state_view_cap() -> Int32 {
   match @env.get_env_var("MOONFLUX_STATE_KEYS") {
     Some(text) =>
@@ -212,6 +228,27 @@ fn StateContext::entries_for(
 }
 
 ///|
+/// Scoped variants for a stateful node: the guest sees/returns raw keys, the
+/// view and the state topic hold prefixed physical keys. Lookup never falls
+/// back to unprefixed legacy keys — a namespace that silently shares old rows
+/// would be the bug this exists to prevent.
+fn StateContext::entries_for_scoped(
+  self : StateContext,
+  keys : Array[String],
+  prefix : String,
+) -> Array[@operator.StateEntry] {
+  let out : Array[@operator.StateEntry] = []
+  for k in keys {
+    match self.view.get("\{prefix}\{k}") {
+      Some(value) =>
+        out.push(@operator.StateEntry::{ key: @utf8.encode(k), value, })
+      None => ()
+    }
+  }
+  out
+}
+
+///|
 /// One host-owned state value by key (used to restore extra topic cursors).
 fn StateContext::value(self : StateContext, key : String) -> Bytes? {
   self.view.get(key)
@@ -247,6 +284,30 @@ fn StateContext::watermark_entries(
   for key, value in self.view {
     if !key.has_prefix(HOST_STATE_PREFIX) && key != STATE_PROGRESS_KEY {
       pairs.push((key, value))
+    }
+  }
+  pairs.sort_by(fn(a, b) { a.0.compare(b.0) })
+  let out : Array[@operator.StateEntry] = []
+  for pair in pairs {
+    let (key, value) = pair
+    out.push(@operator.StateEntry::{ key: @utf8.encode(key), value, })
+  }
+  out
+}
+
+///|
+/// The watermark entries for ONE stateful node: only keys in its namespace,
+/// with the prefix stripped (the guest's keys). Fixes the previous behaviour
+/// where an explicit watermark handed every non-host state key in the shared
+/// topic to each watermark-capable aggregate node.
+fn StateContext::watermark_entries_scoped(
+  self : StateContext,
+  prefix : String,
+) -> Array[@operator.StateEntry] {
+  let pairs : Array[(String, Bytes)] = []
+  for key, value in self.view {
+    if key.has_prefix(prefix) {
+      pairs.push((key[prefix.length():].to_owned(), value))
     }
   }
   pairs.sort_by(fn(a, b) { a.0.compare(b.0) })
@@ -341,6 +402,48 @@ fn StateContext::stage(
     }
   }
   Ok(updates)
+}
+
+///|
+/// Stages a guest's state updates under its node namespace. Reserved keys are
+/// checked on the GUEST key before prefixing (otherwise `stage` would only see
+/// the prefixed form and let a guest forge host state under its namespace).
+fn StateContext::stage_scoped(
+  self : StateContext,
+  updates : Array[@operator.StateEntry],
+  prefix : String,
+) -> Result[Array[@operator.StateEntry], String] {
+  let scoped : Array[@operator.StateEntry] = []
+  for u in updates {
+    let key = match
+      (Ok(@utf8.decode(u.key[0:u.key.length()])) catch { e => Err(e) }) {
+      Ok(text) => text
+      Err(_) => return Err("the operator returned a non-UTF-8 state key")
+    }
+    if key.length() == 0 {
+      return Err("the operator returned an empty state key")
+    }
+    if key == STATE_PROGRESS_KEY {
+      return Err(
+        "the operator returned a state entry for \{STATE_PROGRESS_KEY}, which this runner reserves for its own progress",
+      )
+    }
+    if key.has_prefix(HOST_STATE_PREFIX) {
+      return Err(
+        "the operator returned host-reserved state key '\{key}'; guests cannot write \{HOST_STATE_PREFIX}* state",
+      )
+    }
+    if key.has_prefix(OP_STATE_PREFIX) {
+      return Err(
+        "the operator returned reserved state key '\{key}'; guests cannot write \{OP_STATE_PREFIX}* state",
+      )
+    }
+    scoped.push(@operator.StateEntry::{
+      key: @utf8.encode("\{prefix}\{key}"),
+      value: u.value,
+    })
+  }
+  self.stage(scoped)
 }
 
 ///|

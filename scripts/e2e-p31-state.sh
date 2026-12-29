@@ -259,12 +259,13 @@ DW="$WORK/dWindow"
 # the same word in two windows counts 1,2 in the first and 1 in the second:
 # the windows are independent state entries, not one running total
 check_values "9 windowed counts" "$WORK/win1.out" "$(printf '1\n2\n1\n1')"
-"$EXE" consume --topic window-state --from 0 --data-dir "$DW" 2>/dev/null | cut -f3 | sort > "$WORK/win.keys"
+"$EXE" consume --topic window-state --from 0 --data-dir "$DW" 2>/dev/null | cut -f3 |
+  sed -E 's|^__moonflux_op__/[^/]+/[0-9]+/||' | sort > "$WORK/win.keys"
 check_values "9 window keys" "$WORK/win.keys" "$(printf 'cat@60000\nthe@0\nthe@60000')"
 # the first window's final total is its own entry, asserted by value: this
 # is what "each window is its own state" means in the topic
 "$EXE" consume --topic window-state --from 0 --data-dir "$DW" 2>/dev/null |
-  awk -F'	' '$3 == "the@0" { print $4 }' > "$WORK/the0.val"
+  awk -F'	' '$3 ~ /\/the@0$/ || $3 == "the@0" { print $4 }' > "$WORK/the0.val"
 check_values "9 the the@0 window total" "$WORK/the0.val" "2"
 pass "9. a tumbling keyer makes each window its own state entry, and the window start is readable in the key"
 
