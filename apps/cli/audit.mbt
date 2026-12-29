@@ -121,6 +121,23 @@ fn audit_deny_run(
 }
 
 ///|
+/// The same denial record for a scheduled-task boundary (task start/stop and
+/// the schedule list use the tenant's run prefix as their task namespace).
+fn audit_deny_task(
+  data_dir : String,
+  user : String,
+  role : String,
+  cmd : Int32,
+  task : String,
+  reason : String,
+) -> Unit {
+  audit_line(
+    data_dir,
+    "\"event\":\"deny\",\"user\":\"\{user}\",\"role\":\"\{role}\",\"cmd\":\{cmd},\"task\":\"\{task}\",\"decision\":\"deny\",\"reason\":\"\{reason}\"",
+  )
+}
+
+///|
 /// A topic lifecycle event (create/delete) — the declarations an
 /// operator would want on the incident timeline.
 fn audit_topic(
@@ -261,6 +278,46 @@ fn authorize_tenant_run(
         @auth.role_name(identity.role),
         cmd,
         run_id,
+        message,
+      )
+      Err((@client.ERR_FORBIDDEN, message))
+    }
+  }
+}
+
+///|
+/// Whether a scheduled task row belongs to the identity's optional run-name
+/// namespace. The same `run_prefix` that bounds run ids and tasks bounds the
+/// scheduling table, because its rows are those task names.
+fn tenant_task_allowed(identity : @auth.Identity?, task : String) -> Bool {
+  match identity {
+    None => true
+    Some(identity) => @auth.tenant_allows_run(identity, task)
+  }
+}
+
+///|
+/// The tenant boundary for task start/stop. The task set itself is global;
+/// a scoped credential may only flip a prefixed task's enabled bit.
+fn authorize_tenant_task(
+  identity : @auth.Identity?,
+  data_dir : String,
+  task : String,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  if tenant_task_allowed(identity, task) {
+    return Ok(())
+  }
+  match identity {
+    None => Ok(())
+    Some(identity) => {
+      let message = "\{identity.name} (\{@auth.role_name(identity.role)}) may not control task \{task}: it is outside tenant \{identity.tenant} (run prefix \{identity.run_prefix})"
+      audit_deny_task(
+        data_dir,
+        identity.name,
+        @auth.role_name(identity.role),
+        cmd,
+        task,
         message,
       )
       Err((@client.ERR_FORBIDDEN, message))

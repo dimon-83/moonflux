@@ -1557,8 +1557,15 @@ fn dispatch_control_frame(
           )
         }
       }
-    @client.CMD_SCHEDULE_LIST =>
-      Ok(@client.encode_schedule_rows(scheduler.rows))
+    @client.CMD_SCHEDULE_LIST => {
+      let visible : Array[@client.ScheduleRow] = []
+      for row in scheduler.rows {
+        if tenant_task_allowed(identity, row.task) {
+          visible.push(row)
+        }
+      }
+      Ok(@client.encode_schedule_rows(visible))
+    }
     // task start/stop --remote (P37-5b): the write half, one level up. The
     // flip lands in the cluster's document, the revision moves, and the
     // reconciliation does the rest — no worker is dialed (决策 20).
@@ -1566,32 +1573,36 @@ fn dispatch_control_frame(
       match @client.decode_task_enabled(frame.payload) {
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
         Ok((name, enabled)) =>
-          match asset.set_task_enabled(name, enabled) {
-            Ok((revision, names)) => {
-              note(
-                "task \{name}: enabled=\{enabled}; cluster task set now revision \{revision} (\{names.length()} task(s))",
-              )
-              audit_topic(
-                data_dir,
-                match identity {
-                  Some(identity) => Some(identity.name)
-                  None => None
-                },
-                name,
-                if enabled {
-                  "task start"
-                } else {
-                  "task stop"
-                },
-              )
-              Ok(
-                @client.encode_cluster_pipeline(@client.ClusterPipeline::{
-                  revision,
-                  document: "",
-                }),
-              )
-            }
-            Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+          match authorize_tenant_task(identity, data_dir, name, frame.cmd) {
+            Err(e) => Err(e)
+            Ok(_) =>
+              match asset.set_task_enabled(name, enabled) {
+                Ok((revision, names)) => {
+                  note(
+                    "task \{name}: enabled=\{enabled}; cluster task set now revision \{revision} (\{names.length()} task(s))",
+                  )
+                  audit_topic(
+                    data_dir,
+                    match identity {
+                      Some(identity) => Some(identity.name)
+                      None => None
+                    },
+                    name,
+                    if enabled {
+                      "task start"
+                    } else {
+                      "task stop"
+                    },
+                  )
+                  Ok(
+                    @client.encode_cluster_pipeline(@client.ClusterPipeline::{
+                      revision,
+                      document: "",
+                    }),
+                  )
+                }
+                Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+              }
           }
       }
     // online drain: an operator asks this control plane to hand a node's
