@@ -169,6 +169,7 @@ pub fn is_node_command(cmd : Int32) -> Bool {
   cmd == @client.CMD_HEARTBEAT ||
   cmd == @client.CMD_SYNC_FETCH ||
   cmd == @client.CMD_SYNC_ACK ||
+  cmd == @client.CMD_SYNC_DIGEST ||
   cmd == @client.CMD_CONFIRM ||
   cmd == @client.CMD_LEADER ||
   cmd == @client.CMD_CLUSTER_PIPELINE_FETCH ||

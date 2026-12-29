@@ -78,6 +78,8 @@ pub const CMD_SEGMENTS : Int32 = 26
 
 pub const CMD_SYNC_ACK : Int32 = 12
 
+pub const CMD_SYNC_DIGEST : Int32 = 43
+
 pub const CMD_SYNC_FETCH : Int32 = 11
 
 pub const CMD_TASK_ENABLED : Int32 = 42
@@ -174,6 +176,10 @@ pub fn decode_schedule_rows(Bytes) -> Result[Array[ScheduleRow], String]
 
 pub fn decode_sync_ack(Bytes) -> Result[SyncAck, String]
 
+pub fn decode_sync_digest_request(Bytes) -> Result[(PartitionRef, Int64, Int64), String]
+
+pub fn decode_sync_digest_response(Bytes) -> Result[SyncDigestResponse, String]
+
 pub fn decode_sync_request(Bytes) -> Result[SyncRequest, String]
 
 pub fn decode_sync_response(Bytes) -> Result[SyncResponse, String]
@@ -243,6 +249,10 @@ pub fn encode_runs(Array[RunRecord]) -> Bytes
 pub fn encode_schedule_rows(Array[ScheduleRow]) -> Bytes
 
 pub fn encode_sync_ack(SyncAck) -> Bytes
+
+pub fn encode_sync_digest_request(PartitionRef, Int64, Int64) -> Bytes
+
+pub fn encode_sync_digest_response(SyncDigestResponse) -> Bytes
 
 pub fn encode_sync_request(SyncRequest) -> Bytes
 
@@ -471,6 +481,12 @@ pub(all) struct SyncAck {
   chain_first_offset : Int64
   chain_digest : UInt32
   committed_divergence : Bool
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct SyncDigestResponse {
+  available : Bool
+  digest : UInt32
 }
 
 #derive(Eq, Show, @debug.Debug)

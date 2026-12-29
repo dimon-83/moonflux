@@ -1786,6 +1786,22 @@ struct PartitionHost {
   /// SYNC_ACK (an older leader rejects unknown trailing bytes after the
   /// anchor).
   mut peer_supports_chain : Bool
+  /// F4 digest-probe capability of the current leader: 0 = not tried yet,
+  /// 1 = answered a digest request, -1 = refused it (older leader). The
+  /// record-level probe is the fallback whenever this is not 1.
+  mut digest_probe : Int32
+  /// After a leader that could not build the chain answered `available:false`,
+  /// wait until this tick before asking again; the probe rounds in between
+  /// use the record-level walk (one call per tick is still the budget).
+  mut digest_next_try : Int32
+  /// A binary localization of the last common frame boundary is in progress
+  /// (F4). `locate_lo`/`locate_hi` index the boundary list: 0 is the empty
+  /// prefix at `locate_first`, i is the end of `chain_points[i-1]`.
+  mut locate_active : Bool
+  mut locate_first : Int64
+  mut locate_lo : Int32
+  mut locate_hi : Int32
+  mut locate_probes : Int32
   /// True when this replica's own content probe found a divergence inside
   /// the committed prefix: automatic rollback is refused and committed reads
   /// for this partition fail closed until an operator rebuilds the replica.
@@ -1834,6 +1850,13 @@ fn PartitionHost::new(
     chain_digest: 0U,
     chain_points: [],
     peer_supports_chain: false,
+    digest_probe: 0,
+    digest_next_try: 0,
+    locate_active: false,
+    locate_first: 0L,
+    locate_lo: 0,
+    locate_hi: 0,
+    locate_probes: 0,
     committed_divergence: false,
     diverged_replicas: [],
   }
@@ -2072,7 +2095,15 @@ fn PartitionHost::adopt_view(
   view : @client.PartitionView,
 ) -> Unit {
   let was_leader = self.is_leader()
+  let old_leader = self.leader_addr
   self.leader_addr = view.leader
+  if old_leader != view.leader {
+    // A different peer may be a different generation: retry the digest
+    // capability and abandon any localization that indexed the old chain.
+    self.digest_probe = 0
+    self.digest_next_try = 0
+    self.locate_active = false
+  }
   self.replicas = view.replicas
   self.nominated = view.nominated
   if self.is_leader() {
@@ -2136,6 +2167,167 @@ fn PartitionHost::sync_leader_leo(self : PartitionHost) -> Unit {
         Err(e) => note("warning: progress ledger: \{e}")
       }
     None => ()
+  }
+}
+
+///|
+/// F4: one prefix-digest probe. An equal digest at this follower's LEO proves
+/// the whole readable prefix identical in one call. Unequal starts a binary
+/// search over this follower's frame grid for the last common boundary (each
+/// probe is one `CMD_SYNC_DIGEST`). A frame-byte chain only builds while the
+/// frames are contiguous: a compaction that actually deleted records leaves
+/// offset holes, both sides then fail to build the chain and this probe
+/// declines — it must never call a legitimate compaction difference a
+/// divergence. Returns 1 when this tick was spent (a request was sent or the
+/// link was dropped), 0 when no call was made (the caller may walk a frame).
+fn PartitionHost::probe_digest(
+  self : PartitionHost,
+  pump : () -> Unit,
+  link : SyncLink,
+  log : @log.SegmentedLog,
+  my_leo : Int64,
+) -> Int32 {
+  let first = log.first_offset()
+  let local = match self.chain_digest_at(log, my_leo) {
+    Some(digest) => digest
+    None => return 0
+  }
+  let response = match
+    sync_digest(pump, link, self.topic, self.partition, first, my_leo) {
+    Ok(response) => response
+    Err(e) => {
+      if e.starts_with("rejected (code ") {
+        // An older leader's closed permission table / dispatcher refuses an
+        // unknown command. Remember it; the record-level probe takes over.
+        self.digest_probe = -1
+        return 1
+      }
+      link.close()
+      self.sync = None
+      return 1
+    }
+  }
+  if !response.available {
+    // The leader cannot build the same chain (compaction, a different first
+    // offset, or our LEO is past its end). Keep the capability, but skip one
+    // probe round so the record-level walk still runs.
+    self.digest_next_try = self.ticks + 2 * VERIFY_EVERY
+    return 1
+  }
+  self.digest_probe = 1
+  if response.digest == local {
+    return 1
+  }
+  if self.chain_points.length() == 0 {
+    return 1
+  }
+  self.locate_active = true
+  self.locate_first = self.chain_first
+  self.locate_lo = 0
+  self.locate_hi = self.chain_points.length()
+  self.locate_probes = 0
+  return 1
+}
+
+///|
+/// F4: one step of the binary localization. Boundary 0 is `locate_first`
+/// (the empty prefix); boundary i is the end of `chain_points[i-1]`. `lo` is
+/// known common, `hi` known divergent; converge to `hi - lo == 1`, whose
+/// lower boundary is the last common frame boundary. One request per tick.
+fn PartitionHost::locate_step(
+  self : PartitionHost,
+  pump : () -> Unit,
+  link : SyncLink,
+  log : @log.SegmentedLog,
+) -> Unit {
+  if !self.locate_active {
+    return
+  }
+  // A compaction/retention that moved the readable start invalidates the
+  // frame grid this search indexes. Abandon; the next probe round walks.
+  if self.chain_first != self.locate_first ||
+    self.locate_lo < 0 ||
+    self.locate_hi > self.chain_points.length() ||
+    self.locate_lo >= self.locate_hi {
+    self.locate_active = false
+    return
+  }
+  if self.locate_hi - self.locate_lo == 1 {
+    let base = if self.locate_lo == 0 {
+      self.locate_first
+    } else {
+      self.chain_points[self.locate_lo - 1].0
+    }
+    let probes = self.locate_probes
+    let before = log.high_watermark()
+    self.locate_active = false
+    if base < self.committed_from_leader {
+      // G5, now with the exact first divergent frame base: do not silently
+      // repair inside the announced committed prefix.
+      self.committed_divergence = true
+      self.last_acked = -1L
+      note(
+        "committed divergence: \{self.label()} holds different records at offset \{base} inside the committed prefix (hw \{self.committed_from_leader}); refusing automatic rollback and committed reads until operator recovery (prefix digest localization, \{probes} probe(s))",
+      )
+      self.send_ack(pump, link, log)
+      return
+    }
+    note(
+      "divergent prefix: \{self.label()} holds different records at offset \{base} than the leader (same length, different bytes)",
+    )
+    match log.truncate_to_boundary(base) {
+      Ok(report) => {
+        self.caught_up = false
+        self.last_acked = -1L
+        self.probe_base = base
+        self.tail_anchor_known = false
+        self.chain_first = 0L
+        self.chain_upto = 0L
+        self.chain_digest = 0U
+        self.chain_points = []
+        note(
+          "divergent prefix: rolled back \{self.label()} from \{before} to \{base} (dropped \{report.dropped_records} records, \{report.dropped_bytes} bytes; first mismatch at frame base \{base}; prefix digest localization, \{probes} probe(s))",
+        )
+      }
+      Err(e) => note("warning: cannot roll back a divergent prefix: \{e}")
+    }
+    return
+  }
+  let mid = (self.locate_lo + self.locate_hi) / 2
+  let point = self.chain_points[mid - 1]
+  let response = match
+    sync_digest(
+      pump,
+      link,
+      self.topic,
+      self.partition,
+      self.locate_first,
+      point.0,
+    ) {
+    Ok(response) => response
+    Err(e) => {
+      self.locate_active = false
+      if e.starts_with("rejected (code ") {
+        self.digest_probe = -1
+        return
+      }
+      link.close()
+      self.sync = None
+      return
+    }
+  }
+  if !response.available {
+    // The grid stopped being comparable; give up on the shortcut and let the
+    // record-level probe answer next time.
+    self.digest_probe = -1
+    self.locate_active = false
+    return
+  }
+  self.locate_probes = self.locate_probes + 1
+  if response.digest == point.1 {
+    self.locate_lo = mid
+  } else {
+    self.locate_hi = mid
   }
 }
 
@@ -2339,7 +2531,20 @@ fn PartitionHost::replicate_once(
   // same length but holds different bytes (errata E1); the probe is what
   // can, so it is the one place allowed to spend the round on content.
   self.ticks = self.ticks + 1
+  if self.locate_active {
+    // F4 localization: one digest probe per tick, no pull in between, until
+    // the last common frame boundary is found (or the grid is invalidated).
+    self.locate_step(pump, link, log)
+    return
+  }
   if my_leo > 0L && self.ticks % VERIFY_EVERY == 0 {
+    if self.digest_probe >= 0 &&
+      self.peer_supports_chain &&
+      self.ticks >= self.digest_next_try {
+      if self.probe_digest(pump, link, log, my_leo) != 0 {
+        return
+      }
+    }
     self.verify_prefix_once(pump, link, log, my_leo)
     return
   }
@@ -2563,6 +2768,36 @@ fn sync_fetch(
     Err(e) => return Err(e)
   }
   @client.decode_sync_response(payload)
+}
+
+///|
+/// F4: asks the leader for its prefix digest chain at one frame-end offset.
+/// It rides the same sync link (and the same one-call-per-tick budget) as the
+/// pull; an older leader refuses the unknown command and the caller falls
+/// back to the record-level probe.
+fn sync_digest(
+  pump : () -> Unit,
+  link : SyncLink,
+  topic : String,
+  partition : Int32,
+  first_offset : Int64,
+  offset : Int64,
+) -> Result[@client.SyncDigestResponse, String] {
+  let payload = match
+    link.call(
+      pump,
+      @client.CMD_SYNC_DIGEST,
+      @client.encode_sync_digest_request(
+        @client.PartitionRef::{ topic, partition, },
+        first_offset,
+        offset,
+      ),
+      PEER_CALL_TIMEOUT_MS,
+    ) {
+    Ok(payload) => payload
+    Err(e) => return Err(e)
+  }
+  @client.decode_sync_digest_response(payload)
 }
 
 ///|
@@ -3644,6 +3879,55 @@ fn dispatch_data_frame(
         supports_chain: request.supports_chain,
       }
       (@client.CMD_OK, @client.encode_sync_response(response))
+    }
+    @client.CMD_SYNC_DIGEST => {
+      // F4: answer with this leader's prefix digest at one frame end, or say
+      // it cannot be built (different first offset / compaction holes /
+      // not one of our frame ends). "Cannot answer" is not "we differ".
+      let parsed = match @client.decode_sync_digest_request(frame.payload) {
+        Ok(parsed) => parsed
+        Err(e) =>
+          return (
+            @client.CMD_ERR,
+            @client.encode_error(@client.ERR_BAD_PAYLOAD, e),
+          )
+      }
+      let (ref, first_offset, offset) = parsed
+      let host = match host_or_error(hosts, sc_addr, ref.topic, ref.partition) {
+        Ok(host) => host
+        Err(reply) => return reply
+      }
+      if !host.is_leader() {
+        return (
+          @client.CMD_ERR,
+          @client.encode_error(
+            @client.ERR_WRONG_ROLE,
+            "this node does not lead \{host.label()}; ask \{host.leader_addr}",
+          ),
+        )
+      }
+      let log = match host.open_log() {
+        Some(log) => log
+        None =>
+          return (
+            @client.CMD_ERR,
+            @client.encode_error(
+              @client.ERR_STORAGE,
+              "no log for \{host.label()}",
+            ),
+          )
+      }
+      host.sync_leader_leo()
+      let response = if host.chain_first != first_offset {
+        @client.SyncDigestResponse::{ available: false, digest: 0U, }
+      } else {
+        match host.chain_digest_at(log, offset) {
+          Some(digest) =>
+            @client.SyncDigestResponse::{ available: true, digest, }
+          None => @client.SyncDigestResponse::{ available: false, digest: 0U, }
+        }
+      }
+      (@client.CMD_OK, @client.encode_sync_digest_response(response))
     }
     @client.CMD_SYNC_ACK => {
       let ack = match @client.decode_sync_ack(frame.payload) {

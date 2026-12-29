@@ -70,6 +70,14 @@ pub const CMD_SYNC_FETCH = 11
 pub const CMD_SYNC_ACK = 12
 
 ///|
+/// A follower asking its leader for the leader's prefix digest chain at one
+/// frame-end offset. Additive: an older leader rejects a command it does not
+/// know (permitted table / dispatch), and the follower falls back to the
+/// per-frame probe. It exists so divergence can be *localized* in O(log n)
+/// probes instead of walking every frame (F4).
+pub const CMD_SYNC_DIGEST = 43
+
+///|
 /// Reads a partition's watermark pair (HW/LEO) from its leader.
 pub const CMD_OFFSET_INFO = 13
 
@@ -1298,6 +1306,108 @@ pub fn decode_sync_response(payload : Bytes) -> Result[SyncResponse, String] {
     frames,
     supports_chain,
   })
+}
+
+///|
+/// A leader-side answer for one `CMD_SYNC_DIGEST` probe: the prefix digest
+/// chain value at the requested frame end. `available` is false when the
+/// leader cannot build the same chain (its readable first offset differs, or
+/// compaction left holes / the offset is not one of its frame ends); the
+/// follower then falls back to the record-level probe. It is deliberately NOT
+/// an error: "I cannot answer this" is not "our prefixes differ".
+#derive(Debug, Eq, Show)
+pub(all) struct SyncDigestResponse {
+  available : Bool
+  digest : UInt32
+}
+
+///|
+pub fn encode_sync_digest_request(
+  partition : PartitionRef,
+  first_offset : Int64,
+  offset : Int64,
+) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  write_field(buf, partition.topic)
+  buf.write_leb128(partition.partition)
+  buf.write_int64_be(first_offset)
+  buf.write_int64_be(offset)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_sync_digest_request(
+  payload : Bytes,
+) -> Result[(PartitionRef, Int64, Int64), String] {
+  let reader = @codec.Reader::new(payload)
+  let topic = match read_field(reader) {
+    Ok(topic) => topic
+    Err(e) => return Err(e)
+  }
+  if !@spec.valid_topic_name(topic) {
+    return Err("invalid topic name '\{topic}'")
+  }
+  let partition = match reader.read_uleb128_len() {
+    Ok(partition) => partition
+    Err(_) => return Err("truncated partition index")
+  }
+  let first_offset = match reader.read_i64_be() {
+    Ok(first_offset) => first_offset
+    Err(_) => return Err("truncated chain first offset")
+  }
+  let offset = match reader.read_i64_be() {
+    Ok(offset) => offset
+    Err(_) => return Err("truncated digest offset")
+  }
+  if first_offset < 0L || offset < first_offset {
+    return Err("digest probe offsets must be ordered and non-negative")
+  }
+  // A probe is exactly these fields; trailing bytes would mean a sender and
+  // a receiver disagree about the message, so refuse rather than ignore.
+  if !reader.is_empty() {
+    return Err("trailing bytes after sync digest request")
+  }
+  Ok((PartitionRef::{ topic, partition, }, first_offset, offset))
+}
+
+///|
+pub fn encode_sync_digest_response(response : SyncDigestResponse) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  if response.available {
+    buf.write_byte((1).to_byte())
+    buf.write_uint_be(response.digest)
+  } else {
+    buf.write_byte((0).to_byte())
+  }
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_sync_digest_response(
+  payload : Bytes,
+) -> Result[SyncDigestResponse, String] {
+  let reader = @codec.Reader::new(payload)
+  let flag = match reader.read_byte() {
+    Ok(byte) => byte.to_int()
+    Err(_) => return Err("truncated digest response flag")
+  }
+  if flag == 0 {
+    if !reader.is_empty() {
+      return Err("trailing bytes after an unavailable digest response")
+    }
+    return Ok(SyncDigestResponse::{ available: false, digest: 0U, })
+  }
+  if flag != 1 {
+    return Err("malformed digest response flag")
+  }
+  let digest = match reader.read_u32_be() {
+    Ok(digest) => digest
+    Err(_) => return Err("truncated digest value")
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after sync digest response")
+  }
+  Ok(SyncDigestResponse::{ available: true, digest, })
 }
 
 ///|

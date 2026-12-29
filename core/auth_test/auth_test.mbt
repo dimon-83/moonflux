@@ -114,6 +114,7 @@ test "node commands are node-only: forging a watermark is not a privilege" {
     @client.CMD_HEARTBEAT,
     @client.CMD_SYNC_FETCH,
     @client.CMD_SYNC_ACK,
+    @client.CMD_SYNC_DIGEST,
     @client.CMD_CONFIRM,
   ]
   for cmd in node_only {

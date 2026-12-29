@@ -133,3 +133,55 @@ test "task enabled round-trip and byte bounds" {
   truncated.write_byte(b'\x02')
   assert_true(decode_task_enabled(truncated.to_bytes()) is Err(_))
 }
+
+///|
+test "sync digest probe round-trips, and malformed shapes are refused" {
+  let ref = PartitionRef::{ topic: "events", partition: 1, }
+  let request = encode_sync_digest_request(ref, 10L, 42L)
+  match decode_sync_digest_request(request) {
+    Ok((got, first, offset)) => {
+      assert_eq(got.topic, "events")
+      assert_eq(got.partition, 1)
+      assert_eq(first, 10L)
+      assert_eq(offset, 42L)
+    }
+    Err(e) => abort("digest request did not decode: \{e}")
+  }
+  // ordered, non-negative offsets only
+  assert_true(
+    decode_sync_digest_request(encode_sync_digest_request(ref, 10L, 9L))
+    is Err(_),
+  )
+  assert_true(
+    decode_sync_digest_request(encode_sync_digest_request(ref, -1L, 0L))
+    is Err(_),
+  )
+  // trailing bytes are a disagreement, not something to ignore
+  let extended = @buffer.Buffer::Buffer()
+  extended.write_bytes(request)
+  extended.write_byte(b'\x00')
+  assert_true(decode_sync_digest_request(extended.to_bytes()) is Err(_))
+
+  let available = encode_sync_digest_response(SyncDigestResponse::{
+    available: true,
+    digest: 0xDEADBEEFU,
+  })
+  match decode_sync_digest_response(available) {
+    Ok(response) => {
+      assert_true(response.available)
+      assert_eq(response.digest, 0xDEADBEEFU)
+    }
+    Err(e) => abort("available digest response did not decode: \{e}")
+  }
+  let unavailable = encode_sync_digest_response(SyncDigestResponse::{
+    available: false,
+    digest: 0U,
+  })
+  match decode_sync_digest_response(unavailable) {
+    Ok(response) => assert_true(not(response.available))
+    Err(e) => abort("unavailable digest response did not decode: \{e}")
+  }
+  assert_true(decode_sync_digest_response(b"") is Err(_))
+  assert_true(decode_sync_digest_response(b"\x01\x00") is Err(_))
+  assert_true(decode_sync_digest_response(b"\x02") is Err(_))
+}
