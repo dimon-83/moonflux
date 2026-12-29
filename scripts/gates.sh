@@ -503,6 +503,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p117-pipeline-metrics.sh" scripts/e2e-p117-pipeline-metrics.sh
   # online leadership drain: planned handoff without stopping the data node
   step "e2e-p118-online-drain.sh" scripts/e2e-p118-online-drain.sh
+  # pipeline run threshold alerts: firing/resolved JSON on stderr + /metrics counters
+  step "e2e-p119-alerts.sh" scripts/e2e-p119-alerts.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -67,6 +67,9 @@ priv struct PipelineMetricState {
   mut watermark_idle_ms : Int64
   mut batch_seq : Int64
   mut outbox : Bool
+  mut alerts_fired_total : Int64
+  mut alerts_resolved_total : Int64
+  mut alerts_active : Int32
 }
 
 ///|
@@ -84,6 +87,9 @@ let pipeline_metric_state : PipelineMetricState = PipelineMetricState::{
   watermark_idle_ms: 0L,
   batch_seq: 0L,
   outbox: false,
+  alerts_fired_total: 0L,
+  alerts_resolved_total: 0L,
+  alerts_active: 0,
 }
 
 ///|
@@ -115,6 +121,9 @@ fn pipeline_metrics_reset() -> Unit {
   pipeline_metric_state.watermark_idle_ms = 0L
   pipeline_metric_state.batch_seq = 0L
   pipeline_metric_state.outbox = false
+  pipeline_metric_state.alerts_fired_total = 0L
+  pipeline_metric_state.alerts_resolved_total = 0L
+  pipeline_metric_state.alerts_active = 0
   pipeline_metrics_surface.listener = None
   pipeline_metrics_surface.metrics = None
   pipeline_metrics_surface.health = None
@@ -146,6 +155,11 @@ fn pipeline_metrics_init(
   metrics.inc_by("moonflux_pipeline_records_in_total", 0L)
   metrics.inc_by("moonflux_pipeline_records_out_total", 0L)
   metrics.inc_by("moonflux_pipeline_dead_letters_total", 0L)
+  metrics.inc_by("moonflux_pipeline_alerts_fired_total", 0L)
+  metrics.inc_by("moonflux_pipeline_alerts_resolved_total", 0L)
+  metrics.gauge("moonflux_pipeline_alerts_active", fn() {
+    pipeline_metric_state.alerts_active.to_double()
+  })
   metrics.gauge("moonflux_pipeline_last_apply_ms", fn() {
     pipeline_metric_state.last_apply_ms.to_double()
   })
@@ -2646,6 +2660,16 @@ fn BatchDelivery::new(
 }
 
 ///|
+/// Wall-clock timing is report-only, but alerts on `apply_ms` and the metrics
+/// endpoint both need a real value. Read the clock only when one of those
+/// consumers (or the telemetry line itself) is on.
+fn BatchDelivery::timed(self : BatchDelivery) -> Bool {
+  self.telemetry ||
+  pipeline_metrics_surface.metrics is Some(_) ||
+  pipeline_alerts_active()
+}
+
+///|
 /// Emits one structured `pipeline_batch` line on stderr (never stdout: stdout
 /// is the data stream for stdout sinks) and advances the process-lifetime
 /// counters. One line per delivered batch is intentional for pipelines that
@@ -2663,7 +2687,7 @@ fn BatchDelivery::record_telemetry(
   self.records_out_total += records_out
   self.dead_letters_total += dead_letters
   let metrics_on = pipeline_metrics_surface.metrics is Some(_)
-  let need_state = self.telemetry || metrics_on
+  let need_state = self.telemetry || metrics_on || pipeline_alerts_active()
   let (state_keys, state_bytes) = if need_state {
     match self.state {
       Some(ctx) => (ctx.key_count(), ctx.byte_size())
@@ -2714,6 +2738,22 @@ fn BatchDelivery::record_telemetry(
       "{\"event\":\"pipeline_batch\",\"pipeline\":\"\{self.applied.pipeline}\",\"batch_seq\":\{self.batch_seq},\"records_in\":\{records_in},\"records_out\":\{records_out},\"dead_letters\":\{dead_letters},\"batches_total\":\{self.batches_total},\"records_in_total\":\{self.records_in_total},\"records_out_total\":\{self.records_out_total},\"dead_letters_total\":\{self.dead_letters_total},\"outbox\":\{if self.outbox_enabled { "true" } else { "false" }},\"apply_ms\":\{apply_ms},\"node_ms\":\{node_json.to_string()},\"node_count\":\{self.chain.length()},\"state_keys\":\{state_keys},\"state_bytes\":\{state_bytes},\"watermark_ms\":\{self.last_watermark_ms},\"watermark_idle_ms\":\{watermark_idle}}\n",
     )
   }
+  pipeline_alerts_observe(self.applied.pipeline, AlertValues::{
+    records_in,
+    records_out,
+    dead_letters,
+    batches_total: self.batches_total,
+    records_in_total: self.records_in_total,
+    records_out_total: self.records_out_total,
+    dead_letters_total: self.dead_letters_total,
+    apply_ms,
+    node_count: self.chain.length().to_int64(),
+    state_keys: state_keys.to_int64(),
+    state_bytes,
+    watermark_ms: self.last_watermark_ms,
+    watermark_idle_ms: watermark_idle,
+    batch_seq: self.batch_seq,
+  })
 }
 
 ///|
@@ -2853,7 +2893,7 @@ fn BatchDelivery::deliver(
   progress : Int64?,
   finish : Bool,
 ) -> Result[Bool, String] {
-  let timed = self.telemetry
+  let timed = self.timed()
   let apply_started = if timed { now_ms() } else { 0L }
   let batch = match
     apply_nodes_watermark(
@@ -2934,7 +2974,7 @@ fn BatchDelivery::maybe_idle_watermark(
     return Ok(false)
   }
   self.last_activity_ms = now
-  let timed = self.telemetry
+  let timed = self.timed()
   let apply_started = if timed { now_ms() } else { 0L }
   let batch = match
     apply_nodes_watermark(
@@ -2993,6 +3033,7 @@ fn BatchDelivery::maybe_idle_watermark(
 fn pipeline_run(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   pipeline_metrics_reset()
+  pipeline_alerts_init(flags)
   // SIGTERM/SIGINT is a GRACEFUL stop, not a kill: both loops below notice the
   // flag, fall out, and write run-stop + the stopped report — so a supervisor's
   // `task stop` ends the run as "stopped", while a SIGKILL leaves it to be

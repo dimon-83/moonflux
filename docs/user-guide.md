@@ -392,7 +392,34 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 
 `pipeline run` 在 `MOONFLUX_TELEMETRY=1` 时向 **stderr** 每批输出一行 `pipeline_batch` JSON：`pipeline`、`batch_seq`、`records_in`、`records_out`、`dead_letters`、累计字段与 `outbox`，以及 `apply_ms`（整链耗时）、`node_ms`（按链顺序的逐节点耗时）、`node_count`、`state_keys`/`state_bytes`（提交后的状态视图）、`watermark_ms`（最近一次宿主 idle watermark，未发过为 0）与 `watermark_idle_ms`。这些数只报告、不作判据（墙钟延迟在满载机器上会变）；不设该变量时无额外输出；stdout 永远是数据流（stdout sink 依赖它）。
 
-`pipeline run --metrics-listen host:port`（决策 199）另外提供一个可抓取的只读面：`GET /metrics` 是 `name value` 文本——计数器 `moonflux_pipeline_batches_total`/`_records_in_total`/`_records_out_total`/`_dead_letters_total`，gauge `moonflux_pipeline_last_apply_ms`、逐节点 `moonflux_pipeline_node_last_ms{node="0"}`…、`_node_count`、`_state_keys`、`_state_bytes`、`_watermark_ms`、`_watermark_idle_ms`、`_batch_seq`、`_outbox`（0/1）与 `moonflux_uptime_ms`；`GET /healthz` 返回 200/503（`not_stopping`、`metrics`）。播报写 **stderr**（stdout 只承载数据），指标面无认证，绑非回环地址时强制警告；默认关闭。这些数是进程内快照，不跨进程聚合，也没有 histogram/percentile 或告警规则。
+`pipeline run --metrics-listen host:port`（决策 199）另外提供一个可抓取的只读面：`GET /metrics` 是 `name value` 文本——计数器 `moonflux_pipeline_batches_total`/`_records_in_total`/`_records_out_total`/`_dead_letters_total`，gauge `moonflux_pipeline_last_apply_ms`、逐节点 `moonflux_pipeline_node_last_ms{node="0"}`…、`_node_count`、`_state_keys`、`_state_bytes`、`_watermark_ms`、`_watermark_idle_ms`、`_batch_seq`、`_outbox`（0/1）与 `moonflux_uptime_ms`；`GET /healthz` 返回 200/503（`not_stopping`、`metrics`）。播报写 **stderr**（stdout 只承载数据），指标面无认证，绑非回环地址时强制警告；默认关闭。这些数是进程内快照，不跨进程聚合，也没有 histogram/percentile；内置阈值告警见下。
+
+`pipeline run --alert-rules FILE`（决策 204，opt-in）读取如下文档：
+
+```json
+{"rules": [
+  {"name": "dead_letters", "metric": "dead_letters", "op": ">", "threshold": 0,
+   "for_batches": 1, "cooldown_batches": 10},
+  {"name": "state_bloat", "metric": "state_bytes", "op": ">=", "threshold": 1048576,
+   "for_batches": 3}
+]}
+```
+
+- 每条规则有 `name`、`metric`、`op`（`>` / `>=` / `<` / `<=` / `==` / `!=`）、`threshold`；
+  可选 `for_batches`（连续越限多少批才触发，缺省 1）与 `cooldown_batches`（恢复后至少隔多少批
+  才能再触发，缺省 0）。未知字段/指标、重复规则名、非法计数都在启动时按名拒绝。
+- 指标闭集就是逐批遥测里的数值字段：`records_in`、`records_out`、`dead_letters`、`batches_total`、
+  `records_in_total`、`records_out_total`、`dead_letters_total`、`apply_ms`、`node_count`、
+  `state_keys`、`state_bytes`、`watermark_ms`、`watermark_idle_ms`、`batch_seq`。
+- 求值**按批**而非按墙钟：连续越限达到 `for_batches` 时向 **stderr** 发一条
+  `{"event":"alert","pipeline":…,"rule":…,"metric":…,"op":…,"threshold":…,"value":…,"state":"firing",…}`；
+  条件恢复时发 `state":"resolved"`；触发期间不重复发。stdout 仍是纯数据。
+- 告警计数并入 `/metrics`：`moonflux_pipeline_alerts_fired_total`、`_resolved_total` 计数器与
+  `_active` gauge（不带规则名标签）。打开告警后，`state_*` 与 `apply_ms` 即使没有遥测/metrics
+  也会照常计算。
+- **边界**：仅 `pipeline run`；按批计数不是时间窗/速率/分位数；没有通知路由（Alertmanager/
+  PagerDuty/webhook）、没有外部状态持久化（重启后规则状态归零）；规则名只出现在 stderr 事件里；
+  `serve`/`sc`/`spu`/`runner` 仍由外部系统告警。
 
 ### 7.2 控制面备份、恢复与运维边界
 

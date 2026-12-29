@@ -186,6 +186,16 @@
 - 门禁 `scripts/e2e-p118-online-drain.sh`（3 腿）；README 决策 202。边界：不自动停进程、不编排跨版本
   滚动升级、SC-HA 切换中途未测；与组源 `--drain`（消费到当前 HW）无关。
 
+#### 3.3.8 落地回填（2026-12-30，pipeline run 告警规则）
+
+- `pipeline run --alert-rules FILE`（opt-in）：规则文档 `rules[]` 的字段为
+  `name/metric/op/threshold`，可选 `for_batches`（缺省 1）与 `cooldown_batches`（缺省 0）；指标是逐批
+  遥测的 14 个数值字段闭集。连续越限触发一次 `firing`，恢复发 `resolved`，按批冷却后再触发；
+  事件为 stderr NDJSON，stdout 保持纯数据。`/metrics` 增 fired/resolved/active 三个告警指标。
+- 非法规则文档在启动时按名拒绝；告警开启时 state 与 apply_ms 值仍会计算（即使没有遥测/metrics）。
+- 门禁 `scripts/e2e-p119-alerts.sh`（5 腿）；README 决策 204。仅 pipeline run；无时间窗、通知路由、
+  跨进程聚合或状态持久化。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；
