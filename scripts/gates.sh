@@ -374,6 +374,10 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p94-observability.sh" scripts/e2e-p94-observability.sh
   # control-plane metadata backup/restore drill with a live data plane
   step "e2e-p95-sc-dr-drill.sh" scripts/e2e-p95-sc-dr-drill.sh
+  # leader lease self-fencing: stale leader refuses writes after control-plane loss
+  step "e2e-p96-leader-lease.sh" scripts/e2e-p96-leader-lease.sh
+  # content-anchored SYNC_ACK: divergent tail LEO does not advance HW
+  step "e2e-p97-content-anchor.sh" scripts/e2e-p97-content-anchor.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

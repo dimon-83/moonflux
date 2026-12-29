@@ -393,6 +393,21 @@ fn cmd_spu(argv : Array[String]) -> Unit {
     Some(addr) => addr
     None => ""
   }
+  // Leader-lease calibration knob: only meaningful when a control plane is
+  // configured. Out-of-range/invalid values fall back to the default instead
+  // of silently turning fencing off.
+  let leader_lease_ms : Int64 = match
+    @env.get_env_var("MOONFLUX_LEADER_LEASE_MS") {
+    Some(text) =>
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
+        Ok(n) if n >= 200 && n <= 2500 => n.to_int64()
+        _ => LEADERSHIP_LEASE_MS
+      }
+    None => LEADERSHIP_LEASE_MS
+  }
+  hosts.lease_required = sc is Some(_)
+  hosts.lease_duration_us = leader_lease_ms * 1000L
   // this node's link (P12): presented to the control plane and to every
   // partition's leader, because either may require it
   let sc_link = peer_link(flags)
@@ -594,6 +609,15 @@ fn cmd_spu(argv : Array[String]) -> Unit {
                 Err(e) =>
                   note("warning: cannot read this node's assignments: \{e}")
               }
+              // the reply itself is the lease renewal: every host this node
+              // holds (including ones just adopted above) may lead only until
+              // the deadline. This runs after adoption so a newly promoted
+              // host never starts with lease_until_us = 0 (which means
+              // "standalone, no lease").
+              let deadline_us = cli_now_us() + leader_lease_ms * 1000L
+              for i = 0; i < hosts.hosts.length(); i = i + 1 {
+                hosts.hosts[i].lease_until_us = deadline_us
+              }
             }
             Err(e) =>
               // A control plane that is down must not take the data node
@@ -605,11 +629,23 @@ fn cmd_spu(argv : Array[String]) -> Unit {
               if registered {
                 registered = false
                 note(
-                  "warning: control plane \{sc_addr} unreachable: \{e} (this node keeps serving the pipeline it has)",
+                  "warning: control plane \{sc_addr} unreachable: \{e} (this node keeps serving; leader writes are fenced after \{leader_lease_ms}ms without a heartbeat)",
                 )
               }
           }
         }
+      }
+    }
+    // leader lease expiry is checked every loop tick (not only on heartbeat
+    // attempts) so a blocked outbound report cannot delay self-fencing; the
+    // write path also checks the deadline synchronously in require_leader.
+    for i = 0; i < hosts.hosts.length(); i = i + 1 {
+      let host = hosts.hosts[i]
+      if host.is_leader() &&
+        host.lease_until_us > 0L &&
+        cli_now_us() > host.lease_until_us {
+        host.lose_leadership(leader_lease_ms)
+        hosts.hosts[i] = host
       }
     }
   }
@@ -917,6 +953,22 @@ const POLL_TICK_MS : Int32 = 50
 /// heartbeat cadence). Deliberately faster than the liveness timeout
 /// so that a healthy node is never late by accident.
 const HOUSEKEEPING_INTERVAL_MS : Int32 = 500
+
+///|
+/// How long a data node may keep serving writes as a leader after its last
+/// successful control-plane heartbeat. A node with a control plane fences
+/// itself after this window even if the control plane never tells it about a
+/// successor; a node without a control plane (standalone spu / serve) has no
+/// lease and never expires.
+///
+/// 1000ms is deliberately below both control-plane paths that can promote a
+/// successor: the single-SC liveness sweep (`NODE_TIMEOUT_MS` = 3000ms) and the
+/// SC-HA standby takeover lease (`DEFAULT_LEASE_MS` = 1500ms). A leader
+/// therefore stops accepting writes before any successor can be offered the
+/// partition. The heartbeat cadence is 500ms (two missed replies are tolerated).
+/// Override with `MOONFLUX_LEADER_LEASE_MS` (200..2500) on hosts with slower
+/// clocks/scheduling; raising it past the promotion path reopens the window.
+const LEADERSHIP_LEASE_MS : Int64 = 1000L
 
 ///|
 /// How long the control plane waits before calling a node offline.
@@ -1659,6 +1711,19 @@ struct PartitionHost {
   /// transport. Passed in rather than defaulted, so a host that forgot
   /// it cannot reach a leader unauthenticated.
   link_auth : PeerLink
+  /// wall-independent deadline (monotonic microseconds) until which this host
+  /// may serve writes as leader. 0 = no lease required (standalone data node
+  /// with no control plane). Refreshed by every successful control-plane
+  /// heartbeat; checked at the write path, not just once per loop tick.
+  mut lease_until_us : Int64
+  /// Cached identity of this host's last frame (content anchor tail reported
+  /// in SYNC_ACK): base offset, record count and frame CRC. Unknown until the
+  /// first append/read after start or a truncation; then refreshed from the
+  /// log's last segment once.
+  mut tail_anchor_known : Bool
+  mut tail_base : Int64
+  mut tail_records : Int64
+  mut tail_crc : UInt32
 }
 
 ///|
@@ -1689,6 +1754,11 @@ fn PartitionHost::new(
     ticks: 0,
     sync: None,
     link_auth,
+    lease_until_us: 0L,
+    tail_anchor_known: false,
+    tail_base: 0L,
+    tail_records: 0L,
+    tail_crc: 0U,
   }
 }
 
@@ -1748,6 +1818,82 @@ fn PartitionHost::committed_prefix(self : PartitionHost) -> Int64 {
   match self.ledger {
     Some(ledger) => ledger.high_watermark()
     None => self.committed_from_leader
+  }
+}
+
+///|
+/// The leader lease expired: drop local leadership (the ledger is per
+/// incarnation and goes with it) and say so once. The control plane still
+/// owns placement; a later heartbeat reply naming this node leader re-adopts
+/// the partition through the normal `adopt_view` path.
+fn PartitionHost::lose_leadership(
+  self : PartitionHost,
+  lease_ms : Int64,
+) -> Unit {
+  if !self.is_leader() {
+    return
+  }
+  note(
+    "fenced: leadership lease expired for \{self.label()} after \{lease_ms}ms without a control-plane heartbeat; this node refuses writes until a leader is confirmed",
+  )
+  self.leader_addr = ""
+  self.ledger = None
+  self.caught_up = false
+}
+
+///|
+/// Remembers the identity of the last frame in `frames` (the frames just
+/// appended by replication) as this host's content anchor. Frames are decoded
+/// only far enough to get base/count/CRC; no record copies.
+fn PartitionHost::remember_frames_tail(
+  self : PartitionHost,
+  frames : Bytes,
+) -> Unit {
+  let reader = @codec.Reader::new(frames)
+  let mut last : (Int64, Int64, UInt32)? = None
+  while reader.remaining() > 0 {
+    let before = reader.position()
+    match @protocol.decode_frame(reader) {
+      Ok(_) =>
+        match
+          @protocol.frame_identity(frames[before:reader.position()].to_owned()) {
+          Ok(identity) => last = Some(identity)
+          Err(_) => ()
+        }
+      Err(_) => break
+    }
+  }
+  match last {
+    Some((base, records, crc)) => {
+      self.tail_anchor_known = true
+      self.tail_base = base
+      self.tail_records = records
+      self.tail_crc = crc
+    }
+    None => ()
+  }
+}
+
+///|
+/// Fills the content-anchor cache from the log's last frame when unknown
+/// (process start, or after a truncation changed the tail). Reads only the
+/// last segment.
+fn PartitionHost::ensure_tail_anchor(
+  self : PartitionHost,
+  log : @log.SegmentedLog,
+) -> Unit {
+  if self.tail_anchor_known {
+    return
+  }
+  match log.tail_anchor() {
+    Ok(Some((base, records, crc))) => {
+      self.tail_anchor_known = true
+      self.tail_base = base
+      self.tail_records = records
+      self.tail_crc = crc
+    }
+    Ok(None) => ()
+    Err(_) => ()
   }
 }
 
@@ -1931,6 +2077,7 @@ fn PartitionHost::verify_prefix_once(
       self.caught_up = false
       self.last_acked = -1L
       self.probe_base = base
+      self.tail_anchor_known = false
       note(
         "divergent prefix: rolled back \{self.label()} from \{my_leo} to \{base} (dropped \{report.dropped_records} records, \{report.dropped_bytes} bytes; first mismatch at frame base \{base})",
       )
@@ -2052,6 +2199,7 @@ fn PartitionHost::replicate_once(
         // the leader's view of this replica just changed: the next ack
         // must be sent even if the number is unchanged
         self.last_acked = -1L
+        self.tail_anchor_known = false
         note(
           "divergent tail: truncated \{self.label()} from \{my_leo} to \{window.log_end_offset} (dropped \{report.dropped_records} records, \{report.dropped_bytes} bytes)",
         )
@@ -2085,7 +2233,7 @@ fn PartitionHost::replicate_once(
       return
     }
     match log.append_raw(window.frames, window.record_count) {
-      Ok(_) => ()
+      Ok(_) => self.remember_frames_tail(window.frames)
       Err(e) => {
         note("warning: cannot apply replicated frames: \{e}")
         return
@@ -2099,7 +2247,23 @@ fn PartitionHost::replicate_once(
   if acked == self.last_acked {
     return
   }
-  match sync_ack(pump, link, self.topic, self.partition, self.address, acked) {
+  self.ensure_tail_anchor(log)
+  let has_anchor = acked > 0L &&
+    self.tail_anchor_known &&
+    self.tail_base + self.tail_records == acked
+  match
+    sync_ack(
+      pump,
+      link,
+      self.topic,
+      self.partition,
+      self.address,
+      acked,
+      has_anchor,
+      self.tail_base,
+      self.tail_records,
+      self.tail_crc,
+    ) {
     Ok(_) => {
       self.last_acked = acked
       self.reported_failure = false
@@ -2189,11 +2353,19 @@ fn sync_ack(
   partition : Int32,
   from : String,
   leo : Int64,
+  has_anchor : Bool,
+  anchor_base : Int64,
+  anchor_records : Int64,
+  anchor_crc : UInt32,
 ) -> Result[(Int64, Int64), String] {
   let ack = @client.SyncAck::{
     partition: @client.PartitionRef::{ topic, partition, },
     from,
     leo,
+    has_anchor,
+    anchor_base,
+    anchor_records,
+    anchor_crc,
   }
   let payload = match
     link.call(
@@ -2243,6 +2415,10 @@ fn PartitionHost::observe_follower(
   ref : @client.PartitionRef,
   address : String,
   leo : Int64,
+  has_anchor : Bool,
+  anchor_base : Int64,
+  anchor_records : Int64,
+  anchor_crc : UInt32,
 ) -> Result[(Int64, Int64), String] {
   if self.topic != ref.topic || self.partition != ref.partition {
     return Err(
@@ -2252,6 +2428,49 @@ fn PartitionHost::observe_follower(
   let ledger = match self.ledger {
     Some(ledger) => ledger
     None => return Err("this node is not tracking progress for \{self.label()}")
+  }
+  if has_anchor {
+    let current = ledger.offset_info()
+    // A content anchor is evidence only if it covers exactly the reported
+    // LEO and the leader's own frame at that base is the same frame. A
+    // mismatch means this replica's tail was produced by someone else (or it
+    // holds a forked prefix): do not let its number advance the watermark.
+    let well_formed = anchor_base >= 0L &&
+      anchor_records > 0L &&
+      anchor_base + anchor_records == leo &&
+      anchor_records <= 2147483647L
+    if !well_formed {
+      note(
+        "content anchor rejected for \{self.label()} replica \{address}: anchor (base \{anchor_base}, records \{anchor_records}) does not cover leo \{leo}",
+      )
+      return Ok((current.high_watermark, current.log_end_offset))
+    }
+    let verified = match self.open_log() {
+      None => false
+      Some(log) =>
+        match
+          log.read_raw_bounded(
+            anchor_base,
+            anchor_records.to_int(),
+            @protocol.MAX_BATCH_BYTES,
+          ) {
+          Err(_) => false
+          Ok(window) =>
+            match @protocol.frame_identity(window.bytes) {
+              Err(_) => false
+              Ok((base, records, crc)) =>
+                base == anchor_base &&
+                records == anchor_records &&
+                crc == anchor_crc
+            }
+        }
+    }
+    if !verified {
+      note(
+        "content anchor mismatch for \{self.label()} replica \{address}: leo \{leo} frame (base \{anchor_base}, records \{anchor_records}, crc \{anchor_crc}) is not this leader's frame; not counted toward the high watermark",
+      )
+      return Ok((current.high_watermark, current.log_end_offset))
+    }
   }
   match ledger.observe(address, leo) {
     Ok(_) => ()
@@ -2398,6 +2617,13 @@ struct HostTable {
   /// and a stale key for a partition no longer hosted is never visited.
   /// The map object is mutated in place, so the field binding is not.
   compaction_due : Map[String, Int64]
+  /// Leader-lease policy for this table: enabled only when a control plane is
+  /// configured, and the duration of one lease in microseconds. A host created
+  /// by on-demand placement (`ensure`) gets `now + lease_duration_us` so it can
+  /// never lead forever while waiting for its first heartbeat; the heartbeat
+  /// reply renews every host's deadline.
+  mut lease_required : Bool
+  mut lease_duration_us : Int64
 }
 
 ///|
@@ -2415,6 +2641,8 @@ fn HostTable::new(
     applied_topics: [],
     hosts: [],
     compaction_due: Map::new(),
+    lease_required: false,
+    lease_duration_us: 0L,
   }
 }
 
@@ -2519,6 +2747,9 @@ fn HostTable::adopt(
       )
       host.adopt_view(view)
       host.group_floor = group_floor
+      if self.lease_required {
+        host.lease_until_us = cli_now_us() + self.lease_duration_us
+      }
       self.hosts.push(host)
       note(
         "hosting \{host.label()} (leader \{assignment.leader}, \{assignment.replicas.length()} replica(s))",
@@ -2833,9 +3064,13 @@ fn require_leader(
   partition : Int32,
 ) -> Result[Unit, (Int32, Bytes)] {
   if host.is_leader() {
-    return Ok(())
+    if host.lease_until_us == 0L || cli_now_us() <= host.lease_until_us {
+      return Ok(())
+    }
   }
-  let leader = if host.leader_addr.length() > 0 {
+  let leased_expired = host.lease_until_us != 0L &&
+    cli_now_us() > host.lease_until_us
+  let leader = if host.leader_addr.length() > 0 && !leased_expired {
     host.leader_addr
   } else {
     "unknown"
@@ -3135,7 +3370,16 @@ fn dispatch_data_frame(
         Ok(host) => host
         Err(reply) => return reply
       }
-      match host.observe_follower(ack.partition, ack.from, ack.leo) {
+      match
+        host.observe_follower(
+          ack.partition,
+          ack.from,
+          ack.leo,
+          ack.has_anchor,
+          ack.anchor_base,
+          ack.anchor_records,
+          ack.anchor_crc,
+        ) {
         Ok((hw, leo)) => (@client.CMD_OK, @client.encode_offset_info(hw, leo))
         Err(e) =>
           (@client.CMD_ERR, @client.encode_error(@client.ERR_WRONG_ROLE, e))

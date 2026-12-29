@@ -1389,6 +1389,53 @@ pub fn SegmentedLog::read_raw_bounded(
 }
 
 ///|
+/// Identity of the last frame in the log's active (last) segment: (base
+/// offset, record count, frame CRC). Used by a follower to report the content
+/// anchor of the prefix it holds without rescanning earlier segments. `None`
+/// for an empty log. A torn/garbage tail is not repaired here (open already
+/// recovered the tail); scanning stops at the last decodable frame.
+pub fn SegmentedLog::tail_anchor(
+  self : SegmentedLog,
+) -> Result[(Int64, Int64, UInt32)?, LogError] {
+  if self.segments.length() == 0 {
+    return Ok(None)
+  }
+  let seg = self.segments[self.segments.length() - 1]
+  if seg.size <= 0 {
+    return Ok(None)
+  }
+  let bytes = match (seg.file.read)(0, seg.size) {
+    Ok(bytes) => bytes
+    Err(e) => return Err(e)
+  }
+  let reader = @codec.Reader::new(bytes)
+  let mut last : (Int64, Int64, UInt32)? = None
+  while reader.remaining() > 0 {
+    let before = reader.position()
+    let batch = match @protocol.decode_frame(reader) {
+      Ok(batch) => batch
+      Err(_) => break
+    }
+    let frame_bytes = bytes[before:reader.position()].to_owned()
+    let head = @codec.Reader::new(frame_bytes)
+    let _ = match head.read_bytes(8) {
+      Ok(_) => ()
+      Err(_) => break
+    }
+    let base = match head.read_i64_be() {
+      Ok(base) => base
+      Err(_) => break
+    }
+    let crc = match head.read_u32_be() {
+      Ok(crc) => crc
+      Err(_) => break
+    }
+    last = Some((base, batch.records.length().to_int64(), crc))
+  }
+  Ok(last)
+}
+
+///|
 /// Appends pre-encoded frame bytes as-is. This is the replication
 /// write path: the follower stores what the leader stored.
 ///

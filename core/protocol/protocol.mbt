@@ -152,6 +152,32 @@ pub fn encode_frame(base_offset : Int64, records : Array[Record]) -> Bytes {
 pub const FRAME_OVERHEAD_BYTES : Int32 = 28
 
 ///|
+/// The identity of the first frame in `frame`: (base offset, record count,
+/// frame CRC). It is exactly the content anchor the replication protocol
+/// compares — base says where, count says how wide, CRC says which bytes —
+/// without decoding every record twice.
+pub fn frame_identity(frame : Bytes) -> Result[(Int64, Int64, UInt32), String] {
+  let decoded = match decode_frame(@codec.Reader::new(frame)) {
+    Ok(batch) => batch
+    Err(_) => return Err("content anchor is not a valid MFB frame")
+  }
+  let reader = @codec.Reader::new(frame)
+  let _head = match reader.read_bytes(8) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("content anchor has no frame header")
+  }
+  let base = match reader.read_i64_be() {
+    Ok(base) => base
+    Err(_) => return Err("content anchor has no base offset")
+  }
+  let crc = match reader.read_u32_be() {
+    Ok(crc) => crc
+    Err(_) => return Err("content anchor has no frame crc")
+  }
+  Ok((base, decoded.records.length().to_int64(), crc))
+}
+
+///|
 /// How many bytes `value` needs as a LEB128 varint (the length prefix
 /// `encode_record_into` writes in front of each record body).
 fn uleb128_size(value : Int32) -> Int32 {

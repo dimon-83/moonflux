@@ -352,15 +352,45 @@ test "replication payloads round trip and reject malformed input" {
     is Err(_),
   )
 
-  let ack = SyncAck::{ partition: ref_, from: "127.0.0.1:1", leo: 7L, }
+  let ack = SyncAck::{
+    partition: ref_,
+    from: "127.0.0.1:1",
+    leo: 7L,
+    has_anchor: true,
+    anchor_base: 4L,
+    anchor_records: 3L,
+    anchor_crc: 0x12345678U,
+  }
   match decode_sync_ack(encode_sync_ack(ack)) {
     Ok(decoded) => assert_eq(decoded, ack)
     Err(e) => abort("sync ack: \{e}")
   }
+  // old senders (no anchor tail) still decode, with has_anchor = false
+  let plain = SyncAck::{
+    partition: ref_,
+    from: "127.0.0.1:1",
+    leo: 7L,
+    has_anchor: false,
+    anchor_base: 0L,
+    anchor_records: 0L,
+    anchor_crc: 0U,
+  }
+  match decode_sync_ack(encode_sync_ack(plain)) {
+    Ok(decoded) => assert_eq(decoded, plain)
+    Err(e) => abort("plain sync ack: \{e}")
+  }
   // an ack with no sender cannot be attributed to a replica
   assert_true(
     decode_sync_ack(
-      encode_sync_ack(SyncAck::{ partition: ref_, from: "", leo: 1L, }),
+      encode_sync_ack(SyncAck::{
+        partition: ref_,
+        from: "",
+        leo: 1L,
+        has_anchor: false,
+        anchor_base: 0L,
+        anchor_records: 0L,
+        anchor_crc: 0U,
+      }),
     )
     is Err(_),
   )

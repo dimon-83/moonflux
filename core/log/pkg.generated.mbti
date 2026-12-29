@@ -169,6 +169,7 @@ pub fn SegmentedLog::read_raw_bounded(Self, Int64, Int32, Int32) -> Result[RawWi
 pub fn SegmentedLog::roll_due(Self, Int64, Int64) -> Result[Bool, LogError]
 pub fn SegmentedLog::segment_summaries(Self) -> Array[SegmentSummary]
 pub fn SegmentedLog::skip_to(Self, Int64) -> Result[Int64, LogError]
+pub fn SegmentedLog::tail_anchor(Self) -> Result[(Int64, Int64, UInt32)?, LogError]
 pub fn SegmentedLog::truncate_to(Self, Int64) -> Result[TruncateReport, LogError]
 pub fn SegmentedLog::truncate_to_boundary(Self, Int64) -> Result[TruncateReport, LogError]
 

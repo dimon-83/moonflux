@@ -1266,6 +1266,15 @@ pub(all) struct SyncAck {
   partition : PartitionRef
   from : String
   leo : Int64
+  /// Optional additive tail: identity of this replica's last frame ending at
+  /// `leo` (base offset, record count, frame CRC). A leader that receives it
+  /// counts `leo` toward the high watermark only if its own frame at that
+  /// base has the same identity. Absent means an older sender (fall back to
+  /// the numeric ack).
+  has_anchor : Bool
+  anchor_base : Int64
+  anchor_records : Int64
+  anchor_crc : UInt32
 }
 
 ///|
@@ -1275,6 +1284,11 @@ pub fn encode_sync_ack(ack : SyncAck) -> Bytes {
   buf.write_leb128(ack.partition.partition)
   write_field(buf, ack.from)
   buf.write_int64_be(ack.leo)
+  if ack.has_anchor {
+    buf.write_int64_be(ack.anchor_base)
+    buf.write_leb128(ack.anchor_records)
+    buf.write_uint_be(ack.anchor_crc)
+  }
   buf.to_bytes()
 }
 
@@ -1303,7 +1317,42 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
   if leo < 0L {
     return Err("negative leo")
   }
-  Ok(SyncAck::{ partition: PartitionRef::{ topic, partition, }, from, leo, })
+  // optional tail: old senders stop after `leo`
+  if reader.is_empty() {
+    return Ok(SyncAck::{
+      partition: PartitionRef::{ topic, partition, },
+      from,
+      leo,
+      has_anchor: false,
+      anchor_base: 0L,
+      anchor_records: 0L,
+      anchor_crc: 0U,
+    })
+  }
+  let anchor_base = match reader.read_i64_be() {
+    Ok(v) => v
+    Err(_) => return Err("truncated content anchor base")
+  }
+  let anchor_records = match reader.read_uleb128_len() {
+    Ok(v) => v.to_int64()
+    Err(_) => return Err("truncated content anchor count")
+  }
+  let anchor_crc = match reader.read_u32_be() {
+    Ok(v) => v
+    Err(_) => return Err("truncated content anchor crc")
+  }
+  if anchor_base < 0L || anchor_records <= 0L || !reader.is_empty() {
+    return Err("malformed content anchor")
+  }
+  Ok(SyncAck::{
+    partition: PartitionRef::{ topic, partition, },
+    from,
+    leo,
+    has_anchor: true,
+    anchor_base,
+    anchor_records,
+    anchor_crc,
+  })
 }
 
 ///|

@@ -24,12 +24,12 @@
 
 | 能力 | 状态 | 说明与证据 |
 | :--- | :--- | :--- |
-| follower 拉取复制（原始帧搬运，稳态下字节一致） | ⚠️ | `core/replica`；`scripts/e2e-p3-replication.sh`。**边界**：等长异内容分歧未识别也未恢复——勘误 E1 |
-| 高水位 `HW = min(LEO)`（只前进；未确认不提交读） | ⚠️ | `core/replica_test`；读模式 `--committed`（`e2e-p4-readmodes.sh`）。**边界**：水位仍是纯数字（无存活过滤、无内容校验），离线副本的陈旧高 LEO 可以把它抬高；内容探针只解决"检出并回滚"，**不改变水位的定义**——内容锚水位未实现，见勘误 E1 的残余 |
+| follower 拉取复制（原始帧搬运，稳态下字节一致） | ⚠️ | `core/replica`；`scripts/e2e-p3-replication.sh`。等长异内容由内容探针检出并回滚（勘误 E1 第一版）。**边界**：无全前缀摘要链；探针每 8 轮比较一帧、回滚到首个检出帧 |
+| 高水位 `HW = min(LEO)`（只前进；未确认不提交读） | ⚠️ | `core/replica_test`；读模式 `--committed`（`e2e-p4-readmodes.sh`）。**已收窄（决策 168）**：SYNC_ACK 可选尾段携带跟随者末帧身份 `(base, count, crc)`，leader 只有在本端同 base 帧身份一致时才把该 LEO 计入 ledger（`observe_follower`）；不一致时水位不前进并记录 `content anchor mismatch`——门禁 `scripts/e2e-p97-content-anchor.sh`（5 腿：分叉尾 LEO=5 的 ACK 被拒，HW 保持 2，探针回滚重拉后收敛到 5）。**边界**：这是末帧锚而非全前缀摘要链（更早的同偏移分叉仍靠探针）；旧发送方无锚尾段时回退数字 LEO（混版升级前不防）；离线副本的陈旧高 LEO 未走 ACK 的路径仍未覆盖 |
 | LRS（滞后副本失投票权，追上回归） | ✅ | 同上；语义对标见 compatibility-matrix #15 |
-| 集中提名 + 候选自我提升 + 旧 leader 自降 | ✅ | `scripts/e2e-p3-failover.sh`（含 `kill -9` 记录守恒） |
+| 集中提名 + 候选自我提升 + 旧 leader 自降 | ✅ | `scripts/e2e-p3-failover.sh`（含 `kill -9` 记录守恒）；**leader 租约自围栏**（决策 167）：有控制面的节点心跳续租（默认 1000ms），到期后写路径立即拒绝并本地自降，follower 写入按名拒绝并指向 leader；独立节点无租约——`scripts/e2e-p96-leader-lease.sh`（5 腿）。边界：不是 leader epoch，不改变截断语义 |
 | 分区级隔离与逐分区换主 | ✅ | `scripts/e2e-p7-partitions.sh`（隔离/换主腿） |
-| 分歧回归：新 leader LEO 唯一权威，按帧边界截断并报告；**等长异内容由内容探针检出** | ✅ | `truncate_to_boundary`；`e2e-p7-partitions.sh` 重归腿（"本地尾部更长"）；`e2e-p3-replication.sh` 第 5 段（等长异内容：检出 → 回滚 → 重新复制到逐字节一致）。**边界**：探针每 8 轮比较一帧、按记录逐偏移比较，检出后回滚到**首个检出帧**的基址（无二分，靠多轮收敛）；水位仍是纯数字，检测前的窗口内分叉记录仍可能被计入已提交前缀——见下一行与勘误 E1 |
+| 分歧回归：新 leader LEO 唯一权威，按帧边界截断并报告；**等长异内容由内容探针检出** | ✅ | `truncate_to_boundary`；`e2e-p7-partitions.sh` 重归腿（"本地尾部更长"）；`e2e-p3-replication.sh` 第 5 段（等长异内容：检出 → 回滚 → 重新复制到逐字节一致）。**边界**：探针每 8 轮比较一帧、按记录逐偏移比较，检出后回滚到**首个检出帧**的基址（无二分，靠多轮收敛）；内容锚水位已落地**末帧身份校验**（决策 168：分叉尾的 LEO 不抬高 HW，门禁 p97），但全前缀摘要链与二分定位仍未实现，更早位置的分叉在探针检出前仍可能被计入已提交前缀——见下一行与勘误 E1 |
 | 节点存活推导（3s 静默即离线）+ 离线清扫 | ✅ | `sc` 日志 `is offline`；`e2e-p3-nodes.sh` |
 | 元数据持久化与调和（放置/提名/主题声明） | ✅ | `scripts/e2e-p3-metadata.sh` |
 | 控制面资产下发（管道+函数集；修订不回退；失败保留在跑管道） | ✅ | `scripts/e2e-p11-assets.sh` |
