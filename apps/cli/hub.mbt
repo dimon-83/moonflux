@@ -222,6 +222,41 @@ pub fn ConnectionHub::with_max_rps(
 }
 
 ///|
+/// `--max-rps-reserve N`: tokens reserved for high-priority credentials in
+/// the process-wide bucket. The default 0 preserves the old behaviour.
+pub fn ConnectionHub::with_max_rps_reserve(
+  self : ConnectionHub,
+  reserve : Int32,
+) -> ConnectionHub {
+  self.rate_limiter.reserve = reserve
+  self
+}
+
+///|
+/// Parse the process-wide rate-limit pair together, so the reserve can be
+/// checked against the cap at startup instead of silently making no sense.
+pub fn ConnectionHub::with_rate_limit_flags(
+  self : ConnectionHub,
+  flags : Flags,
+) -> ConnectionHub {
+  let max_rps = max_rps_flag(flags)
+  let reserve = max_rps_reserve_flag(flags)
+  if reserve > 0 && max_rps <= 0 {
+    fail(
+      "--max-rps-reserve requires --max-rps N (N > 0); --max-rps is \{max_rps}",
+    )
+  }
+  if reserve > max_rps {
+    fail(
+      "--max-rps-reserve (\{reserve}) must not exceed --max-rps (\{max_rps})",
+    )
+  }
+  self.rate_limiter.max_rps = max_rps
+  self.rate_limiter.reserve = reserve
+  self
+}
+
+///|
 /// Process-wide token bucket for application frames (after the session
 /// handshake; HELLO/AUTH are not charged). `max_rps <= 0` disables it. One
 /// bucket per server process, not per connection: opening more sockets must
@@ -229,6 +264,10 @@ pub fn ConnectionHub::with_max_rps(
 /// `ERR_OVERLOADED` reply and leaves the connection open for a retry.
 struct RateLimiter {
   mut max_rps : Int32
+  /// A low-priority request must leave this many tokens behind. The check is
+  /// `tokens >= 1 + reserve`, so a low-priority grant cannot dip into the
+  /// reserve; high-priority grants only need one token.
+  mut reserve : Int32
   mut tokens : Double
   mut last_ms : Int64
   mut rejected : Int64
@@ -242,6 +281,7 @@ struct RateLimiter {
 fn RateLimiter::new() -> RateLimiter {
   RateLimiter::{
     max_rps: 0,
+    reserve: 0,
     tokens: 0.0,
     last_ms: 0L,
     rejected: 0L,
@@ -250,7 +290,11 @@ fn RateLimiter::new() -> RateLimiter {
 }
 
 ///|
-fn RateLimiter::allow(self : RateLimiter, now : Int64) -> Bool {
+fn RateLimiter::allow(
+  self : RateLimiter,
+  now : Int64,
+  high_priority : Bool,
+) -> Bool {
   if self.max_rps <= 0 {
     return true
   }
@@ -268,7 +312,8 @@ fn RateLimiter::allow(self : RateLimiter, now : Int64) -> Bool {
       self.last_ms = now
     }
   }
-  if self.tokens >= 1.0 {
+  let need = if high_priority { 1.0 } else { 1.0 + self.reserve.to_double() }
+  if self.tokens >= need {
     self.tokens -= 1.0
     true
   } else {
@@ -349,6 +394,22 @@ fn max_rps_flag(flags : Flags) -> Int32 {
         (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
         Ok(n) if n >= 0 => n
         _ => fail("--max-rps expects a non-negative integer, got \{text}")
+      }
+  }
+}
+
+///|
+/// `--max-rps-reserve N`: tokens in the process-wide bucket that only a
+/// high-priority credential may spend (default 0 = no reservation).
+fn max_rps_reserve_flag(flags : Flags) -> Int32 {
+  match flags.get("max-rps-reserve") {
+    None => 0
+    Some(text) =>
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
+        Ok(n) if n >= 0 => n
+        _ =>
+          fail("--max-rps-reserve expects a non-negative integer, got \{text}")
       }
   }
 }
@@ -1073,8 +1134,10 @@ fn service(
         // storage or auth, and the peer gets a structured retryable error.
         let now = now_ms()
         let mut allowed = true
+        let mut high_priority = false
         match conn.identity {
           Some(identity) => {
+            high_priority = identity.high_priority
             let scope = if identity.tenant.length() > 0 {
               identity.tenant
             } else {
@@ -1087,7 +1150,7 @@ fn service(
           None => ()
         }
         if allowed {
-          allowed = limiter.allow(now)
+          allowed = limiter.allow(now, high_priority)
         }
         if !allowed {
           if limiter.rejected == 1L || limiter.rejected % 1000L == 0L {

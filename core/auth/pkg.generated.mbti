@@ -32,6 +32,7 @@ pub(all) struct Credential {
   max_rps : Int32
   max_connections : Int32
   tenant : String
+  high_priority : Bool
 }
 
 #derive(Eq, Show, @debug.Debug)
@@ -42,6 +43,7 @@ pub(all) struct Identity {
   max_rps : Int32
   max_connections : Int32
   tenant : String
+  high_priority : Bool
 }
 
 #derive(Eq, Show, @debug.Debug)

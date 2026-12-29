@@ -187,6 +187,19 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
           "corrupt \{path}: credential \{name} tenant must be a string",
         )
     }
+    let high_priority = match entry.value("priority") {
+      None => false
+      Some(String("high")) => true
+      Some(String("normal")) => false
+      Some(String(_)) =>
+        return Err(
+          "\{path}: credential \{name} priority must be \"high\" or \"normal\"",
+        )
+      Some(_) =>
+        return Err(
+          "\{path}: credential \{name} priority must be a string (\"high\" or \"normal\")",
+        )
+    }
     if tenant.length() > 0 && !tenants.contains(tenant) {
       return Err(
         "\{path}: credential \{name} references unknown tenant \{tenant}",
@@ -253,6 +266,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
       max_rps,
       max_connections,
       tenant,
+      high_priority,
     })
   }
   Ok(AuthConfig::{ credentials, })

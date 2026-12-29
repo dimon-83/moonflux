@@ -97,13 +97,13 @@ fn usage() -> Unit {
     "  consume  --topic T [--from N] [--partition N] [--group G [--member M] [--follow] [--commit-ms N]] [--data-dir D] [--remote host:port]",
   )
   println(
-    "  serve    --data-dir D --listen host:port [--max-connections N] [--max-rps N]",
+    "  serve    --data-dir D --listen host:port [--max-connections N] [--max-rps N] [--max-rps-reserve N]",
   )
   println(
-    "  spu      --id A --listen host:port [--data-dir D] [--sc host:port] [--max-connections N] [--max-rps N]",
+    "  spu      --id A --listen host:port [--data-dir D] [--sc host:port] [--max-connections N] [--max-rps N] [--max-rps-reserve N]",
   )
   println(
-    "  sc       --listen host:port [--data-dir D] [--max-connections N] [--max-rps N]",
+    "  sc       --listen host:port [--data-dir D] [--max-connections N] [--max-rps N] [--max-rps-reserve N]",
   )
   println("  topic    create|list|delete --name T ...")
   println("  group    list|describe|commit --remote host:port ...")

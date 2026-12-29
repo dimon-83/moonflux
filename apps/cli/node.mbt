@@ -472,12 +472,12 @@ fn cmd_spu(argv : Array[String]) -> Unit {
     None =>
       ConnectionHub::new(listener, POLL_TICK_MS)
       .with_max_connections(max_connections_flag(flags))
-      .with_max_rps(max_rps_flag(flags))
+      .with_rate_limit_flags(flags)
     Some(context) =>
       ConnectionHub::new(listener, POLL_TICK_MS)
       .with_tls(context)
       .with_max_connections(max_connections_flag(flags))
-      .with_max_rps(max_rps_flag(flags))
+      .with_rate_limit_flags(flags)
   }
   let auth_config = AuthConfig::load(data_dir)
   announce_auth_mode(data_dir, auth_config, tls_context is Some(_))
@@ -792,13 +792,13 @@ fn cmd_sc(argv : Array[String]) -> Unit {
     None =>
       ConnectionHub::new(listener, POLL_TICK_MS)
       .with_max_connections(max_connections_flag(flags))
-      .with_max_rps(max_rps_flag(flags))
+      .with_rate_limit_flags(flags)
     Some(context) =>
       ConnectionHub::new(listener, POLL_TICK_MS)
       .with_tls(context)
       .with_handshake_deadline(CONTROL_HANDSHAKE_DEADLINE_MS)
       .with_max_connections(max_connections_flag(flags))
-      .with_max_rps(max_rps_flag(flags))
+      .with_rate_limit_flags(flags)
   }
   let handler = HubHandler::{
     on_frame: fn(frame, identity) {

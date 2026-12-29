@@ -13,6 +13,7 @@ fn cred(name : String, token : String, role : @auth.Role) -> @auth.Credential {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    high_priority: false,
   }
 }
 
@@ -33,6 +34,7 @@ test "roles resolve from tokens, and nothing else does" {
       max_rps: 0,
       max_connections: 0,
       tenant: "",
+      high_priority: false,
     }),
   )
   assert_eq(@auth.authenticate(table, "wrong"), None)
@@ -151,6 +153,7 @@ test "authorize_topic: no grants means the role alone governs" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    high_priority: false,
   }
   assert_true(@auth.authorize_topic(identity, "events", write=true) is Ok(_))
   assert_true(@auth.authorize_topic(identity, "events", write=false) is Ok(_))
@@ -161,6 +164,7 @@ test "authorize_topic: no grants means the role alone governs" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    high_priority: false,
   }
   // the ROLE table still governs kind: this second gate narrows, it
   // does not widen (the runner checks permit first)
@@ -180,6 +184,7 @@ test "authorize_topic: grants narrow to their topics" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    high_priority: false,
   }
   // granted topics: read and write as granted
   assert_true(@auth.authorize_topic(identity, "orders", write=true) is Ok(_))
@@ -210,6 +215,7 @@ test "authorize_topic: nodes and root are infrastructure, not tenants" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    high_priority: false,
   }
   assert_true(@auth.authorize_topic(node, "anything", write=true) is Ok(_))
   let root = @auth.Identity::{
@@ -219,8 +225,27 @@ test "authorize_topic: nodes and root are infrastructure, not tenants" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    high_priority: false,
   }
   // even a Root whose grants would narrow it stays Root: grants narrow
   // tenants, and the operator is not one
   assert_true(@auth.authorize_topic(root, "anything", write=true) is Ok(_))
+}
+
+///|
+test "high priority survives authentication" {
+  let credential = @auth.Credential::{
+    name: "hi",
+    token: "high-priority-token",
+    role: Root,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "",
+    high_priority: true,
+  }
+  match @auth.authenticate([credential], "high-priority-token") {
+    Some(identity) => assert_true(identity.high_priority)
+    None => abort("the high-priority credential did not authenticate")
+  }
 }

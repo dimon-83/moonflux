@@ -37,6 +37,10 @@ pub(all) struct Identity {
   /// max_rps/max_connections are the tenant's shared quotas and credentials
   /// sharing this name share one bucket; empty means per-credential limits.
   tenant : String
+  /// true when this credential may use the reserved part of the process-wide
+  /// request bucket (auth.json `priority: "high"`). It does not bypass its
+  /// own or its tenant's quotas.
+  high_priority : Bool
 }
 
 ///|
@@ -185,6 +189,8 @@ pub(all) struct Credential {
   max_connections : Int32
   /// optional tenant name; when set, limits above are shared by the tenant
   tenant : String
+  /// high-priority marker for the process-wide overload reserve
+  high_priority : Bool
 }
 
 ///|
@@ -209,6 +215,7 @@ pub fn authenticate(
         max_rps: credential.max_rps,
         max_connections: credential.max_connections,
         tenant: credential.tenant,
+        high_priority: credential.high_priority,
       })
     }
   }

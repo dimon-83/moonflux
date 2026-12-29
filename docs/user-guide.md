@@ -299,6 +299,7 @@ cli.exe operator describe --file operator.wasm       # 预算 tier 与墙钟观�
 - token ≥ 8 字符；token 是**参数**（`--token`，环境变量 `MOONFLUX_TOKEN` 兜底），内核从不自己读凭据。
 - 可选 `max_rps`（非负整数）：该凭据握手后应用帧的每秒请求上限，缺省/0 = 无个人上限；超限返回 `ERR_OVERLOADED`（code 11）可重试，hub 的进程级 `--max-rps` 仍可同时生效。
 - 可选 `max_connections`（非负整数）：该凭据同时活跃的已认证连接上限，缺省/0 = 无个人上限；达到上限时新的 AUTH 被拒（`ERR_OVERLOADED`，连接关闭），已有连接关闭后释放；认证前的连接仍受进程级 `--max-connections` 约束。
+- 可选 `priority`（`"high"` 或 `"normal"`，缺省 `normal`）：高优先级凭据可以在进程级 `--max-rps` 的保留额度内继续放行（见 §7.1）；它不绕过该凭据或所属租户自己的 `max_rps`/`max_connections`，也不改变角色与 grants。
 - 可选顶层 `tenants` 与凭据 `tenant`：`{"tenants":{"acme":{"max_rps":10,"max_connections":2}},"credentials":[{"name":"alice",...,"tenant":"acme"},...]}`。同一租户的多个凭据**共享** `max_rps` 令牌桶与 `max_connections` 计数（无 `tenant` 的凭据仍按凭据名各自计数）；声明 `tenant` 的凭据不能再写自己的 `max_rps`/`max_connections`。租户目前只是资源配额分组，不是主题权限或数据隔离边界（主题访问仍由角色/grants 决定）。
 - 凭据不会出现在日志里（门禁有专腿 grep）。
 
@@ -346,7 +347,7 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 
 ### 7.1 指标、健康与结构化遥测
 
-`serve` / `sc` / `spu` 共用 `--max-connections N`（默认 1024，`0` 关闭）：同时打开连接超过上限时新连接在接入 poll 集前被关闭，每第 1000 个拒绝会记录一次 `connection refused at capacity`。它们还共用 `--max-rps N`（默认 0 关闭）：握手之后的应用帧按进程级令牌桶限速，超限时请求不进入 handler，直接返回结构化 `ERR_OVERLOADED`（code 11，可重试），并有限频率记录 `request refused at rate limit`。两者都是进程级保护，不是按租户或凭据的配额，也不是熔断器。
+`serve` / `sc` / `spu` 共用 `--max-connections N`（默认 1024，`0` 关闭）：同时打开连接超过上限时新连接在接入 poll 集前被关闭，每第 1000 个拒绝会记录一次 `connection refused at capacity`。它们还共用 `--max-rps N`（默认 0 关闭）：握手之后的应用帧按进程级令牌桶限速，超限时请求不进入 handler，直接返回结构化 `ERR_OVERLOADED`（code 11，可重试），并有限频率记录 `request refused at rate limit`。`--max-rps-reserve N`（默认 0，需要 `--max-rps N>0` 且 N≤max_rps）在同一个桶里预留 N 个令牌：`priority:"high"` 的凭据只需 1 个令牌，其他凭据需要 `1+N` 个，所以 normal 流量不会动用保留额度。这些是进程级保护（优先级不绕过按凭据/租户的配额），不是队列、多级公平调度或熔断器。
 
 `serve` / `sc` / `spu` 共用 `--metrics-listen host:port`：`GET /metrics` 是 `name value` 文本（命令/错误计数标签取自协议闭集，不接受用户数据），`GET /healthz` 返回 200/503。`spu` 额外发布 `moonflux_hosted_partitions`、`moonflux_hosted_leaders`、`moonflux_hosted_log_end`、`moonflux_hosted_committed`、`moonflux_hosted_replication_lag`（按节点汇总，无 topic 标签）；端点默认关闭，非回环地址且开启认证时会警告它无认证。`/metrics` 不含算子级延迟/outbox/watermark 指标，也没有内置告警或分布式追踪。
 
