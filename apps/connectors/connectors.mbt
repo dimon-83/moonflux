@@ -490,7 +490,10 @@ fn http_deadline_after(ms : Int32) -> Int64 {
 
 ///|
 fn http_past_deadline(deadline : Int64) -> Bool {
-  @env.now().reinterpret_as_int64() > deadline
+  // The socket timeout and this ms clock both fire at the deadline, and a
+  // recv that times out exactly on the boundary is the common case (measured:
+  // `recv: TimedOut` instead of the named "timed out after N ms").
+  @env.now().reinterpret_as_int64() >= deadline
 }
 
 ///|
