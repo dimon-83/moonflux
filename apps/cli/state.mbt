@@ -255,6 +255,28 @@ fn StateContext::value(self : StateContext, key : String) -> Bytes? {
 }
 
 ///|
+/// How many physical state keys the view holds (operator namespaces and
+/// host-owned keys alike). A report-only telemetry gauge; the view is the
+/// compacted state topic replayed at open plus committed updates.
+fn StateContext::key_count(self : StateContext) -> Int32 {
+  let mut n = 0
+  for _key, _value in self.view {
+    n = n + 1
+  }
+  n
+}
+
+///|
+/// Total bytes of state values in the view (keys excluded). Report-only.
+fn StateContext::byte_size(self : StateContext) -> Int64 {
+  let mut n = 0L
+  for _key, value in self.view {
+    n = n + value.length().to_int64()
+  }
+  n
+}
+
+///|
 /// Host-owned state entries under a prefix, sorted by key (deterministic
 /// restore). Used by durable join buffers and other host state; the view is
 /// already the compacted state topic replayed at open.

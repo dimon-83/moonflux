@@ -2386,6 +2386,10 @@ priv struct BatchDelivery {
   mut records_in_total : Int64
   mut records_out_total : Int64
   mut dead_letters_total : Int64
+  /// The last host idle watermark (epoch ms) this delivery injected, 0 when
+  /// none. Report-only telemetry; the kernel and guests still never read a
+  /// clock (the host does, as the watermark policy allows).
+  mut last_watermark_ms : Int64
   /// For a file-offset source: where the last complete line ended in this
   /// pull. Written by the source closure and committed with the cursor after
   /// the sinks flush. None for other sources.
@@ -2441,6 +2445,7 @@ fn BatchDelivery::new(
     records_in_total: 0L,
     records_out_total: 0L,
     dead_letters_total: 0L,
+    last_watermark_ms: 0L,
     liveness: None,
     source_cursor_end: None,
   }
@@ -2456,14 +2461,33 @@ fn BatchDelivery::record_telemetry(
   records_in : Int64,
   records_out : Int64,
   dead_letters : Int64,
+  apply_ms : Int64,
+  node_ms : Array[Int64],
 ) -> Unit {
   self.batches_total += 1L
   self.records_in_total += records_in
   self.records_out_total += records_out
   self.dead_letters_total += dead_letters
   if self.telemetry {
+    let node_json = StringBuilder::new()
+    node_json.write_string("[")
+    for i, ms in node_ms {
+      if i > 0 {
+        node_json.write_string(",")
+      }
+      node_json.write_string(ms.to_string())
+    }
+    node_json.write_string("]")
+    let (state_keys, state_bytes) = match self.state {
+      Some(ctx) => (ctx.key_count(), ctx.byte_size())
+      None => (0, 0L)
+    }
+    let watermark_idle = match self.applied.spec.watermark_idle_ms {
+      Some(ms) => ms
+      None => 0L
+    }
     warn(
-      "{\"event\":\"pipeline_batch\",\"pipeline\":\"\{self.applied.pipeline}\",\"batch_seq\":\{self.batch_seq},\"records_in\":\{records_in},\"records_out\":\{records_out},\"dead_letters\":\{dead_letters},\"batches_total\":\{self.batches_total},\"records_in_total\":\{self.records_in_total},\"records_out_total\":\{self.records_out_total},\"dead_letters_total\":\{self.dead_letters_total},\"outbox\":\{if self.outbox_enabled { "true" } else { "false" }}}\n",
+      "{\"event\":\"pipeline_batch\",\"pipeline\":\"\{self.applied.pipeline}\",\"batch_seq\":\{self.batch_seq},\"records_in\":\{records_in},\"records_out\":\{records_out},\"dead_letters\":\{dead_letters},\"batches_total\":\{self.batches_total},\"records_in_total\":\{self.records_in_total},\"records_out_total\":\{self.records_out_total},\"dead_letters_total\":\{self.dead_letters_total},\"outbox\":\{if self.outbox_enabled { "true" } else { "false" }},\"apply_ms\":\{apply_ms},\"node_ms\":\{node_json.to_string()},\"node_count\":\{self.chain.length()},\"state_keys\":\{state_keys},\"state_bytes\":\{state_bytes},\"watermark_ms\":\{self.last_watermark_ms},\"watermark_idle_ms\":\{watermark_idle}}\n",
     )
   }
 }
@@ -2605,6 +2629,8 @@ fn BatchDelivery::deliver(
   progress : Int64?,
   finish : Bool,
 ) -> Result[Bool, String] {
+  let timed = self.telemetry
+  let apply_started = if timed { now_ms() } else { 0L }
   let batch = match
     apply_nodes_watermark(
       self.chain,
@@ -2616,10 +2642,12 @@ fn BatchDelivery::deliver(
       state_scope_of(self.applied),
       None,
       finish && self.applied.spec.watermark_eof_flush,
+      timed,
     ) {
     Ok(batch) => batch
     Err(e) => return Err("transform: \{e}")
   }
+  let apply_ms = if timed { now_ms() - apply_started } else { 0L }
   if batch.dead_letters.length() > 0 {
     let dlq = match self.applied.spec.dead_letter {
       Some(topic) => topic
@@ -2656,6 +2684,8 @@ fn BatchDelivery::deliver(
     pulled.length().to_int64(),
     batch.records.length().to_int64(),
     batch.dead_letters.length().to_int64(),
+    apply_ms,
+    batch.node_ms,
   )
   confirm_extra_feeds(feeds)
   self.last_activity_ms = now_ms()
@@ -2680,6 +2710,8 @@ fn BatchDelivery::maybe_idle_watermark(
     return Ok(false)
   }
   self.last_activity_ms = now
+  let timed = self.telemetry
+  let apply_started = if timed { now_ms() } else { 0L }
   let batch = match
     apply_nodes_watermark(
       self.chain,
@@ -2691,10 +2723,13 @@ fn BatchDelivery::maybe_idle_watermark(
       state_scope_of(self.applied),
       Some(now),
       false,
+      timed,
     ) {
     Ok(batch) => batch
     Err(e) => return Err("transform: \{e}")
   }
+  let apply_ms = if timed { now_ms() - apply_started } else { 0L }
+  self.last_watermark_ms = now
   if batch.dead_letters.length() > 0 {
     let dlq = match self.applied.spec.dead_letter {
       Some(topic) => topic
@@ -2724,6 +2759,8 @@ fn BatchDelivery::maybe_idle_watermark(
     0L,
     batch.records.length().to_int64(),
     batch.dead_letters.length().to_int64(),
+    apply_ms,
+    batch.node_ms,
   )
   Ok(true)
 }

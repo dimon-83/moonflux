@@ -360,7 +360,7 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 
 `runner` 也支持 `--metrics-listen host:port`（决策 191）：`moonflux_runner_tasks`、`moonflux_runner_children`、`moonflux_runner_scheduled_tasks` 三个 gauge，以及 `moonflux_runner_spawns_total`、`moonflux_runner_restarts_total`、`moonflux_runner_timeouts_total`、`moonflux_runner_missed_ticks_total`、`moonflux_runner_skipped_ticks_total` 计数器；`/healthz` 真读任务文档并报告 `task_set`、`not_stopping`、`metrics`。任务名不会出现在指标里（标签不接受用户输入）。
 
-`pipeline run` 在 `MOONFLUX_TELEMETRY=1` 时向 **stderr** 每批输出一行 `pipeline_batch` JSON：`pipeline`、`batch_seq`、`records_in`、`records_out`、`dead_letters`、累计字段与 `outbox`。不设该变量时无额外输出；stdout 永远是数据流（stdout sink 依赖它）。
+`pipeline run` 在 `MOONFLUX_TELEMETRY=1` 时向 **stderr** 每批输出一行 `pipeline_batch` JSON：`pipeline`、`batch_seq`、`records_in`、`records_out`、`dead_letters`、累计字段与 `outbox`，以及 `apply_ms`（整链耗时）、`node_ms`（按链顺序的逐节点耗时）、`node_count`、`state_keys`/`state_bytes`（提交后的状态视图）、`watermark_ms`（最近一次宿主 idle watermark，未发过为 0）与 `watermark_idle_ms`。这些数只报告、不作判据（墙钟延迟在满载机器上会变）；不设该变量时无额外输出；stdout 永远是数据流（stdout sink 依赖它）。
 
 ### 7.2 控制面备份、恢复与运维边界
 

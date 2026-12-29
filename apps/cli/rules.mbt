@@ -352,6 +352,10 @@ priv struct AppliedBatch {
   records : Array[@protocol.Record]
   staged : Array[@operator.StateEntry]
   dead_letters : Array[@protocol.Record]
+  /// Per-node apply time in milliseconds, in chain order (report-only; empty
+  /// unless the caller asked for timing). One entry per node that completed;
+  /// a node that failed the batch returns before pushing.
+  node_ms : Array[Int64]
 }
 
 ///|
@@ -374,6 +378,7 @@ fn apply_nodes(
     state_scope,
     None,
     false,
+    false,
   )
 }
 
@@ -393,6 +398,7 @@ fn apply_nodes_watermark(
   state_scope : String,
   watermark : Int64?,
   finish_windows : Bool,
+  timed : Bool,
 ) -> Result[AppliedBatch, String] {
   // The watermark control record is host-injected only. A pipeline record with
   // its reserved key must not be able to spoof a watermark.
@@ -409,8 +415,10 @@ fn apply_nodes_watermark(
   // a claim the code does not keep
   let staged : Array[@operator.StateEntry] = []
   let dead_letters : Array[@protocol.Record] = []
+  let node_ms : Array[Int64] = []
   let mut current = records
   for idx, node in nodes {
+    let started = if timed { @env.now().reinterpret_as_int64() } else { 0L }
     match node {
       Mbel(t) => {
         let out : Array[@protocol.Record] = []
@@ -648,6 +656,9 @@ fn apply_nodes_watermark(
         current = out
       }
     }
+    if timed {
+      node_ms.push(@env.now().reinterpret_as_int64() - started)
+    }
   }
   if state is None && staged.length() > 0 {
     return Err(
@@ -657,7 +668,7 @@ fn apply_nodes_watermark(
   // The caller commits these entries only after the sink flush succeeded
   // (sink-first, at-least-once): a crash before the commit replays the batch
   // and may duplicate output, but does not lose an output whose state advanced.
-  Ok(AppliedBatch::{ records: current, staged, dead_letters, })
+  Ok(AppliedBatch::{ records: current, staged, dead_letters, node_ms, })
 }
 
 ///|
