@@ -243,6 +243,14 @@ fn RunSession::idle(self : RunSession, now : Int64, progress : Int64) -> Unit {
 }
 
 ///|
+/// Says "still alive" without changing the last reported progress. Used while
+/// the run is blocked in a sink/source retry backoff: a slow sink must not make
+/// the table declare a live run offline (the run's liveness is not delivery).
+fn RunSession::touch(self : RunSession, now : Int64) -> Unit {
+  self.reporter.heartbeat(now, self.reporter.record.progress)
+}
+
+///|
 /// The graceful ending: write `run-stop`, THEN tell the platform the run
 /// stopped on purpose. A run that is killed instead never reaches this, which
 /// is exactly how the two endings stay distinguishable.

@@ -641,6 +641,41 @@ fn watermarks_of(
 }
 
 ///|
+/// A membership-only heartbeat, used while a sink retry is sleeping: it keeps
+/// this member inside the group (the coordinator sweeps members silent for
+/// `NODE_TIMEOUT_MS`, 3s) without carrying a commit or adopting a view. The
+/// loop's normal heartbeat still owns the commit and the view; if the
+/// generation moved meanwhile, its fenced commit takes the existing re-join
+/// path. Liveness during backpressure is not progress.
+fn group_member_keepalive(
+  sc : String,
+  group : String,
+  me : @client.WireGroupMember,
+  token : String?,
+) -> Unit {
+  let beat = @client.GroupHeartbeat::{ group, member: me, }
+  match
+    group_request(
+      sc,
+      @client.CMD_GROUP_HEARTBEAT,
+      @client.encode_group_heartbeat(beat),
+      token,
+    ) {
+    Ok(_) => ()
+    Err(_) => ()
+  }
+}
+
+///|
+/// The extra feeds' own keepalives (only a group feed has one).
+fn extra_feeds_keepalive(feeds : Array[(String, SourceFeed)]) -> Unit {
+  for _, pair in feeds {
+    let (_, feed) = pair
+    (feed.keepalive)()
+  }
+}
+
+///|
 /// The group-backed source (P1-2c): the durable answer.
 ///
 /// A topic source commits nothing, so `from: end` drops everything that arrived
@@ -721,6 +756,17 @@ fn group_source_loop(
     Err(e) => fail(e)
   }
   let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
+  // A sink that retries for more than the 3s liveness window must not reap a
+  // live run or its group membership: keep saying "still here" in the backoff
+  // slices, commit nothing, and let the normal heartbeat own progress.
+  delivery.liveness = Some(fn() {
+    match session {
+      Some(run) => run.touch(now_ms())
+      None => ()
+    }
+    group_member_keepalive(sc, group, me, link.token)
+    extra_feeds_keepalive(extra_sources)
+  })
   let extra_done : Map[String, Bool] = {}
   let commit_ms = 1000L
   let mut last_beat = now_ms()
@@ -1067,6 +1113,13 @@ fn cluster_topic_source_loop(
     Err(e) => fail(e)
   }
   let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
+  delivery.liveness = Some(fn() {
+    match session {
+      Some(run) => run.touch(now_ms())
+      None => ()
+    }
+    extra_feeds_keepalive(extra_sources)
+  })
   let extra_done : Map[String, Bool] = {}
   while cli_term_requested() == 0 {
     let rights = pull_extra_rights(extra_sources, extra_done)
@@ -1197,6 +1250,13 @@ fn topic_source_loop(
     Err(e) => fail(e)
   }
   let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
+  delivery.liveness = Some(fn() {
+    match session {
+      Some(run) => run.touch(now_ms())
+      None => ()
+    }
+    extra_feeds_keepalive(extra_sources)
+  })
   let extra_done : Map[String, Bool] = {}
   while true {
     if cli_term_requested() != 0 {
@@ -1302,13 +1362,32 @@ fn RetryState::new() -> RetryState {
 ///|
 /// Reports a failure and waits before the next attempt. Loud on purpose: a
 /// silent retry loop is how a night of data goes missing without anyone noticing.
-fn RetryState::wait(self : RetryState, what : String, detail : String) -> Unit {
+fn RetryState::wait(
+  self : RetryState,
+  what : String,
+  detail : String,
+  pump : (() -> Unit)?,
+) -> Unit {
   self.failures = self.failures + 1
   let delay = self.next_delay_ms
   warn(
     "warning: \{what}: \{detail}; retrying in \{delay / 1000L}s (attempt \{self.failures})\n",
   )
-  cli_sleep_ms(delay.to_int())
+  // Sleep in slices and pump the run's liveness between them. The retry states
+  // (a sink that is down, a source that will not answer) are exactly when the
+  // process is alive but makes no progress; the three-second run/group liveness
+  // window must not reap it. Pending batches are NOT committed here: the pump
+  // only says "still here", never "this batch happened".
+  let mut remaining = delay
+  while remaining > 0L {
+    let slice = if remaining > 500L { 500L } else { remaining }
+    cli_sleep_ms(slice.to_int())
+    remaining = remaining - slice
+    match pump {
+      Some(f) => f()
+      None => ()
+    }
+  }
   self.next_delay_ms = if delay * 2L > RETRY_MAX_MS {
     RETRY_MAX_MS
   } else {
@@ -1532,6 +1611,10 @@ priv struct SourceFeed {
   name : String
   retryable : Bool
   pull : () -> Result[@connectors.SourcePull, String]
+  /// Keeps this feed's own liveness up during a sink retry backoff (a group
+  /// feed's member heartbeat). No progress is committed here; for non-group
+  /// feeds this is a no-op.
+  keepalive : () -> Unit
   staged : () -> Array[@operator.StateEntry]
   confirm : () -> Unit
   close : () -> Unit
@@ -1548,6 +1631,7 @@ fn connector_feed(name : String, src : @connectors.Source) -> SourceFeed {
     name,
     retryable: src.retryable,
     pull: fn() { (src.pull)() },
+    keepalive: fn() { () },
     staged: fn() { [] },
     confirm: fn() { () },
     close: fn() { () },
@@ -1818,6 +1902,7 @@ fn build_group_extra_feed(
     name,
     retryable: true,
     pull: fn() { group_extra_pull(cell) },
+    keepalive: fn() { let _ = group_extra_heartbeat(cell) },
     staged: fn() { [] },
     confirm: fn() { confirm_group_extra(cell) },
     close: fn() { close_group_extra(cell) },
@@ -1950,6 +2035,7 @@ fn build_cluster_topic_extra_feed(
     name,
     retryable: true,
     pull,
+    keepalive: fn() { () },
     staged: fn() {
       let out : Array[@operator.StateEntry] = []
       match cell.pending {
@@ -2060,6 +2146,7 @@ fn build_extra_feed(
         name,
         retryable: false,
         pull,
+        keepalive: fn() { () },
         staged: fn() {
           let out : Array[@operator.StateEntry] = []
           match cell.pending {
@@ -2268,7 +2355,8 @@ fn BatchDelivery::flush_sinks(
           done[i] = true
           remaining = remaining - 1
         }
-        Err(e) => self.sink_retries[i].wait("sink \{sink.name}", e)
+        Err(e) =>
+          self.sink_retries[i].wait("sink \{sink.name}", e, self.liveness)
       }
     }
   }
@@ -2302,6 +2390,11 @@ priv struct BatchDelivery {
   /// pull. Written by the source closure and committed with the cursor after
   /// the sinks flush. None for other sources.
   mut source_cursor_end : Ref[Int64]?
+  /// What keeps this run's liveness up while an exterior call is retrying:
+  /// the run-table heartbeat, the source group's member heartbeat, and the
+  /// extra group feeds' heartbeats. Set by the loop that owns those identities;
+  /// None for a local one-shot run with nobody watching.
+  mut liveness : (() -> Unit)?
 }
 
 ///|
@@ -2348,6 +2441,7 @@ fn BatchDelivery::new(
     records_in_total: 0L,
     records_out_total: 0L,
     dead_letters_total: 0L,
+    liveness: None,
     source_cursor_end: None,
   }
 }
@@ -3027,6 +3121,13 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Err(e) => fail(e)
   }
   let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
+  delivery.liveness = Some(fn() {
+    match session {
+      Some(run) => run.touch(now_ms())
+      None => ()
+    }
+    extra_feeds_keepalive(extra_sources)
+  })
   delivery.source_cursor_end = file_cursor_end
   let extra_done : Map[String, Bool] = {}
   let source_retry = RetryState::new()
@@ -3048,7 +3149,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         Ok(Exhausted) => main_done = true
         Err(e) =>
           if source.retryable {
-            source_retry.wait("source \{source.name}", e)
+            source_retry.wait("source \{source.name}", e, delivery.liveness)
           } else {
             fail("source \{source.name}: \{e}")
           }

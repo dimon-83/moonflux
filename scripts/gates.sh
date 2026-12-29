@@ -487,6 +487,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p109-cron-batch.sh" scripts/e2e-p109-cron-batch.sh
   # high-priority credentials keep a reserved slice of the process-wide rate bucket
   step "e2e-p110-priority-shedding.sh" scripts/e2e-p110-priority-shedding.sh
+  # a slow/failing sink is backpressure, not death: the run and group membership stay alive while retrying
+  step "e2e-p111-backpressure-liveness.sh" scripts/e2e-p111-backpressure-liveness.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
