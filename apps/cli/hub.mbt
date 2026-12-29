@@ -984,12 +984,23 @@ fn service(
               // sessions for this credential name (the key set is bounded by
               // auth.json). The current connection is not counted yet.
               let mut active = 0
+              let scope = if identity.tenant.length() > 0 {
+                identity.tenant
+              } else {
+                identity.name
+              }
               for other in conns {
                 match other.identity {
-                  Some(existing) =>
-                    if existing.name == identity.name {
+                  Some(existing) => {
+                    let other_scope = if existing.tenant.length() > 0 {
+                      existing.tenant
+                    } else {
+                      existing.name
+                    }
+                    if other_scope == scope {
                       active += 1
                     }
+                  }
                   None => ()
                 }
               }
@@ -1063,10 +1074,16 @@ fn service(
         let now = now_ms()
         let mut allowed = true
         match conn.identity {
-          Some(identity) =>
-            if !limiter.allow_identity(identity.name, identity.max_rps, now) {
+          Some(identity) => {
+            let scope = if identity.tenant.length() > 0 {
+              identity.tenant
+            } else {
+              identity.name
+            }
+            if !limiter.allow_identity(scope, identity.max_rps, now) {
               allowed = false
             }
+          }
           None => ()
         }
         if allowed {

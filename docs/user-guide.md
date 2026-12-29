@@ -299,6 +299,7 @@ cli.exe operator describe --file operator.wasm       # 预算 tier 与墙钟观�
 - token ≥ 8 字符；token 是**参数**（`--token`，环境变量 `MOONFLUX_TOKEN` 兜底），内核从不自己读凭据。
 - 可选 `max_rps`（非负整数）：该凭据握手后应用帧的每秒请求上限，缺省/0 = 无个人上限；超限返回 `ERR_OVERLOADED`（code 11）可重试，hub 的进程级 `--max-rps` 仍可同时生效。
 - 可选 `max_connections`（非负整数）：该凭据同时活跃的已认证连接上限，缺省/0 = 无个人上限；达到上限时新的 AUTH 被拒（`ERR_OVERLOADED`，连接关闭），已有连接关闭后释放；认证前的连接仍受进程级 `--max-connections` 约束。
+- 可选顶层 `tenants` 与凭据 `tenant`：`{"tenants":{"acme":{"max_rps":10,"max_connections":2}},"credentials":[{"name":"alice",...,"tenant":"acme"},...]}`。同一租户的多个凭据**共享** `max_rps` 令牌桶与 `max_connections` 计数（无 `tenant` 的凭据仍按凭据名各自计数）；声明 `tenant` 的凭据不能再写自己的 `max_rps`/`max_connections`。租户目前只是资源配额分组，不是主题权限或数据隔离边界（主题访问仍由角色/grants 决定）。
 - 凭据不会出现在日志里（门禁有专腿 grep）。
 
 **TLS**（OpenSSL 运行时加载；机器没有 libssl 只失去 TLS，不失去服务端）：

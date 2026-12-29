@@ -31,6 +31,7 @@ pub(all) struct Credential {
   grants : Array[TopicGrant]
   max_rps : Int32
   max_connections : Int32
+  tenant : String
 }
 
 #derive(Eq, Show, @debug.Debug)
@@ -40,6 +41,7 @@ pub(all) struct Identity {
   grants : Array[TopicGrant]
   max_rps : Int32
   max_connections : Int32
+  tenant : String
 }
 
 #derive(Eq, Show, @debug.Debug)

@@ -50,6 +50,54 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
     _ => return Err("corrupt \{path}: missing credentials array")
   }
   let credentials : Array[@auth.Credential] = []
+  // optional top-level tenant quotas: {name: {max_rps?, max_connections?}}
+  // A credential with `tenant` uses these shared values; credentials in the
+  // same tenant share one rate-limit/connection bucket in the hub.
+  let tenants : Map[String, (Int32, Int32)] = {}
+  match json.value("tenants") {
+    None => ()
+    Some(Object(obj)) =>
+      for tenant_name, tenant_value in obj {
+        let tenant_obj = match tenant_value {
+          Object(o) => o
+          _ =>
+            return Err(
+              "corrupt \{path}: tenant \{tenant_name} must be an object",
+            )
+        }
+        let mut tenant_rps = 0
+        let mut tenant_connections = 0
+        for field, value in tenant_obj {
+          if field != "max_rps" && field != "max_connections" {
+            return Err(
+              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections)",
+            )
+          }
+          let quota = match value {
+            Number(n, ..) => {
+              let integer = n.to_int()
+              if integer.to_double() != n || integer < 0 {
+                return Err(
+                  "\{path}: tenant \{tenant_name} \{field} must be a non-negative integer",
+                )
+              }
+              integer
+            }
+            _ =>
+              return Err(
+                "\{path}: tenant \{tenant_name} \{field} must be a number",
+              )
+          }
+          if field == "max_rps" {
+            tenant_rps = quota
+          } else {
+            tenant_connections = quota
+          }
+        }
+        tenants[tenant_name] = (tenant_rps, tenant_connections)
+      }
+    Some(_) => return Err("corrupt \{path}: tenants must be an object")
+  }
   for entry in entries {
     let name = match entry.value("name") {
       Some(String(name)) => name
@@ -131,39 +179,71 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
       Some(_) => return Err("corrupt \{path}: grants must be an array")
       None => []
     }
-    // optional per-credential request quota: application frames per second.
-    // Absent/0 means no per-credential cap (the hub's --max-rps still applies).
-    let max_rps = match entry.value("max_rps") {
-      None => 0
-      Some(Number(n, ..)) => {
-        let value = n.to_int()
-        if value.to_double() != n || value < 0 {
-          return Err(
-            "corrupt \{path}: credential \{name} max_rps must be a non-negative integer",
-          )
-        }
-        value
-      }
+    let tenant = match entry.value("tenant") {
+      None => ""
+      Some(String(text)) => text
       Some(_) =>
         return Err(
-          "corrupt \{path}: credential \{name} max_rps must be a number",
+          "corrupt \{path}: credential \{name} tenant must be a string",
         )
     }
-    let max_connections = match entry.value("max_connections") {
-      None => 0
-      Some(Number(n, ..)) => {
-        let value = n.to_int()
-        if value.to_double() != n || value < 0 {
-          return Err(
-            "corrupt \{path}: credential \{name} max_connections must be a non-negative integer",
-          )
+    if tenant.length() > 0 && !tenants.contains(tenant) {
+      return Err(
+        "\{path}: credential \{name} references unknown tenant \{tenant}",
+      )
+    }
+    if tenant.length() > 0 &&
+      (
+        entry.value("max_rps") is Some(_) ||
+        entry.value("max_connections") is Some(_)
+      ) {
+      return Err(
+        "\{path}: credential \{name} may set tenant or max_rps/max_connections, not both",
+      )
+    }
+    let mut max_rps = 0
+    let mut max_connections = 0
+    if tenant.length() > 0 {
+      match tenants.get(tenant) {
+        Some(quotas) => {
+          max_rps = quotas.0
+          max_connections = quotas.1
         }
-        value
+        None => ()
       }
-      Some(_) =>
-        return Err(
-          "corrupt \{path}: credential \{name} max_connections must be a number",
-        )
+    } else {
+      max_rps = match entry.value("max_rps") {
+        None => 0
+        Some(Number(n, ..)) => {
+          let value = n.to_int()
+          if value.to_double() != n || value < 0 {
+            return Err(
+              "corrupt \{path}: credential \{name} max_rps must be a non-negative integer",
+            )
+          }
+          value
+        }
+        Some(_) =>
+          return Err(
+            "corrupt \{path}: credential \{name} max_rps must be a number",
+          )
+      }
+      max_connections = match entry.value("max_connections") {
+        None => 0
+        Some(Number(n, ..)) => {
+          let value = n.to_int()
+          if value.to_double() != n || value < 0 {
+            return Err(
+              "corrupt \{path}: credential \{name} max_connections must be a non-negative integer",
+            )
+          }
+          value
+        }
+        Some(_) =>
+          return Err(
+            "corrupt \{path}: credential \{name} max_connections must be a number",
+          )
+      }
     }
     credentials.push(@auth.Credential::{
       name,
@@ -172,6 +252,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
       grants,
       max_rps,
       max_connections,
+      tenant,
     })
   }
   Ok(AuthConfig::{ credentials, })

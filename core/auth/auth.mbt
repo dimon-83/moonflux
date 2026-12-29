@@ -33,6 +33,10 @@ pub(all) struct Identity {
   /// optional per-credential concurrent-connection cap (0 = none). Same
   /// credential-table bounded key space as max_rps; enforced at AUTH.
   max_connections : Int32
+  /// optional tenant name (from the credential's `tenant` field). When set,
+  /// max_rps/max_connections are the tenant's shared quotas and credentials
+  /// sharing this name share one bucket; empty means per-credential limits.
+  tenant : String
 }
 
 ///|
@@ -179,6 +183,8 @@ pub(all) struct Credential {
   max_rps : Int32
   /// optional per-credential concurrent-connection cap (0 = none)
   max_connections : Int32
+  /// optional tenant name; when set, limits above are shared by the tenant
+  tenant : String
 }
 
 ///|
@@ -202,6 +208,7 @@ pub fn authenticate(
         grants: credential.grants,
         max_rps: credential.max_rps,
         max_connections: credential.max_connections,
+        tenant: credential.tenant,
       })
     }
   }
