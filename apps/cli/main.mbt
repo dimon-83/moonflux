@@ -172,6 +172,8 @@ fn flag_is_boolean(name : String) -> Bool {
   name == "replace" ||
   name == "ha" ||
   name == "force" ||
+  // scheduled cron tasks: group sources drain the current HW and exit
+  name == "drain" ||
   name == "json"
 }
 
