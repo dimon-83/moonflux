@@ -237,7 +237,17 @@ fn operator_describe(argv : Array[String]) -> Unit {
 /// health, not just filenames.
 fn operator_list(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
-  let dir = flags.get("dir") |> unwrap_or("_build/wasm/debug/build/apps")
+  // --dir wins; otherwise an installed wrapper's MOONFLUX_OPERATORS_DIR is
+  // the same directory `operator_wasm_path` resolves catalog entries from,
+  // so `operator list` works outside the repository checkout too.
+  let dir = match flags.get("dir") {
+    Some(dir) => dir
+    None =>
+      match @env.get_env_var("MOONFLUX_OPERATORS_DIR") {
+        Some(dir) => dir
+        None => "_build/wasm/debug/build/apps"
+      }
+  }
   let entries = match @fs.list_dir(dir) {
     Ok(entries) => entries
     Err(e) => fail("operator list: \{e}")

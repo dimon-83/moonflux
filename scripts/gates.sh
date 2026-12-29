@@ -378,6 +378,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p96-leader-lease.sh" scripts/e2e-p96-leader-lease.sh
   # content-anchored SYNC_ACK: divergent tail LEO does not advance HW
   step "e2e-p97-content-anchor.sh" scripts/e2e-p97-content-anchor.sh
+  # versioned release archive: install, upgrade, rollback, checksum
+  step "e2e-p98-release-install.sh" scripts/e2e-p98-release-install.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

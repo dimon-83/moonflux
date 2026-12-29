@@ -82,6 +82,7 @@ fn usage() -> Unit {
   println("usage: moonflux <command> [flags]")
   println("")
   println("commands:")
+  println("  version  — print the moonflux version")
   println(
     "  produce  --topic T --file F [--key K | --key-separator S] [--partition N] [--data-dir D] [--remote host:port] [--wait-committed [--wait-ms N]]   (default ack: leader-local fsync, acks=1)",
   )
@@ -213,6 +214,13 @@ fn parse_flags(argv : Array[String]) -> Flags {
 ///|
 fn main {
   let args = @env.args()
+  // `moonflux --version` / `moonflux -version` is a flag, not a command.
+  for arg in args {
+    if arg == "--version" {
+      println("moonflux \{MOONFLUX_VERSION}")
+      cli_exit(0)
+    }
+  }
   // the runtime may or may not include the program name as args[0]:
   // find the first argument that names a subcommand
   fn is_command(text : String) -> Bool {
@@ -234,7 +242,8 @@ fn main {
     text == "partition" ||
     text == "doctor" ||
     text == "runner" ||
-    text == "task"
+    text == "task" ||
+    text == "version"
   }
 
   let start = if args.length() > 0 && is_command(args[0]) {
@@ -248,7 +257,8 @@ fn main {
   // a typo, and usage is the right answer to a typo. `doctor` is the single
   // exception: its whole answer fits in no arguments (P34), and demanding a
   // dummy flag to read a platform fact would be ceremony.
-  let bare_ok = start >= 0 && args[start] == "doctor"
+  let bare_ok = start >= 0 &&
+    (args[start] == "doctor" || args[start] == "version")
   if start < 0 || (args.length() <= start + 1 && !bare_ok) {
     usage()
   }
@@ -274,8 +284,40 @@ fn main {
     "doctor" => cmd_doctor(rest)
     "runner" => cmd_runner(rest)
     "task" => cmd_task(rest)
+    "version" => cmd_version(rest)
     _ => usage()
   }
+}
+
+///|
+/// The single version fact for the CLI. `VERSION` at the repository root is
+/// what a release archive carries; `scripts/package-release.sh` refuses to
+/// package a binary whose reported version does not match that file.
+const MOONFLUX_VERSION : String = "0.1.0"
+
+///|
+/// `moonflux version` — the installed wrapper sets MOONFLUX_VERSION_FILE to
+/// the active release's VERSION file so an upgraded install reports its own
+/// label; a source-tree binary falls back to the compiled-in constant.
+fn cmd_version(_argv : Array[String]) -> Unit {
+  let mut shown = MOONFLUX_VERSION
+  match @env.get_env_var("MOONFLUX_VERSION_FILE") {
+    Some(path) =>
+      match @fs.read_file(path) {
+        Ok(bytes) => {
+          let text = @utf8.decode_lossy(bytes[0:bytes.length()])
+            .trim()
+            .to_owned()
+          if text.length() > 0 {
+            shown = text
+          }
+        }
+        Err(_) => ()
+      }
+    None => ()
+  }
+  println("moonflux \{shown}")
+  cli_exit(0)
 }
 
 ///|

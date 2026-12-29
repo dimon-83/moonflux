@@ -168,6 +168,7 @@
 | 客户端内核（native + wasm-gc 双后端同一份逻辑） | ✅ | `core/client`；`moon test --target wasm-gc` |
 | 编辑器函数集 UI（面板/表单/选择器/漂移标记） | ✅ | `scripts/e2e-p27-editor-functions.sh`（3 腿）+ `apps/editor-kernel` wbtest 11 条；决策 52 |
 | 多语言客户端 SDK（Rust/Python/…） | ⏳ | 线协议与第二实现（Python 探针）已证明可复制；SDK 未立项 |
+| **版本化发布与安装/升级/回滚**（决策 169） | ✅（第一步） | `VERSION` + `moonflux version`/`--version`；`scripts/package-release.sh` 产出 native release 归档（`bin/moonflux-bin`、`operators/<pkg>/<artifact>`、`VERSION`、`.sha256`）；`scripts/install-release.sh install\|upgrade\|rollback\|status --prefix` 维护 `releases/<version>`、`current` 符号链接、`previous-version` 与稳定 wrapper（设置 `MOONFLUX_OPERATORS_DIR`/`MOONFLUX_VERSION_FILE`）；`operator list` 尊重 `MOONFLUX_OPERATORS_DIR`。门禁 `scripts/e2e-p98-release-install.sh`（5 腿）。**边界**：第二归档为同二进制改 VERSION 标签，仅验证机制；跨版本协议兼容、滚动升级、在线排空、签名、内置 libwasmtime 未做 |
 | K8s 部署（CRD 元数据后端 + operator/Helm） | ⏳ | **明确排到最后**（用户裁定，[`project-roadmap.md`](project-roadmap.md) §3）：元数据接口可插拔，本地存储是第一个实现 |
 | Benchmark 工具（吞吐/延迟直方图） | ✅ | `benchmark produce/consume/latency`（本地 `--data-dir` + 远端 `--remote`；值头序号做负载下完整性校验；单调 µs 时钟 + nearest-rank 直方图 min/avg/p50/p90/p99/max）；对标 `fluvio benchmark`（其 consumer 基准未发布，本工具补了 consume 与 e2e 可见性）；**数字只报告，门禁只断言结构**（决策 41）；`scripts/e2e-p17-bench.sh`（6 腿） |
 

@@ -21,6 +21,23 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
 - CLI 是**单二进制多子命令**：`serve`（单机 all-in-one）、`spu`（数据节点）、`sc`（控制面）加上各运维子命令，都从同一个 `cli.exe` 出。
 - 门禁脚本默认测 **debug** 构建（`moon build --target native` 的产物）；`MOONFLUX_EXE` 可指向任意构建，但别把门禁指向一个碰巧存在的旧 release——它曾让一次门禁跑在上一轮的二进制上。
 
+**版本化产物、安装、升级与回滚（第一步；边界见 `production-readiness.md` §3.2）**：
+
+```bash
+cli.exe version                               # moonflux 0.1.0（= 仓库 VERSION）
+scripts/package-release.sh                    # dist/moonflux-0.1.0-<os>-<arch>.tar.gz + .sha256
+scripts/install-release.sh install --prefix /opt/moonflux \
+  --archive dist/moonflux-0.1.0-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.0-<os>-<arch>.tar.gz.sha256
+/opt/moonflux/bin/moonflux version            # 包装器按当前 release 的 VERSION 报告
+scripts/install-release.sh upgrade --prefix /opt/moonflux --archive <new.tar.gz> --sha256 <new.sha256>
+scripts/install-release.sh status --prefix /opt/moonflux
+scripts/install-release.sh rollback --prefix /opt/moonflux
+```
+
+- 归档含 `bin/moonflux-bin`、`operators/<pkg>/<artifact>`（`operator list/describe` 通过 wrapper 设置的 `MOONFLUX_OPERATORS_DIR` 找到它们）与 `VERSION`；校验和与归档不一致按名拒绝。
+- 升级保留旧 `releases/<version>`，`current` 是符号链接，回滚只切链接；spec 里显式写 `_build/wasm/...` 的模块路径仍按进程 cwd 解析（安装不重写 spec）。
+- **未做**：跨版本协议兼容/滚动升级/在线排空测试、签名、内置 wasmtime（`libwasmtime` 需宿主提供）。
+
 ## 2. 五分钟上手：单机管道
 
 ```bash
