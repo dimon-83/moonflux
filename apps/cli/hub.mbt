@@ -167,6 +167,12 @@ pub struct ConnectionHub {
   /// keeps a 3s liveness window, so it takes a tighter bound than a data
   /// port whose peers are all nodes it already knows.
   handshake_deadline_ms : Int32
+  /// Maximum simultaneously open connections (0 = unlimited). Enforced at
+  /// accept time, before the connection enters the poll set.
+  mut max_connections : Int32
+  /// Connections refused at the cap (first refusal and every 1000th are
+  /// logged, so an attacker cannot flood the log).
+  mut refused_connections : Int64
 }
 
 ///|
@@ -184,6 +190,43 @@ pub fn ConnectionHub::new(
     max_frame: @client.MAX_FRAME_PAYLOAD + 13,
     poll_timeout_ms,
     handshake_deadline_ms: HANDSHAKE_DEADLINE_MS,
+    max_connections: 0,
+    refused_connections: 0L,
+  }
+}
+
+///|
+/// Admission cap for simultaneously open connections. A peer that connects
+/// over the cap is closed immediately instead of being adopted: without a cap
+/// a client could exhaust the process's descriptors and heap one idle socket
+/// at a time, and the single-threaded loop would have to poll every one of
+/// them on every round. `0` means unlimited (the pre-cap behaviour).
+pub fn ConnectionHub::with_max_connections(
+  self : ConnectionHub,
+  max_connections : Int32,
+) -> ConnectionHub {
+  self.max_connections = max_connections
+  self
+}
+
+///|
+/// The process-wide admission cap: 1024 open connections by default,
+/// `--max-connections N` overrides it, and `0` disables the cap explicitly.
+/// A non-numeric or negative value is refused by name rather than silently
+/// treated as unlimited.
+const DEFAULT_MAX_CONNECTIONS : Int32 = 1024
+
+///|
+fn max_connections_flag(flags : Flags) -> Int32 {
+  match flags.get("max-connections") {
+    None => DEFAULT_MAX_CONNECTIONS
+    Some(text) =>
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
+        Ok(n) if n >= 0 => n
+        _ =>
+          fail("--max-connections expects a non-negative integer, got \{text}")
+      }
   }
 }
 
@@ -203,6 +246,8 @@ pub fn ConnectionHub::with_tls(
     max_frame: self.max_frame,
     poll_timeout_ms: self.poll_timeout_ms,
     handshake_deadline_ms: self.handshake_deadline_ms,
+    max_connections: self.max_connections,
+    refused_connections: self.refused_connections,
   }
 }
 
@@ -236,6 +281,8 @@ pub fn ConnectionHub::with_handshake_deadline(
     max_frame: self.max_frame,
     poll_timeout_ms: self.poll_timeout_ms,
     handshake_deadline_ms: ms,
+    max_connections: self.max_connections,
+    refused_connections: self.refused_connections,
   }
 }
 
@@ -462,6 +509,20 @@ fn ConnectionHub::drain_accepts(
     }
     match self.listener.accept() {
       Ok(stream) => {
+        // Overload admission: refuse before adopting, so the refused peer
+        // never enters the poll set or gets an inbox/outbox allocation.
+        if self.max_connections > 0 &&
+          self.conns.length() >= self.max_connections {
+          self.refused_connections += 1L
+          if self.refused_connections == 1L ||
+            self.refused_connections % 1000L == 0L {
+            note(
+              "connection refused at capacity (\{self.max_connections} open; \{self.refused_connections} refused so far)",
+            )
+          }
+          let _ = stream.close()
+          continue
+        }
         self.adopt(stream)
         let kind = if self.conns.length() > 0 {
           self.conns[self.conns.length() - 1].kind

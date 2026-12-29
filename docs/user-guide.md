@@ -343,6 +343,8 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 
 ### 7.1 指标、健康与结构化遥测
 
+`serve` / `sc` / `spu` 共用 `--max-connections N`（默认 1024，`0` 关闭）：同时打开连接超过上限时新连接在接入 poll 集前被关闭，每第 1000 个拒绝会记录一次 `connection refused at capacity`。它保护 fd/内存不被空闲连接耗尽，不是按租户或请求的限流。
+
 `serve` / `sc` / `spu` 共用 `--metrics-listen host:port`：`GET /metrics` 是 `name value` 文本（命令/错误计数标签取自协议闭集，不接受用户数据），`GET /healthz` 返回 200/503。`spu` 额外发布 `moonflux_hosted_partitions`、`moonflux_hosted_leaders`、`moonflux_hosted_log_end`、`moonflux_hosted_committed`、`moonflux_hosted_replication_lag`（按节点汇总，无 topic 标签）；端点默认关闭，非回环地址且开启认证时会警告它无认证。`/metrics` 不含算子级延迟/outbox/watermark 指标，也没有内置告警或分布式追踪。
 
 `pipeline run` 在 `MOONFLUX_TELEMETRY=1` 时向 **stderr** 每批输出一行 `pipeline_batch` JSON：`pipeline`、`batch_seq`、`records_in`、`records_out`、`dead_letters`、累计字段与 `outbox`。不设该变量时无额外输出；stdout 永远是数据流（stdout sink 依赖它）。

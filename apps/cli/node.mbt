@@ -432,9 +432,14 @@ fn cmd_spu(argv : Array[String]) -> Unit {
   // cannot end up serving one of them in the clear by accident.
   let tls_context = tls_listener(flags)
   let hub = match tls_context {
-    None => ConnectionHub::new(listener, POLL_TICK_MS)
+    None =>
+      ConnectionHub::new(listener, POLL_TICK_MS).with_max_connections(
+        max_connections_flag(flags),
+      )
     Some(context) =>
-      ConnectionHub::new(listener, POLL_TICK_MS).with_tls(context)
+      ConnectionHub::new(listener, POLL_TICK_MS)
+      .with_tls(context)
+      .with_max_connections(max_connections_flag(flags))
   }
   let auth_config = AuthConfig::load(data_dir)
   announce_auth_mode(data_dir, auth_config, tls_context is Some(_))
@@ -746,11 +751,15 @@ fn cmd_sc(argv : Array[String]) -> Unit {
   // shape the whole project runs on; the control plane was the last
   // server still doing it the other way.
   let hub = match tls_context {
-    None => ConnectionHub::new(listener, POLL_TICK_MS)
+    None =>
+      ConnectionHub::new(listener, POLL_TICK_MS).with_max_connections(
+        max_connections_flag(flags),
+      )
     Some(context) =>
       ConnectionHub::new(listener, POLL_TICK_MS)
       .with_tls(context)
       .with_handshake_deadline(CONTROL_HANDSHAKE_DEADLINE_MS)
+      .with_max_connections(max_connections_flag(flags))
   }
   let handler = HubHandler::{
     on_frame: fn(frame, identity) {
