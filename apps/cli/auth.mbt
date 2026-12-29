@@ -22,6 +22,18 @@ struct AuthConfig {
 }
 
 ///|
+/// One tenant's parsed policy: quotas plus the optional namespace prefixes.
+/// A single struct keeps the five fields from turning into index-addressed
+/// tuples as more names become tenant-scoped.
+priv struct TenantPolicy {
+  max_rps : Int32
+  max_connections : Int32
+  topic_prefix : String
+  group_prefix : String
+  run_prefix : String
+}
+
+///|
 fn auth_path(data_dir : String) -> String {
   "\{data_dir}/auth.json"
 }
@@ -53,7 +65,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
   // optional top-level tenant quotas: {name: {max_rps?, max_connections?}}
   // A credential with `tenant` uses these shared values; credentials in the
   // same tenant share one rate-limit/connection bucket in the hub.
-  let tenants : Map[String, (Int32, Int32, String, String)] = {}
+  let tenants : Map[String, TenantPolicy] = {}
   match json.value("tenants") {
     None => ()
     Some(Object(obj)) =>
@@ -69,6 +81,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
         let mut tenant_connections = 0
         let mut tenant_prefix = ""
         let mut tenant_group_prefix = ""
+        let mut tenant_run_prefix = ""
         for field, value in tenant_obj {
           if field == "topic_prefix" {
             let prefix = match value {
@@ -102,9 +115,25 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
             tenant_group_prefix = prefix
             continue
           }
+          if field == "run_prefix" {
+            let prefix = match value {
+              String(text) => text
+              _ =>
+                return Err(
+                  "\{path}: tenant \{tenant_name} run_prefix must be a string",
+                )
+            }
+            if prefix.length() == 0 {
+              return Err(
+                "\{path}: tenant \{tenant_name} run_prefix must not be empty",
+              )
+            }
+            tenant_run_prefix = prefix
+            continue
+          }
           if field != "max_rps" && field != "max_connections" {
             return Err(
-              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections, topic_prefix, group_prefix)",
+              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections, topic_prefix, group_prefix, run_prefix)",
             )
           }
           let quota = match value {
@@ -128,9 +157,13 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
             tenant_connections = quota
           }
         }
-        tenants[tenant_name] = (
-          tenant_rps, tenant_connections, tenant_prefix, tenant_group_prefix,
-        )
+        tenants[tenant_name] = TenantPolicy::{
+          max_rps: tenant_rps,
+          max_connections: tenant_connections,
+          topic_prefix: tenant_prefix,
+          group_prefix: tenant_group_prefix,
+          run_prefix: tenant_run_prefix,
+        }
       }
     Some(_) => return Err("corrupt \{path}: tenants must be an object")
   }
@@ -254,13 +287,15 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
     let mut max_connections = 0
     let mut tenant_prefix = ""
     let mut group_prefix = ""
+    let mut run_prefix = ""
     if tenant.length() > 0 {
       match tenants.get(tenant) {
-        Some(quotas) => {
-          max_rps = quotas.0
-          max_connections = quotas.1
-          tenant_prefix = quotas.2
-          group_prefix = quotas.3
+        Some(policy) => {
+          max_rps = policy.max_rps
+          max_connections = policy.max_connections
+          tenant_prefix = policy.topic_prefix
+          group_prefix = policy.group_prefix
+          run_prefix = policy.run_prefix
         }
         None => ()
       }
@@ -308,6 +343,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
       tenant,
       tenant_prefix,
       group_prefix,
+      run_prefix,
       high_priority,
     })
   }

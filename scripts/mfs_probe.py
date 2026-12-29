@@ -39,6 +39,7 @@ CMD_WELCOME = 2
 CMD_ERR = 6
 CMD_REGISTER = 7
 CMD_AUTH = 35
+CMD_RUN_REPORT = 38
 
 
 def uleb128(value: int) -> bytes:
@@ -88,6 +89,31 @@ def node_record(node_id: str, role: str, address: str, leo: int = 0) -> bytes:
     return field(node_id) + field(role) + field(address) + uleb128(leo) + uleb128(0)
 
 
+def run_record(
+    run_id: str,
+    task: str,
+    revision: int,
+    address: str,
+    pid: int,
+    data_dir: str,
+    progress: int,
+    stopped: bool,
+) -> bytes:
+    """The run report as `encode_run` writes it (empty platform state)."""
+    wire_progress = 0 if progress < 0 else progress + 1
+    return (
+        field(run_id)
+        + field(task)
+        + uleb128(revision)
+        + field(address)
+        + uleb128(pid)
+        + field(data_dir)
+        + uleb128(wire_progress)
+        + (b"\x01" if stopped else b"\x00")
+        + field("")
+    )
+
+
 def recv_frame(sock) -> tuple[int, bytes]:
     header = b""
     while len(header) < 13:
@@ -135,7 +161,7 @@ def main() -> int:
     parser.add_argument(
         "--payload",
         default="",
-        help="hex bytes, or node:ID:ROLE:LEO:ADDR for a node report",
+        help="hex bytes, or node:ID:ROLE:LEO:ADDR, or run:ID|TASK|REV|ADDR|PID|DIR|PROGRESS|STOPPED",
     )
     parser.add_argument("--raw-reply", action="store_true",
                         help="print the reply payload as hex")
@@ -147,6 +173,27 @@ def main() -> int:
     if args.payload.startswith("node:"):
         _, node_id, role, leo, address = args.payload.split(":", 4)
         payload = node_record(node_id, role, address, int(leo))
+    elif args.payload.startswith("run:"):
+        (
+            run_id,
+            task,
+            revision,
+            address,
+            pid,
+            data_dir,
+            progress,
+            stopped,
+        ) = args.payload[4:].split("|", 7)
+        payload = run_record(
+            run_id,
+            task,
+            int(revision),
+            address,
+            int(pid),
+            data_dir,
+            int(progress),
+            stopped == "1",
+        )
     elif args.payload:
         payload = bytes.fromhex(args.payload)
     else:

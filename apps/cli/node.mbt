@@ -1491,20 +1491,39 @@ fn dispatch_control_frame(
     @client.CMD_RUN_REPORT =>
       match @client.decode_run(frame.payload) {
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
-        Ok(record) => {
-          let is_new = runs.observe(record, now_ms())
-          if is_new {
-            note(
-              "run \{record.id} registered (task \{record.task}, pid \{record.pid}, revision \{record.revision})",
-            )
+        Ok(record) =>
+          match
+            authorize_tenant_run(
+              identity,
+              data_dir,
+              record.id,
+              record.task,
+              frame.cmd,
+            ) {
+            Err(e) => Err(e)
+            Ok(_) => {
+              let is_new = runs.observe(record, now_ms())
+              if is_new {
+                note(
+                  "run \{record.id} registered (task \{record.task}, pid \{record.pid}, revision \{record.revision})",
+                )
+              }
+              if record.stopped {
+                note("run \{record.id} stopped on purpose")
+              }
+              Ok(@client.encode_run(record))
+            }
           }
-          if record.stopped {
-            note("run \{record.id} stopped on purpose")
-          }
-          Ok(@client.encode_run(record))
+      }
+    @client.CMD_RUN_LIST => {
+      let visible : Array[@client.RunRecord] = []
+      for record in runs.rows() {
+        if tenant_run_allowed(identity, record.id, record.task) {
+          visible.push(record)
         }
       }
-    @client.CMD_RUN_LIST => Ok(@client.encode_runs(runs.rows()))
+      Ok(@client.encode_runs(visible))
+    }
     // a worker's beat (P37-5b): capacity, not liveness of any one run. The
     // table is re-ticked BEFORE the reply so the answer is the freshest
     // reconciliation, not the last round's — a worker that just asked should

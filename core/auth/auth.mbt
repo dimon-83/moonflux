@@ -48,6 +48,10 @@ pub(all) struct Identity {
   /// quota-only behaviour. Like the topic boundary, it also binds a
   /// tenant-bound Root credential.
   group_prefix : String
+  /// optional tenant run-name boundary (auth.json tenant `run_prefix`).
+  /// Run reports must carry a run id and task name starting with it, and
+  /// run lists hide rows outside it; empty keeps the old behaviour.
+  run_prefix : String
   /// true when this credential may use the reserved part of the process-wide
   /// request bucket (auth.json `priority: "high"`). It does not bypass its
   /// own or its tenant's quotas.
@@ -206,6 +210,9 @@ pub(all) struct Credential {
   /// optional tenant consumer-group prefix; empty means the tenant is
   /// quota-only for group names
   group_prefix : String
+  /// optional tenant run-name prefix; empty means the tenant is quota-only
+  /// for run names
+  run_prefix : String
   /// high-priority marker for the process-wide overload reserve
   high_priority : Bool
 }
@@ -234,6 +241,7 @@ pub fn authenticate(
         tenant: credential.tenant,
         tenant_prefix: credential.tenant_prefix,
         group_prefix: credential.group_prefix,
+        run_prefix: credential.run_prefix,
         high_priority: credential.high_priority,
       })
     }
@@ -291,6 +299,14 @@ pub fn tenant_allows_topic(identity : Identity, topic : String) -> Bool {
 pub fn tenant_allows_group(identity : Identity, group : String) -> Bool {
   identity.group_prefix.length() == 0 ||
   group.starts_with(identity.group_prefix)
+}
+
+///|
+/// Whether this identity's tenant permits a run name (run id or task name).
+/// A run id and task name are checked separately so the id cannot point
+/// outside the same prefix as the task it claims to run.
+pub fn tenant_allows_run(identity : Identity, name : String) -> Bool {
+  identity.run_prefix.length() == 0 || name.starts_with(identity.run_prefix)
 }
 
 ///|

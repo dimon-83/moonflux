@@ -104,6 +104,23 @@ fn audit_deny_group(
 }
 
 ///|
+/// The same denial record for a run boundary. `run` is the run id the
+/// credential claimed; the reason names both the id and its task.
+fn audit_deny_run(
+  data_dir : String,
+  user : String,
+  role : String,
+  cmd : Int32,
+  run : String,
+  reason : String,
+) -> Unit {
+  audit_line(
+    data_dir,
+    "\"event\":\"deny\",\"user\":\"\{user}\",\"role\":\"\{role}\",\"cmd\":\{cmd},\"run\":\"\{run}\",\"decision\":\"deny\",\"reason\":\"\{reason}\"",
+  )
+}
+
+///|
 /// A topic lifecycle event (create/delete) — the declarations an
 /// operator would want on the incident timeline.
 fn audit_topic(
@@ -201,6 +218,53 @@ fn authorize_tenant_group(
         )
         Err((@client.ERR_FORBIDDEN, message))
       }
+  }
+}
+
+///|
+/// Whether a run row is inside the optional tenant run boundary. A runner
+/// that serves every tenant uses an unscoped Node credential; a Node
+/// credential explicitly bound to a tenant is scoped like any other.
+fn tenant_run_allowed(
+  identity : @auth.Identity?,
+  run_id : String,
+  task : String,
+) -> Bool {
+  match identity {
+    None => true
+    Some(identity) =>
+      @auth.tenant_allows_run(identity, run_id) &&
+      @auth.tenant_allows_run(identity, task)
+  }
+}
+
+///|
+/// The tenant boundary for a run report. The id and task are two independent
+/// checks: a matching task cannot smuggle an id from another namespace.
+fn authorize_tenant_run(
+  identity : @auth.Identity?,
+  data_dir : String,
+  run_id : String,
+  task : String,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  if tenant_run_allowed(identity, run_id, task) {
+    return Ok(())
+  }
+  match identity {
+    None => Ok(())
+    Some(identity) => {
+      let message = "\{identity.name} (\{@auth.role_name(identity.role)}) may not report run \{run_id} (task \{task}): it is outside tenant \{identity.tenant} (run prefix \{identity.run_prefix})"
+      audit_deny_run(
+        data_dir,
+        identity.name,
+        @auth.role_name(identity.role),
+        cmd,
+        run_id,
+        message,
+      )
+      Err((@client.ERR_FORBIDDEN, message))
+    }
   }
 }
 
