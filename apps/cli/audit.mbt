@@ -138,6 +138,24 @@ fn audit_deny_task(
 }
 
 ///|
+/// The denial record for the cluster-wide task-set document. `scope` names the
+/// resource so a tenant-bound operator can see that this was not a per-task
+/// prefix check but the global task set.
+fn audit_deny_task_set(
+  data_dir : String,
+  user : String,
+  role : String,
+  cmd : Int32,
+  action : String,
+  reason : String,
+) -> Unit {
+  audit_line(
+    data_dir,
+    "\"event\":\"deny\",\"user\":\"\{user}\",\"role\":\"\{role}\",\"cmd\":\{cmd},\"scope\":\"cluster-task-set\",\"action\":\"\{action}\",\"decision\":\"deny\",\"reason\":\"\{reason}\"",
+  )
+}
+
+///|
 /// A topic lifecycle event (create/delete) — the declarations an
 /// operator would want on the incident timeline.
 fn audit_topic(
@@ -322,6 +340,37 @@ fn authorize_tenant_task(
       )
       Err((@client.ERR_FORBIDDEN, message))
     }
+  }
+}
+
+///|
+/// The global cluster task-set document is not tenant-scoped. A credential
+/// bound to a tenant may still read/write its prefixed topics, groups and
+/// runs, but only an unscoped root/Node may apply, delete or fetch the
+/// cluster-wide task set. This runs before the command arm parses anything.
+fn authorize_global_task_set(
+  identity : @auth.Identity?,
+  data_dir : String,
+  cmd : Int32,
+  action : String,
+) -> Result[Unit, (Int32, String)] {
+  match identity {
+    None => Ok(())
+    Some(identity) =>
+      if identity.tenant.length() == 0 {
+        Ok(())
+      } else {
+        let message = "\{identity.name} (\{@auth.role_name(identity.role)}) may not \{action} the global cluster task set: it is a tenant-bound credential (tenant \{identity.tenant}); use an unscoped root or Node"
+        audit_deny_task_set(
+          data_dir,
+          identity.name,
+          @auth.role_name(identity.role),
+          cmd,
+          action,
+          message,
+        )
+        Err((@client.ERR_FORBIDDEN, message))
+      }
   }
 }
 

@@ -1271,6 +1271,23 @@ fn dispatch_control_frame(
       }
     None => ()
   }
+  // The cluster task-set document is global. Check its three commands before
+  // any arm parses a payload or reads the asset.
+  let global_task_set_action = match frame.cmd {
+    @client.CMD_CLUSTER_PIPELINE_APPLY => Some("apply")
+    @client.CMD_CLUSTER_PIPELINE_DELETE => Some("delete")
+    @client.CMD_CLUSTER_PIPELINE_FETCH => Some("fetch")
+    _ => None
+  }
+  match global_task_set_action {
+    Some(action) =>
+      match authorize_global_task_set(identity, data_dir, frame.cmd, action) {
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+        Ok(_) => ()
+      }
+    None => ()
+  }
   let reply = match frame.cmd {
     @client.CMD_HELLO => {
       // The hub hands the handshake frame to the same dispatcher every
