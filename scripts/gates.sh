@@ -525,6 +525,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p128-otlp-export.sh" scripts/e2e-p128-otlp-export.sh
   # run table host placement fields: blanked for tenant-bound readers
   step "e2e-p129-run-fields-isolation.sh" scripts/e2e-p129-run-fields-isolation.sh
+  # coordinator metrics: total committed consumer-group backlog (serve and SC)
+  step "e2e-p130-group-lag-metric.sh" scripts/e2e-p130-group-lag-metric.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

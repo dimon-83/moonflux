@@ -97,6 +97,16 @@ fn cmd_serve(argv : Array[String]) -> Unit {
   metrics.gauge("moonflux_consumer_members", fn() {
     groups.member_count().to_double()
   })
+  metrics.gauge("moonflux_group_lag_records", fn() {
+    groups
+    .lag_records(fn(topic, partition) {
+      match open_partition_log(data_dir, topic, partition) {
+        Ok(log) => log.high_watermark()
+        Err(_) => 0L
+      }
+    })
+    .to_double()
+  })
   match metrics_listener {
     Some(surface) => {
       let _ = hub.with_metrics(surface, metrics, fn() {

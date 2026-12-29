@@ -547,3 +547,26 @@ pub fn GroupRegistry::member_count(self : GroupRegistry) -> Int32 {
   }
   total
 }
+
+///|
+/// Total unread records for every committed (group, topic, partition): the
+/// sum of `end - committed` clamped at zero. `end_of` is supplied by the host
+/// because the two hosts know it differently: `serve` reads its local log,
+/// while `sc` reads the leader's reported per-partition LEO. A partition with
+/// no known end (no leader / never reported) contributes zero rather than a
+/// guess. This is a count, never a group/topic label (decision 79).
+fn GroupRegistry::lag_records(
+  self : GroupRegistry,
+  end_of : (String, Int32) -> Int64,
+) -> Int64 {
+  let mut total = 0L
+  for state in self.groups {
+    for commit in state.committed {
+      let end = end_of(commit.topic, commit.partition)
+      if end > commit.offset {
+        total += end - commit.offset
+      }
+    }
+  }
+  total
+}

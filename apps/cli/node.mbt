@@ -860,6 +860,21 @@ fn cmd_sc(argv : Array[String]) -> Unit {
   metrics.gauge("moonflux_consumer_members", fn() {
     groups.member_count().to_double()
   })
+  // Committed group offsets against the leader's reported per-partition LEO.
+  // A partition whose leader is unknown/offline contributes zero (the gauge
+  // is the known backlog, not a guess). Group names never become labels.
+  metrics.gauge("moonflux_group_lag_records", fn() {
+    groups
+    .lag_records(fn(topic, partition) {
+      let view = placement.view(topic, partition)
+      if view.leader.length() == 0 {
+        0L
+      } else {
+        table.leo_of(view.leader, topic, partition)
+      }
+    })
+    .to_double()
+  })
   match metrics_listener {
     Some(surface) => {
       let _ = hub.with_metrics(surface, metrics, fn() {
