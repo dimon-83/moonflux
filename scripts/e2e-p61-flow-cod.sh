@@ -182,8 +182,10 @@ assert r["status"] == "RESOLVED" and r["type"] == "COD_RECOVERED", r
 assert r["count"] == 8 and r["value"] == 290 and r["alertId"] == f["alertId"], r
 PY
 [ "$(result_count cod-alert.alerts "$DATA")" = "2" ] || fail "4: result topic should hold exactly 2 result events"
-"$EXE" consume --topic cod-alert-state --from 0 --data-dir "$DATA" 2>/dev/null | tail -1 | grep -q "v=1;.*count=1;" ||
-  fail "4: state after recovery+one exceed should be v=1, count=1"
+"$EXE" consume --topic cod-alert-state --from 0 --data-dir "$DATA" 2>/dev/null |
+  grep -v "__moonflux_progress__" | grep -v "__moonflux_host__" |
+  tail -1 | grep -q "v=2;.*count=1;" ||
+  fail "4: state after recovery+one exceed should be threshold state v=2 with count=1"
 pass "4. 8 consecutive hourly COD>300 -> FIRING (count=8), next <=300 -> RESOLVED; result log has 2 events"
 
 # ---- 5. restart: no duplicate delivery, state replays ----

@@ -110,8 +110,8 @@ pass "1. hopping emitted overlapping windows 0/2500/5000/7500 with correct aggre
 # ---- 2. hopping state survives across separate pipeline runs ----
 head -n 7 "$WORK/hop.jsonl" > "$WORK/hop-part1.jsonl"
 tail -n +8 "$WORK/hop.jsonl" > "$WORK/hop-part2.jsonl"
-write_spec "$WORK/spec-hop1.json" "p64-hop-p1" "$WORK/hop-part1.jsonl" "p64-hop-split-state" "$HOP_CFG"
-write_spec "$WORK/spec-hop2.json" "p64-hop-p2" "$WORK/hop-part2.jsonl" "p64-hop-split-state" "$HOP_CFG"
+write_spec "$WORK/spec-hop1.json" "p64-hop-split" "$WORK/hop-part1.jsonl" "p64-hop-split-state" "$HOP_CFG"
+write_spec "$WORK/spec-hop2.json" "p64-hop-split" "$WORK/hop-part2.jsonl" "p64-hop-split-state" "$HOP_CFG"
 "$EXE" pipeline run --data-dir "$WORK/d2" --spec "$WORK/spec-hop1.json" > "$WORK/out-hop1.txt" 2> "$WORK/err-hop1.txt" ||
   { tail -5 "$WORK/err-hop1.txt" >&2; fail "2: hopping first run failed"; }
 "$EXE" pipeline run --data-dir "$WORK/d2" --spec "$WORK/spec-hop2.json" > "$WORK/out-hop2.txt" 2> "$WORK/err-hop2.txt" ||
@@ -190,7 +190,7 @@ pass "6. count windows: tumbling [0,2),[2,4) and sliding [0,3),[1,4),[2,5) over 
 
 # ---- 7. state under a different aggregate config is refused by name ----
 HOP_CFG_OTHER="{\"window\":\"hopping\",\"time_field\":\"ts\",\"time_format\":\"epoch_ms\",\"window_ms\":5000,\"hop_ms\":1000,\"late\":\"reject\",\"aggregates\":$AGGS}"
-write_spec "$WORK/spec-hop-other.json" "p64-hop-other" "$WORK/hop.jsonl" "p64-hop-state" "$HOP_CFG_OTHER"
+write_spec "$WORK/spec-hop-other.json" "p64-hop" "$WORK/hop.jsonl" "p64-hop-state" "$HOP_CFG_OTHER"
 if "$EXE" pipeline run --data-dir "$WORK/d1" --spec "$WORK/spec-hop-other.json" > "$WORK/out-hop-other.txt" 2> "$WORK/err-hop-other.txt"; then
   fail "7: state written under another hopping config was accepted"
 fi

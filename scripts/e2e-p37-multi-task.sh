@@ -277,8 +277,12 @@ run_bounded "$D"
 grep -q "the applied set has 2 tasks (task-a, task-b); pass --name <task>" "$WORK/run.err" ||
   { cat "$WORK/run.err"; fail "13: an ambiguous run was not refused with the task list"; }
 run_bounded "$D" --name task-b
-grep -q "opened pb" "$WORK/run.err" ||
+grep -q "opened out-task-b" "$WORK/run.err" ||
   { cat "$WORK/run.err"; fail "13: --name task-b did not run that task"; }
+if grep -q "opened out-task-a" "$WORK/run.err"; then
+  cat "$WORK/run.err"
+  fail "13: --name task-b also opened task-a"
+fi
 pass "13. an ambiguous set is refused by name, and --name runs the selected task"
 
 # ---- 14. apply --replace: one spec IS the whole set ---------------------

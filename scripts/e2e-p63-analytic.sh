@@ -143,7 +143,7 @@ pass "1. lag/latest/changed_col/had_changed/acc_sum/max/min/count/avg over inter
 write_spec "$WORK/spec2a.json" "p63-persist-1" "$WORK/data-persist-1.jsonl" "p63-persist-state" "$WORK/columns.json"
 "$EXE" pipeline run --data-dir "$WORK/d2" --spec "$WORK/spec2a.json" > "$WORK/out2a.txt" 2> "$WORK/err2a.txt" ||
   { tail -5 "$WORK/err2a.txt" >&2; fail "2: first persistent run failed"; }
-write_spec "$WORK/spec2b.json" "p63-persist-2" "$WORK/data-persist-2.jsonl" "p63-persist-state" "$WORK/columns.json"
+write_spec "$WORK/spec2b.json" "p63-persist-1" "$WORK/data-persist-2.jsonl" "p63-persist-state" "$WORK/columns.json"
 "$EXE" pipeline run --data-dir "$WORK/d2" --spec "$WORK/spec2b.json" > "$WORK/out2b.txt" 2> "$WORK/err2b.txt" ||
   { tail -5 "$WORK/err2b.txt" >&2; fail "2: second persistent run failed"; }
 python3 - "$WORK/out2b.txt" <<'PY' || fail "2: persisted analytic state is wrong"
@@ -160,7 +160,7 @@ PY
 pass "2. state persisted across separate runs: lag history and accumulators continued (total 60, n 3, avg 20)"
 
 # ---- 3. a different configuration cannot reinterpret existing state ----
-write_spec "$WORK/spec2c.json" "p63-persist-bad" "$WORK/data-persist-1.jsonl" "p63-persist-state" "$WORK/columns-bad.json"
+write_spec "$WORK/spec2c.json" "p63-persist-1" "$WORK/data-persist-1.jsonl" "p63-persist-state" "$WORK/columns-bad.json"
 if "$EXE" pipeline run --data-dir "$WORK/d2" --spec "$WORK/spec2c.json" > "$WORK/out2c.txt" 2> "$WORK/err2c.txt"; then
   fail "3: state written under another configuration was accepted"
 fi
