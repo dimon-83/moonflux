@@ -149,7 +149,30 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
           "corrupt \{path}: credential \{name} max_rps must be a number",
         )
     }
-    credentials.push(@auth.Credential::{ name, token, role, grants, max_rps, })
+    let max_connections = match entry.value("max_connections") {
+      None => 0
+      Some(Number(n, ..)) => {
+        let value = n.to_int()
+        if value.to_double() != n || value < 0 {
+          return Err(
+            "corrupt \{path}: credential \{name} max_connections must be a non-negative integer",
+          )
+        }
+        value
+      }
+      Some(_) =>
+        return Err(
+          "corrupt \{path}: credential \{name} max_connections must be a number",
+        )
+    }
+    credentials.push(@auth.Credential::{
+      name,
+      token,
+      role,
+      grants,
+      max_rps,
+      max_connections,
+    })
   }
   Ok(AuthConfig::{ credentials, })
 }

@@ -394,6 +394,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p104-credential-quota.sh" scripts/e2e-p104-credential-quota.sh
   # prefix digest chain: matching tail anchor + wrong chain is rejected
   step "e2e-p105-prefix-chain.sh" scripts/e2e-p105-prefix-chain.sh
+  # per-credential concurrent connection cap (auth.json max_connections)
+  step "e2e-p106-credential-connections.sh" scripts/e2e-p106-credential-connections.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

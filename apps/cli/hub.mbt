@@ -784,7 +784,7 @@ pub fn ConnectionHub::poll_once(
     if self.conns[i].phase is Closed || self.conns[i].phase is TlsHandshake {
       continue
     }
-    service(self.conns[i], handler, self.rate_limiter)
+    service(self.conns[i], handler, self.rate_limiter, self.conns)
   }
   // 4. write replies and drop the dead
   let alive : Array[HubConnection] = []
@@ -889,6 +889,7 @@ fn service(
   conn : HubConnection,
   handler : HubHandler,
   limiter : RateLimiter,
+  conns : Array[HubConnection],
 ) -> Unit {
   conn.materialize()
   match conn.phase {
@@ -979,14 +980,42 @@ fn service(
           )
           let reply = match handler.auth.present(token) {
             Accepted(identity) => {
-              conn.identity = Some(identity)
-              note(
-                "connection authenticated as \{identity.name} (\{@auth.role_name(identity.role)})",
-              )
-              @client.Frame::{
-                cmd: @client.CMD_OK,
-                rid: frame.rid,
-                payload: @utf8.encode(@auth.role_name(identity.role)),
+              // Per-credential connection admission: count live authenticated
+              // sessions for this credential name (the key set is bounded by
+              // auth.json). The current connection is not counted yet.
+              let mut active = 0
+              for other in conns {
+                match other.identity {
+                  Some(existing) =>
+                    if existing.name == identity.name {
+                      active += 1
+                    }
+                  None => ()
+                }
+              }
+              if identity.max_connections > 0 &&
+                active >= identity.max_connections {
+                note(
+                  "connection refused for credential \{identity.name} at max_connections \{identity.max_connections} (\{active} open)",
+                )
+                @client.Frame::{
+                  cmd: @client.CMD_ERR,
+                  rid: frame.rid,
+                  payload: @client.encode_error(
+                    @client.ERR_OVERLOADED,
+                    "credential \{identity.name} is at its connection limit (\{identity.max_connections}); retry later",
+                  ),
+                }
+              } else {
+                conn.identity = Some(identity)
+                note(
+                  "connection authenticated as \{identity.name} (\{@auth.role_name(identity.role)})",
+                )
+                @client.Frame::{
+                  cmd: @client.CMD_OK,
+                  rid: frame.rid,
+                  payload: @utf8.encode(@auth.role_name(identity.role)),
+                }
               }
             }
             NotRequired =>

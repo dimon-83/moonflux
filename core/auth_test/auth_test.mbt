@@ -5,7 +5,14 @@
 
 ///|
 fn cred(name : String, token : String, role : @auth.Role) -> @auth.Credential {
-  @auth.Credential::{ name, token, role, grants: [], max_rps: 0, }
+  @auth.Credential::{
+    name,
+    token,
+    role,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+  }
 }
 
 ///|
@@ -23,6 +30,7 @@ test "roles resolve from tokens, and nothing else does" {
       role: ReadWrite,
       grants: [],
       max_rps: 0,
+      max_connections: 0,
     }),
   )
   assert_eq(@auth.authenticate(table, "wrong"), None)
@@ -139,6 +147,7 @@ test "authorize_topic: no grants means the role alone governs" {
     role: ReadWrite,
     grants: [],
     max_rps: 0,
+    max_connections: 0,
   }
   assert_true(@auth.authorize_topic(identity, "events", write=true) is Ok(_))
   assert_true(@auth.authorize_topic(identity, "events", write=false) is Ok(_))
@@ -147,6 +156,7 @@ test "authorize_topic: no grants means the role alone governs" {
     role: ReadOnly,
     grants: [],
     max_rps: 0,
+    max_connections: 0,
   }
   // the ROLE table still governs kind: this second gate narrows, it
   // does not widen (the runner checks permit first)
@@ -164,6 +174,7 @@ test "authorize_topic: grants narrow to their topics" {
     role: ReadWrite,
     grants: granted,
     max_rps: 0,
+    max_connections: 0,
   }
   // granted topics: read and write as granted
   assert_true(@auth.authorize_topic(identity, "orders", write=true) is Ok(_))
@@ -192,6 +203,7 @@ test "authorize_topic: nodes and root are infrastructure, not tenants" {
     role: Node,
     grants: [],
     max_rps: 0,
+    max_connections: 0,
   }
   assert_true(@auth.authorize_topic(node, "anything", write=true) is Ok(_))
   let root = @auth.Identity::{
@@ -199,6 +211,7 @@ test "authorize_topic: nodes and root are infrastructure, not tenants" {
     role: Root,
     grants: [@auth.TopicGrant::{ topic: "narrow", read: true, write: false, }],
     max_rps: 0,
+    max_connections: 0,
   }
   // even a Root whose grants would narrow it stays Root: grants narrow
   // tenants, and the operator is not one

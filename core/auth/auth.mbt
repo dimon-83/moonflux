@@ -30,6 +30,9 @@ pub(all) struct Identity {
   /// auth.json's optional `max_rps` field; carried on the Identity so the
   /// transport layer can enforce it after authentication.
   max_rps : Int32
+  /// optional per-credential concurrent-connection cap (0 = none). Same
+  /// credential-table bounded key space as max_rps; enforced at AUTH.
+  max_connections : Int32
 }
 
 ///|
@@ -174,6 +177,8 @@ pub(all) struct Credential {
   grants : Array[TopicGrant]
   /// optional per-credential application-frame rate limit (0 = no per-credential cap)
   max_rps : Int32
+  /// optional per-credential concurrent-connection cap (0 = none)
+  max_connections : Int32
 }
 
 ///|
@@ -196,6 +201,7 @@ pub fn authenticate(
         role: credential.role,
         grants: credential.grants,
         max_rps: credential.max_rps,
+        max_connections: credential.max_connections,
       })
     }
   }

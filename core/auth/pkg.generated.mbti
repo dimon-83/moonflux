@@ -30,6 +30,7 @@ pub(all) struct Credential {
   role : Role
   grants : Array[TopicGrant]
   max_rps : Int32
+  max_connections : Int32
 }
 
 #derive(Eq, Show, @debug.Debug)
@@ -38,6 +39,7 @@ pub(all) struct Identity {
   role : Role
   grants : Array[TopicGrant]
   max_rps : Int32
+  max_connections : Int32
 }
 
 #derive(Eq, Show, @debug.Debug)
