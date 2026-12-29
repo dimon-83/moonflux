@@ -20,6 +20,8 @@ pub fn permit(Role, Int32) -> Bool
 
 pub fn role_name(Role) -> String
 
+pub fn tenant_allows_group(Identity, String) -> Bool
+
 pub fn tenant_allows_topic(Identity, String) -> Bool
 
 // Errors
@@ -35,6 +37,7 @@ pub(all) struct Credential {
   max_connections : Int32
   tenant : String
   tenant_prefix : String
+  group_prefix : String
   high_priority : Bool
 }
 
@@ -47,6 +50,7 @@ pub(all) struct Identity {
   max_connections : Int32
   tenant : String
   tenant_prefix : String
+  group_prefix : String
   high_priority : Bool
 }
 

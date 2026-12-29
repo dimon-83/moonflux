@@ -335,9 +335,10 @@ cli.exe operator describe --file operator.wasm       # 预算 tier 与墙钟观�
 - 可选 `max_rps`（非负整数）：该凭据握手后应用帧的每秒请求上限，缺省/0 = 无个人上限；超限返回 `ERR_OVERLOADED`（code 11）可重试，hub 的进程级 `--max-rps` 仍可同时生效。
 - 可选 `max_connections`（非负整数）：该凭据同时活跃的已认证连接上限，缺省/0 = 无个人上限；达到上限时新的 AUTH 被拒（`ERR_OVERLOADED`，连接关闭），已有连接关闭后释放；认证前的连接仍受进程级 `--max-connections` 约束。
 - 可选 `priority`（`"high"` 或 `"normal"`，缺省 `normal`）：高优先级凭据可以在进程级 `--max-rps` 的保留额度内继续放行（见 §7.1）；它不绕过该凭据或所属租户自己的 `max_rps`/`max_connections`，也不改变角色与 grants。
-- 可选顶层 `tenants` 与凭据 `tenant`：`{"tenants":{"acme":{"max_rps":10,"max_connections":2,"topic_prefix":"acme-"}},"credentials":[{"name":"alice",...,"tenant":"acme"},...]}`。同一租户的多个凭据**共享** `max_rps` 令牌桶与 `max_connections` 计数（无 `tenant` 的凭据仍按凭据名各自计数）；声明 `tenant` 的凭据不能再写自己的 `max_rps`/`max_connections`。
+- 可选顶层 `tenants` 与凭据 `tenant`：`{"tenants":{"acme":{"max_rps":10,"max_connections":2,"topic_prefix":"acme-","group_prefix":"acme-g-"}},"credentials":[{"name":"alice",...,"tenant":"acme"},...]}`。同一租户的多个凭据**共享** `max_rps` 令牌桶与 `max_connections` 计数（无 `tenant` 的凭据仍按凭据名各自计数）；声明 `tenant` 的凭据不能再写自己的 `max_rps`/`max_connections`。
   - `topic_prefix`（可选，非空且须为主题名字符集）把租户变成**主题级数据隔离边界**：该租户的凭据在数据面与 `topic create/delete/list` 只能触达以该前缀开头的主题；**绑定 tenant 的 root 凭据也受约束**（只有不带 tenant 的 root 是全局操作员；Node 除外）；前缀不放宽 grants。`topic list` 只列出前缀内的主题。无 `topic_prefix` 的租户仍是仅配额作用域。
-  - 边界：主题名空间仍全局（前缀只是字符串匹配）；pipeline apply、消费组名、run 注册等控制面/组语义未按租户隔离；无跨进程/存储隔离或 cgroup 配额。
+  - `group_prefix`（可选、非空字符串）把租户的**消费组名**限定在该前缀内：SC 与单机 `serve` 的 group join/heartbeat/leave/commit/describe 都先检查，group list 只列前缀内组；**绑定 tenant 的 root 也受限**，跨租户拒绝返回 code 10 并写审计 `group` 字段。`group list`/`describe` 仍按既有角色表只有 Root 能调用；无 `group_prefix` 的租户保持旧行为。组内 member id、pipeline apply、run 注册、任务名仍未按租户隔离。
+  - 边界：主题/组名空间仍全局（前缀只是字符串匹配）；pipeline apply、run 注册等其它控制面名未按租户隔离；无跨进程/存储隔离或 cgroup 配额。
 - 凭据不会出现在日志里（门禁有专腿 grep）。
 
 **TLS**（OpenSSL 运行时加载；机器没有 libssl 只失去 TLS，不失去服务端）：

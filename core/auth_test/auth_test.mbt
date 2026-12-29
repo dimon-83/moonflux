@@ -14,6 +14,7 @@ fn cred(name : String, token : String, role : @auth.Role) -> @auth.Credential {
     max_connections: 0,
     tenant: "",
     tenant_prefix: "",
+    group_prefix: "",
     high_priority: false,
   }
 }
@@ -36,6 +37,7 @@ test "roles resolve from tokens, and nothing else does" {
       max_connections: 0,
       tenant: "",
       tenant_prefix: "",
+      group_prefix: "",
       high_priority: false,
     }),
   )
@@ -157,6 +159,7 @@ test "authorize_topic: no grants means the role alone governs" {
     max_connections: 0,
     tenant: "",
     tenant_prefix: "",
+    group_prefix: "",
     high_priority: false,
   }
   assert_true(@auth.authorize_topic(identity, "events", write=true) is Ok(_))
@@ -169,6 +172,7 @@ test "authorize_topic: no grants means the role alone governs" {
     max_connections: 0,
     tenant: "",
     tenant_prefix: "",
+    group_prefix: "",
     high_priority: false,
   }
   // the ROLE table still governs kind: this second gate narrows, it
@@ -190,6 +194,7 @@ test "authorize_topic: grants narrow to their topics" {
     max_connections: 0,
     tenant: "",
     tenant_prefix: "",
+    group_prefix: "",
     high_priority: false,
   }
   // granted topics: read and write as granted
@@ -222,6 +227,7 @@ test "authorize_topic: nodes and root are infrastructure, not tenants" {
     max_connections: 0,
     tenant: "",
     tenant_prefix: "",
+    group_prefix: "",
     high_priority: false,
   }
   assert_true(@auth.authorize_topic(node, "anything", write=true) is Ok(_))
@@ -233,6 +239,7 @@ test "authorize_topic: nodes and root are infrastructure, not tenants" {
     max_connections: 0,
     tenant: "",
     tenant_prefix: "",
+    group_prefix: "",
     high_priority: false,
   }
   // even a Root whose grants would narrow it stays Root: grants narrow
@@ -251,6 +258,7 @@ test "high priority survives authentication" {
     max_connections: 0,
     tenant: "",
     tenant_prefix: "",
+    group_prefix: "",
     high_priority: true,
   }
   match @auth.authenticate([credential], "high-priority-token") {
@@ -269,6 +277,7 @@ test "a tenant topic prefix is a data-plane boundary, and grants still narrow" {
     max_connections: 0,
     tenant: "acme",
     tenant_prefix: "acme-",
+    group_prefix: "",
     high_priority: false,
   }
   assert_true(@auth.tenant_allows_topic(identity, "acme-orders"))
@@ -290,6 +299,7 @@ test "a tenant topic prefix is a data-plane boundary, and grants still narrow" {
     max_connections: 0,
     tenant: "acme",
     tenant_prefix: "acme-",
+    group_prefix: "",
     high_priority: false,
   }
   assert_true(
@@ -310,6 +320,7 @@ test "a tenant topic prefix is a data-plane boundary, and grants still narrow" {
     max_connections: 0,
     tenant: "acme",
     tenant_prefix: "",
+    group_prefix: "",
     high_priority: false,
   }
   assert_true(
@@ -325,6 +336,7 @@ test "a tenant topic prefix is a data-plane boundary, and grants still narrow" {
     max_connections: 0,
     tenant: "acme",
     tenant_prefix: "acme-",
+    group_prefix: "",
     high_priority: false,
   }
   assert_true(@auth.authorize_topic(root, "acme-orders", write=true) is Ok(_))
@@ -340,6 +352,7 @@ test "a tenant topic prefix is a data-plane boundary, and grants still narrow" {
     max_connections: 0,
     tenant: "acme",
     tenant_prefix: "acme-",
+    group_prefix: "",
     high_priority: false,
   }
   assert_true(@auth.authorize_topic(node, "beta-orders", write=true) is Ok(_))
@@ -356,6 +369,7 @@ test "authentication carries the tenant topic prefix" {
     max_connections: 0,
     tenant: "acme",
     tenant_prefix: "acme-",
+    group_prefix: "",
     high_priority: false,
   }
   match @auth.authenticate([credential], "tenant-prefix-token") {
@@ -370,4 +384,38 @@ test "node drain is an operator-only command" {
   assert_true(!@auth.permit(ReadWrite, @client.CMD_NODE_DRAIN))
   assert_true(!@auth.permit(ReadOnly, @client.CMD_NODE_DRAIN))
   assert_true(!@auth.permit(Node, @client.CMD_NODE_DRAIN))
+}
+
+///|
+test "a tenant group prefix bounds consumer group names" {
+  let credential = @auth.Credential::{
+    name: "alice",
+    token: "group-prefix-token",
+    role: ReadWrite,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    group_prefix: "acme-g-",
+    high_priority: false,
+  }
+  let identity = match @auth.authenticate([credential], "group-prefix-token") {
+    Some(identity) => identity
+    None => abort("the group-prefix credential did not authenticate")
+  }
+  assert_true(@auth.tenant_allows_group(identity, "acme-g-one"))
+  assert_true(!@auth.tenant_allows_group(identity, "beta-g-one"))
+  let legacy = @auth.Identity::{
+    name: "carol",
+    role: ReadWrite,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "legacy",
+    tenant_prefix: "",
+    group_prefix: "",
+    high_priority: false,
+  }
+  assert_true(@auth.tenant_allows_group(legacy, "anything"))
 }

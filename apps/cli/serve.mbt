@@ -522,14 +522,19 @@ fn dispatch_session_frame(
     @client.CMD_GROUP_JOIN =>
       match @client.decode_group_join(frame.payload) {
         Ok(join) =>
-          match groups.join(join, file_metadata_store(data_dir), now_ms()) {
-            Ok(view) =>
-              reply_frame(
-                frame.rid,
-                @client.CMD_OK,
-                @client.encode_group_view(view),
-              )
-            Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+          match
+            authorize_tenant_group(identity, data_dir, join.group, frame.cmd) {
+            Err((code, message)) => err_frame(frame.rid, code, message)
+            Ok(_) =>
+              match groups.join(join, file_metadata_store(data_dir), now_ms()) {
+                Ok(view) =>
+                  reply_frame(
+                    frame.rid,
+                    @client.CMD_OK,
+                    @client.encode_group_view(view),
+                  )
+                Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+              }
           }
         Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
       }
@@ -537,14 +542,19 @@ fn dispatch_session_frame(
       match @client.decode_group_heartbeat(frame.payload) {
         Ok(beat) =>
           match
-            groups.heartbeat(beat, file_metadata_store(data_dir), now_ms()) {
-            Ok(view) =>
-              reply_frame(
-                frame.rid,
-                @client.CMD_OK,
-                @client.encode_group_view(view),
-              )
-            Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+            authorize_tenant_group(identity, data_dir, beat.group, frame.cmd) {
+            Err((code, message)) => err_frame(frame.rid, code, message)
+            Ok(_) =>
+              match
+                groups.heartbeat(beat, file_metadata_store(data_dir), now_ms()) {
+                Ok(view) =>
+                  reply_frame(
+                    frame.rid,
+                    @client.CMD_OK,
+                    @client.encode_group_view(view),
+                  )
+                Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+              }
           }
         Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
       }
@@ -553,18 +563,28 @@ fn dispatch_session_frame(
     @client.CMD_GROUP_LEAVE =>
       match @client.decode_group_heartbeat(frame.payload) {
         Ok(beat) =>
-          match groups.leave(beat.group, beat.member.id) {
-            Ok(_) => reply_frame(frame.rid, @client.CMD_OK, b"")
-            Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+          match
+            authorize_tenant_group(identity, data_dir, beat.group, frame.cmd) {
+            Err((code, message)) => err_frame(frame.rid, code, message)
+            Ok(_) =>
+              match groups.leave(beat.group, beat.member.id) {
+                Ok(_) => reply_frame(frame.rid, @client.CMD_OK, b"")
+                Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+              }
           }
         Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
       }
     @client.CMD_GROUP_COMMIT =>
       match @client.decode_group_commit(frame.payload) {
         Ok(commit) =>
-          match groups.commit(commit, file_metadata_store(data_dir)) {
-            Ok(_) => reply_frame(frame.rid, @client.CMD_OK, b"")
-            Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+          match
+            authorize_tenant_group(identity, data_dir, commit.group, frame.cmd) {
+            Err((code, message)) => err_frame(frame.rid, code, message)
+            Ok(_) =>
+              match groups.commit(commit, file_metadata_store(data_dir)) {
+                Ok(_) => reply_frame(frame.rid, @client.CMD_OK, b"")
+                Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+              }
           }
         Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
       }
@@ -576,12 +596,14 @@ fn dispatch_session_frame(
         let all : Array[Json] = []
         for entry in groups.list() {
           let (name, epoch, members, commits) = entry
-          let doc : Map[String, Json] = {}
-          doc["name"] = Json::string(name)
-          doc["epoch"] = Json::number(epoch.to_double())
-          doc["members"] = Json::number(members.to_double())
-          doc["commits"] = Json::number(commits.to_double())
-          all.push(Json::object(doc))
+          if tenant_group_allowed(identity, name) {
+            let doc : Map[String, Json] = {}
+            doc["name"] = Json::string(name)
+            doc["epoch"] = Json::number(epoch.to_double())
+            doc["members"] = Json::number(members.to_double())
+            doc["commits"] = Json::number(commits.to_double())
+            all.push(Json::object(doc))
+          }
         }
         let text = Json::array(all).stringify()
         reply_frame(
@@ -590,14 +612,18 @@ fn dispatch_session_frame(
           @utf8.encode(text[0:text.length()]),
         )
       } else {
-        match groups.describe(group) {
-          Ok(desc) =>
-            reply_frame(
-              frame.rid,
-              @client.CMD_OK,
-              @client.encode_group_description(desc),
-            )
-          Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+        match authorize_tenant_group(identity, data_dir, group, frame.cmd) {
+          Err((code, message)) => err_frame(frame.rid, code, message)
+          Ok(_) =>
+            match groups.describe(group) {
+              Ok(desc) =>
+                reply_frame(
+                  frame.rid,
+                  @client.CMD_OK,
+                  @client.encode_group_description(desc),
+                )
+              Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+            }
         }
       }
     }

@@ -505,6 +505,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p118-online-drain.sh" scripts/e2e-p118-online-drain.sh
   # pipeline run threshold alerts: firing/resolved JSON on stderr + /metrics counters
   step "e2e-p119-alerts.sh" scripts/e2e-p119-alerts.sh
+  # tenant consumer-group isolation (join/list/describe/commit on serve and SC)
+  step "e2e-p120-tenant-group-prefix.sh" scripts/e2e-p120-tenant-group-prefix.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

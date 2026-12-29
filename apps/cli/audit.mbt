@@ -85,6 +85,25 @@ fn audit_deny(
 }
 
 ///|
+/// The same denial record for a consumer-group boundary. The field is named
+/// `group`, not `topic`: a consumer group is not a log, and an operator
+/// reading the audit trail should not have to guess which namespace was
+/// touched.
+fn audit_deny_group(
+  data_dir : String,
+  user : String,
+  role : String,
+  cmd : Int32,
+  group : String,
+  reason : String,
+) -> Unit {
+  audit_line(
+    data_dir,
+    "\"event\":\"deny\",\"user\":\"\{user}\",\"role\":\"\{role}\",\"cmd\":\{cmd},\"group\":\"\{group}\",\"decision\":\"deny\",\"reason\":\"\{reason}\"",
+  )
+}
+
+///|
 /// A topic lifecycle event (create/delete) — the declarations an
 /// operator would want on the incident timeline.
 fn audit_topic(
@@ -115,6 +134,15 @@ fn tenant_topic_allowed(identity : @auth.Identity?, topic : String) -> Bool {
 }
 
 ///|
+/// Whether the (optional) identity's tenant group prefix covers `group`.
+fn tenant_group_allowed(identity : @auth.Identity?, group : String) -> Bool {
+  match identity {
+    None => true
+    Some(identity) => @auth.tenant_allows_group(identity, group)
+  }
+}
+
+///|
 /// The tenant-scope check for topic metadata commands (create/delete). It is
 /// separate from `authorize_data_command` on purpose: those commands are
 /// governed by the role table, and grants are data-plane narrowing — the
@@ -138,6 +166,37 @@ fn authorize_tenant_topic(
           @auth.role_name(identity.role),
           cmd,
           Some(topic),
+          message,
+        )
+        Err((@client.ERR_FORBIDDEN, message))
+      }
+  }
+}
+
+///|
+/// The tenant boundary for consumer-group verbs. It runs before the group
+/// registry is touched, so a group name outside the prefix is a denial even
+/// when the group does not exist — the existence of another tenant's group
+/// is not something a scoped credential may probe.
+fn authorize_tenant_group(
+  identity : @auth.Identity?,
+  data_dir : String,
+  group : String,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  match identity {
+    None => Ok(())
+    Some(identity) =>
+      if @auth.tenant_allows_group(identity, group) {
+        Ok(())
+      } else {
+        let message = "\{identity.name} (\{@auth.role_name(identity.role)}) may not use consumer group \{group}: it is outside tenant \{identity.tenant} (group prefix \{identity.group_prefix})"
+        audit_deny_group(
+          data_dir,
+          identity.name,
+          @auth.role_name(identity.role),
+          cmd,
+          group,
           message,
         )
         Err((@client.ERR_FORBIDDEN, message))

@@ -42,6 +42,12 @@ pub(all) struct Identity {
   /// with it; empty keeps the tenant as a quota-only grouping (the old
   /// behaviour). Root and Node bypass it, like the rest of topic authorization.
   tenant_prefix : String
+  /// optional tenant consumer-group boundary (auth.json tenant
+  /// `group_prefix`). When non-empty this identity may only join, commit,
+  /// describe or list groups whose names start with it; empty keeps the old
+  /// quota-only behaviour. Like the topic boundary, it also binds a
+  /// tenant-bound Root credential.
+  group_prefix : String
   /// true when this credential may use the reserved part of the process-wide
   /// request bucket (auth.json `priority: "high"`). It does not bypass its
   /// own or its tenant's quotas.
@@ -197,6 +203,9 @@ pub(all) struct Credential {
   tenant : String
   /// optional tenant topic prefix; empty means the tenant is quota-only
   tenant_prefix : String
+  /// optional tenant consumer-group prefix; empty means the tenant is
+  /// quota-only for group names
+  group_prefix : String
   /// high-priority marker for the process-wide overload reserve
   high_priority : Bool
 }
@@ -224,6 +233,7 @@ pub fn authenticate(
         max_connections: credential.max_connections,
         tenant: credential.tenant,
         tenant_prefix: credential.tenant_prefix,
+        group_prefix: credential.group_prefix,
         high_priority: credential.high_priority,
       })
     }
@@ -271,6 +281,16 @@ pub(all) struct TopicGrant {
 pub fn tenant_allows_topic(identity : Identity, topic : String) -> Bool {
   identity.tenant_prefix.length() == 0 ||
   topic.starts_with(identity.tenant_prefix)
+}
+
+///|
+/// Whether this identity's tenant permits use of consumer group `group`.
+/// An empty prefix keeps the tenant as a quota-only grouping, exactly like
+/// the topic boundary. This is consulted by every group verb before the
+/// coordinator's registry is touched.
+pub fn tenant_allows_group(identity : Identity, group : String) -> Bool {
+  identity.group_prefix.length() == 0 ||
+  group.starts_with(identity.group_prefix)
 }
 
 ///|
