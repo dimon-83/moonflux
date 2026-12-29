@@ -67,6 +67,10 @@ priv struct PipelineMetricState {
   mut watermark_idle_ms : Int64
   mut batch_seq : Int64
   mut outbox : Bool
+  /// Known unread records for the main topic source (leader log end minus the
+  /// consumer's next offset). 0 for non-topic sources and for an older leader
+  /// that does not send the watermark tail. Report-only; never a delivery rule.
+  mut topic_backlog : Int64
   mut alerts_fired_total : Int64
   mut alerts_resolved_total : Int64
   mut alerts_active : Int32
@@ -87,6 +91,7 @@ let pipeline_metric_state : PipelineMetricState = PipelineMetricState::{
   watermark_idle_ms: 0L,
   batch_seq: 0L,
   outbox: false,
+  topic_backlog: 0L,
   alerts_fired_total: 0L,
   alerts_resolved_total: 0L,
   alerts_active: 0,
@@ -121,12 +126,22 @@ fn pipeline_metrics_reset() -> Unit {
   pipeline_metric_state.watermark_idle_ms = 0L
   pipeline_metric_state.batch_seq = 0L
   pipeline_metric_state.outbox = false
+  pipeline_metric_state.topic_backlog = 0L
   pipeline_metric_state.alerts_fired_total = 0L
   pipeline_metric_state.alerts_resolved_total = 0L
   pipeline_metric_state.alerts_active = 0
   pipeline_metrics_surface.listener = None
   pipeline_metrics_surface.metrics = None
   pipeline_metrics_surface.health = None
+}
+
+///|
+fn pipeline_track_topic_backlog(end : Int64, next_offset : Int64) -> Unit {
+  pipeline_metric_state.topic_backlog = if end > next_offset {
+    end - next_offset
+  } else {
+    0L
+  }
 }
 
 ///|
@@ -187,6 +202,9 @@ fn pipeline_metrics_init(
     } else {
       0.0
     }
+  })
+  metrics.gauge("moonflux_pipeline_topic_backlog_records", fn() {
+    pipeline_metric_state.topic_backlog.to_double()
   })
   for i in 0..<node_count {
     register_pipeline_node_gauge(metrics, i)
@@ -1334,6 +1352,7 @@ fn cluster_topic_source_loop(
       Ok(window) => window
       Err(e) => fail("topic source \{name}: fetch: \{e}")
     }
+    pipeline_track_topic_backlog(window.high_watermark, cursor)
     let has_window = window.entries.length() > 0 && window.scan_end > cursor
     if !has_window && rights.length() == 0 {
       match delivery.maybe_idle_watermark() {
@@ -1369,6 +1388,7 @@ fn cluster_topic_source_loop(
     if has_window {
       cursor = window.scan_end
     }
+    pipeline_track_topic_backlog(window.high_watermark, cursor)
     match session {
       Some(run) => run.batch(cursor, now_ms())
       None => ()
@@ -1473,6 +1493,7 @@ fn topic_source_loop(
     let rights = pull_extra_rights(extra_sources, extra_done)
     let any_rights = rights.length() > 0
     let end = log.high_watermark()
+    pipeline_track_topic_backlog(end, cursor)
     let entries : Array[@log.LogEntry] = if cursor < end {
       match log.read(cursor, topic_source_window) {
         Ok(entries) => entries
@@ -1524,6 +1545,7 @@ fn topic_source_loop(
     }
     if has_main {
       cursor = next_cursor
+      pipeline_track_topic_backlog(end, cursor)
       match session {
         Some(run) => run.batch(next_cursor, now_ms())
         None => ()

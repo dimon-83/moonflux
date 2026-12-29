@@ -702,3 +702,20 @@ test "node drain request and status survive the wire and reject bad shapes" {
   padded.write_byte(b'\x00')
   assert_true(decode_node_drain_status(padded.to_bytes()) is Err(_))
 }
+
+///|
+test "fetch reply carries an optional high-watermark tail" {
+  let modern = match
+    decode_fetch_reply(encode_fetch_reply_with_watermark([], 5L, 9L), 0L) {
+    Ok(window) => window
+    Err(e) => abort("decode fetch reply with watermark: \{e}")
+  }
+  assert_eq(modern.scan_end, 5L)
+  assert_eq(modern.high_watermark, 9L)
+  let legacy = match decode_fetch_reply(encode_fetch_reply([], 5L), 0L) {
+    Ok(window) => window
+    Err(e) => abort("decode legacy fetch reply: \{e}")
+  }
+  assert_eq(legacy.scan_end, 5L)
+  assert_eq(legacy.high_watermark, 0L)
+}

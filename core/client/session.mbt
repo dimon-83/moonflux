@@ -450,6 +450,9 @@ fn decode_frames(
 pub(all) struct FetchWindow {
   entries : Array[@log.LogEntry]
   scan_end : Int64
+  /// The leader's log end at read time when the server sent the additive
+  /// watermark tail; 0 against an older server. Report-only for backlog gauges.
+  high_watermark : Int64
 }
 
 ///|
@@ -498,7 +501,15 @@ fn decode_fetch_reply(
   } else {
     fallback
   }
-  Ok(FetchWindow::{ entries, scan_end, })
+  let high_watermark = if reader.remaining() >= 8 {
+    match reader.read_i64_be() {
+      Ok(value) => value
+      Err(_) => 0L
+    }
+  } else {
+    0L
+  }
+  Ok(FetchWindow::{ entries, scan_end, high_watermark, })
 }
 
 ///|

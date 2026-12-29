@@ -929,7 +929,11 @@ fn dispatch_fetch_partition(
   }
   reply(
     @client.CMD_OK,
-    @client.encode_fetch_reply(framed.frames, framed.scan_end),
+    @client.encode_fetch_reply_with_watermark(
+      framed.frames,
+      framed.scan_end,
+      log.high_watermark(),
+    ),
   )
 }
 
@@ -1120,7 +1124,11 @@ fn dispatch_fetch(
   }
   reply(
     @client.CMD_OK,
-    @client.encode_fetch_reply(framed.frames, framed.scan_end),
+    @client.encode_fetch_reply_with_watermark(
+      framed.frames,
+      framed.scan_end,
+      log.high_watermark(),
+    ),
   )
 }
 

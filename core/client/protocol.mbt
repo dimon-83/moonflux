@@ -765,6 +765,24 @@ pub fn encode_fetch_reply(batches : Array[Bytes], scan_end : Int64) -> Bytes {
 }
 
 ///|
+/// The same fetch reply with an additive high-watermark tail after `scan_end`.
+/// Older clients stop after `scan_end` and ignore the trailing bytes, so this
+/// does not change the frame version. The watermark is the leader's log end at
+/// the moment of the read; a pipeline uses it only for its backlog gauge, never
+/// for delivery or committed reads.
+pub fn encode_fetch_reply_with_watermark(
+  batches : Array[Bytes],
+  scan_end : Int64,
+  high_watermark : Int64,
+) -> Bytes {
+  let base = encode_fetch_reply(batches, scan_end)
+  let out = @buffer.Buffer::Buffer()
+  out.write_bytes(base[0:base.length()])
+  out.write_int64_be(high_watermark)
+  out.to_bytes()
+}
+
+///|
 /// Parses a frame header (13 bytes). The payload length is validated
 /// against the frame limit but the payload bytes are NOT included.
 pub fn decode_header(header : Bytes) -> Result[(Int32, Int32, Int32), String] {

@@ -222,6 +222,8 @@ pub fn encode_error(Int32, String) -> Bytes
 
 pub fn encode_fetch_reply(Array[Bytes], Int64) -> Bytes
 
+pub fn encode_fetch_reply_with_watermark(Array[Bytes], Int64, Int64) -> Bytes
+
 pub fn encode_frame(Frame) -> Bytes
 
 pub fn encode_frame_bytes(Frame) -> Bytes
@@ -353,6 +355,7 @@ pub fn Consumer::session_version(Self) -> (Int32, Int32)
 pub(all) struct FetchWindow {
   entries : Array[@log.LogEntry]
   scan_end : Int64
+  high_watermark : Int64
 }
 
 pub(all) enum FirstRead {
