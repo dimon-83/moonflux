@@ -402,6 +402,7 @@ pub fn preregister_server_counters(metrics : Metrics) -> Unit {
       @client.ERR_AUTH_REQUIRED,
       @client.ERR_FORBIDDEN,
       @client.ERR_OVERLOADED,
+      @client.ERR_DIVERGED,
     ] {
     metrics.inc_by(error_counter(code), 0L)
   }

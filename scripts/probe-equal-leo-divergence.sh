@@ -146,18 +146,29 @@ wait_listen "$FOLLOWER_PORT" || fail "the follower did not come back"
 
 # the probe rides every VERIFY_EVERY-th round: wait (bounded) for the report
 DETECTED=no
-for _ in $(seq 1 60); do
-  if grep -q "divergent prefix: rolled back" "$FOLLOWER_DIR.log"; then
+for _ in $(seq 1 80); do
+  if grep -q "committed divergence:" "$FOLLOWER_DIR.log"; then
     DETECTED=yes
     break
   fi
   sleep 0.25
 done
-
-# then wait (bounded) for convergence: the rollback must be followed by
-# re-replication, not by a stuck replica
+FAILCLOSED=no
+if ! "$EXE" consume --topic "$TOPIC" --remote "$LEADER" --committed > /dev/null 2> "$WORK/div.err"; then
+  if grep -q "committed divergence" "$WORK/div.err"; then FAILCLOSED=yes; fi
+fi
+if [ "$DETECTED" = "yes" ] && [ "$FAILCLOSED" = "yes" ]; then
+  # operator recovery: stop the diverged replica, drop its log, restart it;
+  # it re-pulls from the leader and a verified ACK clears the divergence
+  if [ "$FOLLOWER_ID" = "spu-a" ]; then kill "$A_PID" 2>/dev/null; wait "$A_PID" 2>/dev/null
+  else kill "$B_PID" 2>/dev/null; wait "$B_PID" 2>/dev/null; fi
+  rm -rf "$FOLLOWER_DIR/topics/$TOPIC"
+  if [ "$FOLLOWER_ID" = "spu-a" ]; then A_PID="$(start_spu spu-a "$A_PORT" "$WORK/spu-a")"
+  else B_PID="$(start_spu spu-b "$B_PORT" "$WORK/spu-b")"; fi
+  wait_listen "$FOLLOWER_PORT" || fail "the rebuilt follower did not start"
+fi
 CONVERGED=no
-for _ in $(seq 1 80); do
+for _ in $(seq 1 100); do
   if cmp -s <(parts "$LEADER_DIR") <(parts "$FOLLOWER_DIR"); then
     CONVERGED=yes
     break
@@ -172,17 +183,18 @@ FOLLOWER_READ="$("$EXE" consume --topic "$TOPIC" --data-dir "$FOLLOWER_DIR" --fr
 echo
 echo "PROBE-EQLEO: offsets after restart -> $INFO"
 echo "PROBE-EQLEO: divergence detected   -> $DETECTED"
+echo "PROBE-EQLEO: committed read fails closed -> $FAILCLOSED"
 echo "PROBE-EQLEO: replica converged     -> $CONVERGED"
 echo "PROBE-EQLEO: leader   --from 3     -> $LEADER_READ"
 echo "PROBE-EQLEO: follower --from 3     -> $FOLLOWER_READ"
 
-if [ "$DETECTED" = "yes" ] && [ "$CONVERGED" = "yes" ]; then
+if [ "$DETECTED" = "yes" ] && [ "$FAILCLOSED" = "yes" ] && [ "$CONVERGED" = "yes" ]; then
   echo
-  echo "PROBE-EQLEO: FIX HOLDS — equal-LEO divergence is detected, rolled back and re-replicated."
+  echo "PROBE-EQLEO: FIX HOLDS — equal-LEO divergence inside the committed prefix fails closed, then a rebuilt replica converges."
   exit 0
 fi
 
 echo
-echo "PROBE-EQLEO: FIX REGRESSED (detected=$DETECTED, converged=$CONVERGED)."
+echo "PROBE-EQLEO: FIX REGRESSED (detected=$DETECTED, failclosed=$FAILCLOSED, converged=$CONVERGED)."
 echo "PROBE-EQLEO: reopen compatibility-matrix errata E1."
 exit 1

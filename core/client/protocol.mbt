@@ -182,6 +182,13 @@ pub const ERR_FORBIDDEN = 10
 pub const ERR_OVERLOADED = 11
 
 ///|
+/// A replica reported a divergence inside the already-committed prefix.
+/// Committed reads for the partition fail closed until an operator rebuilds
+/// the replica from a verified source; automatic rollback would rewrite data
+/// consumers may already have read.
+pub const ERR_DIVERGED = 12
+
+///|
 /// Authentication (P12): the credential exchange that happens right
 /// after HELLO/WELCOME, before any command is served. A command, not a
 /// HELLO field: the handshake payload is a *version*, and overloading it
@@ -1319,6 +1326,9 @@ pub(all) struct SyncAck {
   has_chain : Bool
   chain_first_offset : Int64
   chain_digest : UInt32
+  /// Optional byte after the chain tail: this replica detected a divergence
+  /// at or below the committed prefix and has stopped automatic repair.
+  committed_divergence : Bool
 }
 
 ///|
@@ -1335,6 +1345,7 @@ pub fn encode_sync_ack(ack : SyncAck) -> Bytes {
     if ack.has_chain {
       buf.write_int64_be(ack.chain_first_offset)
       buf.write_uint_be(ack.chain_digest)
+      buf.write_byte((if ack.committed_divergence { 1 } else { 0 }).to_byte())
     }
   }
   buf.to_bytes()
@@ -1378,6 +1389,7 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
       has_chain: false,
       chain_first_offset: 0L,
       chain_digest: 0U,
+      committed_divergence: false,
     })
   }
   let anchor_base = match reader.read_i64_be() {
@@ -1407,6 +1419,7 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
       has_chain: false,
       chain_first_offset: 0L,
       chain_digest: 0U,
+      committed_divergence: false,
     })
   }
   let chain_first_offset = match reader.read_i64_be() {
@@ -1417,8 +1430,19 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
     Ok(v) => v
     Err(_) => return Err("truncated content chain digest")
   }
-  if chain_first_offset < 0L || !reader.is_empty() {
+  if chain_first_offset < 0L {
     return Err("malformed content chain")
+  }
+  let mut committed_divergence = false
+  if !reader.is_empty() {
+    let flag = match reader.read_byte() {
+      Ok(byte) => byte.to_int()
+      Err(_) => return Err("truncated committed divergence flag")
+    }
+    if (flag != 0 && flag != 1) || !reader.is_empty() {
+      return Err("malformed committed divergence flag")
+    }
+    committed_divergence = flag == 1
   }
   Ok(SyncAck::{
     partition: PartitionRef::{ topic, partition, },
@@ -1431,6 +1455,7 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
     has_chain: true,
     chain_first_offset,
     chain_digest,
+    committed_divergence,
   })
 }
 

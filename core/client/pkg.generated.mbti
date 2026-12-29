@@ -96,6 +96,8 @@ pub const ERR_AUTH_REQUIRED : Int32 = 9
 
 pub const ERR_BAD_PAYLOAD : Int32 = 3
 
+pub const ERR_DIVERGED : Int32 = 12
+
 pub const ERR_FORBIDDEN : Int32 = 10
 
 pub const ERR_GROUP : Int32 = 8
@@ -468,6 +470,7 @@ pub(all) struct SyncAck {
   has_chain : Bool
   chain_first_offset : Int64
   chain_digest : UInt32
+  committed_divergence : Bool
 }
 
 #derive(Eq, Show, @debug.Debug)

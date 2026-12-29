@@ -271,7 +271,7 @@ wait_listen "$FOLLOWER_PORT" || fail "the follower did not come back after the e
 
 REPORTED=no
 for _ in $(seq 1 80); do
-  if grep -q "divergent prefix: rolled back" "$(log_of "$FOLLOWER_ID")"; then
+  if grep -q "committed divergence:" "$(log_of "$FOLLOWER_ID")"; then
     REPORTED=yes
     break
   fi
@@ -279,12 +279,24 @@ for _ in $(seq 1 80); do
 done
 [ "$REPORTED" = "yes" ] \
   || { cat "$(log_of "$FOLLOWER_ID")"; fail "a same-length, different-bytes tail was accepted silently"; }
-grep -q "first mismatch at frame base" "$(log_of "$FOLLOWER_ID")" \
-  || { cat "$(log_of "$FOLLOWER_ID")"; fail "the divergence report does not name the frame base"; }
+grep -q "committed divergence reported by" "$(log_of "$LEADER_ID")" \
+  || { cat "$(log_of "$LEADER_ID")"; fail "the leader did not record the reported committed divergence"; }
+if "$EXE" consume --topic "$TOPIC" --remote "$LEADER" --committed > "$WORK/div.out" 2> "$WORK/div.err"; then
+  fail "a committed read succeeded on a partition with committed divergence"
+fi
+grep -q "committed divergence" "$WORK/div.err" \
+  || { cat "$WORK/div.err"; fail "the committed-read refusal does not name committed divergence"; }
 
-# the rollback must be followed by re-replication, not by a stuck replica
+# operator recovery: rebuild the diverged replica from the leader, which
+# clears the divergence once a verified matching ACK arrives
+if [ "$FOLLOWER_ID" = "spu-a" ]; then kill "$A_PID" 2>/dev/null || true; wait "$A_PID" 2>/dev/null || true; A_PID=""; else kill "$B_PID" 2>/dev/null || true; wait "$B_PID" 2>/dev/null || true; B_PID=""; fi
+rm -rf "$FOLLOWER_DIR/topics/$TOPIC"
+NEW_PID="$(start_spu "$FOLLOWER_ID" "$FOLLOWER_PORT" "$FOLLOWER_DIR")"
+if [ "$FOLLOWER_ID" = "spu-a" ]; then A_PID="$NEW_PID"; else B_PID="$NEW_PID"; fi
+wait_listen "$FOLLOWER_PORT" || fail "the rebuilt follower did not start"
+
 CONVERGED=no
-for _ in $(seq 1 80); do
+for _ in $(seq 1 100); do
   partition_bytes "$LEADER_DIR" "$LEADER_LOG"
   partition_bytes "$FOLLOWER_DIR" "$FOLLOWER_LOG"
   if cmp -s "$LEADER_LOG" "$FOLLOWER_LOG"; then
@@ -293,8 +305,16 @@ for _ in $(seq 1 80); do
   fi
   sleep 0.25
 done
-[ "$CONVERGED" = "yes" ] || fail "the replica did not re-replicate after the equal-length rollback"
-pass "a same-length, different-bytes tail was detected, rolled back and re-replicated"
+[ "$CONVERGED" = "yes" ] || fail "the rebuilt replica did not re-replicate after the divergence"
+for _ in $(seq 1 80); do
+  read -r HW LEO <<< "$(offsets "$LEADER")"
+  [ "$HW" = "5" ] && [ "$LEO" = "5" ] && break
+  sleep 0.25
+done
+[ "$HW" = "5" ] && [ "$LEO" = "5" ] || fail "HW/LEO did not return to 5 5 after the rebuilt replica verified"
+"$EXE" consume --topic "$TOPIC" --remote "$LEADER" --committed > /dev/null 2> "$WORK/div2.err" \
+  || { cat "$WORK/div2.err"; fail "committed read still refused after operator recovery"; }
+pass "equal-length divergence failed closed, then a rebuilt replica converged and cleared the divergence"
 
 # ---- 6. the ack is local; --wait-committed turns it into "committed" ---
 # A produce ack is the leader's local durable append (acks=1). A caller

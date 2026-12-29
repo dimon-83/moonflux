@@ -1786,6 +1786,14 @@ struct PartitionHost {
   /// SYNC_ACK (an older leader rejects unknown trailing bytes after the
   /// anchor).
   mut peer_supports_chain : Bool
+  /// True when this replica's own content probe found a divergence inside
+  /// the committed prefix: automatic rollback is refused and committed reads
+  /// for this partition fail closed until an operator rebuilds the replica.
+  mut committed_divergence : Bool
+  /// Leader-side list of replica addresses that reported a committed
+  /// divergence and have not yet sent a verified-matching ACK. Non-empty means
+  /// committed reads on this partition fail closed.
+  mut diverged_replicas : Array[String]
 }
 
 ///|
@@ -1826,6 +1834,8 @@ fn PartitionHost::new(
     chain_digest: 0U,
     chain_points: [],
     peer_supports_chain: false,
+    committed_divergence: false,
+    diverged_replicas: [],
   }
 }
 
@@ -2150,6 +2160,9 @@ fn PartitionHost::verify_prefix_once(
   log : @log.SegmentedLog,
   my_leo : Int64,
 ) -> Unit {
+  if self.committed_divergence {
+    return
+  }
   if self.probe_base < log.first_offset() || self.probe_base >= my_leo {
     self.probe_base = log.first_offset()
   }
@@ -2219,6 +2232,20 @@ fn PartitionHost::verify_prefix_once(
     }
   }
   if !mismatch {
+    return
+  }
+  if base < self.committed_from_leader {
+    // G5: divergence inside the committed prefix is not silently repaired.
+    // Consumers may already have read this range as committed; fail closed
+    // and let an operator rebuild the replica from a verified source.
+    self.committed_divergence = true
+    self.last_acked = -1L
+    note(
+      "committed divergence: \{self.label()} holds different records at offset \{base} inside the committed prefix (hw \{self.committed_from_leader}); refusing automatic rollback and committed reads until operator recovery",
+    )
+    // Report the flag now: this probe round already holds the sync link, and
+    // the leader must fail committed reads closed even before the next tick.
+    self.send_ack(pump, link, log)
     return
   }
   note(
@@ -2299,6 +2326,12 @@ fn PartitionHost::replicate_once(
   let link = match self.sync {
     Some(link) => link
     None => return
+  }
+  if self.committed_divergence {
+    // G5 fail-closed: report the flag (with the last anchor/chain) to the
+    // leader and do not pull or repair anything automatically.
+    self.send_ack(pump, link, log)
+    return
   }
   // **One request per tick per partition still holds** (P7): every
   // `VERIFY_EVERY`-th round the probe below *replaces* the pull instead
@@ -2403,6 +2436,16 @@ fn PartitionHost::replicate_once(
       }
     }
   }
+  self.send_ack(pump, link, log)
+}
+
+///|
+fn PartitionHost::send_ack(
+  self : PartitionHost,
+  pump : () -> Unit,
+  link : SyncLink,
+  log : @log.SegmentedLog,
+) -> Unit {
   // tell the leader how far this node has durably stored — but only
   // when that is news. Re-acking the same LEO every tick was a second
   // call per partition per tick for nothing.
@@ -2440,6 +2483,7 @@ fn PartitionHost::replicate_once(
       has_chain,
       self.chain_first,
       chain_digest_value,
+      self.committed_divergence,
     ) {
     Ok(_) => {
       self.last_acked = acked
@@ -2538,6 +2582,7 @@ fn sync_ack(
   has_chain : Bool,
   chain_first_offset : Int64,
   chain_digest : UInt32,
+  committed_divergence : Bool,
 ) -> Result[(Int64, Int64), String] {
   let ack = @client.SyncAck::{
     partition: @client.PartitionRef::{ topic, partition, },
@@ -2550,6 +2595,7 @@ fn sync_ack(
     has_chain,
     chain_first_offset,
     chain_digest,
+    committed_divergence,
   }
   let payload = match
     link.call(
@@ -2606,6 +2652,7 @@ fn PartitionHost::observe_follower(
   has_chain : Bool,
   chain_first_offset : Int64,
   chain_digest : UInt32,
+  committed_divergence : Bool,
 ) -> Result[(Int64, Int64), String] {
   if self.topic != ref.topic || self.partition != ref.partition {
     return Err(
@@ -2615,6 +2662,16 @@ fn PartitionHost::observe_follower(
   let ledger = match self.ledger {
     Some(ledger) => ledger
     None => return Err("this node is not tracking progress for \{self.label()}")
+  }
+  if committed_divergence {
+    let current = ledger.offset_info()
+    if !self.diverged_replicas.contains(address) {
+      self.diverged_replicas.push(address)
+    }
+    note(
+      "committed divergence reported by \{self.label()} replica \{address}; committed reads fail closed until a verified recovery",
+    )
+    return Ok((current.high_watermark, current.log_end_offset))
   }
   if has_anchor {
     let current = ledger.offset_info()
@@ -2682,6 +2739,15 @@ fn PartitionHost::observe_follower(
         None => ()
       }
     }
+  }
+  if self.diverged_replicas.contains(address) {
+    let kept : Array[String] = []
+    for replica in self.diverged_replicas {
+      if replica != address {
+        kept.push(replica)
+      }
+    }
+    self.diverged_replicas = kept
   }
   match ledger.observe(address, leo) {
     Ok(_) => ()
@@ -3407,6 +3473,22 @@ fn dispatch_data_frame(
         Ok(_) => ()
         Err(reply) => return reply
       }
+      // G5: a partition with an unresolved committed divergence refuses
+      // committed reads on every replica until the diverged source is rebuilt.
+      if host.committed_divergence || host.diverged_replicas.length() > 0 {
+        let detail = if host.committed_divergence {
+          "this replica holds different content below the committed prefix"
+        } else {
+          "reported by replica(s) \{host.diverged_replicas.join(", ")}"
+        }
+        return (
+          @client.CMD_ERR,
+          @client.encode_error(
+            @client.ERR_DIVERGED,
+            "committed divergence on \{host.label()}: \{detail}; committed reads fail closed until operator recovery",
+          ),
+        )
+      }
       rules.sync(data_dir)
       host.sync_leader_leo()
       let mut host = host
@@ -3594,6 +3676,7 @@ fn dispatch_data_frame(
           ack.has_chain,
           ack.chain_first_offset,
           ack.chain_digest,
+          ack.committed_divergence,
         ) {
         Ok((hw, leo)) => (@client.CMD_OK, @client.encode_offset_info(hw, leo))
         Err(e) =>

@@ -142,22 +142,49 @@ OFFSETS="$("$EXE" cluster offsets --topic $TOPIC --remote "$LEADER" 2>&1)" ||
 }
 pass "4. mismatched frame anchor was rejected; HW stayed at 2 (LEO 5) instead of jumping to 5"
 
-# ---- 5. probe rolls the follower back; re-replication converges to HW 5 ----
-wait_for "$FOLLOWER_LOG" "divergent prefix: rolled back" 120 || {
+# ---- 5. G5: committed divergence fails closed, then operator rebuilds ----
+wait_for "$FOLLOWER_LOG" "committed divergence:" 120 || {
   tail -10 "$FOLLOWER_LOG" >&2
-  fail "5: content probe did not roll back the divergent follower"
+  fail "5: follower did not report the committed divergence"
 }
+wait_for "$LEADER_LOG" "committed divergence reported by" 120 || {
+  tail -10 "$LEADER_LOG" >&2
+  fail "5: leader did not record the reported committed divergence"
+}
+OFFSETS="$("$EXE" cluster offsets --topic $TOPIC --remote "$LEADER" 2>&1)"
+[ "$OFFSETS" = "2 5" ] || { echo "offsets: $OFFSETS" >&2; fail "5: HW moved while committed divergence was open"; }
+if "$EXE" consume --topic $TOPIC --remote "$LEADER" --committed > "$WORK/read.out" 2> "$WORK/read.err"; then
+  fail "5: committed read succeeded on a partition with unresolved committed divergence"
+fi
+grep -q "committed divergence" "$WORK/read.err" ||
+  { cat "$WORK/read.err" >&2; fail "5: committed read refusal does not name committed divergence"; }
+grep -q $'\tX0' "$WORK/read.out" && fail "5: committed read returned the diverged follower content"
+pass "5. committed divergence detected: automatic rollback refused, leader HW/LEO unchanged, committed read fails closed"
+
+# ---- 6. operator recovery: rebuild the diverged replica from the leader ----
+kill -9 "$NEW_PID" 2>/dev/null; wait "$NEW_PID" 2>/dev/null || true
+rm -rf "$FOLLOWER_DIR/topics/$TOPIC"
+if [ "$FOLLOWER_DIR" = "$WORK/spu-a" ]; then
+  "$EXE" spu --id spu-a --listen "127.0.0.1:$FOLLOWER_PORT" --data-dir "$FOLLOWER_DIR" \
+    --sc "127.0.0.1:$SC_PORT" > "$FOLLOWER_LOG" 2>&1 &
+  NEW_PID=$!
+else
+  "$EXE" spu --id spu-b --listen "127.0.0.1:$FOLLOWER_PORT" --data-dir "$FOLLOWER_DIR" \
+    --sc "127.0.0.1:$SC_PORT" > "$FOLLOWER_LOG" 2>&1 &
+  NEW_PID=$!
+fi
+PIDS="$PIDS $NEW_PID"
 CONVERGED=0
-for _ in $(seq 1 80); do
+for _ in $(seq 1 100); do
   if cmp -s <(parts "$LEADER_DIR") <(parts "$FOLLOWER_DIR"); then CONVERGED=1; break; fi
   sleep 0.25
 done
-[ "$CONVERGED" = "1" ] || fail "5: replicas did not converge byte-for-byte"
-wait_hw_leo "$LEADER" "5 5" || fail "5: HW did not reach 5 after convergence"
-"$EXE" consume --topic $TOPIC --remote "$LEADER" > "$WORK/read.out" 2>/dev/null ||
-  fail "5: consume from leader failed"
+[ "$CONVERGED" = "1" ] || fail "6: rebuilt replica did not converge byte-for-byte"
+wait_hw_leo "$LEADER" "5 5" || fail "6: HW did not reach 5 5 after the rebuilt replica verified"
+"$EXE" consume --topic $TOPIC --remote "$LEADER" --committed > "$WORK/read.out" 2> "$WORK/read.err" ||
+  { cat "$WORK/read.err" >&2; fail "6: committed read still refused after operator recovery"; }
 grep -q $'\tL4' "$WORK/read.out" && ! grep -q $'\tX0' "$WORK/read.out" ||
-  { cat "$WORK/read.out" >&2; fail "5: committed read does not return the leader's records"; }
-pass "5. follower rolled back, re-pulled, converged byte-for-byte, and HW reached 5 with the leader's content"
+  { cat "$WORK/read.out" >&2; fail "6: committed read does not return the leader's records"; }
+pass "6. operator removed the diverged replica log; restarted replica caught up, divergence cleared, HW/LEO 5 5, committed read works"
 
 echo "E2E-P97-CONTENT-ANCHOR: $PASS passed"
