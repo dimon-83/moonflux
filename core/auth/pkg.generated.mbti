@@ -29,6 +29,7 @@ pub(all) struct Credential {
   token : String
   role : Role
   grants : Array[TopicGrant]
+  max_rps : Int32
 }
 
 #derive(Eq, Show, @debug.Debug)
@@ -36,6 +37,7 @@ pub(all) struct Identity {
   name : String
   role : Role
   grants : Array[TopicGrant]
+  max_rps : Int32
 }
 
 #derive(Eq, Show, @debug.Debug)

@@ -25,6 +25,11 @@ pub(all) struct Identity {
   /// identity; non-empty means data-plane topics must be covered by a
   /// matching grant (which narrows the role, never widens it)
   grants : Array[TopicGrant]
+  /// optional per-credential application-frame rate limit (0 = none; the
+  /// hub falls back to its process-wide --max-rps bucket). Read from
+  /// auth.json's optional `max_rps` field; carried on the Identity so the
+  /// transport layer can enforce it after authentication.
+  max_rps : Int32
 }
 
 ///|
@@ -167,6 +172,8 @@ pub(all) struct Credential {
   token : String
   role : Role
   grants : Array[TopicGrant]
+  /// optional per-credential application-frame rate limit (0 = no per-credential cap)
+  max_rps : Int32
 }
 
 ///|
@@ -188,6 +195,7 @@ pub fn authenticate(
         name: credential.name,
         role: credential.role,
         grants: credential.grants,
+        max_rps: credential.max_rps,
       })
     }
   }

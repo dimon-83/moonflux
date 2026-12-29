@@ -131,7 +131,25 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
       Some(_) => return Err("corrupt \{path}: grants must be an array")
       None => []
     }
-    credentials.push(@auth.Credential::{ name, token, role, grants, })
+    // optional per-credential request quota: application frames per second.
+    // Absent/0 means no per-credential cap (the hub's --max-rps still applies).
+    let max_rps = match entry.value("max_rps") {
+      None => 0
+      Some(Number(n, ..)) => {
+        let value = n.to_int()
+        if value.to_double() != n || value < 0 {
+          return Err(
+            "corrupt \{path}: credential \{name} max_rps must be a non-negative integer",
+          )
+        }
+        value
+      }
+      Some(_) =>
+        return Err(
+          "corrupt \{path}: credential \{name} max_rps must be a number",
+        )
+    }
+    credentials.push(@auth.Credential::{ name, token, role, grants, max_rps, })
   }
   Ok(AuthConfig::{ credentials, })
 }

@@ -584,6 +584,17 @@ test "assignments round trip and an empty reply means none" {
   assert_true(
     decode_assignments(bytes[0:bytes.length() - 2].to_owned()) is Err(_),
   )
+  // cross-version: an older control plane sends only encode_assignments
+  // (no floors / pipeline-revision tail). The full decoder must accept it
+  // with empty floors and revision 0 — that is the additive-tail contract.
+  match decode_assignments_full(encode_assignments(assignments)) {
+    Ok((decoded, floors, revision)) => {
+      assert_eq(decoded, assignments)
+      assert_eq(floors.length(), 0)
+      assert_eq(revision, 0L)
+    }
+    Err(e) => abort("old assignments payload: \{e}")
+  }
 }
 
 ///|

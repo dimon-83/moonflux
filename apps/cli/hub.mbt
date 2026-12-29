@@ -232,11 +232,21 @@ struct RateLimiter {
   mut tokens : Double
   mut last_ms : Int64
   mut rejected : Int64
+  /// Per-credential buckets keyed by credential name (the set is bounded by
+  /// auth.json, never by request payload). A credential with max_rps > 0 is
+  /// limited by its own bucket in addition to the process-wide bucket.
+  buckets : Map[String, Bucket]
 }
 
 ///|
 fn RateLimiter::new() -> RateLimiter {
-  RateLimiter::{ max_rps: 0, tokens: 0.0, last_ms: 0L, rejected: 0L, }
+  RateLimiter::{
+    max_rps: 0,
+    tokens: 0.0,
+    last_ms: 0L,
+    rejected: 0L,
+    buckets: {},
+  }
 }
 
 ///|
@@ -265,6 +275,67 @@ fn RateLimiter::allow(self : RateLimiter, now : Int64) -> Bool {
     self.rejected += 1L
     false
   }
+}
+
+///|
+struct Bucket {
+  mut max_rps : Int32
+  mut tokens : Double
+  mut last_ms : Int64
+  mut rejected : Int64
+}
+
+///|
+fn Bucket::new(max_rps : Int32) -> Bucket {
+  Bucket::{ max_rps, tokens: 0.0, last_ms: 0L, rejected: 0L, }
+}
+
+///|
+fn Bucket::allow(self : Bucket, now : Int64) -> Bool {
+  let burst = self.max_rps.to_double()
+  if self.last_ms == 0L {
+    self.last_ms = now
+    self.tokens = burst
+  } else {
+    let elapsed = now - self.last_ms
+    if elapsed > 0L {
+      self.tokens = self.tokens + elapsed.to_double() * burst / 1000.0
+      if self.tokens > burst {
+        self.tokens = burst
+      }
+      self.last_ms = now
+    }
+  }
+  if self.tokens >= 1.0 {
+    self.tokens -= 1.0
+    true
+  } else {
+    self.rejected += 1L
+    false
+  }
+}
+
+///|
+/// Charge one request against a credential's own quota. `max_rps <= 0` means
+/// the credential has no personal cap (returns true). The bucket is stored
+/// back explicitly because map reads yield a value copy.
+fn RateLimiter::allow_identity(
+  self : RateLimiter,
+  name : String,
+  max_rps : Int32,
+  now : Int64,
+) -> Bool {
+  if max_rps <= 0 {
+    return true
+  }
+  let bucket = match self.buckets.get(name) {
+    Some(bucket) => bucket
+    None => Bucket::new(max_rps)
+  }
+  bucket.max_rps = max_rps
+  let allowed = bucket.allow(now)
+  self.buckets[name] = bucket
+  allowed
 }
 
 ///|
@@ -960,7 +1031,19 @@ fn service(
         }
         // Load shedding before the handler: a shed request never touches
         // storage or auth, and the peer gets a structured retryable error.
-        if !limiter.allow(now_ms()) {
+        let now = now_ms()
+        let mut allowed = true
+        match conn.identity {
+          Some(identity) =>
+            if !limiter.allow_identity(identity.name, identity.max_rps, now) {
+              allowed = false
+            }
+          None => ()
+        }
+        if allowed {
+          allowed = limiter.allow(now)
+        }
+        if !allowed {
           if limiter.rejected == 1L || limiter.rejected % 1000L == 0L {
             note(
               "request refused at rate limit (\{limiter.max_rps}/s; \{limiter.rejected} shed so far)",
