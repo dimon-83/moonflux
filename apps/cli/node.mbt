@@ -1300,6 +1300,19 @@ fn dispatch_control_frame(
       }
     None => ()
   }
+  // The cluster node view and node drain are infrastructure-wide: tenant
+  // prefixes do not partition nodes, so only unscoped credentials may use
+  // them. Check before the drain payload names a node.
+  match cluster_infra_action(frame.cmd) {
+    Some(action) =>
+      match
+        authorize_global_cluster_infra(identity, data_dir, frame.cmd, action) {
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+        Ok(_) => ()
+      }
+    None => ()
+  }
   let reply = match frame.cmd {
     @client.CMD_HELLO => {
       // The hub hands the handshake frame to the same dispatcher every

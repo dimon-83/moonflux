@@ -437,6 +437,64 @@ fn authorize_global_function_set(
 }
 
 ///|
+/// The denial record for cluster-wide infrastructure views and placement
+/// mutations. `action` names the attempted operation (nodes, drain).
+fn audit_deny_cluster_infra(
+  data_dir : String,
+  user : String,
+  role : String,
+  cmd : Int32,
+  action : String,
+  reason : String,
+) -> Unit {
+  audit_line(
+    data_dir,
+    "\"event\":\"deny\",\"user\":\"\{user}\",\"role\":\"\{role}\",\"cmd\":\{cmd},\"scope\":\"cluster-view\",\"action\":\"\{action}\",\"decision\":\"deny\",\"reason\":\"\{reason}\"",
+  )
+}
+
+///|
+/// Which cluster-wide infrastructure commands this is, or None for the rest.
+fn cluster_infra_action(cmd : Int32) -> String? {
+  match cmd {
+    @client.CMD_NODES => Some("nodes")
+    @client.CMD_NODE_DRAIN => Some("drain")
+    _ => None
+  }
+}
+
+///|
+/// The cluster node view and node drain expose or change placement across
+/// every tenant. Only unscoped credentials may use them; the same tenant
+/// prefixes that bound topics, groups, runs and tasks do not make a node view
+/// tenant-specific.
+fn authorize_global_cluster_infra(
+  identity : @auth.Identity?,
+  data_dir : String,
+  cmd : Int32,
+  action : String,
+) -> Result[Unit, (Int32, String)] {
+  match identity {
+    None => Ok(())
+    Some(identity) =>
+      if identity.tenant.length() == 0 {
+        Ok(())
+      } else {
+        let message = "\{identity.name} (\{@auth.role_name(identity.role)}) may not access the global cluster node view or placement (\{action}): it is a tenant-bound credential (tenant \{identity.tenant}); use an unscoped root"
+        audit_deny_cluster_infra(
+          data_dir,
+          identity.name,
+          @auth.role_name(identity.role),
+          cmd,
+          action,
+          message,
+        )
+        Err((@client.ERR_FORBIDDEN, message))
+      }
+  }
+}
+
+///|
 /// The topic-level authorization for data commands (P21): the role
 /// table ran first (the dispatcher's pre-parse gate); this is the
 /// narrower per-topic question. A denial is audited here — once, with
