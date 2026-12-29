@@ -83,3 +83,7 @@ pub extern "C" fn fs_list_dir(
   buf : FixedArray[Byte],
   buf_len : Int32,
 ) -> Int32 = "mf_fs_list_dir"
+
+///|
+#borrow(path)
+pub extern "C" fn fs_lock_exclusive(path : Bytes, len : Int32) -> Int32 = "mf_fs_lock_exclusive"

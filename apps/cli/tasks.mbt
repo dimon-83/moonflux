@@ -48,10 +48,20 @@ struct TaskDoc {
   enabled : Bool
   /// Optional 5-field UTC cron expression (the task document's `schedule`).
   /// A scheduled task is a BOUNDED batch: the runner starts it only on a
-  /// matching minute, skips overlapping ticks, does not catch up missed
-  /// minutes, and never applies `restart` to it. None = a normal resident
-  /// task, unchanged.
+  /// matching minute, handles overlapping ticks per `overlap`, does not catch
+  /// up missed minutes, and never applies `restart` to it. None = a normal
+  /// resident task, unchanged.
   schedule : String?
+  /// Per-run wall-clock timeout in ms for a scheduled run. None = the runner's
+  /// default (24h); Some(0) = explicitly no timeout; positive = override.
+  timeout_ms : Int64?
+  /// What to do when a matching minute arrives while a run is still active:
+  /// "skip" (default, coalescing), "queue" (one pending run after the active
+  /// one exits) or "parallel" (start another run up to `max_concurrent`).
+  overlap : String?
+  /// Maximum simultaneously running children for overlap="parallel".
+  /// Default 2 when overlap is parallel; must be >= 1.
+  max_concurrent : Int64?
 }
 
 ///|
@@ -94,6 +104,97 @@ fn schedule_of(json : Json) -> String? {
     Some(String(s)) => Some(s)
     _ => None
   }
+}
+
+///|
+fn timeout_ms_of(json : Json) -> Int64? {
+  match json.value("timeout_ms") {
+    Some(Number(n)) => {
+      let v = n.to_int64()
+      if n >= 0.0 && v.to_double() == n {
+        Some(v)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn overlap_of(json : Json) -> String? {
+  match json.value("overlap") {
+    Some(String(s)) => Some(s)
+    _ => None
+  }
+}
+
+///|
+fn max_concurrent_of(json : Json) -> Int64? {
+  match json.value("max_concurrent") {
+    Some(Number(n)) => {
+      let v = n.to_int64()
+      if n >= 1.0 && v.to_double() == n {
+        Some(v)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+/// Validates the optional scheduling knobs that sit next to `schedule` in the
+/// task document: timeout_ms, overlap, max_concurrent. Unknown/ill-typed
+/// values are refused by name at apply time; knobs without a schedule are
+/// refused instead of silently ignored.
+fn parse_schedule_knobs(
+  json : Json,
+  schedule : String?,
+) -> Result[(Int64?, String?, Int64?), String] {
+  let timeout_ms = match json.value("timeout_ms") {
+    None => None
+    Some(Number(n)) => {
+      let v = n.to_int64()
+      if n < 0.0 || v.to_double() != n {
+        return Err(
+          "timeout_ms must be a non-negative integer (0 disables the timeout)",
+        )
+      }
+      Some(v)
+    }
+    Some(_) => return Err("timeout_ms must be a non-negative integer")
+  }
+  let overlap = match json.value("overlap") {
+    None => None
+    Some(String(s)) =>
+      if s == "skip" || s == "queue" || s == "parallel" {
+        Some(s)
+      } else {
+        return Err("overlap must be skip|queue|parallel (got \"\{s}\")")
+      }
+    Some(_) => return Err("overlap must be a string: skip|queue|parallel")
+  }
+  let max_concurrent = match json.value("max_concurrent") {
+    None => None
+    Some(Number(n)) => {
+      let v = n.to_int64()
+      if n < 1.0 || v.to_double() != n {
+        return Err("max_concurrent must be a positive integer")
+      }
+      Some(v)
+    }
+    Some(_) => return Err("max_concurrent must be a positive integer")
+  }
+  if schedule is None &&
+    (timeout_ms is Some(_) || overlap is Some(_) || max_concurrent is Some(_)) {
+    return Err("timeout_ms/overlap/max_concurrent require schedule")
+  }
+  if max_concurrent is Some(_) && overlap != Some("parallel") {
+    return Err("max_concurrent requires overlap=\"parallel\"")
+  }
+  Ok((timeout_ms, overlap, max_concurrent))
 }
 
 ///|
@@ -158,6 +259,11 @@ fn parse_task_set_text(
       Ok(s) => s
       Err(e) => return Err("corrupt \{label}: task \{name}: \{e}")
     }
+    let (timeout_ms, overlap, max_concurrent) = match
+      parse_schedule_knobs(item, schedule) {
+      Ok(v) => v
+      Err(e) => return Err("corrupt \{label}: task \{name}: \{e}")
+    }
     tasks.push(TaskDoc::{
       name,
       spec,
@@ -166,6 +272,9 @@ fn parse_task_set_text(
       target: target_of(item),
       enabled: enabled_of(item),
       schedule,
+      timeout_ms,
+      overlap,
+      max_concurrent,
     })
   }
   Ok(TaskSet::{ tasks: sort_tasks(tasks), revision, })
@@ -251,6 +360,9 @@ fn task_json(
   target : String?,
   enabled : Bool,
   schedule : String?,
+  timeout_ms : Int64?,
+  overlap : String?,
+  max_concurrent : Int64?,
 ) -> Json {
   let doc : Map[String, Json] = {}
   doc["pipeline"] = Json::string(name)
@@ -263,6 +375,18 @@ fn task_json(
   }
   match schedule {
     Some(s) => doc["schedule"] = Json::string(s)
+    None => ()
+  }
+  match timeout_ms {
+    Some(v) => doc["timeout_ms"] = Json::number(v.to_double())
+    None => ()
+  }
+  match overlap {
+    Some(v) => doc["overlap"] = Json::string(v)
+    None => ()
+  }
+  match max_concurrent {
+    Some(v) => doc["max_concurrent"] = Json::number(v.to_double())
     None => ()
   }
   let set_items : Array[Json] = []
@@ -319,6 +443,9 @@ fn task_json_with_enabled(
       task.target,
       enabled,
       task.schedule,
+      task.timeout_ms,
+      task.overlap,
+      task.max_concurrent,
     ),
   )
 }
@@ -590,6 +717,11 @@ fn task_docs_from_pipelines(
       Ok(s) => s
       Err(e) => return Err("task \{name}: \{e}")
     }
+    let (timeout_ms, overlap, max_concurrent) = match
+      parse_schedule_knobs(item, schedule) {
+      Ok(v) => v
+      Err(e) => return Err("task \{name}: \{e}")
+    }
     match validate_schedule_source(name, spec, schedule) {
       Ok(_) => ()
       Err(e) => return Err("task \{name}: \{e}")
@@ -606,11 +738,17 @@ fn task_docs_from_pipelines(
         target,
         enabled,
         schedule,
+        timeout_ms,
+        overlap,
+        max_concurrent,
       ),
       restart,
       target,
       enabled,
       schedule,
+      timeout_ms,
+      overlap,
+      max_concurrent,
     })
   }
   Ok(out)

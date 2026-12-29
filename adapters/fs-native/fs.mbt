@@ -340,3 +340,21 @@ pub fn flush_mode() -> String {
     "fsync"
   }
 }
+
+///|
+/// Takes a non-blocking exclusive advisory lock on `path` (creating it if
+/// needed) and returns the open handle that HOLDS the lock. Closing the handle
+/// or process death releases it. A held lock fails with an Io error (EWOULDBLOCK
+/// / EAGAIN), which callers treat as "somebody else owns this".
+pub fn lock_exclusive(path : String) -> Result[File, FsError] {
+  let bytes = match path_bytes(path) {
+    Ok(bytes) => bytes
+    Err(e) => return Err(e)
+  }
+  let fd = fs_lock_exclusive(bytes, bytes.length())
+  if fd < 0 {
+    Err(Io(-fd, "lock"))
+  } else {
+    Ok(File::{ path, fd, })
+  }
+}

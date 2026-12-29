@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <sys/file.h>
 
 /*
  * Mode mapping (host-agnostic, translated here):
@@ -254,4 +255,22 @@ int mf_fs_exists(const uint8_t *buf, int len) {
     return -errno;
   }
   return 1;
+}
+
+/* Non-blocking exclusive advisory lock (flock) on a lock file. The returned
+ * descriptor holds the lock until it is closed; process death releases it.
+ * Returns fd, or -errno (EWOULDBLOCK/EAGAIN when another holder has it). */
+int mf_fs_lock_exclusive(const uint8_t *buf, int len) {
+  char path[4096];
+  if (len < 0 || len >= 4096) return -EINVAL;
+  memcpy(path, buf, len);
+  path[len] = 0;
+  int fd = open(path, O_RDWR | O_CREAT, 0644);
+  if (fd < 0) return -errno;
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    int e = errno;
+    close(fd);
+    return -e;
+  }
+  return fd;
 }

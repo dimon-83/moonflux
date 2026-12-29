@@ -386,11 +386,20 @@ fn schedule_list_lines(rows : Array[@client.ScheduleRow]) -> Array[String] {
 /// that looks like "everything is fine".
 fn schedule_list(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  if flags.get("remote") is None {
+    match flags.get("data-dir") {
+      Some(d) => {
+        local_schedule_list(d)
+        cli_exit(0)
+      }
+      None => ()
+    }
+  }
   let addr = match flags.get("remote") {
     Some(addr) => addr
     None =>
       fail(
-        "the scheduling table lives in a control plane, not in a data dir; pass --remote <host:port>",
+        "pass --remote <host:port> for the control-plane placement table, or --data-dir <D> for the local runner's schedule counters and next fire times",
       )
   }
   let payload = match
@@ -410,6 +419,64 @@ fn schedule_list(argv : Array[String]) -> Unit {
     println(line)
   }
   cli_exit(0)
+}
+
+///|
+/// The local runner's scheduler view: one tab-separated line per task with the
+/// cron expression, overlap policy, counters (skipped/missed/failed/timeouts)
+/// and the next fire instant. It reads the task set plus the durable scheduler
+/// state files the runner writes; it does not talk to a control plane.
+fn local_schedule_list(data_dir : String) -> Unit {
+  let set = load_task_set(data_dir)
+  if set.tasks.length() == 0 {
+    println("no task set is applied under \{data_dir} (nothing to schedule)")
+    return
+  }
+  let now = @env.now().reinterpret_as_int64()
+  for task in set.tasks {
+    let st = match load_schedule_state(data_dir, task.name) {
+      Ok(s) => s
+      Err(e) => fail("task schedule: \{e}")
+    }
+    let overlap = match task.overlap {
+      Some(o) => o
+      None => "skip"
+    }
+    let (schedule_text, next_text, timeout_text) = match task.schedule {
+      Some(expr) => {
+        let next = match parse_cron(expr) {
+          Ok(cron) =>
+            match cron_next_after(cron, now) {
+              Some(ms) => cron_iso_utc(ms)
+              None => "-"
+            }
+          Err(_) => "-"
+        }
+        (expr, next, scheduled_timeout_ms(task).to_string())
+      }
+      None => ("-", "-", "-")
+    }
+    let state_text = if !task.enabled {
+      "disabled"
+    } else if task.schedule is None {
+      "unscheduled"
+    } else if st.pending {
+      "pending-queued"
+    } else {
+      "scheduled"
+    }
+    let last_fire = match st.last_fire_ms {
+      Some(ms) => cron_iso_utc(ms)
+      None => "-"
+    }
+    let last_exit = match st.last_exit_code {
+      Some(c) => c.to_string()
+      None => "-"
+    }
+    println(
+      "\{task.name}\tschedule=\{schedule_text}\toverlap=\{overlap}\ttimeout_ms=\{timeout_text}\tstate=\{state_text}\tpending=\{st.pending}\tlast_fire=\{last_fire}\tlast_exit=\{last_exit}\tskipped=\{st.skipped}\tmissed=\{st.missed}\tfailed=\{st.failed}\ttimeouts=\{st.timeouts}\tnext_fire=\{next_text}",
+    )
+  }
 }
 
 ///|

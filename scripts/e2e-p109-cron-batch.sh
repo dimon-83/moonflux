@@ -68,6 +68,16 @@ wait_file_contains() { # file pattern tenths
   return 1
 }
 
+# Start minute-dependent legs at a second where the whole leg fits before the
+# next minute boundary, so the scheduled fires land in the computed minute.
+wait_for_second_before() { # max_sec
+  local max="$1" sec
+  sec=$(date -u +%S)
+  if [ "$sec" -gt "$max" ]; then
+    sleep $((60 - sec + 1))
+  fi
+}
+
 # ---- local HTTP fixture: incremental rows + a failing sink endpoint ------
 cat > "$WORK/http_fixture.py" <<'PY'
 import http.server, urllib.parse, sys
@@ -77,6 +87,9 @@ class H(http.server.BaseHTTPRequestHandler):
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(self.path + "\n")
         p = urllib.parse.urlparse(self.path)
+        if p.path == "/slow" or p.path == "/lock":
+            import time
+            time.sleep(1.5)
         if p.path == "/fail":
             body = b"nope\n"
             self.send_response(500)
@@ -151,10 +164,7 @@ grep -q "schedule" "$WORK/bad.err" ||
 
 # compute the CURRENT UTC minute right before starting the runner (avoid the
 # minute rolling over between computing the expression and the runner tick)
-sec=$(date -u +%S)
-if [ "$sec" -ge 57 ]; then
-  sleep $((60 - sec + 1))
-fi
+wait_for_second_before 45
 CRON="$(date -u '+%-M %-H * * *')"
 make_cron_set "$WORK/set.json" "$CRON"
 "$EXE" pipeline apply -f "$WORK/set.json" --set --data-dir "$WORK/d-cron" \
@@ -176,6 +186,24 @@ sleep 2
 grep -q "scheduled task waits for the next matching minute" "$WORK/runner.err" ||
   { tail -20 "$WORK/runner.err" >&2; fail "1: runner did not report the scheduled exit"; }
 kill -TERM "$RUNNER_PID" 2>/dev/null; wait "$RUNNER_PID" 2>/dev/null
+# crash-safe same-minute dedupe: a runner restarted in the same minute, with
+# the durable state recording that this minute was already handled, must not
+# fire a second run
+"$EXE" runner --data-dir "$WORK/d-cron" --cli "$EXE" \
+  > "$WORK/runner2.out" 2> "$WORK/runner2.err" &
+RUNNER2_PID=$!
+PIDS+=("$RUNNER2_PID")
+sleep 1.5
+kill -TERM "$RUNNER2_PID" 2>/dev/null; wait "$RUNNER2_PID" 2>/dev/null
+[ ! -s "$WORK/runner2.out" ] ||
+  { cat "$WORK/runner2.out" >&2; fail "1: a runner restarted in the same minute fired again"; }
+# the schedule view shows the expression, next fire and durable counters
+VIEW=$("$EXE" task schedule --data-dir "$WORK/d-cron")
+echo "$VIEW" | grep -q "schedule=$CRON" ||
+  { echo "$VIEW" >&2; fail "1: task schedule --data-dir does not show the expression"; }
+echo "$VIEW" | grep -q "next_fire=2026-12-" ||
+  { echo "$VIEW" >&2; fail "1: task schedule --data-dir does not show an ISO next fire time"; }
+echo "$VIEW" | grep -q "skipped=" || fail "1: task schedule view lacks counters"
 # the supervisor's own skipped-tick record lives in a runner-owned file (the
 # run-log topic keeps its single writer: the task child), and task logs merges it
 printf 'runner: cron-job skipped: previous run still active (schedule * * * * *)\n' \
@@ -351,5 +379,64 @@ run_drain "$WORK/drain3.out" "$WORK/drain3.err" || { tail -10 "$WORK/drain3.err"
 [ ! -s "$WORK/drain3.out" ] || fail "4: idle drain produced output"
 pass "4. group drain: bounded pass to HW, commits and exits, next run resumes from committed offsets"
 
-echo "E2E-P109-CRON-BATCH done: $PASS/4"
+# ---- 5. hardening: timeout, counters, cross-runner lock -----------------
+wait_for_second_before 40
+CRON="$(date -u '+%-M %-H * * *')"
+cat > "$WORK/slow-set.json" <<JSON
+{"pipelines":[{"pipeline":"slow-timeout","schedule":"$CRON","timeout_ms":600,
+ "spec":{"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"slow-timeout"},
+ "spec":{"source":{"type":"http","url":"http://127.0.0.1:$PORT/slow?since={cursor}",
+  "cursor":{"field":"updated_at","initial":"x"}},
+ "topic":{"name":"slow-timeout-in"},"transforms":[],"sink":{"type":"stdout"}}}}]}
+JSON
+"$EXE" pipeline apply -f "$WORK/slow-set.json" --set --data-dir "$WORK/d-timeout" \
+  > /dev/null 2>&1 || fail "5: timeout task apply failed"
+"$EXE" runner --data-dir "$WORK/d-timeout" --cli "$EXE" \
+  > "$WORK/slow.out" 2> "$WORK/slow.err" &
+SLOW_PID=$!
+PIDS+=("$SLOW_PID")
+wait_file_contains "$WORK/slow.err" "timed out after 600 ms" 80 ||
+  { tail -20 "$WORK/slow.err" >&2; fail "5: the scheduled run was not stopped at its timeout"; }
+grep -q "timed out after 600 ms" "$WORK/d-timeout/logs/slow-timeout.runner.log" ||
+  fail "5: the timeout was not recorded in the runner log"
+sleep 0.5
+kill -TERM "$SLOW_PID" 2>/dev/null; wait "$SLOW_PID" 2>/dev/null
+SVIEW=$("$EXE" task schedule --data-dir "$WORK/d-timeout")
+echo "$SVIEW" | grep -q "timeouts=1" ||
+  { echo "$SVIEW" >&2; fail "5: task schedule --data-dir does not count the timeout"; }
+
+# two runners on one data dir: the schedule lock lets only one own the task
+cat > "$WORK/lock-set.json" <<JSON
+{"pipelines":[{"pipeline":"lock-job","schedule":"$CRON",
+ "spec":{"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"lock-job"},
+ "spec":{"source":{"type":"http","url":"http://127.0.0.1:$PORT/lock?since={cursor}",
+  "cursor":{"field":"updated_at","initial":"x"}},
+ "topic":{"name":"lock-job-in"},"transforms":[],"sink":{"type":"stdout"}}}}]}
+JSON
+"$EXE" pipeline apply -f "$WORK/lock-set.json" --set --data-dir "$WORK/d-lock" \
+  > /dev/null 2>&1 || fail "5: lock task apply failed"
+"$EXE" runner --data-dir "$WORK/d-lock" --cli "$EXE" \
+  > "$WORK/lock1.out" 2> "$WORK/lock1.err" &
+LOCK1_PID=$!
+PIDS+=("$LOCK1_PID")
+sleep 0.15
+"$EXE" runner --data-dir "$WORK/d-lock" --cli "$EXE" \
+  > "$WORK/lock2.out" 2> "$WORK/lock2.err" &
+LOCK2_PID=$!
+PIDS+=("$LOCK2_PID")
+for _ in $(seq 1 60); do
+  grep -q '"updated_at":"2026-01-02"' "$WORK/lock1.out" "$WORK/lock2.out" 2>/dev/null && break
+  sleep 0.1
+done
+sleep 1.5
+kill -TERM "$LOCK1_PID" "$LOCK2_PID" 2>/dev/null
+wait "$LOCK1_PID" 2>/dev/null; wait "$LOCK2_PID" 2>/dev/null
+REQS=$(grep -c '/lock' "$WORK/http.log" || true)
+[ "$REQS" = "1" ] ||
+  { cat "$WORK/lock1.err" "$WORK/lock2.err" >&2; fail "5: lock-job ran $REQS times under two runners (want 1)"; }
+[ "$(cat "$WORK/lock1.out" "$WORK/lock2.out" | grep -c 'updated_at')" = "1" ] ||
+  fail "5: two runners produced more than one lock-job result"
+pass "5. hardening: timeout stopped the run and is counted; schedule view shows next fire/counters; two runners ran one job once (lock)"
+
+echo "E2E-P109-CRON-BATCH done: $PASS/5"
 release

@@ -109,6 +109,9 @@ fn ClusterAsset::load(data_dir : String) -> ClusterAsset {
               None,
               true,
               schedule_of(json),
+              timeout_ms_of(json),
+              overlap_of(json),
+              max_concurrent_of(json),
             ),
           ])
         }
@@ -352,6 +355,9 @@ fn parse_published_spec(text : String) -> Result[TaskDoc, String] {
     target: None,
     enabled: true,
     schedule: None,
+    timeout_ms: None,
+    overlap: None,
+    max_concurrent: None,
     json: task_json(
       spec.metadata_name,
       json,
@@ -360,6 +366,9 @@ fn parse_published_spec(text : String) -> Result[TaskDoc, String] {
       "on-failure",
       None,
       true,
+      None,
+      None,
+      None,
       None,
     ),
   })

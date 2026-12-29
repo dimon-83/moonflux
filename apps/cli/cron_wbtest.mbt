@@ -77,3 +77,44 @@ test "cron: minute number is stable within a minute and advances at the boundary
     1798336800000L / 60000L + 1L,
   )
 }
+
+///|
+test "cron: next fire is strictly after the current minute and is the next day for a daily job" {
+  let c = expect_cron_ok("0 2 * * *")
+  // 2026-12-27T02:00:10Z is inside the matching minute; next after it is the next day
+  let now = 1798336800000L + 10000L
+  let next = cron_next_after(c, now)
+  assert_true(next == Some(1798423200000L))
+  // 2026-12-27T01:59:00Z -> next is 02:00 the same day
+  assert_true(cron_next_after(c, 1798336740000L) == Some(1798336800000L))
+}
+
+///|
+test "cron: missed matching minutes are counted across a downtime" {
+  let c = expect_cron_ok("*/30 * * * *")
+  // one hour of matching minutes: 00:00 and 00:30 = 2 (inclusive minute range)
+  assert_eq(
+    cron_count_matches(
+      c,
+      1798329600000L / 60000L,
+      1798329600000L / 60000L + 59L,
+    ),
+    2L,
+  )
+  let daily = expect_cron_ok("0 2 * * *")
+  // two days of downtime -> 2 missed fires
+  assert_eq(
+    cron_count_matches(
+      daily,
+      1798329600000L / 60000L,
+      1798329600000L / 60000L + 2879L,
+    ),
+    2L,
+  )
+}
+
+///|
+test "cron: iso formatter renders UTC with millis" {
+  assert_eq(cron_iso_utc(1798336800000L), "2026-12-27T02:00:00.000Z")
+  assert_eq(cron_iso_utc(1798336800123L), "2026-12-27T02:00:00.123Z")
+}

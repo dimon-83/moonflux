@@ -88,6 +88,9 @@ fn persist_applied(
     None,
     true,
     None,
+    None,
+    None,
+    None,
   )
   write_task_set(data_dir, [task], cluster_revision)
 }
@@ -369,11 +372,17 @@ fn prepare_task(
       None,
       true,
       None,
+      None,
+      None,
+      None,
     ),
     restart: "on-failure",
     target: None,
     enabled: true,
     schedule: None,
+    timeout_ms: None,
+    overlap: None,
+    max_concurrent: None,
   }
 }
 
@@ -421,11 +430,17 @@ fn prepare_stored_task(
       doc.target,
       doc.enabled,
       doc.schedule,
+      doc.timeout_ms,
+      doc.overlap,
+      doc.max_concurrent,
     ),
     restart: doc.restart,
     target: doc.target,
     enabled: doc.enabled,
     schedule: doc.schedule,
+    timeout_ms: doc.timeout_ms,
+    overlap: doc.overlap,
+    max_concurrent: doc.max_concurrent,
   }
 }
 

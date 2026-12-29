@@ -346,3 +346,77 @@ fn validate_schedule_source(
     }
   }
 }
+
+///|
+/// Counts matching minutes in the inclusive minute range [from_minute,
+/// to_minute]. Used to account for scheduled fires the runner missed while it
+/// was not running. Bounded: a runner down for more than a year reports the
+/// first year's misses rather than looping forever.
+fn cron_count_matches(
+  expr : CronExpr,
+  from_minute : Int64,
+  to_minute : Int64,
+) -> Int64 {
+  let max_scan : Int64 = 527040L
+  let mut m = from_minute
+  let end = if to_minute > from_minute + max_scan {
+    from_minute + max_scan
+  } else {
+    to_minute
+  }
+  let mut n = 0L
+  while m <= end {
+    if cron_matches(expr, m * 60000L) {
+      n = n + 1L
+    }
+    m = m + 1L
+  }
+  n
+}
+
+///|
+/// The next matching fire instant strictly after the minute containing
+/// `now_ms` (UTC, ms). None only when no match exists within ~4 years (bad
+/// impossible date, e.g. Feb 30). Feb 29 schedules are found within that
+/// window, so leap-day jobs are not silently dropped.
+fn cron_next_after(expr : CronExpr, now_ms : Int64) -> Int64? {
+  let max_minutes : Int64 = 2110000L
+  let start = now_ms / 60000L + 1L
+  let mut m = start
+  let limit = start + max_minutes
+  while m <= limit {
+    if cron_matches(expr, m * 60000L) {
+      return Some(m * 60000L)
+    }
+    m = m + 1L
+  }
+  None
+}
+
+///|
+fn cron_pad(n : Int32, width : Int32) -> String {
+  let s = n.to_string()
+  let mut out = ""
+  let mut i = s.length()
+  while i < width {
+    out = out + "0"
+    i = i + 1
+  }
+  out + s
+}
+
+///|
+/// Formats an epoch-ms instant as `YYYY-MM-DDTHH:MM:SS.mmmZ` (UTC). The
+/// scheduler CLI uses this for `next_fire=` so an operator can read it.
+fn cron_iso_utc(ms : Int64) -> String {
+  let total_minutes = ms / 60000L
+  let sec_ms = (ms % 60000L + 60000L) % 60000L
+  let days = total_minutes / 1440L
+  let min_of_day = (total_minutes % 1440L + 1440L) % 1440L
+  let (year, month, day, _) = cron_civil_from_days(days)
+  let hour = (min_of_day / 60L).to_int()
+  let minute = (min_of_day % 60L).to_int()
+  let second = (sec_ms / 1000L).to_int()
+  let milli = (sec_ms % 1000L).to_int()
+  "\{year}-\{cron_pad(month, 2)}-\{cron_pad(day, 2)}T\{cron_pad(hour, 2)}:\{cron_pad(minute, 2)}:\{cron_pad(second, 2)}.\{cron_pad(milli, 3)}Z"
+}

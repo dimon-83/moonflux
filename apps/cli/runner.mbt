@@ -35,6 +35,13 @@ struct Child {
   /// batch each: the runner never applies `restart` to them; the next matching
   /// minute is the retry.
   schedule : String?
+  /// Wall-clock start of this child; the scheduled timeout is measured from here.
+  started_ms : Int64
+  /// Scheduled per-run timeout in ms (0 = no timeout).
+  timeout_ms : Int64
+  /// When a stop signal was sent (operator stop or timeout); 0 = no stop in
+  /// flight. Used to escalate to SIGKILL after a 5s grace window.
+  stop_sent_ms : Int64
 }
 
 ///|
@@ -152,6 +159,81 @@ fn spawn_task(
     flat_argv(argv_parts),
     @utf8.encode(task_stderr_path(data_dir, name)),
   )
+}
+
+///|
+/// How many live children a task currently has (0 or more: `overlap:"parallel"`
+/// may run several at once).
+fn running_count(children : Array[Child], name : String) -> Int64 {
+  let mut n = 0L
+  for c in children {
+    if c.name == name && c.pid > 0 {
+      n = n + 1L
+    }
+  }
+  n
+}
+
+///|
+/// The lock file that makes one runner/task pair own the task's schedule.
+/// Held for as long as this runner wants the task; an OS advisory lock means a
+/// crashed runner releases it automatically.
+fn schedule_lock_path(data_dir : String, name : String) -> String {
+  "\{data_dir}/locks/\{name}.lock"
+}
+
+///|
+/// The effective per-run timeout of a scheduled task: explicit task value if
+/// present (0 = disabled), otherwise a 24h safety default so a hung batch
+/// cannot block every future tick forever.
+fn scheduled_timeout_ms(task : TaskDoc) -> Int64 {
+  match task.timeout_ms {
+    Some(v) => v
+    None => 86400000L
+  }
+}
+
+///|
+/// Records a spawned scheduled child in a free slot (or appends a new one).
+fn record_scheduled_child(
+  children : Array[Child],
+  name : String,
+  pid : Int32,
+  restart : String,
+  schedule : String,
+  timeout_ms : Int64,
+  started_ms : Int64,
+) -> Unit {
+  let mut reused = false
+  for i = 0; i < children.length(); i = i + 1 {
+    if !reused && children[i].name == name && children[i].pid <= 0 {
+      children[i] = Child::{
+        name,
+        pid,
+        restart,
+        stopping: false,
+        done: false,
+        schedule: Some(schedule),
+        started_ms,
+        timeout_ms,
+        stop_sent_ms: 0L,
+      }
+      reused = true
+    }
+  }
+  if !reused {
+    children.push(Child::{
+      name,
+      pid,
+      restart,
+      stopping: false,
+      done: false,
+      schedule: Some(schedule),
+      started_ms,
+      timeout_ms,
+      stop_sent_ms: 0L,
+    })
+  }
 }
 
 ///|
@@ -391,7 +473,24 @@ fn cmd_runner(argv : Array[String]) -> Unit {
     Err(e) => warn("runner: cannot create \{data_dir}/logs: \{e}\n")
   }
 
+  match @fs.mkdirs("\{data_dir}/schedules") {
+    Ok(_) => ()
+    Err(e) => warn("runner: cannot create \{data_dir}/schedules: \{e}\n")
+  }
+  match @fs.mkdirs("\{data_dir}/locks") {
+    Ok(_) => ()
+    Err(e) => warn("runner: cannot create \{data_dir}/locks: \{e}\n")
+  }
+
   let children : Array[Child] = []
+  // Durable scheduler state and ownership locks, one per scheduled task this
+  // runner wants. The lock is held for the task's lifetime here (not per
+  // child), so two runners cannot both schedule the same task; the OS releases
+  // it if this runner dies.
+  let sched_states : Map[String, ScheduleState] = {}
+  let sched_locks : Map[String, @fs.File] = {}
+  let startup_now = @env.now().reinterpret_as_int64()
+  let startup_minute = cron_minute_of(startup_now)
   for task in set.tasks {
     if contains_string(chosen, task.name) {
       let policy = match flag_restart {
@@ -403,32 +502,61 @@ fn cmd_runner(argv : Array[String]) -> Unit {
           "task \{task.name}: restart must be never|on-failure|always (got \{policy})",
         )
       }
-      if task.schedule is Some(_) {
-        // a scheduled task is triggered by its cron minute in the reconcile
-        // loop, not spawned eagerly at runner startup
-        continue
+      match task.schedule {
+        Some(expr) => {
+          // rehydrate the durable per-minute dedupe and counters, and account
+          // for matching minutes that elapsed while this runner was not running
+          let st = match load_schedule_state(data_dir, task.name) {
+            Ok(st) => st
+            Err(e) => fail("task \{task.name}: \{e}")
+          }
+          let cron = match parse_cron(expr) {
+            Ok(c) => c
+            Err(e) => fail("task \{task.name}: bad schedule (\{e})")
+          }
+          match st.last_seen_minute {
+            Some(prev) =>
+              if prev + 1L < startup_minute {
+                let n = cron_count_matches(cron, prev + 1L, startup_minute - 1L)
+                if n > 0L {
+                  st.missed = st.missed + n
+                  let line = "runner: \{task.name} missed \{n} scheduled tick(s) while the runner was not scheduling (last seen minute \{prev})"
+                  warn("\{line}\n")
+                  append_runner_log(data_dir, task.name, line)
+                }
+              }
+            None => ()
+          }
+          st.last_seen_minute = Some(startup_minute)
+          match save_schedule_state(data_dir, task.name, st) {
+            Ok(_) => ()
+            Err(e) => fail("task \{task.name}: \{e}")
+          }
+          sched_states[task.name] = st
+        }
+        None => {
+          let pid = spawn_task(cli, task.name, data_dir, control, link, false)
+          if pid <= 0 {
+            fail("runner: could not spawn task \{task.name}")
+          }
+          warn("runner: started \{task.name} (pid \{pid})\n")
+          children.push(Child::{
+            name: task.name,
+            pid,
+            restart: policy,
+            stopping: false,
+            done: false,
+            schedule: None,
+            started_ms: startup_now,
+            timeout_ms: 0L,
+            stop_sent_ms: 0L,
+          })
+        }
       }
-      let pid = spawn_task(cli, task.name, data_dir, control, link, false)
-      if pid <= 0 {
-        fail("runner: could not spawn task \{task.name}")
-      }
-      warn("runner: started \{task.name} (pid \{pid})\n")
-      children.push(Child::{
-        name: task.name,
-        pid,
-        restart: policy,
-        stopping: false,
-        done: false,
-        schedule: None,
-      })
     }
   }
 
   let mut last_sync_ms = 0L
-  // Last UTC minute in which a scheduled task was fired or skipped. A cron
-  // task fires at most once per matching minute; a missed minute (process
-  // stopped, no tick observed) is never replayed.
-  let fired_minutes : Map[String, Int64] = {}
   while true {
     if cli_term_requested() != 0 {
       warn("runner: signal received, stopping \{children.length()} task(s)\n")
@@ -498,6 +626,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
       }
       let current = load_task_set(data_dir)
       let desired = desired_names(current, placement, worker, want)
+      let minute = cron_minute_of(now_ms)
       for i in 0..<children.length() {
         let c = children[i]
         if c.pid > 0 && !c.stopping && !contains_string(desired, c.name) {
@@ -513,6 +642,33 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             stopping: true,
             done: false,
             schedule: c.schedule,
+            started_ms: c.started_ms,
+            timeout_ms: c.timeout_ms,
+            stop_sent_ms: now_ms,
+          }
+        }
+      }
+      // release the schedule lock (and clear any queued run) once a task is no
+      // longer desired and has no live child
+      for task in current.tasks {
+        if task.schedule is Some(_) &&
+          !contains_string(desired, task.name) &&
+          running_count(children, task.name) == 0L {
+          match sched_locks.get(task.name) {
+            Some(f) => {
+              let _ = f.close()
+              let _ = sched_locks.remove(task.name)
+            }
+            None => ()
+          }
+          match sched_states.get(task.name) {
+            Some(st) =>
+              if st.pending {
+                st.pending = false
+                sched_states[task.name] = st
+                let _ = save_schedule_state(data_dir, task.name, st)
+              }
+            None => ()
           }
         }
       }
@@ -522,9 +678,16 @@ fn cmd_runner(argv : Array[String]) -> Unit {
         }
         match task.schedule {
           Some(expr) => {
-            let minute = cron_minute_of(now_ms)
-            if fired_minutes.get(task.name) is Some(last) && last == minute {
-              continue
+            let st = match sched_states.get(task.name) {
+              Some(s) => s
+              None => {
+                let s = match load_schedule_state(data_dir, task.name) {
+                  Ok(s) => s
+                  Err(e) => fail(e)
+                }
+                sched_states[task.name] = s
+                s
+              }
             }
             let cron = match parse_cron(expr) {
               Ok(c) => c
@@ -535,10 +698,52 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                 continue
               }
             }
+            // Observe missed minutes while the runner slept/was down. Within a
+            // live runner the reconcile beats every 500ms, so a gap here is a
+            // real scheduling hole (clock jump, suspended runner) and counts.
+            match st.last_seen_minute {
+              Some(prev) =>
+                if prev != minute {
+                  if minute > prev + 1L {
+                    let n = cron_count_matches(cron, prev + 1L, minute - 1L)
+                    if n > 0L {
+                      st.missed = st.missed + n
+                      let line = "runner: \{task.name} missed \{n} scheduled tick(s) since minute \{prev}"
+                      warn("\{line}\n")
+                      append_runner_log(data_dir, task.name, line)
+                    }
+                  }
+                  st.last_seen_minute = Some(minute)
+                  let _ = save_schedule_state(data_dir, task.name, st)
+                }
+              None => {
+                st.last_seen_minute = Some(minute)
+                let _ = save_schedule_state(data_dir, task.name, st)
+              }
+            }
+            if st.last_minute == Some(minute) {
+              sched_states[task.name] = st
+              continue
+            }
+            // ensure this runner owns the task's schedule lock
+            let mut lock_held = sched_locks.contains(task.name)
+            if !lock_held {
+              match
+                @fs.lock_exclusive(schedule_lock_path(data_dir, task.name)) {
+                Ok(f) => {
+                  sched_locks[task.name] = f
+                  lock_held = true
+                }
+                Err(_) => ()
+              }
+            }
             if cron_matches(cron, now_ms) {
-              fired_minutes[task.name] = minute
-              if child_running(children, task.name) {
-                let line = "runner: \{task.name} skipped: previous run still active (schedule \{expr})"
+              st.last_minute = Some(minute)
+              if !lock_held {
+                st.skipped = st.skipped + 1L
+                sched_states[task.name] = st
+                let _ = save_schedule_state(data_dir, task.name, st)
+                let line = "runner: \{task.name} skipped: schedule lock held by another runner (schedule \{expr})"
                 warn("\{line}\n")
                 append_runner_log(data_dir, task.name, line)
                 continue
@@ -553,47 +758,90 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                 warn(
                   "runner: task \{task.name}: bad restart \{policy}; not started\n",
                 )
+                sched_states[task.name] = st
+                let _ = save_schedule_state(data_dir, task.name, st)
                 continue
               }
-              let pid = spawn_task(
-                cli,
-                task.name,
-                data_dir,
-                control,
-                link,
-                true,
-              )
-              if pid >= 0 {
-                warn("runner: started \{task.name} (pid \{pid})\n")
-                let mut reused = false
-                for i = 0; i < children.length(); i = i + 1 {
-                  if !reused &&
-                    children[i].name == task.name &&
-                    children[i].pid <= 0 {
-                    children[i] = Child::{
-                      name: task.name,
-                      pid,
-                      restart: policy,
-                      stopping: false,
-                      done: false,
-                      schedule: Some(expr),
+              let active = running_count(children, task.name)
+              let overlap = match task.overlap {
+                Some(o) => o
+                None => "skip"
+              }
+              let mut spawn_it = true
+              if active > 0L {
+                match overlap {
+                  "queue" => {
+                    st.pending = true
+                    st.skipped = st.skipped + 1L
+                    sched_states[task.name] = st
+                    let _ = save_schedule_state(data_dir, task.name, st)
+                    let line = "runner: \{task.name} queued: previous run still active (schedule \{expr})"
+                    warn("\{line}\n")
+                    append_runner_log(data_dir, task.name, line)
+                    spawn_it = false
+                  }
+                  "parallel" => {
+                    let max = match task.max_concurrent {
+                      Some(v) => v
+                      None => 2L
                     }
-                    reused = true
+                    if active >= max {
+                      st.skipped = st.skipped + 1L
+                      sched_states[task.name] = st
+                      let _ = save_schedule_state(data_dir, task.name, st)
+                      let line = "runner: \{task.name} skipped: \{active} run(s) active, max_concurrent=\{max} (schedule \{expr})"
+                      warn("\{line}\n")
+                      append_runner_log(data_dir, task.name, line)
+                      spawn_it = false
+                    }
+                  }
+                  _ => {
+                    st.skipped = st.skipped + 1L
+                    sched_states[task.name] = st
+                    let _ = save_schedule_state(data_dir, task.name, st)
+                    let line = "runner: \{task.name} skipped: previous run still active (schedule \{expr})"
+                    warn("\{line}\n")
+                    append_runner_log(data_dir, task.name, line)
+                    spawn_it = false
                   }
                 }
-                if !reused {
-                  children.push(Child::{
-                    name: task.name,
-                    pid,
-                    restart: policy,
-                    stopping: false,
-                    done: false,
-                    schedule: Some(expr),
-                  })
-                }
-              } else {
-                warn("runner: could not spawn \{task.name}\n")
               }
+              if spawn_it {
+                // persist the handled minute BEFORE spawning: if the runner
+                // crashes right after this, a restart in the same minute will
+                // not fire twice (a missed run is preferable to a duplicate;
+                // missed minutes are never replayed by cron semantics).
+                st.last_fire_ms = Some(now_ms)
+                sched_states[task.name] = st
+                let _ = save_schedule_state(data_dir, task.name, st)
+                let pid = spawn_task(
+                  cli,
+                  task.name,
+                  data_dir,
+                  control,
+                  link,
+                  true,
+                )
+                if pid >= 0 {
+                  warn("runner: started \{task.name} (pid \{pid})\n")
+                  record_scheduled_child(
+                    children,
+                    task.name,
+                    pid,
+                    policy,
+                    expr,
+                    scheduled_timeout_ms(task),
+                    now_ms,
+                  )
+                } else {
+                  warn("runner: could not spawn \{task.name}\n")
+                  st.failed = st.failed + 1L
+                  sched_states[task.name] = st
+                  let _ = save_schedule_state(data_dir, task.name, st)
+                }
+              }
+            } else {
+              sched_states[task.name] = st
             }
           }
           None =>
@@ -632,6 +880,9 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                         stopping: false,
                         done: false,
                         schedule: None,
+                        started_ms: now_ms,
+                        timeout_ms: 0L,
+                        stop_sent_ms: 0L,
                       }
                       reused = true
                     }
@@ -644,6 +895,9 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                       stopping: false,
                       done: false,
                       schedule: None,
+                      started_ms: now_ms,
+                      timeout_ms: 0L,
+                      stop_sent_ms: 0L,
                     })
                   }
                 } else {
@@ -653,12 +907,121 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             }
         }
       }
+      // overlap:"queue" — a queued fire starts as soon as the active run has
+      // exited, without waiting for another minute. Multiple queued ticks
+      // coalesce into this one pending run.
+      for task in current.tasks {
+        if !contains_string(desired, task.name) {
+          continue
+        }
+        match task.schedule {
+          Some(expr) => {
+            let st = match sched_states.get(task.name) {
+              Some(s) => s
+              None => continue
+            }
+            if st.pending &&
+              running_count(children, task.name) == 0L &&
+              sched_locks.contains(task.name) {
+              let policy = match flag_restart {
+                Some(r) => r
+                None => task.restart
+              }
+              if policy != "never" &&
+                policy != "on-failure" &&
+                policy != "always" {
+                continue
+              }
+              st.pending = false
+              st.last_fire_ms = Some(now_ms)
+              sched_states[task.name] = st
+              let _ = save_schedule_state(data_dir, task.name, st)
+              let pid = spawn_task(
+                cli,
+                task.name,
+                data_dir,
+                control,
+                link,
+                true,
+              )
+              if pid >= 0 {
+                warn("runner: started queued \{task.name} (pid \{pid})\n")
+                record_scheduled_child(
+                  children,
+                  task.name,
+                  pid,
+                  policy,
+                  expr,
+                  scheduled_timeout_ms(task),
+                  now_ms,
+                )
+              } else {
+                warn("runner: could not spawn queued \{task.name}\n")
+                st.failed = st.failed + 1L
+                sched_states[task.name] = st
+                let _ = save_schedule_state(data_dir, task.name, st)
+              }
+            }
+          }
+          None => ()
+        }
+      }
     }
+    let loop_now = @env.now().reinterpret_as_int64()
     for i in 0..<children.length() {
       let c = children[i]
       // -1 is the "no live child" sentinel. waitpid(-1, …) would reap ANY
       // child of this process, so it must never be passed back to cli_reap.
       if c.pid <= 0 {
+        continue
+      }
+      // a scheduled run that overruns its wall-clock budget is stopped rather
+      // than left to block every later tick forever
+      if !c.stopping &&
+        c.timeout_ms > 0L &&
+        loop_now - c.started_ms >= c.timeout_ms {
+        let line = "runner: \{c.name} timed out after \{c.timeout_ms} ms; sending SIGTERM (pid \{c.pid})"
+        warn("\{line}\n")
+        append_runner_log(data_dir, c.name, line)
+        let _ = cli_kill(c.pid, 15)
+        match sched_states.get(c.name) {
+          Some(st) => {
+            st.timeouts = st.timeouts + 1L
+            sched_states[c.name] = st
+            let _ = save_schedule_state(data_dir, c.name, st)
+          }
+          None => ()
+        }
+        children[i] = Child::{
+          name: c.name,
+          pid: c.pid,
+          restart: c.restart,
+          stopping: true,
+          done: false,
+          schedule: c.schedule,
+          started_ms: c.started_ms,
+          timeout_ms: c.timeout_ms,
+          stop_sent_ms: loop_now,
+        }
+        continue
+      }
+      // a stop that was ignored for 5s is escalated
+      if c.stopping && c.stop_sent_ms > 0L && loop_now - c.stop_sent_ms >= 5000L {
+        warn(
+          "runner: \{c.name} did not stop within 5s; sending SIGKILL (pid \{c.pid})\n",
+        )
+        let _ = cli_kill(c.pid, 9)
+        children[i] = Child::{
+          name: c.name,
+          pid: c.pid,
+          restart: c.restart,
+          stopping: true,
+          done: false,
+          schedule: c.schedule,
+          started_ms: c.started_ms,
+          timeout_ms: c.timeout_ms,
+          stop_sent_ms: 0L,
+        }
         continue
       }
       let reap = cli_reap(c.pid)
@@ -673,6 +1036,9 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             stopping: false,
             done: false,
             schedule: c.schedule,
+            started_ms: c.started_ms,
+            timeout_ms: c.timeout_ms,
+            stop_sent_ms: 0L,
           }
         } else if c.schedule is None && should_restart(c.restart, code) {
           let pid = spawn_task(cli, c.name, data_dir, control, link, false)
@@ -685,16 +1051,31 @@ fn cmd_runner(argv : Array[String]) -> Unit {
               stopping: false,
               done: false,
               schedule: c.schedule,
+              started_ms: loop_now,
+              timeout_ms: c.timeout_ms,
+              stop_sent_ms: 0L,
             }
           } else {
             warn("runner: \{c.name} exited (\{code}), respawn failed\n")
           }
         } else {
           match c.schedule {
-            Some(_) =>
+            Some(_) => {
               warn(
                 "runner: \{c.name} exited (\{code}), scheduled task waits for the next matching minute\n",
               )
+              match sched_states.get(c.name) {
+                Some(st) => {
+                  st.last_exit_code = Some(code)
+                  if code != 0L {
+                    st.failed = st.failed + 1L
+                  }
+                  sched_states[c.name] = st
+                  let _ = save_schedule_state(data_dir, c.name, st)
+                }
+                None => ()
+              }
+            }
             None =>
               warn(
                 "runner: \{c.name} exited (\{code}), left stopped (restart=\{c.restart})\n",
@@ -707,6 +1088,9 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             stopping: false,
             done: true,
             schedule: c.schedule,
+            started_ms: c.started_ms,
+            timeout_ms: c.timeout_ms,
+            stop_sent_ms: 0L,
           }
         }
       }
@@ -730,6 +1114,9 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             stopping: c.stopping,
             done: c.done,
             schedule: c.schedule,
+            started_ms: c.started_ms,
+            timeout_ms: c.timeout_ms,
+            stop_sent_ms: c.stop_sent_ms,
           }
         } else {
           all_done = false

@@ -13,6 +13,7 @@
 | 一次触发是什么 | 一次**有界** `pipeline run --name <task>`：源耗尽即退出 0，cron 定义"何时启动"，源定义"何时算一轮结束" |
 | 增量起点 | 统一的**源级游标**配置（`source.cursor`）：HTTP 用字段/模板、文件用字节偏移、集群 topic 复用消费组已提交偏移；其余源按名拒绝或走扩展配置 |
 | 游标存哪、何时推进 | 宿主数据目录的每任务游标文件（§2.2）；**只在 sink flush 成功之后**推进 ⇒ 至少一次（崩溃可重放，不丢） |
+| 重叠/超时/状态 | 任务文档可选 `overlap`（`skip`\|`queue`\|`parallel`，默认 skip）、`max_concurrent`（parallel 时默认 2）、`timeout_ms`（默认 24h 兜底，0 = 关闭）；scheduled 任务持 `<data_dir>/locks/<task>.lock` 排他锁；`<data_dir>/schedules/<task>.json` 持久化同分钟去重、pending 与 skipped/missed/failed/timeouts 计数；`task schedule --data-dir` 显示表达式、下次触发与计数 |
 | 边缘运行 | 实测发行版二进制 4.1 MB、`serve`/`pipeline run` 常驻内存约 3–4 MB（macOS arm64）；wasmtime 仅在用 WASM 算子时经 dlopen 加载，边缘最小形态可缺席，见 §8 |
 
 ## 1. 模型：何时触发 / 一次运行 / 从哪继续
@@ -59,9 +60,11 @@
 
 | 场景 | 行为 |
 | :--- | :--- |
-| 上一轮仍在运行，下一匹配分钟到了 | **跳过**本轮，不排队、不并发；runner 打一行可见日志并追加到 runner 专属的 `<data_dir>/logs/<task>.runner.log`（run-log 仍是子进程单写者主题，runner 不写它；`task logs --data-dir` 合并显示） |
+| 上一轮仍在运行，下一匹配分钟到了 | 按任务 `overlap`：默认 `skip`（跳过，不排队；计数 skipped 并在 runner 日志/`runner.log` 记一行）；`queue`（记一个 pending，当前轮退出后立刻起一次，多轮合并）；`parallel`（再起一轮，不超过 `max_concurrent`）。同分钟去重持久化在 `<data_dir>/schedules/<task>.json`，runner 同分钟内重启不会重复触发；`<data_dir>/locks/<task>.lock` 让两个 runner 只有一个能调度该任务 |
 | 进程停机/重启期间错过若干分钟 | **不补跑**；恢复后等下一个匹配点 |
-| 一轮失败（源/变换/汇失败导致退出非 0） | 本轮失败如实进 run-log/运行表；下一匹配分钟重试；不在同一分钟内拉起 |
+| 一轮失败（源/变换/汇失败导致退出非 0） | 本轮失败如实进 run-log/运行表并累计 failed；下一匹配分钟重试；不在同一分钟内拉起 |
+| 一轮超过 `timeout_ms`（缺省 24h，0 关闭） | runner 发 SIGTERM，5s 未退则 SIGKILL；累计 timeouts；下一次匹配分钟再试（不把卡死轮次留成永久 skip） |
+| runner 长时间不在、错过匹配分钟 | 启动/恢复时按最后一次观察到的分钟计数 missed（扫描上限一年），写入 runner 日志与调度状态；**不补跑** |
 | `task stop` / 文档 `enabled=false` | 停掉当前轮（既有 SIGTERM 优雅停），且不再触发 |
 | `task start` / `enabled=true` | 等下一个匹配点触发，不立即补一轮 |
 | 同分钟重复对账（500ms 循环） | 由"分钟序号已触发"去重；进程被 SIGKILL 后重启，同一分钟可能最多重复触发一次（可接受，至少一次口径） |
@@ -154,14 +157,29 @@ eKuiper 的 [IIoT](https://ekuiper.org/docs/zh/v2.0/usecases/iiot.html) 与 [IoV
 | S3 ✅ | 文件 `mode:"offset"`（从字节偏移读到最后一个完整行；尾行不完整不推进）+ `on_rotate:"refuse\|restart"`（`refuse` 缺省） | 腿 3：首轮两行、追加只读新增、无换行尾行不交付、补齐换行后交付、截短按名拒绝；`on_rotate:"restart"` 由 spec 解析测试覆盖 |
 | S4 ✅ | `group` 源 drain：scheduled 任务由 runner 传 `--drain`；每分区首见时取本轮 HW 为上界，过滤上界之后的记录，全部追平后提交/离组/退出 0 | 腿 4：两轮不重放已提交偏移、新记录只来一次、无新数据 drain 立即退出；wbtest 走既有 group 源门禁 |
 
-验收口径沿用 AGENTS §6：内核只新增 `core/spec` 的 `CursorSpec` 声明解析（仍零 IO/零时钟），调度/游标存储/文件/HTTP/group 逻辑都在 `apps/cli` 与既有源。`moon test --target native apps/cli` 79/79、`core/spec` 34/34；`scripts/e2e-p109-cron-batch.sh` 4/4 并已接入 `scripts/gates.sh`。README 决策 183 / feature-matrix 已同步。
+验收口径沿用 AGENTS §6：内核只新增 `core/spec` 的 `CursorSpec` 声明解析（仍零 IO/零时钟），调度/游标存储/文件/HTTP/group 逻辑都在 `apps/cli` 与既有源。`moon test --target native apps/cli` 86/86、`core/spec` 34/34；`scripts/e2e-p109-cron-batch.sh` 5/5 并已接入 `scripts/gates.sh`。README 决策 183 / feature-matrix 已同步。
+
+## 6.1 上线前加固（决策 188）
+
+在 S1–S4 之上补齐了调度器的兜底与可观测面：
+
+- **同轮超时**：`timeout_ms`（缺省 24h，`0` 显式关闭）从子进程启动时刻起算；超时后 runner 发 SIGTERM，5 秒未退出再 SIGKILL，计 `timeouts`，并在 runner 日志与 `<task>.runner.log` 留痕；下一匹配分钟照常重试。
+- **重叠策略**：`overlap: "skip"`（默认，行为与之前一致）/ `"queue"`（一轮在跑时记 pending，退出后立即起一次，多次触发合并为一个 pending）/ `"parallel"`（允许并行，`max_concurrent` 默认 2，超限按 skipped 计数并留痕）。`timeout_ms`/`overlap`/`max_concurrent` 无 `schedule` 时在 apply 期按名拒绝，`max_concurrent` 仅与 `parallel` 搭配，`overlap` 非法值按名拒绝。
+- **同分钟去重与多 runner 互斥**：`<data_dir>/schedules/<task>.json` 持久 `last_minute`（触发/跳过/排队/锁占用都算已处理），在 spawn 前原子写盘，所以 runner 在同一分钟内崩溃重启不会二次触发；`<data_dir>/locks/<task>.lock` 用 POSIX `flock`（`fs.lock_exclusive`）持有到任务不再期望且无子进程，另一个 runner 在同数据目录上拿不到锁即跳过并计数。
+- **运行状态与计数**：同一状态文件保存 `pending`、`skipped`、`missed`、`failed`、`timeouts`、`last_exit_code`、`last_fire_ms` 与 `last_seen_minute`；runner 恢复时统计停机期间错过的匹配分钟数（missed，扫描上限一年，不补跑）。损坏的状态文件按名失败，不静默重置。
+- **触发时刻与状态面**：`task schedule --data-dir <D>` 逐任务显示 `schedule`、`overlap`、`timeout_ms`、`state`、`pending`、`last_fire`、`last_exit`、`skipped/missed/failed/timeouts` 与 ISO-8601 下次触发 `next_fire`；`cron_next_after`/`cron_count_matches`/`cron_iso_utc` 是纯函数并有 wbtest。
+- **告警通道**：当前把跳过/超时/错过/失败写入 runner 日志文件与 `task schedule --data-dir` 计数（`runner.log` 由 `task logs --data-dir` 合并显示）；尚无外部告警推送或 `/metrics` 指标导出。
+
+**验证**：`scripts/e2e-p109-cron-batch.sh` 扩到 **5 腿**（新增腿 5：timeout 终止并计 `timeouts=1`、`task schedule --data-dir` 显示下次触发与计数、两 runner 同数据目录只跑一次；腿 1 追加同分钟重启不二次触发与调度视图断言）；`moon test --target native apps/cli` 86/86，`core/spec` 34/34。
+
+**仍未覆盖/边界**：`queue`/`parallel` 的端到端门禁需要跨两个匹配分钟，当前由纯函数/状态机代码覆盖而非门禁；`task schedule --remote` 仍只显示原来的放置表（不含 schedule/next_fire/计数），编辑器也未展示；时间仍是 UTC 分钟（无时区、秒级、假期日历）；时钟回拨没有单调时钟防护；没有 backfill / 手动立即触发命令；轮换只能检测文件变短；游标未随任务跨 worker 迁移。
 
 ## 7. 待决/开放问题
 
 1. 调度判定在 runner（每个 worker 本地 UTC 时钟）而非控制面统一出触发事件——已按此实现（不新增协议命令、不主动拨号）；代价是节点时钟偏差要求 NTP。
 2. 游标跨 worker：v1 钉住 `target`；后续与控制面元数据/状态主题放在一起时，需要定义"游标写入归属"的围栏（避免旧 worker 覆盖新 worker 的游标）。
 3. HTTP 占位符转义：已按字面替换实现（与既有 `{标识符}` 约定一致）；对 `&`/空格等不安全值要求操作员选安全格式（epoch ms、ISO-8601）。需要自动编码时再加显式形式，不改变默认。
-4. S1–S4 的如实边界（不在本版）：cron **只按 UTC、分钟粒度**；**重叠跳过**记在 runner 专属的 `<data_dir>/logs/<task>.runner.log` 与 runner stderr（不写 run-log；`task logs --data-dir` 合并显示，`--remote` 视图看不到）；**文件轮换只按"文件变短"检测**（未查 inode，同长度替换检测不到）；**跨 worker 游标迁移未做**；**附加源游标**在 apply 期按名拒绝（只有主源游标）；**MQTT/Kafka 源**仍拒绝 scheduled 任务（桥接进 topic 走 group）；`on_rotate:"restart"` 在截短时重读但与"文件变短"之外的轮换无缘。
+4. 仍存的边界：cron **只按 UTC、分钟粒度**（无时区/秒级/假期日历、无时钟回拨防护）；**重叠跳过/排队**日志写 runner 日志文件与 stderr（不写 run-log；`task logs --data-dir` 合并显示，`--remote` 视图看不到）；**文件轮换只按"文件变短"检测**（未查 inode，同长度替换检测不到）；**跨 worker 游标迁移未做**；**附加源游标**在 apply 期按名拒绝（只有主源游标）；**MQTT/Kafka 源**仍拒绝 scheduled 任务（桥接进 topic 走 group）；`on_rotate:"restart"` 在截短时重读；**无 backfill/立即触发命令**；`task schedule --remote`/编辑器不显示 schedule/next_fire/计数；`queue`/`parallel` 无跨分钟 e2e。
 
 ---
 
