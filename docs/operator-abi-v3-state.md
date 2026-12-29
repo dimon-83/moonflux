@@ -69,7 +69,7 @@ mf_op_state_apply(input_ptr) -> ptr       // 走 v1 的 alloc/output_len/last_st
 - **水位 = 已见最大事件时间**（`max(record.timestamp)`，单调不回退）——它是**输入的函数**，因此确定。
 - **闭合规则**：当某条记录把水位推过某窗口末端时，该窗口可输出；输出记录的 timestamp = 窗口末端（决定论意义上最自然的取值）。
 - **没有 idle 触发器**：没有新记录就没有水位推进，也就没有闭合——这与参考系统自己的文档边界一致（`word-counter` 的 README 把"没有静默触发器"写成已知缺口），也是"无宿主时钟"下的唯一自洽选择。
-- **迟到记录**：默认**计入其所属窗口并重新输出该窗口**（至少一次口径；消费方按键幂等）。策略可配：`drop`（丢弃并**计数报告**）。无论哪种都**必须报告**，不得静默。
+- **迟到记录**（已实现口径，`std.aggregate` 与 `std.threshold-run`）：默认 `reject`——迟到记录使整批返回结构化错误（按名拒绝、fail-closed，不静默）；`drop` 丢弃该行并累计每键计数（`std.aggregate` 输出窗口带 `late_dropped`，`std.threshold-run` 状态带 `dropped`）。`std.topwords` 仍只有 `reject`（其状态文本不带计数，留作后续）。
 - SDK 提供 `@sdk.tumbling_session(len_ms)` 之类的薄助手（纯计算：算桶、维护水位、决定何时发射），宿主对此一无所知。
 
 ## 6. 门禁形态（每条都必须可证伪）
@@ -85,7 +85,7 @@ mf_op_state_apply(input_ptr) -> ptr       // 走 v1 的 alloc/output_len/last_st
 | 7 | v3 成对 | 只导出 `mf_op_state_apply` 的模块被构建门禁/探针拒绝 |
 | 8 | v1/v2 不受影响 | 既有 `crosscheck-operators.sh` 与 ABI 探针全绿（回归） |
 | 9 | 窗口闭合 | 事件时间推进跨过窗口末端 ⇒ 恰好一次输出该窗口；无新记录 ⇒ 不输出（idle 边界） |
-| 10 | 迟到策略 | `drop` 时计数报告；默认重发时输出重复可见（至少一次） |
+| 10 | 迟到策略 | 默认 `reject` 按名拒绝整批；`drop` 时跳过该行、计数写入状态并在输出中报告（`e2e-p92-late-drop.sh`） |
 | 11 | 状态与复制的交互 | 两副本各自重放状态主题得到逐字节一致的视图 |
 
 ## 7. 代价与边界（写清楚，不藏）

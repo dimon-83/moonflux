@@ -2170,6 +2170,15 @@ priv struct BatchDelivery {
   mut last_activity_ms : Int64
   outbox_enabled : Bool
   mut batch_seq : Int64
+  /// Structured per-batch telemetry (stderr, JSON lines) when
+  /// MOONFLUX_TELEMETRY is set: counters for records in/out, dead letters
+  /// and batches. Off by default so data-flow logs stay quiet; stdout is
+  /// never touched because it carries records for stdout sinks.
+  telemetry : Bool
+  mut batches_total : Int64
+  mut records_in_total : Int64
+  mut records_out_total : Int64
+  mut dead_letters_total : Int64
 }
 
 ///|
@@ -2211,6 +2220,33 @@ fn BatchDelivery::new(
     last_activity_ms: now_ms(),
     outbox_enabled: applied.spec.outbox,
     batch_seq: seq,
+    telemetry: @env.get_env_var("MOONFLUX_TELEMETRY") is Some(_),
+    batches_total: 0L,
+    records_in_total: 0L,
+    records_out_total: 0L,
+    dead_letters_total: 0L,
+  }
+}
+
+///|
+/// Emits one structured `pipeline_batch` line on stderr (never stdout: stdout
+/// is the data stream for stdout sinks) and advances the process-lifetime
+/// counters. One line per delivered batch is intentional for pipelines that
+/// retry forever — it makes the stalled batch visible while it is stalled.
+fn BatchDelivery::record_telemetry(
+  self : BatchDelivery,
+  records_in : Int64,
+  records_out : Int64,
+  dead_letters : Int64,
+) -> Unit {
+  self.batches_total += 1L
+  self.records_in_total += records_in
+  self.records_out_total += records_out
+  self.dead_letters_total += dead_letters
+  if self.telemetry {
+    warn(
+      "{\"event\":\"pipeline_batch\",\"pipeline\":\"\{self.applied.pipeline}\",\"batch_seq\":\{self.batch_seq},\"records_in\":\{records_in},\"records_out\":\{records_out},\"dead_letters\":\{dead_letters},\"batches_total\":\{self.batches_total},\"records_in_total\":\{self.records_in_total},\"records_out_total\":\{self.records_out_total},\"dead_letters_total\":\{self.dead_letters_total},\"outbox\":\{if self.outbox_enabled { "true" } else { "false" }}}\n",
+    )
   }
 }
 
@@ -2317,6 +2353,11 @@ fn BatchDelivery::deliver(
     Err(e) => return Err("state: \{e}")
   }
   self.batch_seq = seq + 1L
+  self.record_telemetry(
+    pulled.length().to_int64(),
+    batch.records.length().to_int64(),
+    batch.dead_letters.length().to_int64(),
+  )
   confirm_extra_feeds(feeds)
   self.last_activity_ms = now_ms()
   Ok(true)
@@ -2379,6 +2420,11 @@ fn BatchDelivery::maybe_idle_watermark(
     Err(e) => return Err("state: \{e}")
   }
   self.batch_seq = seq + 1L
+  self.record_telemetry(
+    0L,
+    batch.records.length().to_int64(),
+    batch.dead_letters.length().to_int64(),
+  )
   Ok(true)
 }
 

@@ -20,6 +20,9 @@ fn cmd_serve(argv : Array[String]) -> Unit {
   println(
     "moonflux serve listening on \{host}:\{actual} (data dir \{data_dir})",
   )
+  note(
+    "  ack semantics: leader-local fsync (acks=1); use `produce --wait-committed` to wait for the committed high watermark",
+  )
   let ws = flags.get("ws") is Some(_)
   if ws {
     note(

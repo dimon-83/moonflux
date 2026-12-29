@@ -3,7 +3,7 @@
 //
 // Config (through mf_op_init; unknown keys are refused):
 //   {"window":"tumbling","time_field":"ts","time_format":"iso8601|epoch_ms",
-//    "window_ms":5000,"late":"reject",
+//    "window_ms":5000,"late":"reject|drop",
 //    "aggregates":[{"op":"count","as":"count"},
 //                  {"op":"avg","field":"temperature","as":"avg_temp"},
 //                  {"op":"max","field":"humidity","as":"max_hum"}]}
@@ -18,7 +18,9 @@
 // iso8601 text). A window closes when a record with a later event time arrives:
 // there is no clock and no idle timer (the same data-driven close rule as
 // operator-topwords). Rows that would belong to an already-closed window are
-// refused by name (late:"reject").
+// refused by name (late:"reject", the default) or skipped and counted
+// (late:"drop"; emitted windows carry "late_dropped": N, and the per-key
+// counter is part of the persisted state).
 //
 // Window shapes:
 //   tumbling  fixed [S, S+window_ms), S = floor(ts/window_ms)*window_ms;
@@ -358,8 +360,8 @@ fn parse_config(config : Bytes) -> Result[AggConfig, String] {
     out.window != "sliding" {
     return Err("window must be tumbling, hopping, session, count or sliding")
   }
-  if out.late != "reject" {
-    return Err("late must be reject (the only supported policy)")
+  if out.late != "reject" && out.late != "drop" {
+    return Err("late must be reject or drop")
   }
   if out.aggregates.length() == 0 {
     return Err("aggregates is required")
@@ -523,11 +525,19 @@ priv struct KeyState {
   mut wins : Array[Win]
   mut events : Array[Array[Json]]
   mut event_ts : Array[Int64]
+  mut late_dropped : Int64
 }
 
 ///|
 fn new_key_state() -> KeyState {
-  KeyState::{ wm: 0L, seq: 0L, wins: [], events: [], event_ts: [], }
+  KeyState::{
+    wm: 0L,
+    seq: 0L,
+    wins: [],
+    events: [],
+    event_ts: [],
+    late_dropped: 0L,
+  }
 }
 
 ///|
@@ -859,7 +869,7 @@ fn state_text(cfg : AggConfig, ks : KeyState) -> String {
     ets.push(Json::number(ts.to_double()))
   }
   let m : Map[String, Json] = {}
-  m["v"] = Json::number(3.0)
+  m["v"] = Json::number(4.0)
   m["mode"] = Json::string(cfg.window)
   m["sig"] = Json::string(config_sig(cfg))
   m["wm"] = Json::number(ks.wm.to_double())
@@ -867,6 +877,7 @@ fn state_text(cfg : AggConfig, ks : KeyState) -> String {
   m["wins"] = Json::array(wins)
   m["events"] = Json::array(events)
   m["ets"] = Json::array(ets)
+  m["late_dropped"] = Json::number(ks.late_dropped.to_double())
   Json::object(m).stringify()
 }
 
@@ -1005,7 +1016,7 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
   }
   match
     check_members(obj, [
-      "v", "mode", "sig", "wm", "seq", "wins", "events", "ets",
+      "v", "mode", "sig", "wm", "seq", "wins", "events", "ets", "late_dropped",
     ]) {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -1018,7 +1029,7 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
       }
     None => return Err("state has no version")
   }
-  if version != 2L && version != 3L {
+  if version != 2L && version != 3L && version != 4L {
     return Err("unknown aggregate state version \{version}")
   }
   let mode = match obj.get("mode") {
@@ -1123,6 +1134,19 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
   ks.wins = wins
   ks.events = events
   ks.event_ts = ets
+  ks.late_dropped = match obj.get("late_dropped") {
+    Some(v) =>
+      match json_i64(v, "late_dropped") {
+        Ok(n) =>
+          if n < 0L {
+            return Err("state late_dropped must be non-negative")
+          } else {
+            n
+          }
+        Err(e) => return Err(e)
+      }
+    None => 0L
+  }
   Ok(ks)
 }
 
@@ -1277,6 +1301,7 @@ fn emit_window(
   w : Win,
   out : Array[@protocol.Record],
   r : @protocol.Record,
+  late_dropped : Int64,
 ) -> Unit {
   let sb = StringBuilder::new()
   sb.write_string(
@@ -1284,6 +1309,9 @@ fn emit_window(
   )
   for agg in cfg.aggregates {
     sb.write_string(",\"\{agg.alias}\":\{aggregate_value(agg, w)}")
+  }
+  if cfg.late == "drop" {
+    sb.write_string(",\"late_dropped\":\{late_dropped}")
   }
   sb.write_string("}")
   let key = "\{group}@\{w.start}"
@@ -1339,6 +1367,10 @@ fn fixed_add_row(
   while k <= k_hi {
     let start = k * hop
     if start + wsize <= ks.wm {
+      if cfg.late == "drop" {
+        ks.late_dropped += 1L
+        return Ok(())
+      }
       return Err(
         "late record for \{group}: window \{start} was already closed by watermark \{ks.wm} (late=reject)",
       )
@@ -1349,7 +1381,7 @@ fn fixed_add_row(
   let remaining : Array[Win] = []
   for w in ks.wins {
     if w.end <= new_wm {
-      emit_window(cfg, group, w, out, r)
+      emit_window(cfg, group, w, out, r, ks.late_dropped)
     } else {
       remaining.push(w)
     }
@@ -1404,6 +1436,10 @@ fn session_add_row(
   }
   let w = ks.wins[0]
   if ts < w.last_ts {
+    if cfg.late == "drop" {
+      ks.late_dropped += 1L
+      return Ok(())
+    }
     return Err(
       "late record for \{group}: event time \{ts} is older than session watermark \{w.last_ts} (late=reject)",
     )
@@ -1416,7 +1452,7 @@ fn session_add_row(
   }
   if close_end >= 0L {
     w.end = close_end
-    emit_window(cfg, group, w, out, r)
+    emit_window(cfg, group, w, out, r, ks.late_dropped)
     let fresh = new_win(cfg.fields.length())
     fresh.start = ts
     fresh.last_ts = ts
@@ -1477,7 +1513,7 @@ fn emit_count_window(
       }
     }
   }
-  emit_window(cfg, group, w, out, r)
+  emit_window(cfg, group, w, out, r, ks.late_dropped)
   Ok(())
 }
 
@@ -1523,6 +1559,10 @@ fn sliding_add_row(
   r : @protocol.Record,
 ) -> Result[Unit, String] {
   if ts < ks.wm {
+    if cfg.late == "drop" {
+      ks.late_dropped += 1L
+      return Ok(())
+    }
     return Err(
       "late record for \{group}: event time \{ts} is older than sliding watermark \{ks.wm} (late=reject)",
     )
@@ -1554,7 +1594,7 @@ fn sliding_add_row(
       }
     }
   }
-  emit_window(cfg, group, w, out, r)
+  emit_window(cfg, group, w, out, r, ks.late_dropped)
   Ok(())
 }
 
@@ -1628,7 +1668,7 @@ fn apply_watermark(
         end = if gap_end < max_end { gap_end } else { max_end }
       }
       w.end = end
-      emit_window(cfg, group, w, out, r)
+      emit_window(cfg, group, w, out, r, ks.late_dropped)
     }
     ks.wins = []
     ks.events = []
@@ -1643,7 +1683,7 @@ fn apply_watermark(
       let remaining : Array[Win] = []
       for w in ks.wins {
         if w.end <= ks.wm {
-          emit_window(cfg, group, w, out, r)
+          emit_window(cfg, group, w, out, r, ks.late_dropped)
         } else {
           remaining.push(w)
         }
@@ -1661,7 +1701,7 @@ fn apply_watermark(
         }
         if close_end >= 0L {
           w.end = close_end
-          emit_window(cfg, group, w, out, r)
+          emit_window(cfg, group, w, out, r, ks.late_dropped)
           ks.wins = []
         }
       }

@@ -366,6 +366,14 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p90-watermark-close.sh" scripts/e2e-p90-watermark-close.sh
   # per-sink outbox: idempotency key and crash resume
   step "e2e-p91-outbox-idempotency.sh" scripts/e2e-p91-outbox-idempotency.sh
+  # late-record downgrade: drop + count (aggregate/threshold-run, FlowSpec)
+  step "e2e-p92-late-drop.sh" scripts/e2e-p92-late-drop.sh
+  # default produce ack is announced as leader-local fsync at server startup
+  step "e2e-p93-ack-contract.sh" scripts/e2e-p93-ack-contract.sh
+  # spu /metrics + pipeline structured batch telemetry
+  step "e2e-p94-observability.sh" scripts/e2e-p94-observability.sh
+  # control-plane metadata backup/restore drill with a live data plane
+  step "e2e-p95-sc-dr-drill.sh" scripts/e2e-p95-sc-dr-drill.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

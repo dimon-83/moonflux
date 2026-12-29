@@ -370,6 +370,9 @@ fn cmd_spu(argv : Array[String]) -> Unit {
       )
     None => note("  no control plane configured (standalone data node)")
   }
+  note(
+    "  ack semantics: leader-local fsync (acks=1); use `produce --wait-committed` to wait for the committed high watermark",
+  )
   let rules = RuleState::new()
   // A data node serves many peers at once (P7): every partition's
   // followers pull from its leader, so "one connection at a time" turns
@@ -420,20 +423,86 @@ fn cmd_spu(argv : Array[String]) -> Unit {
   }
   let auth_config = AuthConfig::load(data_dir)
   announce_auth_mode(data_dir, auth_config, tls_context is Some(_))
+  // metrics + health on the data node (P35 surface, extended to spu):
+  // counters for every MFS command and error, plus gauges that read the
+  // node's hosted partitions / log ends / committed prefixes at scrape time.
+  let metrics = Metrics::new(now_ms())
+  preregister_server_counters(metrics)
+  let metrics_listener = match
+    open_metrics_listener(flags, data_dir, auth_config.required()) {
+    Ok(listener) => listener
+    Err(e) => fail(e)
+  }
   let handler = HubHandler::{
     on_frame: fn(frame, identity) {
+      metrics.inc(command_counter(frame.cmd))
       let reply = dispatch_data_frame(
         frame, data_dir, rules, hosts, sc_addr, identity,
       )
+      if reply.0 == @client.CMD_ERR {
+        let (code, _) = @client.decode_error(reply.1)
+        metrics.inc(error_counter(code))
+      }
       @client.Frame::{ cmd: reply.0, rid: frame.rid, payload: reply.1, }
     },
     auth: AuthGate::{ config: auth_config, data_dir, },
     on_ready: fn() { () },
   }
+  metrics.gauge("moonflux_hosted_partitions", fn() {
+    hosts.host_count().to_double()
+  })
+  metrics.gauge("moonflux_hosted_leaders", fn() {
+    let mut count = 0
+    for host in hosts.hosts {
+      if host.is_leader() {
+        count += 1
+      }
+    }
+    count.to_double()
+  })
+  metrics.gauge("moonflux_hosted_log_end", fn() {
+    let mut total = 0L
+    for host in hosts.hosts {
+      total += host.leo()
+    }
+    total.to_double()
+  })
+  metrics.gauge("moonflux_hosted_committed", fn() {
+    let mut total = 0L
+    for host in hosts.hosts {
+      total += host.committed_prefix()
+    }
+    total.to_double()
+  })
+  metrics.gauge("moonflux_hosted_replication_lag", fn() {
+    let mut total = 0L
+    for host in hosts.hosts {
+      let lag = host.leo() - host.committed_prefix()
+      if lag > 0L {
+        total += lag
+      }
+    }
+    total.to_double()
+  })
+  match metrics_listener {
+    Some(surface) => {
+      let _ = hub.with_metrics(surface, metrics, fn() {
+        server_health(data_dir)
+      })
+    }
+    None =>
+      note(
+        "metrics disabled (pass --metrics-listen host:port to expose /metrics and /healthz)",
+      )
+  }
   // the pump: what every outbound call does first. It is the same
   // poll the main loop runs, so a peer's inbound handshake is served
   // between our calls rather than after all of them.
-  let pump = fn() { let _ = hub.poll_once(handler, fn(_kind) { () }) }
+  let pump = fn() {
+    let _ = hub.poll_once(handler, fn(_kind) {
+      metrics.inc("moonflux_connections_total")
+    })
+  }
   let rotator = RotationWatch::for_server(flags, data_dir)
   let mut last_report : Int64 = -1L
   let mut registered = false
@@ -441,7 +510,9 @@ fn cmd_spu(argv : Array[String]) -> Unit {
   // adoption failures are reported once per revision, not per heartbeat
   let adoption = AdoptionState::{ failed_revision: -1L, reported: false, }
   while true {
-    let _ = hub.poll_once(handler, fn(_kind) { () })
+    let _ = hub.poll_once(handler, fn(_kind) {
+      metrics.inc("moonflux_connections_total")
+    })
     match sc {
       None => ()
       Some(sc_addr) => {
@@ -1667,6 +1738,17 @@ fn PartitionHost::leo(self : PartitionHost) -> Int64 {
 /// Am I the leader right now?
 fn PartitionHost::is_leader(self : PartitionHost) -> Bool {
   self.leader_addr.length() > 0 && self.leader_addr == self.address
+}
+
+///|
+/// The committed prefix this host knows about: the leader's replicated high
+/// watermark, or (on a follower) the watermark the leader last reported.
+/// Reads the in-memory progress ledger only; no log scan, no clock.
+fn PartitionHost::committed_prefix(self : PartitionHost) -> Int64 {
+  match self.ledger {
+    Some(ledger) => ledger.high_watermark()
+    None => self.committed_from_leader
+  }
 }
 
 ///|

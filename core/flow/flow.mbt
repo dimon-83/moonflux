@@ -653,7 +653,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   } else {
     unknown_keys(
       rule,
-      ["kind", "input", "window", "aggregates", "having", "emits"],
+      ["kind", "input", "window", "aggregates", "having", "late", "emits"],
       "rules.\{rule_name}",
     )
   }
@@ -791,7 +791,27 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     let wtype = req_string(window, "type", wpath)
     let cfg : Map[String, Json] = {}
     cfg["window"] = Json::string(wtype)
-    cfg["late"] = Json::string("reject")
+    cfg["late"] = Json::string(
+      match rule.get("late") {
+        None => "reject"
+        Some(String(text)) =>
+          if text == "reject" || text == "drop" {
+            text
+          } else {
+            fail_flow(
+              "rules.\{rule_name}.late",
+              "bad-value",
+              "late must be reject or drop",
+            )
+          }
+        Some(_) =>
+          fail_flow(
+            "rules.\{rule_name}.late",
+            "bad-type",
+            "late must be a string",
+          )
+      },
+    )
     match wtype {
       "tumbling" => {
         unknown_keys(window, ["type", "ms"], wpath)
@@ -1049,11 +1069,11 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       )
     }
     late = req_string(rule, "late", "rules.\{rule_name}")
-    if late != "reject" {
+    if late != "reject" && late != "drop" {
       fail_flow(
         "rules.\{rule_name}.late",
-        "unsupported",
-        "M1 supports late \"reject\"",
+        "bad-value",
+        "late must be reject or drop",
       )
     }
     let (q_field, q_good) = match rule.get("quality") {

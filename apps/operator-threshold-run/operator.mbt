@@ -6,7 +6,7 @@
 //    "bucket_ms":3600000,"consecutive":8,
 //    "event_firing":"COD_CONSECUTIVE_EXCEED","event_resolved":"COD_RECOVERED",
 //    "firing_status":"FIRING","resolved_status":"RESOLVED",
-//    "time_format":"iso8601","late":"reject",
+//    "time_format":"iso8601","late":"reject|drop",
 //    "quality_field":"quality","good_quality":["good"]}
 //
 // One record's value is either one row object or a JSON array of row objects
@@ -18,7 +18,9 @@
 // non-exceeding sample, or a bad-quality sample ends the run. On the Nth
 // consecutive exceedance the operator emits FIRING once; when the run ends
 // after an alert it emits RESOLVED once. A record in an already-seen bucket is
-// a duplicate and is ignored; a record in an older bucket is rejected.
+// a duplicate and is ignored; a record in an older bucket is rejected
+// (late:"reject", the default) or skipped and counted (late:"drop"; the
+// per-key dropped counter is persisted in state as `dropped`).
 // State is the durable truth and is encoded with an explicit version.
 
 ///|
@@ -158,8 +160,8 @@ fn parse_config(config : Bytes) -> Result[ThresholdConfig, String] {
   if out.op != "gt" && out.op != "ge" && out.op != "lt" && out.op != "le" {
     return Err("op must be gt, ge, lt or le")
   }
-  if out.late != "reject" {
-    return Err("late must be reject (the only supported policy)")
+  if out.late != "reject" && out.late != "drop" {
+    return Err("late must be reject or drop")
   }
   if out.event_firing.length() == 0 || out.event_resolved.length() == 0 {
     return Err("event_firing and event_resolved are required")
@@ -271,6 +273,7 @@ priv struct RunState {
   mut first_ms : Int64
   mut last_ms : Int64
   mut alerted_count : Int64
+  mut dropped : Int64
 }
 
 ///|
@@ -284,6 +287,7 @@ fn new_run_state() -> RunState {
     first_ms: 0L,
     last_ms: 0L,
     alerted_count: 0L,
+    dropped: 0L,
   }
 }
 
@@ -344,13 +348,18 @@ fn parse_state(text : String) -> Result[RunState, String] {
               Ok(n) => st.alerted_count = n
               Err(e) => return Err(e)
             }
+          "dropped" =>
+            match read_state_int(value) {
+              Ok(n) => st.dropped = n
+              Err(e) => return Err(e)
+            }
           _ => return Err("unknown state field \{key}")
         }
       }
       None => return Err("malformed state entry")
     }
   }
-  if version != "1" {
+  if version != "1" && version != "2" {
     return Err("unknown threshold-run state version '\{version}'")
   }
   Ok(st)
@@ -358,7 +367,7 @@ fn parse_state(text : String) -> Result[RunState, String] {
 
 ///|
 fn state_text(st : RunState) -> String {
-  "v=1;last=\{st.last_bucket};count=\{st.count};alerted=\{if st.alerted { 1 } else { 0 }};anchor=\{st.anchor_ms};first=\{st.first_ms};last_ts=\{st.last_ms};acount=\{st.alerted_count}"
+  "v=2;last=\{st.last_bucket};count=\{st.count};alerted=\{if st.alerted { 1 } else { 0 }};anchor=\{st.anchor_ms};first=\{st.first_ms};last_ts=\{st.last_ms};acount=\{st.alerted_count};dropped=\{st.dropped}"
 }
 
 ///|
@@ -650,6 +659,10 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
           let is_over = exceeded(cfg, row.value)
           if st.has_last {
             if bucket < st.last_bucket {
+              if cfg.late == "drop" {
+                st.dropped += 1L
+                continue
+              }
               return Err(
                 "late record for \{point}: bucket \{bucket} is older than \{st.last_bucket} (late=reject)",
               )

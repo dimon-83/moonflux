@@ -323,6 +323,24 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 - **每个副本都要压实**：命令是节点本地的存储动作，请对**持有该分区的每个节点**各执行一次（只压 leader 会让故障切换时复活已删的键）；复制的空洞由副本自行跨过并在日志里说明。
 - 键由 `produce --key K`（全部同键）或 `--key-separator S`（每行首个分隔符拆 key/value；无分隔符的行**跳过并在 stderr 汇总**）产生；`consume` 第三列即键。
 
+### 7.1 指标、健康与结构化遥测
+
+`serve` / `sc` / `spu` 共用 `--metrics-listen host:port`：`GET /metrics` 是 `name value` 文本（命令/错误计数标签取自协议闭集，不接受用户数据），`GET /healthz` 返回 200/503。`spu` 额外发布 `moonflux_hosted_partitions`、`moonflux_hosted_leaders`、`moonflux_hosted_log_end`、`moonflux_hosted_committed`、`moonflux_hosted_replication_lag`（按节点汇总，无 topic 标签）；端点默认关闭，非回环地址且开启认证时会警告它无认证。`/metrics` 不含算子级延迟/outbox/watermark 指标，也没有内置告警或分布式追踪。
+
+`pipeline run` 在 `MOONFLUX_TELEMETRY=1` 时向 **stderr** 每批输出一行 `pipeline_batch` JSON：`pipeline`、`batch_seq`、`records_in`、`records_out`、`dead_letters`、累计字段与 `outbox`。不设该变量时无额外输出；stdout 永远是数据流（stdout sink 依赖它）。
+
+### 7.2 控制面备份、恢复与运维边界
+
+```bash
+cli.exe cluster metadata backup  --data-dir sc-data --out metadata-snapshot.json
+cli.exe cluster metadata restore --data-dir sc-new  --in metadata-snapshot.json   # 空目录；生成新 revision
+```
+
+- 快照带 `kind` 与 CRC-32C，篡改/损坏按名拒绝；恢复到空目录是 `revision = max(本地, 快照)+1`，不回退（旧快照覆盖本地需显式 `--force`）。
+- **快照只含控制面元数据**（主题声明、函数集等），不含 SC 内存态（节点表、组成员）、消费组进度或数据面日志；恢复后节点靠心跳重新注册、放置重建，数据仍在各 spu 自己的 data dir 里。演练见 `scripts/e2e-p95-sc-dr-drill.sh`。
+- `sc --ha` 是共享目录上的租约 active/standby，**无 quorum、无虚拟地址**：客户端/节点要指向接管方地址，VIP/LB 由外部提供；SC 重启期间消费组冻结、无新提名、不能建主题，但已放置的数据面继续服务。
+- 明确的非目标：多区域/跨集群镜像、整站数据面备份恢复（决策 78）。
+
 ## 8. Web 编辑器
 
 ```bash

@@ -14,7 +14,7 @@
 | `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic/group`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`group` connector 需 `name`（topic）与 `group`（消费组），主源为 group 时 data topic 同样等于 `name`，且 `flow run` 必须带 `--control <sc>`（group 协调者在控制面）；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
 | `transforms` | 规则前预变换（M3，可选） | 仅 `mbel-record` / `join`，按文档顺序执行；经合成 PipelineSpec 用 `@spec.parse_spec` 同一规则校验；`join.right` 必须指向 `sources` 中声明的源 |
 | `dead_letter` | 死信主题（C，可选） | `{"topic":"..."}`；供预变换 `mbel-record` 的 `on_error:"dead_letter"` 使用；必须区别于 data/result/state topic；多 result 多任务 flow 的每个任务派生 `<base>-r<idx>` DLQ topic |
-| `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive` 或 `aggregate`。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"`、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3 |
+| `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive` 或 `aggregate`。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"/"drop"`（默认 `reject`）、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3 |
 | `steps` | 计算步骤 | 恰好一个 `{id, rule}`；步骤 id 是结果名 |
 | `results` | 结果结构、保存与事件 | 键必须等于步骤 id；`schema/key`；`store` 恰好一个 `{type:"topic",name}`（**append-only 结果日志**）；`subscriptions[]` 仅 `{on:"transition",to:{type:"webhook",url,headers?,ca?}}` |
 | `execution` | 运行语义 | `state.topic` 必填；必须与数据主题、结果主题不同 |
@@ -34,7 +34,7 @@
 
 M3 的顶层 `transforms` 不经过算子 catalog：它们在 `flow_build` 中原样成为运行时 PipelineSpec 的 `transforms` 前缀（`mbel-record`/`join` 与 PipelineSpec 同一实现），随后才是上述规则算子。`join` 的输出 payload 是 `{"left":…,"right":…}`，通常接一个 `mbel-record` 投影回平面字段供 `consecutive` 使用。
 
-`std.threshold-run` 语义：记录 key（点位）为状态键；事件时间按 `bucket` 分桶；条件为 `gt/ge/lt/le`；连续桶内命中达到 `count` 时发一次 `FIRING`；连续段被非命中/坏质量样本结束且此前已告警时发一次 `RESOLVED`；同一桶的重复样本忽略；旧桶的迟到记录拒绝（`late:"reject"`）；缺桶打断连续段。状态在 `execution.state.topic`，编码带版本 `v=1`。算子不读时钟、不读随机源。
+`std.threshold-run` 语义：记录 key（点位）为状态键；事件时间按 `bucket` 分桶；条件为 `gt/ge/lt/le`；连续桶内命中达到 `count` 时发一次 `FIRING`；连续段被非命中/坏质量样本结束且此前已告警时发一次 `RESOLVED`；同一桶的重复样本忽略；旧桶的迟到记录默认拒绝（`late:"reject"`），`late:"drop"` 时跳过该行并把每键 `dropped` 计数写入状态（不中断批、不产生输出）；缺桶打断连续段。状态在 `execution.state.topic`，编码带版本 `v=2`（仍解析 `v=1`）。算子不读时钟、不读随机源。
 
 结果事件 schema 使用 `moonflux.alert.v1` 形状：`alertId/type/status/point/metric/value/threshold/count/firstAt/lastAt`；`alertId` 由点位与连续段起点决定，供接收端幂等。
 
@@ -69,12 +69,12 @@ Flow A 的 `results.<r>.store` 写结果 topic；Flow B 把 `sources.<s>.connect
 }
 ```
 
-- `window.type`：`tumbling`（`ms`）、`hopping`（`ms` 窗口长、`hopMs` 步长）、`session`（`gapMs`、`maxMs`）、`count`（`size`、可选 `interval` ≤ size，按行序 `[start,end)` 窗口，无时间字段）、`sliding`（`ms`，事件触发：每行对 `[ts-ms, ts]` 保留区间的数据求值并输出，`window_start` 下限 0）；`ms/gapMs/maxMs/size/interval` 为正整数。`time_field`/`time_format` 取自源声明的 `eventTime`/`timeFormat`；`late` 固定 `reject`（迟到记录拒绝）。
+- `window.type`：`tumbling`（`ms`）、`hopping`（`ms` 窗口长、`hopMs` 步长）、`session`（`gapMs`、`maxMs`）、`count`（`size`、可选 `interval` ≤ size，按行序 `[start,end)` 窗口，无时间字段）、`sliding`（`ms`，事件触发：每行对 `[ts-ms, ts]` 保留区间的数据求值并输出，`window_start` 下限 0）；`ms/gapMs/maxMs/size/interval` 为正整数。`time_field`/`time_format` 取自源声明的 `eventTime`/`timeFormat`；`late` 可选 `reject`（默认：迟到记录使批结构化拒绝）或 `drop`（跳过晚到行并计数；输出窗口带 `late_dropped`，计数同时写入每键状态）。
 - `aggregates`：`op` ∈ `count/sum/avg/min/max/collect/stddev`（`collect` 输出按到达顺序的数值数组，需 schema `array` 字段；`stddev` 是总体标准差）；`as` 是合法且唯一的别名（标识符）；非 `count` 必须带 `field`，且该字段必须存在于主源 schema 且为数值类型（`float/int/int64/number`）。
 - `having`（可选）：表达式字符串，编译成规则算子**之后**的 `mbel-record.filter`；上下文是聚合结果记录（`payload`），如 `payload.avgValue > 20`。HAVING 由节点发布期表达式校验 + 运行时 mbel 执行。
 - `emits` 仅 `{"schema": "..."}`；结果 schema 应包含 `window_start/window_end/group` 与各别名列（结果 `key` 必须是该 schema 字段）。结果记录 `key` 由聚合算子产生，形如 `<group>@<window_start>`。
 - 窗口关闭是**数据驱动**的：只有后续窗口的记录到达才会关闭已完成窗口（无时钟/idle 定时器）；未关闭的尾部窗口不产出。
-- 门禁：`scripts/e2e-p77-flow-aggregate.sh`（3 腿）；单测 `core/flow_test` 覆盖聚合编译与窗口/字段拒绝。
+- 门禁：`scripts/e2e-p77-flow-aggregate.sh`（3 腿）、`scripts/e2e-p92-late-drop.sh`（late:drop 3 腿）；单测 `core/flow_test` 覆盖聚合编译与窗口/字段拒绝。
 
 ### 2.4 group source 的 FlowSpec 运行方式
 
