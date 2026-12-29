@@ -1,7 +1,7 @@
 #!/bin/bash
 # Install, upgrade, roll back and inspect versioned moonflux release archives.
 #
-#   scripts/install-release.sh install|upgrade --prefix DIR --archive FILE [--sha256 FILE]
+#   scripts/install-release.sh install|upgrade --prefix DIR --archive FILE [--sha256 FILE] [--verify-key PEM [--signature FILE]]
 #   scripts/install-release.sh rollback --prefix DIR
 #   scripts/install-release.sh status --prefix DIR
 #
@@ -23,12 +23,16 @@ ACTION="${1:-}"; shift || true
 PREFIX=""
 ARCHIVE=""
 SHA_FILE=""
+SIGNATURE=""
+VERIFY_KEY=""
 FORCE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) PREFIX="$2"; shift 2 ;;
     --archive) ARCHIVE="$2"; shift 2 ;;
     --sha256) SHA_FILE="$2"; shift 2 ;;
+    --verify-key) VERIFY_KEY="$2"; shift 2 ;;
+    --signature) SIGNATURE="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
     *) echo "install-release: unknown argument $1" >&2; exit 2 ;;
   esac
@@ -81,6 +85,27 @@ case "$ACTION" in
       }
     else
       echo "install-release: warning: no sha256 supplied or alongside archive" >&2
+    fi
+    if [ -n "$VERIFY_KEY" ]; then
+      [ -f "$VERIFY_KEY" ] || { echo "install-release: verify key not found: $VERIFY_KEY" >&2; exit 1; }
+      command -v openssl > /dev/null 2>&1 || {
+        echo "install-release: --verify-key needs the openssl command" >&2
+        exit 1
+      }
+      if [ -z "$SIGNATURE" ]; then
+        SIGNATURE="$ARCHIVE.sig"
+      fi
+      [ -f "$SIGNATURE" ] || {
+        echo "install-release: signature not found: $SIGNATURE (a signed release is required when --verify-key is given)" >&2
+        exit 1
+      }
+      if ! openssl dgst -sha256 -verify "$VERIFY_KEY" -signature "$SIGNATURE" "$ARCHIVE" > /dev/null 2>&1; then
+        echo "install-release: signature verification failed for $ARCHIVE" >&2
+        exit 1
+      fi
+      echo "signature verified for $ARCHIVE"
+    elif [ -f "$ARCHIVE.sig" ]; then
+      echo "install-release: warning: $ARCHIVE has a .sig but no --verify-key was given; the signature was NOT checked" >&2
     fi
     mkdir -p "$PREFIX/releases"
     TMP="$(mktemp -d "$PREFIX/releases/.install.XXXXXX")"

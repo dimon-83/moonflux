@@ -1,9 +1,11 @@
 #!/bin/bash
 # Package one versioned, self-describing release archive.
 #
-#   scripts/package-release.sh [--out DIR] [--binary PATH]
+#   scripts/package-release.sh [--out DIR] [--binary PATH] [--sign-key PEM]
 #
-# Output: <out>/moonflux-<version>-<os>-<arch>.tar.gz (+ .sha256).
+# Output: <out>/moonflux-<version>-<os>-<arch>.tar.gz (+ .sha256, and .sig when
+# --sign-key is given). The signature is a detached SHA-256 RSA/ECDSA
+# signature (`openssl dgst -sha256 -sign`) over the archive bytes.
 # Archive layout (what scripts/install-release.sh consumes):
 #   bin/moonflux-bin           the native CLI
 #   operators/<pkg>/<artifact> all operator-*.wasm modules, in the same
@@ -19,10 +21,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 OUT="$ROOT/dist"
 BINARY=""
+SIGN_KEY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT="$2"; shift 2 ;;
     --binary) BINARY="$2"; shift 2 ;;
+    --sign-key) SIGN_KEY="$2"; shift 2 ;;
     *) echo "package-release: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -69,5 +73,14 @@ if command -v sha256sum >/dev/null 2>&1; then
   (cd "$OUT" && sha256sum "$NAME" > "$NAME.sha256")
 else
   (cd "$OUT" && shasum -a 256 "$NAME" > "$NAME.sha256")
+fi
+if [ -n "$SIGN_KEY" ]; then
+  [ -f "$SIGN_KEY" ] || { echo "package-release: signing key not found: $SIGN_KEY" >&2; exit 1; }
+  command -v openssl > /dev/null 2>&1 || {
+    echo "package-release: --sign-key needs the openssl command" >&2
+    exit 1
+  }
+  openssl dgst -sha256 -sign "$SIGN_KEY" -out "$OUT/$NAME.sig" "$OUT/$NAME" ||
+    { echo "package-release: signing failed for $OUT/$NAME" >&2; exit 1; }
 fi
 echo "$OUT/$NAME"

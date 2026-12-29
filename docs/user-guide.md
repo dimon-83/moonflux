@@ -26,8 +26,10 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
 ```bash
 cli.exe version                               # moonflux 0.1.0（= 仓库 VERSION）
 scripts/package-release.sh                    # dist/moonflux-0.1.0-<os>-<arch>.tar.gz + .sha256
+scripts/package-release.sh --sign-key release-key.pem  # 同上 + 分离式 .sig（openssl dgst -sha256 -sign）
 scripts/install-release.sh install --prefix /opt/moonflux \
-  --archive dist/moonflux-0.1.0-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.0-<os>-<arch>.tar.gz.sha256
+  --archive dist/moonflux-0.1.0-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.0-<os>-<arch>.tar.gz.sha256 \
+  --verify-key release-pub.pem                   # 给了公钥就必须有 .sig 且验证通过
 /opt/moonflux/bin/moonflux version            # 包装器按当前 release 的 VERSION 报告
 scripts/install-release.sh upgrade --prefix /opt/moonflux --archive <new.tar.gz> --sha256 <new.sha256>
 scripts/install-release.sh status --prefix /opt/moonflux
@@ -36,7 +38,8 @@ scripts/install-release.sh rollback --prefix /opt/moonflux
 
 - 归档含 `bin/moonflux-bin`、`operators/<pkg>/<artifact>`（`operator list/describe` 通过 wrapper 设置的 `MOONFLUX_OPERATORS_DIR` 找到它们）与 `VERSION`；校验和与归档不一致按名拒绝。
 - 升级保留旧 `releases/<version>`，`current` 是符号链接，回滚只切链接；spec 里显式写 `_build/wasm/...` 的模块路径仍按进程 cwd 解析（安装不重写 spec）。
-- **未做**：跨版本协议兼容/滚动升级/在线排空测试、签名、内置 wasmtime（`libwasmtime` 需宿主提供）。
+- 签名是**可选**的：不给 `--verify-key` 仍可安装，但归档旁存在 `.sig` 时会明确警告 `NOT checked`；给了 `--verify-key` 则缺签名/坏签名/换公钥都按名拒绝且不动 `current`。`.sha256` 只证明与随附摘要一致（两者可一起被替换），签名证明**谁签的**；不提供密钥管理/吊销/时间戳。
+- **未做**：跨版本协议兼容/滚动升级/在线排空测试、内置 wasmtime（`libwasmtime` 需宿主提供）。
 
 ## 2. 五分钟上手：单机管道
 

@@ -491,6 +491,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p111-backpressure-liveness.sh" scripts/e2e-p111-backpressure-liveness.sh
   # the runner's own /metrics + /healthz surface (live gauges, un-tainted labels, real health reads)
   step "e2e-p112-runner-metrics.sh" scripts/e2e-p112-runner-metrics.sh
+  # release artifact signing (detached signature) and verified installs
+  step "e2e-p113-release-signing.sh" scripts/e2e-p113-release-signing.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
