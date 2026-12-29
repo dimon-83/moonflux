@@ -135,6 +135,43 @@ fn control_call_full(
   timeout_ms : Int32,
   link : PeerLink,
 ) -> Result[Bytes, String] {
+  // A comma-separated endpoint list is the client-side stand-in for a VIP:
+  // try each control-plane endpoint in order and return the first answer.
+  // A single endpoint keeps exactly the old error string (gates and operators
+  // read "connect host:port: ..."), while a list reports the last failure.
+  let endpoints = addr.split(",")
+  let tried : Array[String] = []
+  let mut last_err = ""
+  for piece in endpoints {
+    let endpoint = piece.trim().to_owned()
+    if endpoint.length() == 0 {
+      continue
+    }
+    tried.push(endpoint)
+    match control_call_one(endpoint, cmd, payload, timeout_ms, link) {
+      Ok(answer) => return Ok(answer)
+      Err(e) => last_err = e
+    }
+  }
+  if tried.length() == 0 {
+    return Err("no control-plane endpoint in '\{addr}'")
+  }
+  if tried.length() == 1 {
+    return Err(last_err)
+  }
+  Err(
+    "all \{tried.length()} control-plane endpoints failed (\{tried.join(", ")}); last error: \{last_err}",
+  )
+}
+
+///|
+fn control_call_one(
+  addr : String,
+  cmd : Int32,
+  payload : Bytes,
+  timeout_ms : Int32,
+  link : PeerLink,
+) -> Result[Bytes, String] {
   let (host, port) = parse_listen_addr(addr)
   // a deadline, not a wait: every node is a single-threaded loop, so
   // a busy peer must fail this call rather than block this node's

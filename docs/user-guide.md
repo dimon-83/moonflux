@@ -358,7 +358,7 @@ cli.exe cluster metadata restore --data-dir sc-new  --in metadata-snapshot.json 
 
 - 快照带 `kind` 与 CRC-32C，篡改/损坏按名拒绝；恢复到空目录是 `revision = max(本地, 快照)+1`，不回退（旧快照覆盖本地需显式 `--force`）。
 - **快照只含控制面元数据**（主题声明、函数集等），不含 SC 内存态（节点表、组成员）、消费组进度或数据面日志；恢复后节点靠心跳重新注册、放置重建，数据仍在各 spu 自己的 data dir 里。演练见 `scripts/e2e-p95-sc-dr-drill.sh`。
-- `sc --ha` 是共享目录上的租约 active/standby，**无 quorum、无虚拟地址**：客户端/节点要指向接管方地址，VIP/LB 由外部提供；SC 重启期间消费组冻结、无新提名、不能建主题，但已放置的数据面继续服务。
+- `sc --ha` 是共享目录上的租约 active/standby，**无 quorum、无虚拟地址**：VIP/LB 由外部提供；也可以把两个端点写成逗号分隔列表交给客户端和节点（`--remote host1:port1,host2:port2`、`spu --sc host1:port1,host2:port2`）——调用按序尝试，active 失效后由接管者继续服务（代价是每次调用可能多等一个死端点的连接超时）。SC 重启期间消费组冻结、无新提名、不能建主题，但已放置的数据面继续服务。
 - 明确的非目标：多区域/跨集群镜像、整站数据面备份恢复（决策 78）。
 
 ## 8. Web 编辑器

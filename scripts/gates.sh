@@ -386,6 +386,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p100-max-connections.sh" scripts/e2e-p100-max-connections.sh
   # rolling restart of RF=2 data nodes (same binary version)
   step "e2e-p101-rolling-restart.sh" scripts/e2e-p101-rolling-restart.sh
+  # control-plane endpoint list failover (client-side VIP substitute)
+  step "e2e-p102-sc-endpoint-failover.sh" scripts/e2e-p102-sc-endpoint-failover.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
