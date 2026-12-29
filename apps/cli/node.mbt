@@ -2200,6 +2200,9 @@ fn PartitionHost::probe_digest(
         // An older leader's closed permission table / dispatcher refuses an
         // unknown command. Remember it; the record-level probe takes over.
         self.digest_probe = -1
+        note(
+          "prefix digest probe unavailable at \{self.leader_addr} (\{e}); \{self.label()} falls back to the record-level probe",
+        )
         return 1
       }
       link.close()
