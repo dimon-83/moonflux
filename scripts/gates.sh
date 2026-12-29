@@ -517,6 +517,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p124-tenant-schedule-prefix.sh" scripts/e2e-p124-tenant-schedule-prefix.sh
   # global cluster task set is not tenant-scoped: tenant-bound apply/delete/fetch denied
   step "e2e-p125-global-task-set-scope.sh" scripts/e2e-p125-global-task-set-scope.sh
+  # global function-set assets: tenant-bound create/list/get/delete/fetch denied
+  step "e2e-p126-global-function-set-scope.sh" scripts/e2e-p126-global-function-set-scope.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

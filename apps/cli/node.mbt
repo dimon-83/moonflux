@@ -1288,6 +1288,18 @@ fn dispatch_control_frame(
       }
     None => ()
   }
+  // Function-set assets are shared by every pipeline on this node, so a
+  // tenant-bound credential may not manage them or fetch them for a node.
+  match function_set_global_action(frame.cmd) {
+    Some(action) =>
+      match
+        authorize_global_function_set(identity, data_dir, frame.cmd, action) {
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+        Ok(_) => ()
+      }
+    None => ()
+  }
   let reply = match frame.cmd {
     @client.CMD_HELLO => {
       // The hub hands the handshake frame to the same dispatcher every

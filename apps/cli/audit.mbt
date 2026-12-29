@@ -156,6 +156,23 @@ fn audit_deny_task_set(
 }
 
 ///|
+/// The denial record for the node-level function-set assets, which are shared
+/// by every tenant on that node just like the cluster task set.
+fn audit_deny_function_set(
+  data_dir : String,
+  user : String,
+  role : String,
+  cmd : Int32,
+  action : String,
+  reason : String,
+) -> Unit {
+  audit_line(
+    data_dir,
+    "\"event\":\"deny\",\"user\":\"\{user}\",\"role\":\"\{role}\",\"cmd\":\{cmd},\"scope\":\"function-set\",\"action\":\"\{action}\",\"decision\":\"deny\",\"reason\":\"\{reason}\"",
+  )
+}
+
+///|
 /// A topic lifecycle event (create/delete) — the declarations an
 /// operator would want on the incident timeline.
 fn audit_topic(
@@ -362,6 +379,51 @@ fn authorize_global_task_set(
       } else {
         let message = "\{identity.name} (\{@auth.role_name(identity.role)}) may not \{action} the global cluster task set: it is a tenant-bound credential (tenant \{identity.tenant}); use an unscoped root or Node"
         audit_deny_task_set(
+          data_dir,
+          identity.name,
+          @auth.role_name(identity.role),
+          cmd,
+          action,
+          message,
+        )
+        Err((@client.ERR_FORBIDDEN, message))
+      }
+  }
+}
+
+///|
+/// The action name carried by a function-set asset command, or None when the
+/// command is not one of them. Used by both dispatchers before payload parsing.
+fn function_set_global_action(cmd : Int32) -> String? {
+  match cmd {
+    @client.CMD_FUNCTION_SET_CREATE => Some("create")
+    @client.CMD_FUNCTION_SET_LIST => Some("list")
+    @client.CMD_FUNCTION_SET_GET => Some("get")
+    @client.CMD_FUNCTION_SET_DELETE => Some("delete")
+    @client.CMD_FUNCTION_SET_FETCH => Some("fetch")
+    _ => None
+  }
+}
+
+///|
+/// Function sets live in a node's metadata store and are shared by every
+/// pipeline on that node, so tenant-bound credentials may not manage or fetch
+/// them. An unscoped root (create/list/get/delete) or unscoped Node (fetch)
+/// keeps the old behaviour.
+fn authorize_global_function_set(
+  identity : @auth.Identity?,
+  data_dir : String,
+  cmd : Int32,
+  action : String,
+) -> Result[Unit, (Int32, String)] {
+  match identity {
+    None => Ok(())
+    Some(identity) =>
+      if identity.tenant.length() == 0 {
+        Ok(())
+      } else {
+        let message = "\{identity.name} (\{@auth.role_name(identity.role)}) may not \{action} the global function set: it is a tenant-bound credential (tenant \{identity.tenant}); use an unscoped root or Node"
+        audit_deny_function_set(
           data_dir,
           identity.name,
           @auth.role_name(identity.role),

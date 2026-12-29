@@ -332,6 +332,17 @@ fn dispatch_session_frame(
       }
     None => ()
   }
+  // Function sets are node-wide assets, not a tenant namespace; the session
+  // dispatcher applies the same boundary as the cluster control port.
+  match function_set_global_action(frame.cmd) {
+    Some(action) =>
+      match
+        authorize_global_function_set(identity, data_dir, frame.cmd, action) {
+        Err((code, message)) => return err_frame(frame.rid, code, message)
+        Ok(_) => ()
+      }
+    None => ()
+  }
   match frame.cmd {
     @client.CMD_HELLO => {
       let (major, minor) = match @client.decode_hello(frame.payload) {
