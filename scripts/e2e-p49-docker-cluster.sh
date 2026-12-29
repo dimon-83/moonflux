@@ -253,7 +253,6 @@ if docker ps --format '{{.Names}}' | grep -qx "$SURVIVOR_CONTAINER"; then
   [ -n "$OWNED" ] ||
     { sched; fail "9: the surviving worker owns no running task to stop"; }
   docker stop "$SURVIVOR_CONTAINER" > /dev/null 2>&1 || fail "9: docker stop of the runner failed"
-  CONTAINERS="$(echo "$CONTAINERS" | tr ' ' '\n' | grep -v "^$SURVIVOR_CONTAINER$" | tr '\n' ' ')"
   wait_for 300 runs_has "task=$OWNED	state=stopped" ||
     { runs; fail "9: stopping a runner did not stop its task gracefully (task $OWNED)"; }
   pass "9. docker stop runner → 它的任务变 stopped（不是 offline）"
