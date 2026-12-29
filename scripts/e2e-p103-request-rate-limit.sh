@@ -17,7 +17,14 @@ PASS=0
 PIDS=""
 fail() { echo "E2E-P103-REQUEST-RATE-LIMIT FAIL: $*" >&2; exit 1; }
 pass() { echo "E2E-P103-REQUEST-RATE-LIMIT PASS: $*"; PASS=$((PASS + 1)); }
-cleanup() { for pid in $PIDS; do kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done; rm -rf "$WORK"; }
+cleanup() {
+  # start_serve runs inside a command substitution, so its `PIDS="$PIDS $!"`
+  # updates a subshell copy and never reaches this shell. Reap by the gate's
+  # own work path as well: that catches the servers the pid list misses.
+  for pid in $PIDS; do kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
+  rm -rf "$WORK"
+}
 trap cleanup EXIT
 [ -x "$EXE" ] || { echo "missing $EXE (build first)" >&2; exit 1; }
 
