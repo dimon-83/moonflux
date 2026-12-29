@@ -1781,6 +1781,11 @@ struct PartitionHost {
   mut chain_upto : Int64
   mut chain_digest : UInt32
   mut chain_points : Array[(Int64, UInt32)]
+  /// Whether the current leader advertised prefix-chain support in its sync
+  /// responses. Only then does this follower append the chain tail to its
+  /// SYNC_ACK (an older leader rejects unknown trailing bytes after the
+  /// anchor).
+  mut peer_supports_chain : Bool
 }
 
 ///|
@@ -1820,6 +1825,7 @@ fn PartitionHost::new(
     chain_upto: 0L,
     chain_digest: 0U,
     chain_points: [],
+    peer_supports_chain: false,
   }
 }
 
@@ -2335,6 +2341,7 @@ fn PartitionHost::replicate_once(
       return
     }
   }
+  self.peer_supports_chain = window.supports_chain
   // the leader's answer also carries the committed prefix (P14): a
   // compaction on this replica must delete no more than the leader
   // did, and the way to guarantee that is to use the leader's number
@@ -2411,7 +2418,9 @@ fn PartitionHost::replicate_once(
     Some(digest) => Some(digest)
     None => None
   }
-  let has_chain = has_anchor && chain_at_acked is Some(_)
+  let has_chain = has_anchor &&
+    self.peer_supports_chain &&
+    chain_at_acked is Some(_)
   let chain_digest_value = match chain_at_acked {
     Some(digest) => digest
     None => 0U
@@ -2497,6 +2506,7 @@ fn sync_fetch(
     partition: @client.PartitionRef::{ topic, partition, },
     from,
     max_records,
+    supports_chain: true,
   }
   let payload = match
     link.call(
@@ -3549,6 +3559,7 @@ fn dispatch_data_frame(
         high_watermark: hw,
         log_end_offset: leo,
         frames: window.bytes,
+        supports_chain: request.supports_chain,
       }
       (@client.CMD_OK, @client.encode_sync_response(response))
     }

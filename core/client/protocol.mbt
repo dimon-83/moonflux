@@ -1151,6 +1151,9 @@ pub(all) struct SyncRequest {
   partition : PartitionRef
   from : Int64
   max_records : Int32
+  /// New followers append one byte advertising prefix-chain support. Old
+  /// leaders ignore trailing bytes; an old follower sends no byte (false).
+  supports_chain : Bool
 }
 
 ///|
@@ -1160,6 +1163,9 @@ pub fn encode_sync_request(request : SyncRequest) -> Bytes {
   buf.write_leb128(request.partition.partition)
   buf.write_int64_be(request.from)
   buf.write_leb128(request.max_records)
+  if request.supports_chain {
+    buf.write_byte((1).to_byte())
+  }
   buf.to_bytes()
 }
 
@@ -1188,10 +1194,22 @@ pub fn decode_sync_request(payload : Bytes) -> Result[SyncRequest, String] {
   if from < 0L || max_records <= 0 {
     return Err("negative offset or non-positive record count")
   }
+  let mut supports_chain = false
+  if !reader.is_empty() {
+    let flag = match reader.read_byte() {
+      Ok(byte) => byte.to_int()
+      Err(_) => return Err("truncated sync request capability byte")
+    }
+    if flag != 1 || !reader.is_empty() {
+      return Err("malformed sync request capability tail")
+    }
+    supports_chain = true
+  }
   Ok(SyncRequest::{
     partition: PartitionRef::{ topic, partition, },
     from,
     max_records,
+    supports_chain,
   })
 }
 
@@ -1207,6 +1225,9 @@ pub(all) struct SyncResponse {
   log_end_offset : Int64
   /// concatenated frames, byte-identical to the leader's segment
   frames : Bytes
+  /// Additive tail (only sent when the request advertised chain support):
+  /// the leader can compare prefix digest chains in SYNC_ACK.
+  supports_chain : Bool
 }
 
 ///|
@@ -1218,6 +1239,9 @@ pub fn encode_sync_response(response : SyncResponse) -> Bytes {
   buf.write_int64_be(response.log_end_offset)
   buf.write_leb128(response.frames.length())
   buf.write_bytes(response.frames[0:response.frames.length()])
+  if response.supports_chain {
+    buf.write_byte((1).to_byte())
+  }
   buf.to_bytes()
 }
 
@@ -1248,8 +1272,16 @@ pub fn decode_sync_response(payload : Bytes) -> Result[SyncResponse, String] {
     Ok(v) => v
     Err(_) => return Err("truncated frames")
   }
+  let mut supports_chain = false
   if !reader.is_empty() {
-    return Err("trailing bytes after sync response")
+    let flag = match reader.read_byte() {
+      Ok(byte) => byte.to_int()
+      Err(_) => return Err("truncated sync response capability byte")
+    }
+    if flag != 1 || !reader.is_empty() {
+      return Err("malformed sync response capability tail")
+    }
+    supports_chain = true
   }
   Ok(SyncResponse::{
     base_offset,
@@ -1257,6 +1289,7 @@ pub fn decode_sync_response(payload : Bytes) -> Result[SyncResponse, String] {
     high_watermark,
     log_end_offset,
     frames,
+    supports_chain,
   })
 }
 

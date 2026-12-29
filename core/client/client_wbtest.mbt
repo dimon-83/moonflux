@@ -295,7 +295,12 @@ test "the control plane's node table round trips" {
 ///|
 test "replication payloads round trip and reject malformed input" {
   let ref_ = PartitionRef::{ topic: "events", partition: 0, }
-  let request = SyncRequest::{ partition: ref_, from: 12L, max_records: 64, }
+  let request = SyncRequest::{
+    partition: ref_,
+    from: 12L,
+    max_records: 64,
+    supports_chain: true,
+  }
   match decode_sync_request(encode_sync_request(request)) {
     Ok(decoded) => assert_eq(decoded, request)
     Err(e) => abort("sync request: \{e}")
@@ -307,6 +312,7 @@ test "replication payloads round trip and reject malformed input" {
         partition: ref_,
         from: -1L,
         max_records: 8,
+        supports_chain: false,
       }),
     )
     is Err(_),
@@ -317,6 +323,7 @@ test "replication payloads round trip and reject malformed input" {
         partition: ref_,
         from: 0L,
         max_records: 0,
+        supports_chain: false,
       }),
     )
     is Err(_),
@@ -328,6 +335,7 @@ test "replication payloads round trip and reject malformed input" {
         partition: PartitionRef::{ topic: "Bad Name", partition: 0, },
         from: 0L,
         max_records: 8,
+        supports_chain: false,
       }),
     )
     is Err(_),
@@ -339,6 +347,7 @@ test "replication payloads round trip and reject malformed input" {
     high_watermark: 7L,
     log_end_offset: 9L,
     frames: b"\x01\x02\x03",
+    supports_chain: true,
   }
   match decode_sync_response(encode_sync_response(response)) {
     Ok(decoded) => assert_eq(decoded, response)
@@ -456,6 +465,7 @@ test "a committed fetch reply carries watermarks and frames" {
     high_watermark: 4L,
     log_end_offset: 6L,
     frames: frame,
+    supports_chain: false,
   }
   match
     server.send_frame(Frame::{

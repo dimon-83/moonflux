@@ -1158,6 +1158,7 @@ fn dispatch_fetch_committed(
     high_watermark,
     log_end_offset,
     frames: frames.to_bytes(),
+    supports_chain: false,
   }
   reply(@client.CMD_OK, @client.encode_sync_response(response))
 }

@@ -475,6 +475,7 @@ pub(all) struct SyncRequest {
   partition : PartitionRef
   from : Int64
   max_records : Int32
+  supports_chain : Bool
 }
 
 #derive(Eq, Show, @debug.Debug)
@@ -484,6 +485,7 @@ pub(all) struct SyncResponse {
   high_watermark : Int64
   log_end_offset : Int64
   frames : Bytes
+  supports_chain : Bool
 }
 
 #derive(Eq, Show, @debug.Debug)
