@@ -1772,6 +1772,15 @@ struct PartitionHost {
   mut tail_base : Int64
   mut tail_records : Int64
   mut tail_crc : UInt32
+  /// Cached prefix digest chain over this host's readable log frames, from
+  /// `chain_first` up to `chain_upto`. `chain_points` holds (frame end
+  /// offset, digest-after-frame) for every frame walked so far. Reset when
+  /// the log's first offset moves or the log shrinks; compaction holes make
+  /// chain verification unsupported (callers fall back to the tail anchor).
+  mut chain_first : Int64
+  mut chain_upto : Int64
+  mut chain_digest : UInt32
+  mut chain_points : Array[(Int64, UInt32)]
 }
 
 ///|
@@ -1807,6 +1816,10 @@ fn PartitionHost::new(
     tail_base: 0L,
     tail_records: 0L,
     tail_crc: 0U,
+    chain_first: 0L,
+    chain_upto: 0L,
+    chain_digest: 0U,
+    chain_points: [],
   }
 }
 
@@ -1920,6 +1933,93 @@ fn PartitionHost::remember_frames_tail(
     }
     None => ()
   }
+}
+
+///|
+/// Extends the prefix digest chain to at least `target` (`D_k = crc32c(D_{k-1}
+/// || frame_k bytes)`, starting at the log's readable first offset). Returns
+/// false when the chain cannot be built — a moved first offset resets the
+/// cache; a compaction hole (the next frame is not where the chain ended)
+/// makes this attempt fail so callers fall back to the tail-frame anchor.
+fn PartitionHost::extend_chain(
+  self : PartitionHost,
+  log : @log.SegmentedLog,
+  target : Int64,
+) -> Bool {
+  let first = log.first_offset()
+  if self.chain_first != first || self.chain_upto > log.high_watermark() {
+    self.chain_first = first
+    self.chain_upto = first
+    self.chain_digest = 0U
+    self.chain_points = []
+  }
+  if target <= self.chain_upto {
+    return true
+  }
+  while self.chain_upto < target {
+    let window = match
+      log.read_raw_bounded(self.chain_upto, 512, @protocol.MAX_BATCH_BYTES) {
+      Ok(window) => window
+      Err(_) => return false
+    }
+    if window.record_count == 0 || window.base_offset != self.chain_upto {
+      return false
+    }
+    let reader = @codec.Reader::new(window.bytes)
+    let mut digest = self.chain_digest
+    let mut upto = self.chain_upto
+    let points : Array[(Int64, UInt32)] = []
+    while reader.remaining() > 0 {
+      let before = reader.position()
+      let batch = match @protocol.decode_frame(reader) {
+        Ok(batch) => batch
+        Err(_) => return false
+      }
+      let frame = window.bytes[before:reader.position()].to_owned()
+      digest = @codec.crc32c_extend(digest, frame)
+      let end = batch.base_offset + batch.records.length().to_int64()
+      if batch.base_offset != upto {
+        return false
+      }
+      upto = end
+      points.push((end, digest))
+    }
+    if upto == self.chain_upto {
+      return false
+    }
+    for point in points {
+      self.chain_points.push(point)
+    }
+    self.chain_upto = upto
+    self.chain_digest = digest
+  }
+  true
+}
+
+///|
+/// The chain digest at a frame-end offset, or None when the chain cannot be
+/// built up to it (compaction holes / target not a frame boundary). The
+/// empty-prefix digest is 0; a non-empty prefix always ends with a frame.
+fn PartitionHost::chain_digest_at(
+  self : PartitionHost,
+  log : @log.SegmentedLog,
+  offset : Int64,
+) -> UInt32? {
+  if !self.extend_chain(log, offset) {
+    return None
+  }
+  if offset == self.chain_first {
+    return Some(0U)
+  }
+  let mut i = self.chain_points.length()
+  while i > 0 {
+    i -= 1
+    let point = self.chain_points[i]
+    if point.0 == offset {
+      return Some(point.1)
+    }
+  }
+  None
 }
 
 ///|
@@ -2126,6 +2226,10 @@ fn PartitionHost::verify_prefix_once(
       self.last_acked = -1L
       self.probe_base = base
       self.tail_anchor_known = false
+      self.chain_first = 0L
+      self.chain_upto = 0L
+      self.chain_digest = 0U
+      self.chain_points = []
       note(
         "divergent prefix: rolled back \{self.label()} from \{my_leo} to \{base} (dropped \{report.dropped_records} records, \{report.dropped_bytes} bytes; first mismatch at frame base \{base})",
       )
@@ -2248,6 +2352,10 @@ fn PartitionHost::replicate_once(
         // must be sent even if the number is unchanged
         self.last_acked = -1L
         self.tail_anchor_known = false
+        self.chain_first = 0L
+        self.chain_upto = 0L
+        self.chain_digest = 0U
+        self.chain_points = []
         note(
           "divergent tail: truncated \{self.label()} from \{my_leo} to \{window.log_end_offset} (dropped \{report.dropped_records} records, \{report.dropped_bytes} bytes)",
         )
@@ -2299,6 +2407,15 @@ fn PartitionHost::replicate_once(
   let has_anchor = acked > 0L &&
     self.tail_anchor_known &&
     self.tail_base + self.tail_records == acked
+  let chain_at_acked = match self.chain_digest_at(log, acked) {
+    Some(digest) => Some(digest)
+    None => None
+  }
+  let has_chain = has_anchor && chain_at_acked is Some(_)
+  let chain_digest_value = match chain_at_acked {
+    Some(digest) => digest
+    None => 0U
+  }
   match
     sync_ack(
       pump,
@@ -2311,6 +2428,9 @@ fn PartitionHost::replicate_once(
       self.tail_base,
       self.tail_records,
       self.tail_crc,
+      has_chain,
+      self.chain_first,
+      chain_digest_value,
     ) {
     Ok(_) => {
       self.last_acked = acked
@@ -2405,6 +2525,9 @@ fn sync_ack(
   anchor_base : Int64,
   anchor_records : Int64,
   anchor_crc : UInt32,
+  has_chain : Bool,
+  chain_first_offset : Int64,
+  chain_digest : UInt32,
 ) -> Result[(Int64, Int64), String] {
   let ack = @client.SyncAck::{
     partition: @client.PartitionRef::{ topic, partition, },
@@ -2414,6 +2537,9 @@ fn sync_ack(
     anchor_base,
     anchor_records,
     anchor_crc,
+    has_chain,
+    chain_first_offset,
+    chain_digest,
   }
   let payload = match
     link.call(
@@ -2467,6 +2593,9 @@ fn PartitionHost::observe_follower(
   anchor_base : Int64,
   anchor_records : Int64,
   anchor_crc : UInt32,
+  has_chain : Bool,
+  chain_first_offset : Int64,
+  chain_digest : UInt32,
 ) -> Result[(Int64, Int64), String] {
   if self.topic != ref.topic || self.partition != ref.partition {
     return Err(
@@ -2493,7 +2622,8 @@ fn PartitionHost::observe_follower(
       )
       return Ok((current.high_watermark, current.log_end_offset))
     }
-    let verified = match self.open_log() {
+    let log = self.open_log()
+    let verified = match log {
       None => false
       Some(log) =>
         match
@@ -2518,6 +2648,29 @@ fn PartitionHost::observe_follower(
         "content anchor mismatch for \{self.label()} replica \{address}: leo \{leo} frame (base \{anchor_base}, records \{anchor_records}, crc \{anchor_crc}) is not this leader's frame; not counted toward the high watermark",
       )
       return Ok((current.high_watermark, current.log_end_offset))
+    }
+    // A matching tail frame is not proof that the whole prefix is the same:
+    // an earlier frame can differ while the last one is identical. When the
+    // sender also supplied its prefix chain digest and the leader can build
+    // its own over the same starting offset, compare those chains too. A
+    // leader that cannot build a chain (compaction holes, different first
+    // offset) falls back to the tail-anchor result above.
+    if has_chain {
+      match log {
+        Some(log) =>
+          match self.chain_digest_at(log, leo) {
+            Some(own_digest) =>
+              if chain_first_offset == self.chain_first &&
+                own_digest != chain_digest {
+                note(
+                  "content chain mismatch for \{self.label()} replica \{address}: prefix digest at leo \{leo} (from \{chain_first_offset}) is not this leader's prefix; not counted toward the high watermark",
+                )
+                return Ok((current.high_watermark, current.log_end_offset))
+              }
+            None => ()
+          }
+        None => ()
+      }
     }
   }
   match ledger.observe(address, leo) {
@@ -3427,6 +3580,9 @@ fn dispatch_data_frame(
           ack.anchor_base,
           ack.anchor_records,
           ack.anchor_crc,
+          ack.has_chain,
+          ack.chain_first_offset,
+          ack.chain_digest,
         ) {
         Ok((hw, leo)) => (@client.CMD_OK, @client.encode_offset_info(hw, leo))
         Err(e) =>

@@ -1280,6 +1280,12 @@ pub(all) struct SyncAck {
   anchor_base : Int64
   anchor_records : Int64
   anchor_crc : UInt32
+  /// Optional second additive tail (after the anchor): the follower's whole
+  /// prefix digest chain at `leo`, starting from `chain_first_offset`. An
+  /// older sender that only wrote the anchor decodes with has_chain=false.
+  has_chain : Bool
+  chain_first_offset : Int64
+  chain_digest : UInt32
 }
 
 ///|
@@ -1293,6 +1299,10 @@ pub fn encode_sync_ack(ack : SyncAck) -> Bytes {
     buf.write_int64_be(ack.anchor_base)
     buf.write_leb128(ack.anchor_records)
     buf.write_uint_be(ack.anchor_crc)
+    if ack.has_chain {
+      buf.write_int64_be(ack.chain_first_offset)
+      buf.write_uint_be(ack.chain_digest)
+    }
   }
   buf.to_bytes()
 }
@@ -1332,6 +1342,9 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
       anchor_base: 0L,
       anchor_records: 0L,
       anchor_crc: 0U,
+      has_chain: false,
+      chain_first_offset: 0L,
+      chain_digest: 0U,
     })
   }
   let anchor_base = match reader.read_i64_be() {
@@ -1346,8 +1359,33 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
     Ok(v) => v
     Err(_) => return Err("truncated content anchor crc")
   }
-  if anchor_base < 0L || anchor_records <= 0L || !reader.is_empty() {
+  if anchor_base < 0L || anchor_records <= 0L {
     return Err("malformed content anchor")
+  }
+  if reader.is_empty() {
+    return Ok(SyncAck::{
+      partition: PartitionRef::{ topic, partition, },
+      from,
+      leo,
+      has_anchor: true,
+      anchor_base,
+      anchor_records,
+      anchor_crc,
+      has_chain: false,
+      chain_first_offset: 0L,
+      chain_digest: 0U,
+    })
+  }
+  let chain_first_offset = match reader.read_i64_be() {
+    Ok(v) => v
+    Err(_) => return Err("truncated content chain first offset")
+  }
+  let chain_digest = match reader.read_u32_be() {
+    Ok(v) => v
+    Err(_) => return Err("truncated content chain digest")
+  }
+  if chain_first_offset < 0L || !reader.is_empty() {
+    return Err("malformed content chain")
   }
   Ok(SyncAck::{
     partition: PartitionRef::{ topic, partition, },
@@ -1357,6 +1395,9 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
     anchor_base,
     anchor_records,
     anchor_crc,
+    has_chain: true,
+    chain_first_offset,
+    chain_digest,
   })
 }
 

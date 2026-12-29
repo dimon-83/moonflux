@@ -465,6 +465,9 @@ pub(all) struct SyncAck {
   anchor_base : Int64
   anchor_records : Int64
   anchor_crc : UInt32
+  has_chain : Bool
+  chain_first_offset : Int64
+  chain_digest : UInt32
 }
 
 #derive(Eq, Show, @debug.Debug)

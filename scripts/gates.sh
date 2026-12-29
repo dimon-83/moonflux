@@ -392,6 +392,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p103-request-rate-limit.sh" scripts/e2e-p103-request-rate-limit.sh
   # per-credential request quota (auth.json max_rps)
   step "e2e-p104-credential-quota.sh" scripts/e2e-p104-credential-quota.sh
+  # prefix digest chain: matching tail anchor + wrong chain is rejected
+  step "e2e-p105-prefix-chain.sh" scripts/e2e-p105-prefix-chain.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

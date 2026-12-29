@@ -25,7 +25,7 @@
 | 能力 | 状态 | 说明与证据 |
 | :--- | :--- | :--- |
 | follower 拉取复制（原始帧搬运，稳态下字节一致） | ⚠️ | `core/replica`；`scripts/e2e-p3-replication.sh`。等长异内容由内容探针检出并回滚（勘误 E1 第一版）。**边界**：无全前缀摘要链；探针每 8 轮比较一帧、回滚到首个检出帧 |
-| 高水位 `HW = min(LEO)`（只前进；未确认不提交读） | ⚠️ | `core/replica_test`；读模式 `--committed`（`e2e-p4-readmodes.sh`）。**已收窄（决策 168）**：SYNC_ACK 可选尾段携带跟随者末帧身份 `(base, count, crc)`，leader 只有在本端同 base 帧身份一致时才把该 LEO 计入 ledger（`observe_follower`）；不一致时水位不前进并记录 `content anchor mismatch`——门禁 `scripts/e2e-p97-content-anchor.sh`（5 腿：分叉尾 LEO=5 的 ACK 被拒，HW 保持 2，探针回滚重拉后收敛到 5）。**边界**：这是末帧锚而非全前缀摘要链（更早的同偏移分叉仍靠探针）；旧发送方无锚尾段时回退数字 LEO（混版升级前不防）；离线副本的陈旧高 LEO 未走 ACK 的路径仍未覆盖 |
+| 高水位 `HW = min(LEO)`（只前进；未确认不提交读） | ⚠️ | `core/replica_test`；读模式 `--committed`（`e2e-p4-readmodes.sh`）。**已收窄（决策 168）**：SYNC_ACK 可选尾段携带跟随者末帧身份 `(base, count, crc)`，leader 只有在本端同 base 帧身份一致时才把该 LEO 计入 ledger（`observe_follower`）；不一致时水位不前进并记录 `content anchor mismatch`——门禁 `scripts/e2e-p97-content-anchor.sh`（5 腿：分叉尾 LEO=5 的 ACK 被拒，HW 保持 2，探针回滚重拉后收敛到 5）。**第二步（决策 175）**：SYNC_ACK 追加 `(chain_first_offset, chain_digest)`；双方同 `first_offset` 且可建链时，leader 比对帧字节 CRC-32C 前缀摘要，不同则记 `content chain mismatch` 且不计入 ledger（末帧锚相同也拒绝）——门禁 `scripts/e2e-p105-prefix-chain.sh`（4 腿：伪造匹配末帧锚但错误链摘要的 ACK 被拒、HW 保持 2；真实 follower 重连后到 7 7）。**边界**：压实空洞/首偏移不同时回退末帧锚（链证明不覆盖压实场景）；旧发送方无锚尾段时回退数字 LEO（混版升级前不防）；无 F4 二分定位与 G5 已提交分歧 fail-closed；离线副本的陈旧高 LEO 未走 ACK 的路径仍未覆盖 |
 | LRS（滞后副本失投票权，追上回归） | ✅ | 同上；语义对标见 compatibility-matrix #15 |
 | 集中提名 + 候选自我提升 + 旧 leader 自降 | ✅ | `scripts/e2e-p3-failover.sh`（含 `kill -9` 记录守恒）；**leader 租约自围栏**（决策 167）：有控制面的节点心跳续租（默认 1000ms），到期后写路径立即拒绝并本地自降，follower 写入按名拒绝并指向 leader；独立节点无租约——`scripts/e2e-p96-leader-lease.sh`（5 腿）。边界：不是 leader epoch，不改变截断语义 |
 | 分区级隔离与逐分区换主 | ✅ | `scripts/e2e-p7-partitions.sh`（隔离/换主腿） |

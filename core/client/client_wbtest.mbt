@@ -360,6 +360,9 @@ test "replication payloads round trip and reject malformed input" {
     anchor_base: 4L,
     anchor_records: 3L,
     anchor_crc: 0x12345678U,
+    has_chain: true,
+    chain_first_offset: 0L,
+    chain_digest: 0xCAFEBABEU,
   }
   match decode_sync_ack(encode_sync_ack(ack)) {
     Ok(decoded) => assert_eq(decoded, ack)
@@ -374,6 +377,9 @@ test "replication payloads round trip and reject malformed input" {
     anchor_base: 0L,
     anchor_records: 0L,
     anchor_crc: 0U,
+    has_chain: false,
+    chain_first_offset: 0L,
+    chain_digest: 0U,
   }
   match decode_sync_ack(encode_sync_ack(plain)) {
     Ok(decoded) => assert_eq(decoded, plain)
@@ -390,6 +396,9 @@ test "replication payloads round trip and reject malformed input" {
         anchor_base: 0L,
         anchor_records: 0L,
         anchor_crc: 0U,
+        has_chain: false,
+        chain_first_offset: 0L,
+        chain_digest: 0U,
       }),
     )
     is Err(_),
