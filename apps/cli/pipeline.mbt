@@ -3169,7 +3169,6 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       })
       let detail : Map[String, Json] = {}
       detail["revision"] = Json::number(revision.to_double())
-      detail["data_dir"] = Json::string(data_dir)
       detail["source"] = Json::string(source_kind_text(applied.spec.source))
       // the run-start record's OFFSET is the run's id: derived from the log,
       // never from a clock (two runs in the same millisecond stay distinct,

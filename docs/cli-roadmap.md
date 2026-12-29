@@ -207,6 +207,11 @@
 - 采样先尊重 W3C sampled 位，再按 traceId CRC-32C 做确定性百分比；0/100 精确。导出在 sink 与状态提交之后；collector 非 2xx/传输错误只警告一次，不使批次失败。非法参数（单独采样 flag、越界、timeout≤0、https/非法 URL）启动即拒。
 - 门禁 `scripts/e2e-p128-otlp-export.sh`（4 腿）；README 决策 214。边界：仅 pipeline run、OTLP/HTTP JSON + 明文 http、非逐记录/逐算子 span、失败不重试、无 gRPC/TLS/Jaeger 原生端点或集中日志。
 
+#### 3.3.11 落地回填（2026-12-30，run 列表 --wide 与宿主字段脱敏）
+
+- `run list --remote host:port [--wide]`：普通输出不变；`--wide` 在每行末尾追加 `address=…` 与 `data_dir=…`。tenant-bound 读者从服务端收到的这两个字段为空，因此 `--wide` 只对 global root/未绑定 tenant 的凭据显示真实宿主信息。
+- run 的 `run-start` 事件不再写 `data_dir`（保留 `revision`/`source`）；`mfs_probe.py --decode runs` 可独立解码 CMD_RUN_LIST。门禁 `scripts/e2e-p129-run-fields-isolation.sh`（3 腿）；README 决策 215。边界：读面脱敏而非报告值前缀校验；pid 与组内 member id 仍未按租户隔离。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

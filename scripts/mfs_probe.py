@@ -27,6 +27,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import socket
 import ssl
 import sys
@@ -139,6 +140,60 @@ def decode_error(payload: bytes) -> tuple[int, str]:
     return code, payload[4:].decode(errors="replace")
 
 
+def read_field(data: bytes, offset: int) -> tuple[str, int]:
+    length, offset = read_uleb128(data, offset)
+    end = offset + length
+    if end > len(data):
+        raise ValueError("truncated field")
+    return data[offset:end].decode(errors="replace"), end
+
+
+def decode_runs(payload: bytes) -> list[dict]:
+    """The CMD_RUN_LIST reply as `encode_runs` writes it, decoded without
+    using the MoonBit client so a gate can inspect fields the CLI does not
+    print."""
+    count, offset = read_uleb128(payload, 0)
+    runs = []
+    for _ in range(count):
+        size, offset = read_uleb128(payload, offset)
+        end = offset + size
+        if end > len(payload):
+            raise ValueError("truncated run record")
+        record = payload[offset:end]
+        offset = end
+        pos = 0
+        run_id, pos = read_field(record, pos)
+        task, pos = read_field(record, pos)
+        revision, pos = read_uleb128(record, pos)
+        address, pos = read_field(record, pos)
+        pid, pos = read_uleb128(record, pos)
+        data_dir, pos = read_field(record, pos)
+        wire_progress, pos = read_uleb128(record, pos)
+        if pos >= len(record):
+            raise ValueError("truncated stopped flag")
+        stopped = record[pos] != 0
+        pos += 1
+        state, pos = read_field(record, pos)
+        if pos != len(record):
+            raise ValueError("trailing bytes in a run record")
+        runs.append(
+            {
+                "id": run_id,
+                "task": task,
+                "revision": revision,
+                "address": address,
+                "pid": pid,
+                "data_dir": data_dir,
+                "progress": -1 if wire_progress == 0 else wire_progress - 1,
+                "stopped": stopped,
+                "state": state,
+            }
+        )
+    if offset != len(payload):
+        raise ValueError("trailing bytes after the run table")
+    return runs
+
+
 def connect(addr: str, tls_ca: str | None, tls_cert: str | None, tls_key: str | None):
     host, port_text = addr.rsplit(":", 1)
     raw = socket.create_connection((host, int(port_text)), timeout=5)
@@ -165,6 +220,11 @@ def main() -> int:
     )
     parser.add_argument("--raw-reply", action="store_true",
                         help="print the reply payload as hex")
+    parser.add_argument(
+        "--decode",
+        choices=["runs"],
+        help="decode the reply instead of printing it as text (runs: CMD_RUN_LIST)",
+    )
     parser.add_argument("--tls-ca")
     parser.add_argument("--tls-cert")
     parser.add_argument("--tls-key")
@@ -234,6 +294,13 @@ def main() -> int:
         code, message = decode_error(reply)
         print(f"REFUSED {code}: {message}")
         return 10
+    if args.decode == "runs":
+        try:
+            print(json.dumps(decode_runs(reply), ensure_ascii=False))
+        except ValueError as error:
+            print(f"decode runs: {error}")
+            return 6
+        return 0
     if args.raw_reply:
         print(f"OK cmd={cmd} payload={reply.hex()}")
     else:

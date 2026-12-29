@@ -328,7 +328,10 @@ fn run_state_text(state : RunState) -> String {
 ///|
 /// One tab-separated line per run (the shape `topic list` uses, so `cut -f1`
 /// and `grep '^id'` work in a gate).
-fn run_list_lines(records : Array[@client.RunRecord]) -> Array[String] {
+fn run_list_lines(
+  records : Array[@client.RunRecord],
+  wide : Bool,
+) -> Array[String] {
   let out : Array[String] = []
   for record in records {
     let progress = if record.progress < 0L {
@@ -336,9 +339,12 @@ fn run_list_lines(records : Array[@client.RunRecord]) -> Array[String] {
     } else {
       record.progress.to_string()
     }
-    out.push(
-      "\{record.id}\ttask=\{record.task}\tstate=\{record.state}\trevision=\{record.revision}\tpid=\{record.pid}\tprogress=\{progress}",
-    )
+    let line = if wide {
+      "\{record.id}\ttask=\{record.task}\tstate=\{record.state}\trevision=\{record.revision}\tpid=\{record.pid}\tprogress=\{progress}\taddress=\{record.address}\tdata_dir=\{record.data_dir}"
+    } else {
+      "\{record.id}\ttask=\{record.task}\tstate=\{record.state}\trevision=\{record.revision}\tpid=\{record.pid}\tprogress=\{progress}"
+    }
+    out.push(line)
   }
   out
 }

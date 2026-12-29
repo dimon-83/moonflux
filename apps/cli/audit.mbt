@@ -291,6 +291,38 @@ fn tenant_run_allowed(
 }
 
 ///|
+/// One run row as a reader may see it. The run table also carries the host
+/// address and data directory; those are infrastructure details, so a
+/// tenant-bound reader sees the row with both blanked. The global root (and
+/// an unscoped credential) keeps the full record. This is a read-side
+/// boundary: the report path still checks the tenant's run/task prefixes, not
+/// these two fields.
+fn tenant_visible_run(
+  identity : @auth.Identity?,
+  record : @client.RunRecord,
+) -> @client.RunRecord {
+  match identity {
+    Some(identity) =>
+      if identity.tenant.length() > 0 {
+        @client.RunRecord::{
+          id: record.id,
+          task: record.task,
+          revision: record.revision,
+          address: "",
+          pid: record.pid,
+          data_dir: "",
+          progress: record.progress,
+          stopped: record.stopped,
+          state: record.state,
+        }
+      } else {
+        record
+      }
+    None => record
+  }
+}
+
+///|
 /// The tenant boundary for a run report. The id and task are two independent
 /// checks: a matching task cannot smuggle an id from another namespace.
 fn authorize_tenant_run(

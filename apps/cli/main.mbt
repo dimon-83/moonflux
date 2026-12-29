@@ -113,7 +113,7 @@ fn usage() -> Unit {
     "  pipeline apply|plan|run|list|delete -f spec.json ... (run: --metrics-listen host:port, --alert-rules FILE, --otlp-endpoint URL [--trace-sample 0..100] [--otlp-timeout-ms N])",
   )
   println("  flow     plan|apply|list|run -f flow.json ...")
-  println("  run      list --remote host:port")
+  println("  run      list --remote host:port [--wide]")
   println("  profile  add|list|use|remove ...")
   println("  partition list --topic T --remote host:port")
   println(
@@ -182,7 +182,9 @@ fn flag_is_boolean(name : String) -> Bool {
   name == "status" ||
   // scheduled cron tasks: group sources drain the current HW and exit
   name == "drain" ||
-  name == "json"
+  name == "json" ||
+  // wide run listing: placement columns are a switch, not a value
+  name == "wide"
 }
 
 ///|

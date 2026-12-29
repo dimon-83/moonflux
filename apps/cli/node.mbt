@@ -1561,7 +1561,7 @@ fn dispatch_control_frame(
       let visible : Array[@client.RunRecord] = []
       for record in runs.rows() {
         if tenant_run_allowed(identity, record.id, record.task) {
-          visible.push(record)
+          visible.push(tenant_visible_run(identity, record))
         }
       }
       Ok(@client.encode_runs(visible))

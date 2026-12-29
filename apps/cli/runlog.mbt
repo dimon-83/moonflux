@@ -308,7 +308,7 @@ fn run_list(argv : Array[String]) -> Unit {
     println("no run is reporting to \{addr}")
     cli_exit(0)
   }
-  for line in run_list_lines(runs) {
+  for line in run_list_lines(runs, flags.get("wide") is Some(_)) {
     println(line)
   }
   cli_exit(0)
