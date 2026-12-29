@@ -50,6 +50,194 @@ fn topology_path(data_dir : String) -> String {
 }
 
 ///|
+/// Process-wide pipeline metric state. A `pipeline run` is one pipeline per
+/// process, so the batch counters and the /metrics gauges share one holder;
+/// it is reset when a run starts.
+priv struct PipelineMetricState {
+  mut batches_total : Int64
+  mut records_in_total : Int64
+  mut records_out_total : Int64
+  mut dead_letters_total : Int64
+  mut last_apply_ms : Int64
+  mut last_node_ms : Array[Int64]
+  mut node_count : Int32
+  mut state_keys : Int32
+  mut state_bytes : Int64
+  mut last_watermark_ms : Int64
+  mut watermark_idle_ms : Int64
+  mut batch_seq : Int64
+  mut outbox : Bool
+}
+
+///|
+let pipeline_metric_state : PipelineMetricState = PipelineMetricState::{
+  batches_total: 0L,
+  records_in_total: 0L,
+  records_out_total: 0L,
+  dead_letters_total: 0L,
+  last_apply_ms: 0L,
+  last_node_ms: [],
+  node_count: 0,
+  state_keys: 0,
+  state_bytes: 0L,
+  last_watermark_ms: 0L,
+  watermark_idle_ms: 0L,
+  batch_seq: 0L,
+  outbox: false,
+}
+
+///|
+priv struct PipelineMetricsSurface {
+  mut listener : @net.TcpListener?
+  mut metrics : Metrics?
+  mut health : (() -> Array[(String, Bool)])?
+}
+
+///|
+let pipeline_metrics_surface : PipelineMetricsSurface = PipelineMetricsSurface::{
+  listener: None,
+  metrics: None,
+  health: None,
+}
+
+///|
+fn pipeline_metrics_reset() -> Unit {
+  pipeline_metric_state.batches_total = 0L
+  pipeline_metric_state.records_in_total = 0L
+  pipeline_metric_state.records_out_total = 0L
+  pipeline_metric_state.dead_letters_total = 0L
+  pipeline_metric_state.last_apply_ms = 0L
+  pipeline_metric_state.last_node_ms = []
+  pipeline_metric_state.node_count = 0
+  pipeline_metric_state.state_keys = 0
+  pipeline_metric_state.state_bytes = 0L
+  pipeline_metric_state.last_watermark_ms = 0L
+  pipeline_metric_state.watermark_idle_ms = 0L
+  pipeline_metric_state.batch_seq = 0L
+  pipeline_metric_state.outbox = false
+  pipeline_metrics_surface.listener = None
+  pipeline_metrics_surface.metrics = None
+  pipeline_metrics_surface.health = None
+}
+
+///|
+/// The runner-style surface for a pipeline: `--metrics-listen` is opt-in and
+/// off by default. The announcement goes to stderr because stdout is the data
+/// stream for stdout sinks. Gauges read the live process-wide state; counters
+/// are incremented per batch by `record_telemetry`.
+fn pipeline_metrics_init(
+  flags : Flags,
+  data_dir : String,
+  node_count : Int32,
+) -> Unit {
+  let listener = match
+    open_metrics_listener_announced(flags, data_dir, true, fn(msg) {
+      warn("\{msg}\n")
+    }) {
+    Ok(listener) => listener
+    Err(e) => fail("pipeline metrics: \{e}")
+  }
+  let l = match listener {
+    Some(listener) => listener
+    None => return
+  }
+  let metrics = Metrics::new(now_ms())
+  metrics.inc_by("moonflux_pipeline_batches_total", 0L)
+  metrics.inc_by("moonflux_pipeline_records_in_total", 0L)
+  metrics.inc_by("moonflux_pipeline_records_out_total", 0L)
+  metrics.inc_by("moonflux_pipeline_dead_letters_total", 0L)
+  metrics.gauge("moonflux_pipeline_last_apply_ms", fn() {
+    pipeline_metric_state.last_apply_ms.to_double()
+  })
+  metrics.gauge("moonflux_pipeline_node_count", fn() {
+    pipeline_metric_state.node_count.to_double()
+  })
+  metrics.gauge("moonflux_pipeline_state_keys", fn() {
+    pipeline_metric_state.state_keys.to_double()
+  })
+  metrics.gauge("moonflux_pipeline_state_bytes", fn() {
+    pipeline_metric_state.state_bytes.to_double()
+  })
+  metrics.gauge("moonflux_pipeline_watermark_ms", fn() {
+    pipeline_metric_state.last_watermark_ms.to_double()
+  })
+  metrics.gauge("moonflux_pipeline_watermark_idle_ms", fn() {
+    pipeline_metric_state.watermark_idle_ms.to_double()
+  })
+  metrics.gauge("moonflux_pipeline_batch_seq", fn() {
+    pipeline_metric_state.batch_seq.to_double()
+  })
+  metrics.gauge("moonflux_pipeline_outbox", fn() {
+    if pipeline_metric_state.outbox {
+      1.0
+    } else {
+      0.0
+    }
+  })
+  for i in 0..<node_count {
+    register_pipeline_node_gauge(metrics, i)
+  }
+  pipeline_metrics_surface.listener = Some(l)
+  pipeline_metrics_surface.metrics = Some(metrics)
+  pipeline_metrics_surface.health = Some(fn() { pipeline_health_checks() })
+}
+
+///|
+fn pipeline_node_last_ms(idx : Int32) -> Double {
+  if idx >= 0 && idx < pipeline_metric_state.last_node_ms.length() {
+    pipeline_metric_state.last_node_ms[idx].to_double()
+  } else {
+    0.0
+  }
+}
+
+///|
+fn register_pipeline_node_gauge(metrics : Metrics, idx : Int32) -> Unit {
+  metrics.gauge("moonflux_pipeline_node_last_ms{node=\"\{idx}\"}", fn() {
+    pipeline_node_last_ms(idx)
+  })
+}
+
+///|
+fn pipeline_health_checks() -> Array[(String, Bool)] {
+  let checks : Array[(String, Bool)] = []
+  checks.push(("not_stopping", cli_term_requested() == 0))
+  checks.push(("metrics", true))
+  checks
+}
+
+///|
+/// Serves queued scrapes without waiting: `poll_fds(..., 0, ...)` first, so a
+/// pipeline with no scrape pays one non-blocking poll per loop turn, not the
+/// listener's accept timeout. The same helper the hub and runner use then
+/// reads/writes the HTTP exchange.
+fn pipeline_metrics_poll() -> Unit {
+  match
+    (
+      pipeline_metrics_surface.listener,
+      pipeline_metrics_surface.metrics,
+      pipeline_metrics_surface.health,
+    ) {
+    (Some(listener), Some(metrics), Some(health)) => {
+      let ready = match @net.poll_fds([listener.raw_fd()], 0, false) {
+        Ok(ready) => ready
+        Err(_) => return
+      }
+      if ready.length() == 0 {
+        return
+      }
+      let _ = serve_metrics_connections(
+        listener,
+        Some(metrics),
+        Some(health),
+        4,
+      )
+    }
+    (_, _, _) => ()
+  }
+}
+
+///|
 /// Loads the applied topology, if any. Missing file = never applied.
 /// Corrupt or invalid applied state = fatal (plan cannot trust it).
 fn load_applied(data_dir : String) -> Applied? {
@@ -760,6 +948,7 @@ fn group_source_loop(
   // live run or its group membership: keep saying "still here" in the backoff
   // slices, commit nothing, and let the normal heartbeat own progress.
   delivery.liveness = Some(fn() {
+    pipeline_metrics_poll()
     match session {
       Some(run) => run.touch(now_ms())
       None => ()
@@ -777,6 +966,7 @@ fn group_source_loop(
   // is unused and the loop stays subscribed.
   let drain_bounds : Map[String, Int64] = {}
   while cli_term_requested() == 0 {
+    pipeline_metrics_poll()
     let mut read_any = false
     let rights = pull_extra_rights(extra_sources, extra_done)
     let mut rights_used = false
@@ -1114,6 +1304,7 @@ fn cluster_topic_source_loop(
   }
   let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
   delivery.liveness = Some(fn() {
+    pipeline_metrics_poll()
     match session {
       Some(run) => run.touch(now_ms())
       None => ()
@@ -1122,6 +1313,7 @@ fn cluster_topic_source_loop(
   })
   let extra_done : Map[String, Bool] = {}
   while cli_term_requested() == 0 {
+    pipeline_metrics_poll()
     let rights = pull_extra_rights(extra_sources, extra_done)
     let window = match
       consumer.fetch_partition_window(name, 0, cursor, topic_source_window) {
@@ -1251,6 +1443,7 @@ fn topic_source_loop(
   }
   let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
   delivery.liveness = Some(fn() {
+    pipeline_metrics_poll()
     match session {
       Some(run) => run.touch(now_ms())
       None => ()
@@ -1259,6 +1452,7 @@ fn topic_source_loop(
   })
   let extra_done : Map[String, Bool] = {}
   while true {
+    pipeline_metrics_poll()
     if cli_term_requested() != 0 {
       break
     }
@@ -2468,6 +2662,44 @@ fn BatchDelivery::record_telemetry(
   self.records_in_total += records_in
   self.records_out_total += records_out
   self.dead_letters_total += dead_letters
+  let metrics_on = pipeline_metrics_surface.metrics is Some(_)
+  let need_state = self.telemetry || metrics_on
+  let (state_keys, state_bytes) = if need_state {
+    match self.state {
+      Some(ctx) => (ctx.key_count(), ctx.byte_size())
+      None => (0, 0L)
+    }
+  } else {
+    (0, 0L)
+  }
+  let watermark_idle = match self.applied.spec.watermark_idle_ms {
+    Some(ms) => ms
+    None => 0L
+  }
+  pipeline_metric_state.batches_total = pipeline_metric_state.batches_total + 1L
+  pipeline_metric_state.records_in_total += records_in
+  pipeline_metric_state.records_out_total += records_out
+  pipeline_metric_state.dead_letters_total += dead_letters
+  pipeline_metric_state.last_apply_ms = apply_ms
+  pipeline_metric_state.last_node_ms = node_ms.copy()
+  pipeline_metric_state.node_count = self.chain.length()
+  pipeline_metric_state.state_keys = state_keys
+  pipeline_metric_state.state_bytes = state_bytes
+  pipeline_metric_state.last_watermark_ms = self.last_watermark_ms
+  pipeline_metric_state.watermark_idle_ms = watermark_idle
+  pipeline_metric_state.batch_seq = self.batch_seq
+  pipeline_metric_state.outbox = self.outbox_enabled
+  if metrics_on {
+    match pipeline_metrics_surface.metrics {
+      Some(metrics) => {
+        metrics.inc_by("moonflux_pipeline_batches_total", 1L)
+        metrics.inc_by("moonflux_pipeline_records_in_total", records_in)
+        metrics.inc_by("moonflux_pipeline_records_out_total", records_out)
+        metrics.inc_by("moonflux_pipeline_dead_letters_total", dead_letters)
+      }
+      None => ()
+    }
+  }
   if self.telemetry {
     let node_json = StringBuilder::new()
     node_json.write_string("[")
@@ -2478,14 +2710,6 @@ fn BatchDelivery::record_telemetry(
       node_json.write_string(ms.to_string())
     }
     node_json.write_string("]")
-    let (state_keys, state_bytes) = match self.state {
-      Some(ctx) => (ctx.key_count(), ctx.byte_size())
-      None => (0, 0L)
-    }
-    let watermark_idle = match self.applied.spec.watermark_idle_ms {
-      Some(ms) => ms
-      None => 0L
-    }
     warn(
       "{\"event\":\"pipeline_batch\",\"pipeline\":\"\{self.applied.pipeline}\",\"batch_seq\":\{self.batch_seq},\"records_in\":\{records_in},\"records_out\":\{records_out},\"dead_letters\":\{dead_letters},\"batches_total\":\{self.batches_total},\"records_in_total\":\{self.records_in_total},\"records_out_total\":\{self.records_out_total},\"dead_letters_total\":\{self.dead_letters_total},\"outbox\":\{if self.outbox_enabled { "true" } else { "false" }},\"apply_ms\":\{apply_ms},\"node_ms\":\{node_json.to_string()},\"node_count\":\{self.chain.length()},\"state_keys\":\{state_keys},\"state_bytes\":\{state_bytes},\"watermark_ms\":\{self.last_watermark_ms},\"watermark_idle_ms\":\{watermark_idle}}\n",
     )
@@ -2768,6 +2992,7 @@ fn BatchDelivery::maybe_idle_watermark(
 ///|
 fn pipeline_run(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  pipeline_metrics_reset()
   // SIGTERM/SIGINT is a GRACEFUL stop, not a kill: both loops below notice the
   // flag, fall out, and write run-stop + the stopped report — so a supervisor's
   // `task stop` ends the run as "stopped", while a SIGKILL leaves it to be
@@ -2827,6 +3052,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       Err(e) => fail("transform rejected: \{e}")
     }
   }
+  pipeline_metrics_init(flags, data_dir, chain.length())
   // 1. source: pull until it is exhausted (P19). A one-shot source
   //    yields its records once and then says so; a subscription source
   //    says `Quiet` while it waits, and this loop keeps serving it —
@@ -3159,6 +3385,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   }
   let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
   delivery.liveness = Some(fn() {
+    pipeline_metrics_poll()
     match session {
       Some(run) => run.touch(now_ms())
       None => ()
@@ -3170,6 +3397,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   let source_retry = RetryState::new()
   let mut main_done = false
   while true {
+    pipeline_metrics_poll()
     if cli_term_requested() != 0 {
       break
     }

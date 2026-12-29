@@ -499,6 +499,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p115-tenant-topic-prefix.sh" scripts/e2e-p115-tenant-topic-prefix.sh
   # per-batch operator telemetry: node timings, state size, watermark gauge
   step "e2e-p116-operator-telemetry.sh" scripts/e2e-p116-operator-telemetry.sh
+  # pipeline run's own scrapeable /metrics + /healthz surface
+  step "e2e-p117-pipeline-metrics.sh" scripts/e2e-p117-pipeline-metrics.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

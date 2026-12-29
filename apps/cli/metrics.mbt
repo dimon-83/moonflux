@@ -249,6 +249,21 @@ pub fn open_metrics_listener(
   data_dir : String,
   auth_on : Bool,
 ) -> Result[@net.TcpListener?, String] {
+  open_metrics_listener_announced(flags, data_dir, auth_on, fn(msg) {
+    note(msg)
+  })
+}
+
+///|
+/// The same bind, with the "metrics on ..." announcement routed by the caller.
+/// A server announces it on stdout; `pipeline run` must send it to stderr
+/// because its stdout is the data stream for stdout sinks.
+pub fn open_metrics_listener_announced(
+  flags : Flags,
+  data_dir : String,
+  auth_on : Bool,
+  announce : (String) -> Unit,
+) -> Result[@net.TcpListener?, String] {
   match flags.get("metrics-listen") {
     None => Ok(None)
     Some(addr) => {
@@ -268,7 +283,7 @@ pub fn open_metrics_listener(
         Ok(_) => ()
         Err(e) => return Err("metrics accept timeout: \{e}")
       }
-      note(
+      announce(
         "metrics on http://\{host}:\{actual}/metrics and /healthz (unauthenticated by design)",
       )
       if auth_on && !is_loopback_host(host) {

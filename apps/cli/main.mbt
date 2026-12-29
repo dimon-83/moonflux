@@ -109,7 +109,9 @@ fn usage() -> Unit {
   println("  group    list|describe|commit --remote host:port ...")
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
-  println("  pipeline apply|plan|run|list|delete -f spec.json ...")
+  println(
+    "  pipeline apply|plan|run|list|delete -f spec.json ... (run: --metrics-listen host:port)",
+  )
   println("  flow     plan|apply|list|run -f flow.json ...")
   println("  run      list --remote host:port")
   println("  profile  add|list|use|remove ...")
