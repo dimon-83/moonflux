@@ -10,7 +10,12 @@
 #     both records to stdout, and is visible in `run list` (state running);
 #   - `group list` shows the member and at least one committed offset;
 #   - `pipeline apply --remote` publishes a task set and `pipeline list --remote`
-#     reads it back.
+#     reads it back;
+#   - group resilience: a second `--follow` member joins (generation moves),
+#     is killed without leaving and only the silence sweep removes it
+#     (generation moves again, survivor keeps its share), a commit carrying
+#     the previous generation is refused, and one at the current generation
+#     is accepted.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OLD="${1:?usage: scripts/check-mixed-version-runtime.sh <old-cli> [new-cli]}"
@@ -139,6 +144,80 @@ JSON
     *) echo "group list: $g" >&2; cat "$D/run.err" >&2; fail "$name: group grp did not show one member with a commit"; ;;
   esac
 
+  # ---- group resilience across versions: rebalance, fencing, silent sweep ---
+  group_epoch() {
+    "$cli" group describe --name grp --remote "$SC" 2>/dev/null |
+      head -1 | sed -E 's/.*epoch=([0-9]+).*/\1/'
+  }
+  wait_epoch_gt() { # base max-tenths
+    local i=0 e=""
+    while [ "$i" -lt "${2:-150}" ]; do
+      e="$(group_epoch)"
+      case "$e" in
+        ''|*[!0-9]*) ;;
+        *) [ "$e" -gt "$1" ] && return 0 ;;
+      esac
+      sleep 0.1; i=$((i + 1))
+    done
+    return 1
+  }
+  E1="$(group_epoch)"
+  [ -n "$E1" ] || fail "$name: could not read the group generation"
+  # a second member joins and reads with --follow
+  "$cli" consume --topic gin --group grp --member m2 --follow --remote "$SC" \
+    > "$D/m2.out" 2> "$D/m2.err" & M2_PID=$!; PIDS="$PIDS $M2_PID"
+  local two=no g2=""
+  for _ in $(seq 1 150); do
+    g2="$("$cli" group list --remote "$SC" 2>/dev/null | awk '$1 == "grp"')"
+    case "$g2" in *"members=2"*) two=yes; break ;; esac
+    sleep 0.1
+  done
+  [ "$two" = "yes" ] ||
+    { echo "group list: $g2" >&2; cat "$D/m2.err" >&2; fail "$name: a second member never joined the group"; }
+  wait_epoch_gt "$E1" 150 ||
+    { echo "epoch: $(group_epoch) (was $E1)" >&2; fail "$name: joining a member did not advance the group generation"; }
+  E2="$(group_epoch)"
+  # KILL the second member: it never sent a leave, so only the silence sweep
+  # can remove it and hand its share back to the survivor.
+  kill -9 "$M2_PID" 2>/dev/null || true
+  wait "$M2_PID" 2>/dev/null || true
+  PIDS="$(echo "$PIDS" | tr ' ' '\n' | grep -v "^$M2_PID$" | tr '\n' ' ')"
+  local swept=no g3=""
+  for _ in $(seq 1 200); do
+    g3="$("$cli" group list --remote "$SC" 2>/dev/null | awk '$1 == "grp"')"
+    case "$g3" in
+      *"members=1"*)
+        [ "$(group_epoch)" -gt "$E2" ] && { swept=yes; break; } ;;
+    esac
+    sleep 0.1
+  done
+  [ "$swept" = "yes" ] ||
+    { echo "group list: $g3 epoch=$(group_epoch) (after join $E2)" >&2; cat "$D/m2.err" >&2; fail "$name: the silent member was not swept with a new generation"; }
+  E3="$(group_epoch)"
+  [ "$E3" -gt "$E2" ] || fail "$name: the sweep did not advance the group generation"
+  local survivor="" committed=""
+  "$cli" group describe --name grp --remote "$SC" > "$D/desc.txt" 2>&1 ||
+    { cat "$D/desc.txt" >&2; fail "$name: group describe failed after the sweep"; }
+  if grep -q "member m2" "$D/desc.txt"; then
+    cat "$D/desc.txt" >&2; fail "$name: the swept member is still described"
+  fi
+  survivor="$(grep '^  member ' "$D/desc.txt" | head -1 | awk '{print $2}')"
+  committed="$(grep 'committed=' "$D/desc.txt" | head -1 | sed -E 's/.*committed=([0-9]+).*/\1/')"
+  [ -n "$survivor" ] && [ -n "$committed" ] ||
+    { cat "$D/desc.txt" >&2; fail "$name: could not read the survivor or its committed offset"; }
+  if "$cli" group commit --group grp --member "$survivor" --topic gin \
+      --partition 0 --offset "$committed" --epoch "$E2" --remote "$SC" \
+      > "$D/stale.out" 2>&1; then
+    cat "$D/stale.out" >&2
+    fail "$name: a commit from the previous generation was accepted"
+  fi
+  grep -qi "epoch" "$D/stale.out" ||
+    { cat "$D/stale.out" >&2; fail "$name: the stale-generation refusal did not mention the generation"; }
+  "$cli" group commit --group grp --member "$survivor" --topic gin \
+    --partition 0 --offset "$committed" --epoch "$E3" --remote "$SC" \
+    > "$D/fresh.out" 2>&1 ||
+    { cat "$D/fresh.out" >&2; fail "$name: a commit from the current generation was refused"; }
+
   # Stop the run gracefully, then exercise the task-set apply/list surface.
   kill -TERM "$RUN_PID" 2>/dev/null || true
   wait "$RUN_PID" 2>/dev/null || true
@@ -156,7 +235,7 @@ JSON
     { cat "$D/list.out" >&2; fail "$name: pipeline list lacks the applied task"; }
 
   stop_cluster
-  pass "$name: group source delivered, run registered, group committed, task set applied and listed"
+  pass "$name: group delivered/committed, member join+sweep moved the generation, stale commit fenced, run registered, task set applied and listed"
 }
 
 run_scenario "new-sc+new-spu/old-cli" "$NEW" "$NEW" "$OLD"
