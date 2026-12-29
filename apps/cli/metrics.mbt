@@ -282,6 +282,89 @@ pub fn open_metrics_listener(
 }
 
 ///|
+/// How long a metrics client has to finish its request line. Small: this is a
+/// scrape, not a data transfer, and the deadline is the whole reason a stalled
+/// peer cannot cost the loop (P13's rule applied to a new listener).
+const METRICS_READ_DEADLINE_MS : Int32 = 250
+
+///|
+/// Reads an HTTP request line (enough to route: method and path). Headers and
+/// bodies are not parsed — a scrape sends neither, and parsing what nobody
+/// sends is how a surface grows a second state machine.
+fn read_http_request(stream : @net.TcpStream) -> String {
+  let buf : FixedArray[Byte] = FixedArray::make(1024, b'\x00')
+  let out = StringBuilder::new()
+  let mut chars = 0
+  for _ in 0..<4 {
+    let n = match stream.recv(buf, 1024) {
+      Ok(n) => n
+      Err(_) => 0
+    }
+    if n <= 0 {
+      break
+    }
+    for i in 0..<n {
+      let byte = buf[i]
+      if byte == b'\n' {
+        return out.to_string()
+      }
+      out.write_char(byte.to_char())
+      chars = chars + 1
+    }
+    if chars >= 512 {
+      break
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// Serves up to `per_round` queued scrapes on a metrics listener and returns
+/// how many were answered. The hub's poll loop and the runner's loop share
+/// this: the read deadline + HTTP/1.0 close discipline exists once, not once
+/// per process. `metrics`/`checks` are optional so a listener without data
+/// answers 503 instead of pretending to be healthy.
+pub fn serve_metrics_connections(
+  listener : @net.TcpListener,
+  metrics : Metrics?,
+  checks : (() -> Array[(String, Bool)])?,
+  per_round : Int32,
+) -> Int32 {
+  let mut served = 0
+  while served < per_round {
+    match listener.accept() {
+      Ok(stream) => {
+        served = served + 1
+        // A peer that sends bytes WITHOUT a newline must not hold the loop:
+        // measured — a client that sent `MFS...` and stopped got no reply at
+        // all, because the second recv blocked inside the event loop. The
+        // read deadline is what turns that into a 400, exactly like the
+        // handshake deadline does for a silent TLS peer (P13).
+        match stream.set_recv_timeout_ms(METRICS_READ_DEADLINE_MS) {
+          Ok(_) => ()
+          Err(_) => ()
+        }
+        let request = read_http_request(stream)
+        let now = @env.now().reinterpret_as_int64()
+        let (status, content_type, body) = match (metrics, checks) {
+          (Some(m), Some(c)) => answer_metrics_request(request, m, now, c)
+          (_, _) =>
+            (503, "text/plain", "metrics are not configured on this server\n")
+        }
+        let response = http_response(status, content_type, body)
+        match stream.send_all(@utf8.encode(response)) {
+          Ok(_) => ()
+          Err(e) => note("metrics: write: \{e}")
+        }
+        let _ = stream.close()
+      }
+      Err(_) => break
+    }
+  }
+  served
+}
+
+///|
 /// The counters and gauges every server starts with. Gauges are closures read
 /// at scrape time, so they cannot drift from the state they describe.
 pub fn server_metrics(

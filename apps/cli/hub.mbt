@@ -618,83 +618,19 @@ fn ConnectionHub::serve_metrics(self : ConnectionHub) -> Unit {
     Some(listener) => listener
     None => return
   }
-  let mut served = 0
-  while served < METRICS_PER_ROUND {
-    match listener.accept() {
-      Ok(stream) => {
-        served = served + 1
-        // A peer that sends bytes WITHOUT a newline must not hold the loop:
-        // measured — a client that sent `MFS...` and stopped got no reply at
-        // all, because the second recv blocked inside the event loop. The
-        // read deadline is what turns that into a 400, exactly like the
-        // handshake deadline does for a silent TLS peer (P13).
-        match stream.set_recv_timeout_ms(METRICS_READ_DEADLINE_MS) {
-          Ok(_) => ()
-          Err(_) => ()
-        }
-        let request = read_http_request(stream)
-        let now = @env.now().reinterpret_as_int64()
-        let (status, content_type, body) = match (self.metrics, self.health) {
-          (Some(metrics), Some(health)) =>
-            answer_metrics_request(request, metrics, now, health)
-          (_, _) =>
-            (503, "text/plain", "metrics are not configured on this server\n")
-        }
-        let response = http_response(status, content_type, body)
-        let bytes = @utf8.encode(response)
-        match stream.send_all(bytes) {
-          Ok(_) => ()
-          Err(e) => note("metrics: write: \{e}")
-        }
-        let _ = stream.close()
-      }
-      Err(_) => break
-    }
-  }
+  let _ = serve_metrics_connections(
+    listener,
+    self.metrics,
+    self.health,
+    METRICS_PER_ROUND,
+  )
 }
-
-///|
-/// How long a metrics client has to finish its request line. Small: this is a
-/// scrape, not a data transfer, and the deadline is the whole reason a
-/// stalled peer cannot cost the loop (P13's rule, applied to a new listener).
-const METRICS_READ_DEADLINE_MS : Int32 = 250
 
 ///|
 /// How many scrapes one round will answer. Small: an operator scraping every
 /// second is one connection, and a fleet of them must not be able to turn the
 /// data plane's loop into a metrics server.
 const METRICS_PER_ROUND : Int32 = 4
-
-///|
-/// Reads an HTTP request line (enough to route: method and path). Headers and
-/// bodies are not parsed — a scrape sends neither, and parsing what nobody
-/// sends is how a surface grows a second state machine.
-fn read_http_request(stream : @net.TcpStream) -> String {
-  let buf : FixedArray[Byte] = FixedArray::make(1024, b'\x00')
-  let out = StringBuilder::new()
-  let mut chars = 0
-  for _ in 0..<4 {
-    let n = match stream.recv(buf, 1024) {
-      Ok(n) => n
-      Err(_) => 0
-    }
-    if n <= 0 {
-      break
-    }
-    for i in 0..<n {
-      let byte = buf[i]
-      if byte == b'\n' {
-        return out.to_string()
-      }
-      out.write_char(byte.to_char())
-      chars = chars + 1
-    }
-    if chars >= 512 {
-      break
-    }
-  }
-  out.to_string()
-}
 
 ///|
 /// Accepts every queued connection, none more. The listener's own

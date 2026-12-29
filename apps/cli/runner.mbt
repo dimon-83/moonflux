@@ -373,6 +373,24 @@ fn runner_limit_flag(flags : Flags, name : String) -> Int32 {
 }
 
 ///|
+/// How many scrapes one runner loop iteration answers. The loop sleeps 50ms,
+/// so this bounds work per iteration — a scrape cannot turn the supervisor
+/// into a metrics server.
+const RUNNER_METRICS_PER_ROUND : Int32 = 4
+
+///|
+/// The runner's `/healthz` checks are real reads: the task document must load
+/// and the supervisor must not be stopping. A worker with no pinned tasks is
+/// legitimately idle, not unhealthy.
+fn runner_health_checks(data_dir : String) -> Array[(String, Bool)] {
+  let checks : Array[(String, Bool)] = []
+  checks.push(("task_set", try_load_task_set(data_dir) is Ok(_)))
+  checks.push(("not_stopping", cli_term_requested() == 0))
+  checks.push(("metrics", true))
+  checks
+}
+
+///|
 fn cmd_runner(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   // Resource limits apply to every spawned task child (in the forked child,
@@ -489,6 +507,33 @@ fn cmd_runner(argv : Array[String]) -> Unit {
   // it if this runner dies.
   let sched_states : Map[String, ScheduleState] = {}
   let sched_locks : Map[String, @fs.File] = {}
+  // Observability for the supervisor itself: the same HTTP surface serve/sc/
+  // spu expose (P35), on its own port and off unless --metrics-listen asks for
+  // it. Gauges are closures over the live children/scheduler maps, so a scrape
+  // cannot report a count the runner itself no longer believes.
+  let metrics = Metrics::new(@env.now().reinterpret_as_int64())
+  let runner_tasks = Ref::new(set.tasks.length())
+  metrics.gauge("moonflux_runner_tasks", fn() { runner_tasks.val.to_double() })
+  metrics.gauge("moonflux_runner_children", fn() {
+    let mut n = 0
+    for c in children {
+      if c.pid > 0 {
+        n = n + 1
+      }
+    }
+    n.to_double()
+  })
+  metrics.gauge("moonflux_runner_scheduled_tasks", fn() {
+    let mut n = 0
+    for _k, _v in sched_states {
+      n = n + 1
+    }
+    n.to_double()
+  })
+  let metrics_listener = match open_metrics_listener(flags, data_dir, false) {
+    Ok(listener) => listener
+    Err(e) => fail("runner: \{e}")
+  }
   let startup_now = @env.now().reinterpret_as_int64()
   let startup_minute = cron_minute_of(startup_now)
   for task in set.tasks {
@@ -520,6 +565,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                 let n = cron_count_matches(cron, prev + 1L, startup_minute - 1L)
                 if n > 0L {
                   st.missed = st.missed + n
+                  metrics.inc_by("moonflux_runner_missed_ticks_total", n)
                   let line = "runner: \{task.name} missed \{n} scheduled tick(s) while the runner was not scheduling (last seen minute \{prev})"
                   warn("\{line}\n")
                   append_runner_log(data_dir, task.name, line)
@@ -539,6 +585,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
           if pid <= 0 {
             fail("runner: could not spawn task \{task.name}")
           }
+          metrics.inc("moonflux_runner_spawns_total")
           warn("runner: started \{task.name} (pid \{pid})\n")
           children.push(Child::{
             name: task.name,
@@ -625,6 +672,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
         }
       }
       let current = load_task_set(data_dir)
+      runner_tasks.val = current.tasks.length()
       let desired = desired_names(current, placement, worker, want)
       let minute = cron_minute_of(now_ms)
       for i in 0..<children.length() {
@@ -708,6 +756,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                     let n = cron_count_matches(cron, prev + 1L, minute - 1L)
                     if n > 0L {
                       st.missed = st.missed + n
+                      metrics.inc_by("moonflux_runner_missed_ticks_total", n)
                       let line = "runner: \{task.name} missed \{n} scheduled tick(s) since minute \{prev}"
                       warn("\{line}\n")
                       append_runner_log(data_dir, task.name, line)
@@ -741,6 +790,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
               st.last_minute = Some(minute)
               if !lock_held {
                 st.skipped = st.skipped + 1L
+                metrics.inc("moonflux_runner_skipped_ticks_total")
                 sched_states[task.name] = st
                 let _ = save_schedule_state(data_dir, task.name, st)
                 let line = "runner: \{task.name} skipped: schedule lock held by another runner (schedule \{expr})"
@@ -787,6 +837,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                     }
                     if active >= max {
                       st.skipped = st.skipped + 1L
+                      metrics.inc("moonflux_runner_skipped_ticks_total")
                       sched_states[task.name] = st
                       let _ = save_schedule_state(data_dir, task.name, st)
                       let line = "runner: \{task.name} skipped: \{active} run(s) active, max_concurrent=\{max} (schedule \{expr})"
@@ -797,6 +848,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                   }
                   _ => {
                     st.skipped = st.skipped + 1L
+                    metrics.inc("moonflux_runner_skipped_ticks_total")
                     sched_states[task.name] = st
                     let _ = save_schedule_state(data_dir, task.name, st)
                     let line = "runner: \{task.name} skipped: previous run still active (schedule \{expr})"
@@ -823,6 +875,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                   true,
                 )
                 if pid >= 0 {
+                  metrics.inc("moonflux_runner_spawns_total")
                   warn("runner: started \{task.name} (pid \{pid})\n")
                   record_scheduled_child(
                     children,
@@ -867,6 +920,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                   false,
                 )
                 if pid >= 0 {
+                  metrics.inc("moonflux_runner_spawns_total")
                   warn("runner: started \{task.name} (pid \{pid})\n")
                   let mut reused = false
                   for i = 0; i < children.length(); i = i + 1 {
@@ -945,6 +999,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                 true,
               )
               if pid >= 0 {
+                metrics.inc("moonflux_runner_spawns_total")
                 warn("runner: started queued \{task.name} (pid \{pid})\n")
                 record_scheduled_child(
                   children,
@@ -981,6 +1036,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
         c.timeout_ms > 0L &&
         loop_now - c.started_ms >= c.timeout_ms {
         let line = "runner: \{c.name} timed out after \{c.timeout_ms} ms; sending SIGTERM (pid \{c.pid})"
+        metrics.inc("moonflux_runner_timeouts_total")
         warn("\{line}\n")
         append_runner_log(data_dir, c.name, line)
         let _ = cli_kill(c.pid, 15)
@@ -1043,6 +1099,8 @@ fn cmd_runner(argv : Array[String]) -> Unit {
         } else if c.schedule is None && should_restart(c.restart, code) {
           let pid = spawn_task(cli, c.name, data_dir, control, link, false)
           if pid > 0 {
+            metrics.inc("moonflux_runner_spawns_total")
+            metrics.inc("moonflux_runner_restarts_total")
             warn("runner: \{c.name} exited (\{code}), restarted (pid \{pid})\n")
             children[i] = Child::{
               name: c.name,
@@ -1094,6 +1152,20 @@ fn cmd_runner(argv : Array[String]) -> Unit {
           }
         }
       }
+    }
+    // A scrape is served from the supervisor loop so a stalled metrics client
+    // cannot have its own thread here (the runner's children are the data
+    // path; this loop is what keeps them alive).
+    match metrics_listener {
+      Some(listener) => {
+        let _ = serve_metrics_connections(
+          listener,
+          Some(metrics),
+          Some(fn() { runner_health_checks(data_dir) }),
+          RUNNER_METRICS_PER_ROUND,
+        )
+      }
+      None => ()
     }
     cli_sleep_ms(50)
   }

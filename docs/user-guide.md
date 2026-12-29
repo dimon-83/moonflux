@@ -353,6 +353,8 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 
 `serve` / `sc` / `spu` 共用 `--metrics-listen host:port`：`GET /metrics` 是 `name value` 文本（命令/错误计数标签取自协议闭集，不接受用户数据），`GET /healthz` 返回 200/503。`spu` 额外发布 `moonflux_hosted_partitions`、`moonflux_hosted_leaders`、`moonflux_hosted_log_end`、`moonflux_hosted_committed`、`moonflux_hosted_replication_lag`（按节点汇总，无 topic 标签）；端点默认关闭，非回环地址且开启认证时会警告它无认证。`/metrics` 不含算子级延迟/outbox/watermark 指标，也没有内置告警或分布式追踪。
 
+`runner` 也支持 `--metrics-listen host:port`（决策 191）：`moonflux_runner_tasks`、`moonflux_runner_children`、`moonflux_runner_scheduled_tasks` 三个 gauge，以及 `moonflux_runner_spawns_total`、`moonflux_runner_restarts_total`、`moonflux_runner_timeouts_total`、`moonflux_runner_missed_ticks_total`、`moonflux_runner_skipped_ticks_total` 计数器；`/healthz` 真读任务文档并报告 `task_set`、`not_stopping`、`metrics`。任务名不会出现在指标里（标签不接受用户输入）。
+
 `pipeline run` 在 `MOONFLUX_TELEMETRY=1` 时向 **stderr** 每批输出一行 `pipeline_batch` JSON：`pipeline`、`batch_seq`、`records_in`、`records_out`、`dead_letters`、累计字段与 `outbox`。不设该变量时无额外输出；stdout 永远是数据流（stdout sink 依赖它）。
 
 ### 7.2 控制面备份、恢复与运维边界
