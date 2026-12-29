@@ -39,7 +39,7 @@ scripts/install-release.sh rollback --prefix /opt/moonflux
 - 归档含 `bin/moonflux-bin`、`operators/<pkg>/<artifact>`（`operator list/describe` 通过 wrapper 设置的 `MOONFLUX_OPERATORS_DIR` 找到它们）与 `VERSION`；校验和与归档不一致按名拒绝。
 - 升级保留旧 `releases/<version>`，`current` 是符号链接，回滚只切链接；spec 里显式写 `_build/wasm/...` 的模块路径仍按进程 cwd 解析（安装不重写 spec）。
 - 签名是**可选**的：不给 `--verify-key` 仍可安装，但归档旁存在 `.sig` 时会明确警告 `NOT checked`；给了 `--verify-key` 则缺签名/坏签名/换公钥都按名拒绝且不动 `current`。`.sha256` 只证明与随附摘要一致（两者可一起被替换），签名证明**谁签的**；不提供密钥管理/吊销/时间戳。
-- **未做**：跨版本协议兼容/跨版本滚动升级测试（同版本在线排空见 §3.2）、内置 wasmtime（`libwasmtime` 需宿主提供）。
+- **未做**：完整跨版本协议矩阵与自动滚动升级（手动滚动升级探针见决策 203，认证/双向 TLS 混版探针见决策 206）、内置 wasmtime（`libwasmtime` 需宿主提供）。
 
 ## 2. 五分钟上手：单机管道
 
