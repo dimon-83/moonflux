@@ -28,6 +28,10 @@ pass() { echo "E2E-P52-CONTROL-RECONCILE PASS: $*"; PASS=$((PASS + 1)); }
 cleanup() {
   for pid in $PIDS; do kill -9 "$pid" 2>/dev/null; done
   wait 2>/dev/null
+  # runner children are not in PIDS: after the supervisor is killed they would
+  # keep reconnecting to the next run's SC on the same fixed port and pollute
+  # its run list (measured in a full run). Reap everything under this WORK.
+  GATE_REAP_TARGET="$WORK" "$ROOT/scripts/gate-reap.sh"
   # children may still be flushing their last write when the kill lands; without
   # this the rm races them and prints "Directory not empty" noise
   sleep 0.3
