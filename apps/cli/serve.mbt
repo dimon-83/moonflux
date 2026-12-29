@@ -45,13 +45,14 @@ fn cmd_serve(argv : Array[String]) -> Unit {
   let tls_context = tls_listener(flags)
   let hub = match tls_context {
     None =>
-      ConnectionHub::new(listener, HUB_TICK_MS).with_max_connections(
-        max_connections_flag(flags),
-      )
+      ConnectionHub::new(listener, HUB_TICK_MS)
+      .with_max_connections(max_connections_flag(flags))
+      .with_max_rps(max_rps_flag(flags))
     Some(context) =>
       ConnectionHub::new(listener, HUB_TICK_MS)
       .with_tls(context)
       .with_max_connections(max_connections_flag(flags))
+      .with_max_rps(max_rps_flag(flags))
   }
   // metrics + health (P35): a second SOCKET in the same poll set, not a
   // second thread. Off unless --metrics-listen says otherwise.

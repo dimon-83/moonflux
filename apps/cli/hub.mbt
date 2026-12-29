@@ -173,6 +173,8 @@ pub struct ConnectionHub {
   /// Connections refused at the cap (first refusal and every 1000th are
   /// logged, so an attacker cannot flood the log).
   mut refused_connections : Int64
+  /// Application-frame rate limiter (0 rps = disabled).
+  rate_limiter : RateLimiter
 }
 
 ///|
@@ -192,6 +194,7 @@ pub fn ConnectionHub::new(
     handshake_deadline_ms: HANDSHAKE_DEADLINE_MS,
     max_connections: 0,
     refused_connections: 0L,
+    rate_limiter: RateLimiter::new(),
   }
 }
 
@@ -207,6 +210,76 @@ pub fn ConnectionHub::with_max_connections(
 ) -> ConnectionHub {
   self.max_connections = max_connections
   self
+}
+
+///|
+pub fn ConnectionHub::with_max_rps(
+  self : ConnectionHub,
+  max_rps : Int32,
+) -> ConnectionHub {
+  self.rate_limiter.max_rps = max_rps
+  self
+}
+
+///|
+/// Process-wide token bucket for application frames (after the session
+/// handshake; HELLO/AUTH are not charged). `max_rps <= 0` disables it. One
+/// bucket per server process, not per connection: opening more sockets must
+/// not multiply the request budget — a shed request gets a structured
+/// `ERR_OVERLOADED` reply and leaves the connection open for a retry.
+struct RateLimiter {
+  mut max_rps : Int32
+  mut tokens : Double
+  mut last_ms : Int64
+  mut rejected : Int64
+}
+
+///|
+fn RateLimiter::new() -> RateLimiter {
+  RateLimiter::{ max_rps: 0, tokens: 0.0, last_ms: 0L, rejected: 0L, }
+}
+
+///|
+fn RateLimiter::allow(self : RateLimiter, now : Int64) -> Bool {
+  if self.max_rps <= 0 {
+    return true
+  }
+  let burst = self.max_rps.to_double()
+  if self.last_ms == 0L {
+    self.last_ms = now
+    self.tokens = burst
+  } else {
+    let elapsed = now - self.last_ms
+    if elapsed > 0L {
+      self.tokens = self.tokens + elapsed.to_double() * burst / 1000.0
+      if self.tokens > burst {
+        self.tokens = burst
+      }
+      self.last_ms = now
+    }
+  }
+  if self.tokens >= 1.0 {
+    self.tokens -= 1.0
+    true
+  } else {
+    self.rejected += 1L
+    false
+  }
+}
+
+///|
+/// `--max-rps N`: application-frame rate limit for the hub (default 0 = off).
+/// Non-numeric or negative values are refused by name.
+fn max_rps_flag(flags : Flags) -> Int32 {
+  match flags.get("max-rps") {
+    None => 0
+    Some(text) =>
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
+        Ok(n) if n >= 0 => n
+        _ => fail("--max-rps expects a non-negative integer, got \{text}")
+      }
+  }
 }
 
 ///|
@@ -248,6 +321,7 @@ pub fn ConnectionHub::with_tls(
     handshake_deadline_ms: self.handshake_deadline_ms,
     max_connections: self.max_connections,
     refused_connections: self.refused_connections,
+    rate_limiter: self.rate_limiter,
   }
 }
 
@@ -283,6 +357,7 @@ pub fn ConnectionHub::with_handshake_deadline(
     handshake_deadline_ms: ms,
     max_connections: self.max_connections,
     refused_connections: self.refused_connections,
+    rate_limiter: self.rate_limiter,
   }
 }
 
@@ -638,7 +713,7 @@ pub fn ConnectionHub::poll_once(
     if self.conns[i].phase is Closed || self.conns[i].phase is TlsHandshake {
       continue
     }
-    service(self.conns[i], handler)
+    service(self.conns[i], handler, self.rate_limiter)
   }
   // 4. write replies and drop the dead
   let alive : Array[HubConnection] = []
@@ -739,7 +814,11 @@ fn HubConnection::materialize(self : HubConnection) -> Unit {
 /// buffered. HTTP upgrades and frame sessions both live here, so a
 /// browser and a CLI are served by the same code path from the same
 /// loop.
-fn service(conn : HubConnection, handler : HubHandler) -> Unit {
+fn service(
+  conn : HubConnection,
+  handler : HubHandler,
+  limiter : RateLimiter,
+) -> Unit {
   conn.materialize()
   match conn.phase {
     TlsHandshake =>
@@ -878,6 +957,25 @@ fn service(conn : HubConnection, handler : HubHandler) -> Unit {
           queue(conn, @client.encode_frame_bytes(reply))
           conn.phase = Closed
           return
+        }
+        // Load shedding before the handler: a shed request never touches
+        // storage or auth, and the peer gets a structured retryable error.
+        if !limiter.allow(now_ms()) {
+          if limiter.rejected == 1L || limiter.rejected % 1000L == 0L {
+            note(
+              "request refused at rate limit (\{limiter.max_rps}/s; \{limiter.rejected} shed so far)",
+            )
+          }
+          let reply = @client.Frame::{
+            cmd: @client.CMD_ERR,
+            rid: frame.rid,
+            payload: @client.encode_error(
+              @client.ERR_OVERLOADED,
+              "server is overloaded: request rate limit exceeded (retry later)",
+            ),
+          }
+          queue(conn, @client.encode_frame_bytes(reply))
+          continue
         }
         let reply = (handler.on_frame)(frame, conn.identity)
         queue(conn, @client.encode_frame_bytes(reply))

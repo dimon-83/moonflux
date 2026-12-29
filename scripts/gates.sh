@@ -388,6 +388,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p101-rolling-restart.sh" scripts/e2e-p101-rolling-restart.sh
   # control-plane endpoint list failover (client-side VIP substitute)
   step "e2e-p102-sc-endpoint-failover.sh" scripts/e2e-p102-sc-endpoint-failover.sh
+  # hub-level request rate limit (structured ERR_OVERLOADED shedding)
+  step "e2e-p103-request-rate-limit.sh" scripts/e2e-p103-request-rate-limit.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

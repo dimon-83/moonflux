@@ -177,6 +177,11 @@ pub const ERR_AUTH_REQUIRED = 9
 pub const ERR_FORBIDDEN = 10
 
 ///|
+/// The server is shedding load: the request rate limit was exceeded before
+/// the command reached its handler. Retryable; distinct from auth/role errors.
+pub const ERR_OVERLOADED = 11
+
+///|
 /// Authentication (P12): the credential exchange that happens right
 /// after HELLO/WELCOME, before any command is served. A command, not a
 /// HELLO field: the handshake payload is a *version*, and overloading it

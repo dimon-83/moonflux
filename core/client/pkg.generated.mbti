@@ -100,6 +100,8 @@ pub const ERR_FORBIDDEN : Int32 = 10
 
 pub const ERR_GROUP : Int32 = 8
 
+pub const ERR_OVERLOADED : Int32 = 11
+
 pub const ERR_SEQUENCE : Int32 = 6
 
 pub const ERR_STORAGE : Int32 = 4
