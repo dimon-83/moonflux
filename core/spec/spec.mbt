@@ -109,7 +109,8 @@ pub fn replay_warnings(spec : PipelineSpec) -> Array[String] {
       let replay = from == "beginning" || from.has_prefix("offset:")
       if replay {
         let effect = match spec.sink {
-          HttpSink(_, _, _) => Some("an HTTP sink (a webhook or an API call)")
+          HttpSink(_, _, _, _, _) =>
+            Some("an HTTP sink (a webhook or an API call)")
           MqttSink(_) => Some("an MQTT publish")
           KafkaSink(_) => Some("a Kafka produce")
           _ => None
@@ -547,7 +548,7 @@ pub(all) enum SinkSpec {
   /// HTTP POST sink: url, request headers and the trust anchor for https.
   /// Symmetric with the source because a real alert webhook is https and
   /// authenticates with a header (WeCom/DingTalk/Feishu all do).
-  HttpSink(String, Array[(String, String)], String)
+  HttpSink(String, Array[(String, String)], String, Int32, Int32) // url, headers, ca, breaker_failures, breaker_cooldown_ms (0/0 = off)
   /// Publish each record's value to an MQTT broker topic (P19).
   MqttSink(String)
   /// Publish each batch to a Kafka topic partition (P20).
@@ -1324,6 +1325,83 @@ fn parse_http_ca(
 }
 
 ///|
+/// The optional circuit breaker on an HTTP sink. Both settings travel
+/// together: `breaker_failures` is the consecutive-failure threshold and
+/// `breaker_cooldown_ms` is how long the open circuit refuses new attempts
+/// before one half-open probe. Absent means no breaker (0, 0).
+fn parse_http_breaker(
+  sk : Map[String, Json],
+  errors : Array[SpecError],
+  path : String,
+) -> (Int32, Int32)? {
+  let failures_set = sk.get("breaker_failures") is Some(_)
+  let cooldown_set = sk.get("breaker_cooldown_ms") is Some(_)
+  if !failures_set && !cooldown_set {
+    return Some((0, 0))
+  }
+  if failures_set != cooldown_set {
+    errors.push(SpecError::{
+      path,
+      code: "missing-field",
+      message: "breaker_failures and breaker_cooldown_ms must be set together",
+    })
+    return None
+  }
+  let failures = match sk.get("breaker_failures") {
+    Some(Number(n)) => {
+      let value = n.to_int()
+      if value < 1 || value.to_double() != n {
+        errors.push(SpecError::{
+          path: "\{path}.breaker_failures",
+          code: "bad-value",
+          message: "breaker_failures must be a positive integer",
+        })
+        None
+      } else {
+        Some(value)
+      }
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.breaker_failures",
+        code: "bad-type",
+        message: "breaker_failures must be a number",
+      })
+      None
+    }
+    None => None
+  }
+  let cooldown = match sk.get("breaker_cooldown_ms") {
+    Some(Number(n)) => {
+      let value = n.to_int()
+      if value < 1 || value.to_double() != n {
+        errors.push(SpecError::{
+          path: "\{path}.breaker_cooldown_ms",
+          code: "bad-value",
+          message: "breaker_cooldown_ms must be a positive integer",
+        })
+        None
+      } else {
+        Some(value)
+      }
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.breaker_cooldown_ms",
+        code: "bad-type",
+        message: "breaker_cooldown_ms must be a number",
+      })
+      None
+    }
+    None => None
+  }
+  match (failures, cooldown) {
+    (Some(failures), Some(cooldown)) => Some((failures, cooldown))
+    _ => None
+  }
+}
+
+///|
 /// Request headers for an HTTP source: an object of name -> value.
 ///
 /// The guard that matters is injection: a header value carrying CR or LF ends
@@ -1775,7 +1853,9 @@ fn parse_sink_object(
   reject_unknown_keys(
     "\{path}",
     sk,
-    ["type", "url", "name", "headers", "ca"],
+    [
+      "type", "url", "name", "headers", "ca", "breaker_failures", "breaker_cooldown_ms",
+    ],
     errors,
   )
   match (sk.get("type"), sk.get("url")) {
@@ -1817,8 +1897,13 @@ fn parse_sink_object(
           (
             parse_http_headers(sk, errors, "\{path}.headers"),
             parse_http_ca(sk, errors, "\{path}.ca"),
+            parse_http_breaker(sk, errors, path),
           ) {
-          (Some(headers), Some(ca)) =>
+          (
+            Some(headers),
+            Some(ca),
+            Some((breaker_failures, breaker_cooldown_ms)),
+          ) =>
             // the alarm path is a webhook, and a webhook is https with an
             // auth header — same refusal as the source when the anchor is
             // missing, named where the operator typed it
@@ -1830,7 +1915,11 @@ fn parse_sink_object(
               })
               None
             } else {
-              Some(HttpSink(url, headers, ca))
+              Some(
+                HttpSink(
+                  url, headers, ca, breaker_failures, breaker_cooldown_ms,
+                ),
+              )
             }
           _ => None
         }

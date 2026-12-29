@@ -509,6 +509,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p120-tenant-group-prefix.sh" scripts/e2e-p120-tenant-group-prefix.sh
   # W3C trace context: produce -> record headers -> callout/HTTP-sink egress
   step "e2e-p121-trace-context.sh" scripts/e2e-p121-trace-context.sh
+  # HTTP sink circuit breaker: open after consecutive failures, half-open probe
+  step "e2e-p122-http-sink-breaker.sh" scripts/e2e-p122-http-sink-breaker.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -465,3 +465,28 @@ test "request headers are written into the head" {
   // headers sit between Host and Connection, and the head ends with a blank line
   assert_true(text.contains("X-Trace: abc\r\nConnection: close\r\n\r\n"))
 }
+
+///|
+test "http sink breaker opens, blocks, half-opens and resets" {
+  let breaker = HttpSinkBreaker::new(2, 1000)
+  assert_true(breaker.open_for(0L) is None)
+  breaker.note(false, 10L)
+  assert_eq(breaker.failures, 1)
+  assert_true(breaker.open_for(100L) is None)
+  breaker.note(false, 20L)
+  assert_eq(breaker.failures, 2)
+  assert_eq(breaker.open_for(1019L), Some(1L))
+  // at the deadline the one half-open probe is allowed
+  assert_true(breaker.open_for(1020L) is None)
+  // a failed probe reopens for another cooldown
+  breaker.note(false, 1021L)
+  assert_eq(breaker.open_for(2020L), Some(1L))
+  // a successful probe resets consecutive failures
+  breaker.note(true, 2021L)
+  assert_eq(breaker.failures, 0)
+  assert_true(breaker.open_for(2021L) is None)
+  // zero threshold means the breaker is disabled
+  let off = HttpSinkBreaker::new(0, 0)
+  off.note(false, 0L)
+  assert_true(off.open_for(0L) is None)
+}

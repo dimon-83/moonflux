@@ -130,11 +130,16 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
   }
   let sink_detail = match spec.sink {
     StdoutSink => "stdout sink"
-    HttpSink(url, headers, ca) =>
+    HttpSink(url, headers, ca, breaker_failures, breaker_cooldown_ms) =>
       "http sink: \{url}" +
       (if ca.length() > 0 { " (TLS)" } else { "" }) +
       (if headers.length() > 0 {
         " (+\{headers.length()} request header(s))"
+      } else {
+        ""
+      }) +
+      (if breaker_failures > 0 {
+        " (breaker \{breaker_failures} failures / \{breaker_cooldown_ms} ms)"
       } else {
         ""
       })

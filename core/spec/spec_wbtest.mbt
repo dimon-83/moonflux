@@ -547,7 +547,7 @@ test "https sink needs a ca, and carries headers" {
     ) {
     Ok(spec) =>
       match spec.sink {
-        HttpSink(url, headers, ca) => {
+        HttpSink(url, headers, ca, _, _) => {
           assert_eq(url, "https://hook.example/x")
           assert_eq(ca, "/etc/ca.pem")
           assert_eq(headers.length(), 1)
@@ -578,6 +578,59 @@ test "https sink needs a ca, and carries headers" {
     ) {
     Ok(_) => abort("a CR/LF sink header must be refused")
     Err(_) => ()
+  }
+}
+
+///|
+test "http sink breaker settings travel together and must be positive" {
+  let doc = fn(sink : String) {
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\"," +
+    "\"metadata\":{\"name\":\"s\"},\"spec\":{\"source\":{\"type\":\"stdin\"}," +
+    "\"topic\":{\"name\":\"t\"},\"transforms\":[],\"sink\":" +
+    sink +
+    "}}"
+  }
+  match
+    parse_spec(
+      doc(
+        "{\"type\":\"http\",\"url\":\"http://h/x\"," +
+        "\"breaker_failures\":2,\"breaker_cooldown_ms\":3000}",
+      ),
+    ) {
+    Ok(spec) =>
+      match spec.sink {
+        HttpSink(_, _, _, failures, cooldown) => {
+          assert_eq(failures, 2)
+          assert_eq(cooldown, 3000)
+        }
+        _ => abort("expected an http sink with a breaker")
+      }
+    Err(errors) => abort("a complete breaker should parse: \{errors}")
+  }
+  match
+    parse_spec(
+      doc("{\"type\":\"http\",\"url\":\"http://h/x\",\"breaker_failures\":2}"),
+    ) {
+    Ok(_) => abort("half a breaker configuration must be refused")
+    Err(errors) =>
+      assert_true(
+        "\{errors}".contains(
+          "breaker_failures and breaker_cooldown_ms must be set together",
+        ),
+      )
+  }
+  match
+    parse_spec(
+      doc(
+        "{\"type\":\"http\",\"url\":\"http://h/x\"," +
+        "\"breaker_failures\":0,\"breaker_cooldown_ms\":1000}",
+      ),
+    ) {
+    Ok(_) => abort("a zero failure threshold must be refused")
+    Err(errors) =>
+      assert_true(
+        "\{errors}".contains("breaker_failures must be a positive integer"),
+      )
   }
 }
 

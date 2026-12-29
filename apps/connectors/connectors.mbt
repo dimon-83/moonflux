@@ -371,15 +371,82 @@ fn batch_trace_headers(
 }
 
 ///|
+/// Consecutive-failure circuit breaker for one HTTP sink. It is closed while
+/// failures are below the threshold; once open it refuses attempts until the
+/// cooldown expires, then allows exactly one half-open probe. A 2xx response
+/// closes it; a failed probe reopens it for another cooldown.
+priv struct HttpSinkBreaker {
+  failures_limit : Int32
+  cooldown_ms : Int32
+  mut failures : Int32
+  mut open_until_ms : Int64
+}
+
+///|
+fn HttpSinkBreaker::new(
+  failures_limit : Int32,
+  cooldown_ms : Int32,
+) -> HttpSinkBreaker {
+  HttpSinkBreaker::{
+    failures_limit,
+    cooldown_ms,
+    failures: 0,
+    open_until_ms: 0L,
+  }
+}
+
+///|
+fn HttpSinkBreaker::open_for(self : HttpSinkBreaker, now_ms : Int64) -> Int64? {
+  if self.failures_limit <= 0 {
+    return None
+  }
+  if self.failures >= self.failures_limit && now_ms < self.open_until_ms {
+    return Some(self.open_until_ms - now_ms)
+  }
+  None
+}
+
+///|
+fn HttpSinkBreaker::note(
+  self : HttpSinkBreaker,
+  ok : Bool,
+  now_ms : Int64,
+) -> Unit {
+  if self.failures_limit <= 0 {
+    return
+  }
+  if ok {
+    self.failures = 0
+    self.open_until_ms = 0L
+  } else {
+    if self.failures < self.failures_limit {
+      self.failures += 1
+    }
+    if self.failures >= self.failures_limit {
+      self.open_until_ms = now_ms + self.cooldown_ms.to_int64()
+    }
+  }
+}
+
+///|
 /// HTTP POST sink: newline-joined values in the request body.
 pub fn http_sink(
   url : String,
   headers : Array[(String, String)],
   ca : String,
+  breaker_failures : Int32,
+  breaker_cooldown_ms : Int32,
 ) -> Sink {
+  let breaker = HttpSinkBreaker::new(breaker_failures, breaker_cooldown_ms)
   Sink::{
     name: "http-post:\{url}",
     flush: fn(records) {
+      let now = @env.now().reinterpret_as_int64()
+      match breaker.open_for(now) {
+        Some(remaining) =>
+          return Err("circuit open for \{url}: next probe in \{remaining} ms")
+        None => ()
+      }
       let body = Buffer::Buffer()
       for r in records {
         body.write_bytes(@utf8.encode(value_text(r))[0:0])
@@ -408,8 +475,14 @@ pub fn http_sink(
       }
       let req_headers : Array[(String, String)] = headers + extra
       match http_post(url, body.to_bytes(), req_headers, ca) {
-        Ok(_) => Ok(())
-        Err(e) => Err("POST \{url}: \{e}")
+        Ok(_) => {
+          breaker.note(true, @env.now().reinterpret_as_int64())
+          Ok(())
+        }
+        Err(e) => {
+          breaker.note(false, @env.now().reinterpret_as_int64())
+          Err("POST \{url}: \{e}")
+        }
       }
     },
   }

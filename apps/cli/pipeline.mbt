@@ -1627,7 +1627,12 @@ fn configured_sink(
 ) -> Result[@connectors.Sink, String] {
   match spec_sink {
     StdoutSink => Ok(@connectors.stdout_sink())
-    HttpSink(url, headers, ca) => Ok(@connectors.http_sink(url, headers, ca))
+    HttpSink(url, headers, ca, breaker_failures, breaker_cooldown_ms) =>
+      Ok(
+        @connectors.http_sink(
+          url, headers, ca, breaker_failures, breaker_cooldown_ms,
+        ),
+      )
     MqttSink(url) => Ok(@connectors.mqtt_sink(url))
     KafkaSink(url) => Ok(@connectors.kafka_sink(url))
     TopicSink(name) if cluster_data =>

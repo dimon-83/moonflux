@@ -134,7 +134,7 @@ JSON
 | `spec.dead_letter.topic` | 可选 dead-letter topic；`mbel-record` 的 `on_error:"dead_letter"` 需要它，且必须区别于数据/状态/sink topic |
 | `mbel-record.on_error` | `fail`（缺省，整批失败）或 `dead_letter`（坏记录写 DLQ envelope，好记录继续；`filter=false`/空数组不算错误） |
 | `spec.topic.name` | 主题名（白名单校验，`core/spec::valid_topic_name`） |
-| `spec.sink.type` | `stdout` · `http`（配 `url`） |
+| `spec.sink.type` | `stdout` · `http`（配 `url`；HTTP sink 可选 `breaker_failures` + `breaker_cooldown_ms`，两者必须同时给且为正整数，缺省关闭） |
 
 ## 3. 最小集群：1 控制面 + 2 数据节点
 
@@ -385,7 +385,7 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 
 ### 7.1 指标、健康与结构化遥测
 
-`serve` / `sc` / `spu` 共用 `--max-connections N`（默认 1024，`0` 关闭）：同时打开连接超过上限时新连接在接入 poll 集前被关闭，每第 1000 个拒绝会记录一次 `connection refused at capacity`。它们还共用 `--max-rps N`（默认 0 关闭）：握手之后的应用帧按进程级令牌桶限速，超限时请求不进入 handler，直接返回结构化 `ERR_OVERLOADED`（code 11，可重试），并有限频率记录 `request refused at rate limit`。`--max-rps-reserve N`（默认 0，需要 `--max-rps N>0` 且 N≤max_rps）在同一个桶里预留 N 个令牌：`priority:"high"` 的凭据只需 1 个令牌，其他凭据需要 `1+N` 个，所以 normal 流量不会动用保留额度。这些是进程级保护（优先级不绕过按凭据/租户的配额），不是队列、多级公平调度或熔断器。
+`serve` / `sc` / `spu` 共用 `--max-connections N`（默认 1024，`0` 关闭）：同时打开连接超过上限时新连接在接入 poll 集前被关闭，每第 1000 个拒绝会记录一次 `connection refused at capacity`。它们还共用 `--max-rps N`（默认 0 关闭）：握手之后的应用帧按进程级令牌桶限速，超限时请求不进入 handler，直接返回结构化 `ERR_OVERLOADED`（code 11，可重试），并有限频率记录 `request refused at rate limit`。`--max-rps-reserve N`（默认 0，需要 `--max-rps N>0` 且 N≤max_rps）在同一个桶里预留 N 个令牌：`priority:"high"` 的凭据只需 1 个令牌，其他凭据需要 `1+N` 个，所以 normal 流量不会动用保留额度。这些是进程级保护（优先级不绕过按凭据/租户的配额），不是队列或多级公平调度；HTTP sink 的出站熔断器见本节后部。
 
 `serve` / `sc` / `spu` 共用 `--metrics-listen host:port`：`GET /metrics` 是 `name value` 文本（命令/错误计数标签取自协议闭集，不接受用户数据），`GET /healthz` 返回 200/503。`spu` 额外发布 `moonflux_hosted_partitions`、`moonflux_hosted_leaders`、`moonflux_hosted_log_end`、`moonflux_hosted_committed`、`moonflux_hosted_replication_lag`（按节点汇总，无 topic 标签）；端点默认关闭，非回环地址且开启认证时会警告它无认证。以上服务端 `/metrics` 不含 pipeline 的算子级/状态/watermark 指标（由 `pipeline run --metrics-listen` 自己提供）；没有自动 span 生成/OTLP 导出，W3C trace 上下文头传播见本节末尾。
 
@@ -421,6 +421,8 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 - **边界**：仅 `pipeline run`；按批计数不是时间窗/速率/分位数；没有通知路由（Alertmanager/
   PagerDuty/webhook）、没有外部状态持久化（重启后规则状态归零）；规则名只出现在 stderr 事件里；
   `serve`/`sc`/`spu`/`runner` 仍由外部系统告警。
+
+**HTTP sink 熔断器（决策 208）**：`spec.sink`（`type:"http"`）可选 `breaker_failures` 与 `breaker_cooldown_ms`，两者必须同时给出且为正整数；缺省关闭。每次 flush 失败（HTTP 非 2xx 或传输错误）计入连续失败，达到阈值后打开；冷却窗内的重试不拨号、直接以 `circuit open for <url>: next probe in N ms` 失败；冷却后的第一次尝试是半开探测，2xx 成功清零关闭，失败则重开。批次仍留在 pipeline 的 sink 重试/退避里，恢复后交付。状态在 sink 进程内、重启归零；只覆盖 HTTP sink，不是入站/按租户熔断器，也不作用于 HTTP source、callout、MQTT/Kafka 汇。
 
 **trace 上下文传播（决策 207）**：`produce` 新增 `--traceparent V`、`--tracestate V`、`--baggage V`，把三头写进这次 produce 的每条记录；topic 源原样保留 headers。`traceparent` 只接受 W3C version 00 的 `00-<32 位小写 hex>-<16 位小写 hex>-<2 位小写 hex flags>`（trace/parent 不得全零）；`tracestate`/`baggage` 必须是非空单行值，非法值在 produce 启动时按名拒绝。
 
