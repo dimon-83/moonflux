@@ -888,8 +888,10 @@ fn cmd_sc(argv : Array[String]) -> Unit {
       }
       match (role, last_role) {
         (Active, Some(Active)) => ()
-        (Active, _) =>
+        (Active, _) => {
+          placement.on_active()
           note("this control plane is ACTIVE (epoch \{keeper.epoch.val})")
+        }
         (Standby(holder), Some(Standby(previous))) =>
           if previous != holder {
             note("this control plane is STANDBY; \{holder} holds the lease")
@@ -1017,6 +1019,15 @@ const HOUSEKEEPING_INTERVAL_MS : Int32 = 500
 /// Override with `MOONFLUX_LEADER_LEASE_MS` (200..2500) on hosts with slower
 /// clocks/scheduling; raising it past the promotion path reopens the window.
 const LEADERSHIP_LEASE_MS : Int64 = 1000L
+
+///|
+/// After a control plane becomes ACTIVE (startup or SC-HA takeover), its
+/// node table is empty: every live data node must re-register. Fallback
+/// elections wait this long so a surviving old leader gets its heartbeat in
+/// before it can be mistaken for a dead one and replaced. This only delays
+/// elections after activation; an ordinary leader failure mid-run still
+/// elects as soon as the node table knows the leader is gone.
+const SC_ELECTION_GRACE_MS : Int64 = 2000L
 
 ///|
 /// How long the control plane waits before calling a node offline.
@@ -4233,6 +4244,9 @@ struct PlacementState {
   /// a control-plane restart safely forgets a drain and re-elects the
   /// surviving leader (the node has already stepped down if it saw the view).
   mut draining : Array[(String, Int32)]
+  /// when this control plane last became ACTIVE. Fallback elections are
+  /// deferred for a short grace so live nodes can re-report after takeover.
+  mut active_since_ms : Int64
 }
 
 ///|
@@ -4251,6 +4265,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     reported_offline: [],
     online: [],
     draining: [],
+    active_since_ms: now_ms(),
   }
   // assignments outlive the process: a control-plane restart must not
   // forget where partitions live, or a restart would look like a
@@ -4321,6 +4336,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     reported_offline: [],
     online: [],
     draining,
+    active_since_ms: now_ms(),
   }
 }
 
@@ -4503,6 +4519,14 @@ fn PlacementState::drain_phase(
 ///|
 fn PlacementState::is_draining(self : PlacementState, address : String) -> Bool {
   self.drain_phase(address) >= 0
+}
+
+///|
+/// Marks the moment this control plane became active. The SC-HA loop calls
+/// this on every transition to ACTIVE; a single-sc node gets it at
+/// construction. The node table is empty at that point by construction.
+fn PlacementState::on_active(self : PlacementState) -> Unit {
+  self.active_since_ms = now_ms()
 }
 
 ///|
@@ -4707,8 +4731,26 @@ fn PlacementState::elect_fallen_leaders(
     }
   }
   self.online = online
+  let election_grace = now_ms() - self.active_since_ms < SC_ELECTION_GRACE_MS
   for rs in self.state.partitions {
     let label = "\{rs.partition.topic}[\{rs.partition.index}]"
+    // A nomination whose candidate has gone silent before confirming is
+    // stale: clear it so an old leader can resume (or a new candidate be
+    // offered) instead of hiding the partition forever behind a dead
+    // nominee. A live candidate keeps its offer; the leader view stays ""
+    // until it confirms, so a returning old leader cannot resume beside it.
+    match self.nomination_of(label) {
+      Some(candidate) => {
+        let candidate_online = match table.find_address(candidate) {
+          Some(entry) => entry.online
+          None => false
+        }
+        if !candidate_online {
+          self.clear_nomination(label)
+        }
+      }
+      None => ()
+    }
     let leader_alive = rs.leader.length() > 0 && online.contains(rs.leader)
     let draining = rs.leader.length() > 0 && self.is_draining(rs.leader)
     if leader_alive && !draining {
@@ -4745,6 +4787,11 @@ fn PlacementState::elect_fallen_leaders(
             )
           }
       }
+      continue
+    }
+    // Activation grace: wait for live nodes to re-report before treating a
+    // leader absent from the fresh table as gone.
+    if election_grace {
       continue
     }
     // build the ledger from what the nodes themselves reported, so
@@ -4920,11 +4967,13 @@ fn PlacementState::assignments_for(
       Some(candidate) => candidate
       None => ""
     }
-    // A draining leader is alive but must stop looking like one: reporting
-    // it as leader would let it keep accepting writes while a successor is
-    // being chosen. Its own heartbeat carries this view back, and adopt_view
-    // takes the write fence down before any nomination is issued.
-    let leader = if self.online.contains(rs.leader) &&
+    // A draining leader, or one whose takeover is already in progress, must
+    // stop looking like a leader. Hiding it on every pending nomination is
+    // what makes an SC-HA takeover safe: a surviving old leader that
+    // re-registers after a follower was nominated must not re-adopt
+    // leadership while that follower may be promoting itself.
+    let leader = if nominated.length() == 0 &&
+      self.online.contains(rs.leader) &&
       !self.is_draining(rs.leader) {
       rs.leader
     } else {
@@ -4957,9 +5006,10 @@ fn PlacementState::view(
   }
   for rs in self.state.partitions {
     if rs.partition.topic == topic && rs.partition.index == partition {
-      // a silent or draining leader leads nothing: report nobody
-      // (the nomination still travels, so a candidate can take over)
-      let leader = if self.online.contains(rs.leader) &&
+      // a silent/draining leader, or any leader during a pending takeover,
+      // leads nothing: report nobody (the nomination still travels)
+      let leader = if nominated.length() == 0 &&
+        self.online.contains(rs.leader) &&
         !self.is_draining(rs.leader) {
         rs.leader
       } else {

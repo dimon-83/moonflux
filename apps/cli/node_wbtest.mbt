@@ -130,3 +130,50 @@ test "the ledger yardstick is the best surviving copy" {
   // and b — the yardstick itself — is eligible by definition
   assert_true(@replica.has_vote(ledger, policy, "b"))
 }
+
+///|
+test "a pending nomination hides the old leader from every view" {
+  let state = PlacementState::new("/tmp/moonflux-placement-test-nonexistent")
+  let pid = @cluster.PartitionId::{ topic: "events", index: 0, }
+  state.state = @cluster.ClusterState::{
+    partitions: [
+      @cluster.ReplicaSet::{
+        partition: pid,
+        leader: "127.0.0.1:1",
+        replicas: ["127.0.0.1:1", "127.0.0.1:2"],
+      },
+    ],
+  }
+  state.online = ["127.0.0.1:1", "127.0.0.1:2"]
+  assert_eq(state.view("events", 0).leader, "127.0.0.1:1")
+  state.set_nomination("events[0]", "127.0.0.1:2")
+  let view = state.view("events", 0)
+  assert_eq(view.leader, "")
+  assert_eq(view.nominated, "127.0.0.1:2")
+  let assignments = state.assignments_for("127.0.0.1:1")
+  assert_eq(assignments.length(), 1)
+  assert_eq(assignments[0].leader, "")
+  state.clear_nomination("events[0]")
+  assert_eq(state.view("events", 0).leader, "127.0.0.1:1")
+}
+
+///|
+test "an offline nominee is cleared so a live old leader is visible again" {
+  let state = PlacementState::new("/tmp/moonflux-placement-test-nonexistent")
+  let pid = @cluster.PartitionId::{ topic: "events", index: 0, }
+  state.state = @cluster.ClusterState::{
+    partitions: [
+      @cluster.ReplicaSet::{
+        partition: pid,
+        leader: "127.0.0.1:1",
+        replicas: ["127.0.0.1:1", "127.0.0.1:2"],
+      },
+    ],
+  }
+  let table = NodeTable::new(3000)
+  let _ = table.observe(rec("spu-a", Spu, 3L), [], 100L)
+  state.set_nomination("events[0]", "127.0.0.1:9")
+  state.elect_fallen_leaders(table)
+  assert_eq(state.nomination_of("events[0]"), None)
+  assert_eq(state.view("events", 0).leader, "127.0.0.1:1")
+}

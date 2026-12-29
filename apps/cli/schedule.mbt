@@ -151,6 +151,13 @@ fn Scheduler::tick(
 ) -> Unit {
   self.has_set = document.length() > 0
   self.revision = revision
+  // No document is absence of an opinion, not a corrupt document. A fresh
+  // control plane (including one taking over an older data dir that never
+  // had a task set) used to log "Unexpected end of file" every tick.
+  if document.length() == 0 {
+    self.rows = []
+    return
+  }
   let live = workers.live_ids()
   let tasks = match parse_task_set_text(document, "the cluster's task set") {
     Ok(set) => set.tasks
