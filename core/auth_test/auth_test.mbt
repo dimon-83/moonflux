@@ -363,3 +363,11 @@ test "authentication carries the tenant topic prefix" {
     None => abort("the tenant credential did not authenticate")
   }
 }
+
+///|
+test "node drain is an operator-only command" {
+  assert_true(@auth.permit(Root, @client.CMD_NODE_DRAIN))
+  assert_true(!@auth.permit(ReadWrite, @client.CMD_NODE_DRAIN))
+  assert_true(!@auth.permit(ReadOnly, @client.CMD_NODE_DRAIN))
+  assert_true(!@auth.permit(Node, @client.CMD_NODE_DRAIN))
+}

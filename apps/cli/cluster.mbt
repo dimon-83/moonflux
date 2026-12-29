@@ -24,13 +24,91 @@ fn cmd_cluster(argv : Array[String]) -> Unit {
     "offsets" => cluster_offsets(rest)
     "segments" => cluster_segments(rest)
     "compact" => cluster_compact(rest)
+    "drain" => cluster_drain(rest)
     "spu" => cluster_spu_list(rest)
     "metadata" => cluster_metadata(rest)
     _ =>
       fail(
-        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, spu, metadata)",
+        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, drain, spu, metadata)",
       )
   }
+}
+
+///|
+/// One drain control request, returning the control plane's view of the node.
+fn node_drain_call(
+  remote : String,
+  address : String,
+  op : Int32,
+  flags : Flags,
+) -> @client.NodeDrainStatus {
+  let payload = match
+    control_call_secure(
+      remote,
+      @client.CMD_NODE_DRAIN,
+      @client.encode_node_drain_request(address, op),
+      peer_link(flags),
+    ) {
+    Ok(payload) => payload
+    Err(e) => fail("cluster drain: \{e}")
+  }
+  match @client.decode_node_drain_status(payload) {
+    Ok(status) => status
+    Err(e) => fail("cluster drain: \{e}")
+  }
+}
+
+///|
+/// `moonflux cluster drain --node ADDR [--wait|--cancel] --remote <sc>`:
+/// move every partition this data node leads to caught-up replicas without
+/// stopping the node. `--wait` returns only once the node leads nothing and
+/// no handoff is pending, which is the precondition for stopping it during a
+/// rolling upgrade. The node stays a follower (and keeps its copy) unless
+/// `--cancel` withdraws the drain, which is refused while a nomination is
+/// mid-flight.
+fn cluster_drain(argv : Array[String]) -> Unit {
+  let flags = parse_flags(argv)
+  let remote = resolve_remote(flags)
+  let address = flags.require("node")
+  let cancel = flags.get("cancel") is Some(_)
+  let wait = flags.get("wait") is Some(_)
+  let status_only = flags.get("status") is Some(_)
+  if cancel && wait {
+    fail("cluster drain: --cancel and --wait are mutually exclusive")
+  }
+  if status_only && (cancel || wait) {
+    fail("cluster drain: --status cannot be combined with --cancel or --wait")
+  }
+  let op = if status_only {
+    @client.NODE_DRAIN_STATUS
+  } else if cancel {
+    @client.NODE_DRAIN_CANCEL
+  } else {
+    @client.NODE_DRAIN_START
+  }
+  let mut status = node_drain_call(remote, address, op, flags)
+  if wait {
+    let mut waited = 0
+    while status.led > 0 || status.pending > 0 {
+      if waited >= 100 {
+        fail(
+          "cluster drain: \{address} still leads \{status.led} partition(s) with \{status.pending} pending handoff(s) after 10s",
+        )
+      }
+      cli_sleep_ms(100)
+      waited += 1
+      status = node_drain_call(
+        remote,
+        address,
+        @client.NODE_DRAIN_STATUS,
+        flags,
+      )
+    }
+  }
+  println(
+    "drain \{address}: active=\{status.active} led=\{status.led} pending=\{status.pending}",
+  )
+  cli_exit(0)
 }
 
 ///|

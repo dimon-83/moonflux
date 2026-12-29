@@ -12,6 +12,8 @@ pub fn check_read(OffsetInfo, ReadMode, Int64, Int32) -> Result[Unit, ReplicaErr
 
 pub fn elect_candidate(ProgressLedger, LrsPolicy, String) -> String?
 
+pub fn elect_candidate_excluding(ProgressLedger, LrsPolicy, Array[String]) -> String?
+
 pub fn follow(ReplicaState, String) -> ReplicaState
 
 pub fn has_vote(ProgressLedger, LrsPolicy, String) -> Bool

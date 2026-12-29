@@ -1292,6 +1292,9 @@ fn dispatch_control_frame(
         Ok(parts) => {
           let (record, reports) = parts
           let first_contact = table.observe(record, reports, now_ms())
+          // A second heartbeat after a drain began is the acknowledgement
+          // that the node adopted the reply which withdrew its leadership.
+          placement.observe_heartbeat(record.address)
           if first_contact && frame.cmd == @client.CMD_REGISTER {
             note(
               "node \{record.id} (\{@client.role_name(record.role)}) registered at \{record.address}",
@@ -1560,6 +1563,31 @@ fn dispatch_control_frame(
             }
             Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
           }
+      }
+    // online drain: an operator asks this control plane to hand a node's
+    // leadership to caught-up replicas without stopping the node. No data
+    // node is dialed; the changed leader view travels the heartbeat it
+    // already polls (决策 20).
+    @client.CMD_NODE_DRAIN =>
+      match @client.decode_node_drain_request(frame.payload) {
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+        Ok((address, op)) => {
+          let outcome = match op {
+            @client.NODE_DRAIN_STATUS => Ok(())
+            @client.NODE_DRAIN_START => placement.drain_start(address, table)
+            @client.NODE_DRAIN_CANCEL => placement.drain_cancel(address)
+            _ => Err("unknown drain operation \{op}")
+          }
+          match outcome {
+            Ok(_) =>
+              Ok(
+                @client.encode_node_drain_status(
+                  placement.drain_status(address),
+                ),
+              )
+            Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+          }
+        }
       }
     @client.CMD_CLUSTER_PIPELINE_FETCH =>
       // the empty payload asks "which revision?"; anything else asks
@@ -2163,9 +2191,15 @@ fn PartitionHost::adopt_view(
       }
     }
   } else if was_leader {
-    note(
-      "stepped down: \{view.leader} leads \{self.label()} now, this node follows",
-    )
+    if view.leader.length() > 0 {
+      note(
+        "stepped down: \{view.leader} leads \{self.label()} now, this node follows",
+      )
+    } else {
+      note(
+        "stepped down: \{self.label()} has no leader now (planned drain or leader loss), this node waits",
+      )
+    }
     self.ledger = None
     self.caught_up = false
   }
@@ -4190,6 +4224,15 @@ struct PlacementState {
   /// that a leader which has gone silent is reported as *nobody*
   /// leading rather than as the address that used to
   mut online : Array[String]
+  /// addresses an operator is draining, paired with how many heartbeats
+  /// this control plane has received from them since the drain began
+  /// (capped at 2). The count is the proof that the node received the
+  /// "you are not leader" view before a successor is nominated: heartbeat
+  /// replies are ordered on the node's single loop, so its second report
+  /// can only follow a processed first reply. Session state, not metadata:
+  /// a control-plane restart safely forgets a drain and re-elects the
+  /// surviving leader (the node has already stepped down if it saw the view).
+  mut draining : Array[(String, Int32)]
 }
 
 ///|
@@ -4207,6 +4250,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     nominated: [],
     reported_offline: [],
     online: [],
+    draining: [],
   }
   // assignments outlive the process: a control-plane restart must not
   // forget where partitions live, or a restart would look like a
@@ -4251,6 +4295,23 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
       }
     }
   }
+  // A drain is an operator's intent for the whole session, so it must
+  // survive a control-plane restart just like the leader it is moving.
+  // The heartbeat proof count is deliberately not persisted: after a
+  // restart the node must again show two heartbeats before a successor is
+  // nominated. That re-runs the step-down, which is safe (the node was
+  // already withdrawn from the leader view).
+  let draining : Array[(String, Int32)] = []
+  match obj.get("draining") {
+    Some(Array(items)) =>
+      for item in items {
+        match item {
+          String(address) => draining.push((address, 0))
+          _ => ()
+        }
+      }
+    _ => ()
+  }
   PlacementState::{
     data_dir,
     state,
@@ -4259,6 +4320,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     nominated: [],
     reported_offline: [],
     online: [],
+    draining,
   }
 }
 
@@ -4321,6 +4383,11 @@ fn PlacementState::save(self : PlacementState) -> Unit {
   }
   let root_map : Map[String, Json] = {}
   root_map["partitions"] = Json::array(items)
+  let drains : Array[Json] = []
+  for pair in self.draining {
+    drains.push(Json::string(pair.0))
+  }
+  root_map["draining"] = Json::array(drains)
   let text = Json::object(root_map).stringify(indent=2)
   let path = cluster_state_path(self.data_dir)
   match @fs.mkdirs(self.data_dir) {
@@ -4419,6 +4486,201 @@ fn PlacementState::tick(self : PlacementState, table : NodeTable) -> Unit {
 }
 
 ///|
+/// How many heartbeats this control plane has received from a draining node,
+/// or -1 when the address is not being drained.
+fn PlacementState::drain_phase(
+  self : PlacementState,
+  address : String,
+) -> Int32 {
+  for pair in self.draining {
+    if pair.0 == address {
+      return pair.1
+    }
+  }
+  -1
+}
+
+///|
+fn PlacementState::is_draining(self : PlacementState, address : String) -> Bool {
+  self.drain_phase(address) >= 0
+}
+
+///|
+/// Every draining address, for the exclusion list of an election.
+fn PlacementState::draining_addresses(self : PlacementState) -> Array[String] {
+  let out : Array[String] = []
+  for pair in self.draining {
+    out.push(pair.0)
+  }
+  out
+}
+
+///|
+/// One heartbeat from a node while its drain is active. The first reply
+/// after the drain began told it that it is no longer leader; its next
+/// heartbeat proves that reply was processed (a node's loop cannot send
+/// the next report before adopting the previous one). After the second
+/// heartbeat a successor is safe to nominate.
+fn PlacementState::observe_heartbeat(
+  self : PlacementState,
+  address : String,
+) -> Unit {
+  let updated : Array[(String, Int32)] = []
+  for pair in self.draining {
+    if pair.0 == address && pair.1 < 2 {
+      updated.push((pair.0, pair.1 + 1))
+    } else {
+      updated.push(pair)
+    }
+  }
+  self.draining = updated
+}
+
+///|
+/// A replacement for a draining leader that is still alive: it uses the
+/// current leader's reported LEO as the yardstick, and excludes every
+/// draining node. The candidate must be a currently online data node.
+fn PlacementState::handoff_candidate(
+  self : PlacementState,
+  rs : @cluster.ReplicaSet,
+  table : NodeTable,
+) -> String? {
+  let progress : Array[@replica.ReplicaProgress] = []
+  for replica in rs.replicas {
+    progress.push(@replica.ReplicaProgress::{
+      spu: replica,
+      leo: table.leo_of(replica, rs.partition.topic, rs.partition.index),
+    })
+  }
+  let ledger = match @replica.ProgressLedger::new(rs.leader, progress) {
+    Ok(ledger) => ledger
+    Err(_) => return None
+  }
+  let excluded = self.draining_addresses()
+  excluded.push(rs.leader)
+  let policy = @replica.LrsPolicy::{
+    max_lag_records: @replica.DEFAULT_MAX_LAG,
+  }
+  match @replica.elect_candidate_excluding(ledger, policy, excluded) {
+    Some(candidate) =>
+      match table.find_address(candidate) {
+        Some(entry) =>
+          if entry.online && entry.record.role is Spu {
+            Some(candidate)
+          } else {
+            None
+          }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+/// Starts (or reports) an online drain. All-or-nothing on purpose: if any
+/// partition this node leads has no eligible online replacement, nothing is
+/// marked and the request is refused by name. That keeps the operator's
+/// "safe to stop" question from becoming an availability accident.
+fn PlacementState::drain_start(
+  self : PlacementState,
+  address : String,
+  table : NodeTable,
+) -> Result[Unit, String] {
+  let known = self.assigned.contains(address) ||
+    table.find_address(address) is Some(_)
+  if !known {
+    return Err("node \{address} is not known to this control plane")
+  }
+  if self.is_draining(address) {
+    return Ok(())
+  }
+  let mut led = 0
+  let blocked : Array[String] = []
+  for rs in self.state.partitions {
+    if rs.leader == address {
+      led += 1
+      match self.handoff_candidate(rs, table) {
+        Some(_) => ()
+        None => blocked.push("\{rs.partition.topic}[\{rs.partition.index}]")
+      }
+    }
+  }
+  if blocked.length() > 0 {
+    let sb = StringBuilder::new()
+    for i, label in blocked {
+      if i > 0 {
+        sb.write_string(", ")
+      }
+      sb.write_string(label)
+    }
+    return Err(
+      "cannot drain \{address}: no eligible online replacement for \{sb.to_string()}",
+    )
+  }
+  self.draining.push((address, 0))
+  self.save()
+  note(
+    "draining \{address}: \{led} partition(s) will be handed off after it steps down",
+  )
+  Ok(())
+}
+
+///|
+/// Cancels a drain once no handoff is mid-flight. A pending nomination is
+/// the one unsafe moment: the candidate may already be promoting itself, so
+/// restoring the old leader's view could produce two leaders. Wait for the
+/// confirmation (or let the candidate fail) before cancelling.
+fn PlacementState::drain_cancel(
+  self : PlacementState,
+  address : String,
+) -> Result[Unit, String] {
+  for rs in self.state.partitions {
+    if rs.leader == address {
+      let label = "\{rs.partition.topic}[\{rs.partition.index}]"
+      match self.nomination_of(label) {
+        Some(candidate) =>
+          return Err(
+            "cannot cancel drain of \{address}: handoff of \{label} to \{candidate} is already in progress",
+          )
+        None => ()
+      }
+    }
+  }
+  let was = self.is_draining(address)
+  let kept : Array[(String, Int32)] = []
+  for pair in self.draining {
+    if pair.0 != address {
+      kept.push(pair)
+    }
+  }
+  self.draining = kept
+  if was {
+    self.save()
+    note("drain cancelled for \{address}")
+  }
+  Ok(())
+}
+
+///|
+fn PlacementState::drain_status(
+  self : PlacementState,
+  address : String,
+) -> @client.NodeDrainStatus {
+  let mut led = 0
+  let mut pending = 0
+  for rs in self.state.partitions {
+    if rs.leader == address {
+      led += 1
+      let label = "\{rs.partition.topic}[\{rs.partition.index}]"
+      if self.nomination_of(label) is Some(_) {
+        pending += 1
+      }
+    }
+  }
+  @client.NodeDrainStatus::{ active: self.is_draining(address), led, pending, }
+}
+
+///|
 /// Decides who should take a partition whose leader is gone, and
 /// offers it to them.
 ///
@@ -4447,8 +4709,43 @@ fn PlacementState::elect_fallen_leaders(
   self.online = online
   for rs in self.state.partitions {
     let label = "\{rs.partition.topic}[\{rs.partition.index}]"
-    if rs.leader.length() > 0 && online.contains(rs.leader) {
+    let leader_alive = rs.leader.length() > 0 && online.contains(rs.leader)
+    let draining = rs.leader.length() > 0 && self.is_draining(rs.leader)
+    if leader_alive && !draining {
       continue // the leader is alive: nothing to decide
+    }
+    if draining && leader_alive {
+      // The leader is up but has been withdrawn from the leader view. Its
+      // second heartbeat after that view is proof it has stepped down; only
+      // then may a successor be offered. A stopped draining node needs no
+      // such proof (its lease already fences it): the ordinary fallen-leader
+      // path below handles that case.
+      if self.drain_phase(rs.leader) < 2 {
+        continue
+      }
+      match self.handoff_candidate(rs, table) {
+        Some(candidate) =>
+          if online.contains(candidate) {
+            let already = match self.nomination_of(label) {
+              Some(current) => current == candidate
+              None => false
+            }
+            if !already {
+              self.set_nomination(label, candidate)
+              note(
+                "offering \{label} to \{candidate} (planned handoff from draining leader \{rs.leader})",
+              )
+            }
+          }
+        None =>
+          if !self.reported_offline.contains(label) {
+            self.reported_offline.push(label)
+            note(
+              "no eligible replacement for \{label}: its draining leader stepped down and no online replica is caught up",
+            )
+          }
+      }
+      continue
     }
     // build the ledger from what the nodes themselves reported, so
     // the election reads exactly the facts replication does
@@ -4481,7 +4778,9 @@ fn PlacementState::elect_fallen_leaders(
     let policy = @replica.LrsPolicy::{
       max_lag_records: @replica.DEFAULT_MAX_LAG,
     }
-    match @replica.elect_candidate(ledger, policy, rs.leader) {
+    let excluded = self.draining_addresses()
+    excluded.push(rs.leader)
+    match @replica.elect_candidate_excluding(ledger, policy, excluded) {
       Some(candidate) =>
         if online.contains(candidate) {
           let already = match self.nomination_of(label) {
@@ -4604,8 +4903,8 @@ fn PlacementState::confirm(
 /// each: leader, replica set, and any pending nomination. A node that
 /// is not in a replica set is not assigned that partition, full stop.
 ///
-/// The leader reported here is "" while its node is offline — the
-/// nomination still travels, which is how a candidate learns to take
+/// The leader reported here is "" while its node is offline or draining —
+/// the nomination still travels, which is how a candidate learns to take
 /// over.
 fn PlacementState::assignments_for(
   self : PlacementState,
@@ -4621,7 +4920,16 @@ fn PlacementState::assignments_for(
       Some(candidate) => candidate
       None => ""
     }
-    let leader = if self.online.contains(rs.leader) { rs.leader } else { "" }
+    // A draining leader is alive but must stop looking like one: reporting
+    // it as leader would let it keep accepting writes while a successor is
+    // being chosen. Its own heartbeat carries this view back, and adopt_view
+    // takes the write fence down before any nomination is issued.
+    let leader = if self.online.contains(rs.leader) &&
+      !self.is_draining(rs.leader) {
+      rs.leader
+    } else {
+      ""
+    }
     out.push(@client.AssignmentView::{
       topic: rs.partition.topic,
       partition: rs.partition.index,
@@ -4649,9 +4957,14 @@ fn PlacementState::view(
   }
   for rs in self.state.partitions {
     if rs.partition.topic == topic && rs.partition.index == partition {
-      // a leader that has gone silent leads nothing: report nobody
+      // a silent or draining leader leads nothing: report nobody
       // (the nomination still travels, so a candidate can take over)
-      let leader = if self.online.contains(rs.leader) { rs.leader } else { "" }
+      let leader = if self.online.contains(rs.leader) &&
+        !self.is_draining(rs.leader) {
+        rs.leader
+      } else {
+        ""
+      }
       return @client.PartitionView::{
         leader,
         replicas: rs.replicas,

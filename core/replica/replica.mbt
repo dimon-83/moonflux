@@ -384,11 +384,25 @@ pub fn elect_candidate(
   policy : LrsPolicy,
   offline_leader : String,
 ) -> String? {
+  elect_candidate_excluding(ledger, policy, [offline_leader])
+}
+
+///|
+/// The same choice with a caller-supplied exclusion set. A draining node is
+/// not gone — it keeps serving followers and keeping its copy — but it must
+/// not be nominated while an operator is handing its leadership off. Keeping
+/// the exclusion list in one place means an ordinary failed-leader election
+/// and a planned handoff read the same LRS rule.
+pub fn elect_candidate_excluding(
+  ledger : ProgressLedger,
+  policy : LrsPolicy,
+  excluded : Array[String],
+) -> String? {
   let eligible = lrs_members(ledger, policy)
   let mut best : String? = None
   let mut best_leo : Int64 = -1L
   for r in ledger.replicas {
-    if r.spu == offline_leader {
+    if excluded.contains(r.spu) {
       continue
     }
     if !eligible.contains(r.spu) {

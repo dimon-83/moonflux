@@ -176,6 +176,16 @@
 - 开发期证据：kafka-python 3.0.11（隔离安装）解码我们发出的三类请求与自建 RecordBatch（ticket 83）。
 - 至此 `fluvio-<cmd>` 命令面对应的连接器尾巴（MQTT/Kafka）两半均收口；剩余命令面缺口见 §1 与 §3.3.1。
 
+#### 3.3.7 落地回填（2026-12-30，在线排空/滚动升级前置）
+
+- `cluster drain --node ADDR [--status] [--wait] [--cancel] --remote SC`：Root-only 计划内领导移交。
+  `--node` 接受数据节点的监听地址；`--wait` 等到 `active=true led=0 pending=0` 才返回（这是停止
+  节点前的安全条件）；`--cancel` 让节点重新参与选举（提名未确认时拒绝）；`--status` 只读。
+  控制面新命令 `CMD_NODE_DRAIN=44`，请求为地址+操作、应答为 `active/led/pending`；排空集合持久化在
+  `cluster-state.json`，节点需经两次心跳证明已收到退位视图后才提名继任者。
+- 门禁 `scripts/e2e-p118-online-drain.sh`（3 腿）；README 决策 202。边界：不自动停进程、不编排跨版本
+  滚动升级、SC-HA 切换中途未测；与组源 `--drain`（消费到当前 HW）无关。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

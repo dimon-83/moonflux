@@ -58,6 +58,8 @@ pub const CMD_LEADER : Int32 = 10
 
 pub const CMD_NODES : Int32 = 9
 
+pub const CMD_NODE_DRAIN : Int32 = 44
+
 pub const CMD_OFFSET_INFO : Int32 = 13
 
 pub const CMD_OK : Int32 = 5
@@ -122,6 +124,12 @@ pub const FETCH_WINDOW_BYTES : Int32 = 16777216
 
 pub const MAX_FRAME_PAYLOAD : Int32 = 33554432
 
+pub const NODE_DRAIN_CANCEL : Int32 = 2
+
+pub const NODE_DRAIN_START : Int32 = 1
+
+pub const NODE_DRAIN_STATUS : Int32 = 0
+
 pub const PRODUCE_CHUNK_BYTES : Int32 = 4194304
 
 pub const PROTOCOL_VERSION : Int32 = 2
@@ -151,6 +159,10 @@ pub fn decode_header(Bytes) -> Result[(Int32, Int32, Int32), String]
 pub fn decode_hello(Bytes) -> Result[(Int32, Int32), String]
 
 pub fn decode_node(Bytes) -> Result[NodeRecord, String]
+
+pub fn decode_node_drain_request(Bytes) -> Result[(String, Int32), String]
+
+pub fn decode_node_drain_status(Bytes) -> Result[NodeDrainStatus, String]
 
 pub fn decode_node_full(Bytes) -> Result[(NodeRecord, Array[PartitionReport]), String]
 
@@ -227,6 +239,10 @@ pub fn encode_group_view(GroupView) -> Bytes
 pub fn encode_hello(Int32, Int32) -> Bytes
 
 pub fn encode_node(NodeRecord) -> Bytes
+
+pub fn encode_node_drain_request(String, Int32) -> Bytes
+
+pub fn encode_node_drain_status(NodeDrainStatus) -> Bytes
 
 pub fn encode_node_full(NodeRecord, Array[PartitionReport]) -> Bytes
 
@@ -398,6 +414,13 @@ pub(all) struct GroupView {
   timeout_ms : Int64
   partitions : Array[WireGroupPartition]
   members : Int32
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct NodeDrainStatus {
+  active : Bool
+  led : Int32
+  pending : Int32
 }
 
 #derive(Eq, Show, @debug.Debug)

@@ -659,3 +659,46 @@ test "compaction reports survive the wire, and a truncated one does not" {
   with_trailer.write_byte(b'\x00')
   assert_true(decode_wire_compactions(with_trailer.to_bytes()) is Err(_))
 }
+
+///|
+test "node drain request and status survive the wire and reject bad shapes" {
+  for op in [NODE_DRAIN_STATUS, NODE_DRAIN_START, NODE_DRAIN_CANCEL] {
+    match
+      decode_node_drain_request(encode_node_drain_request("127.0.0.1:1", op)) {
+      Ok((address, decoded)) => {
+        assert_eq(address, "127.0.0.1:1")
+        assert_eq(decoded, op)
+      }
+      Err(e) => abort("decode drain request: \{e}")
+    }
+  }
+  match
+    decode_node_drain_request(encode_node_drain_request("", NODE_DRAIN_START)) {
+    Ok(_) => abort("an empty drain address was accepted")
+    Err(_) => ()
+  }
+  let bad_op = @buffer.Buffer()
+  bad_op.write_bytes(encode_node_drain_request("127.0.0.1:1", NODE_DRAIN_START))
+  let bad = bad_op.to_bytes()
+  // the last byte is the operation; replace it with 3
+  let with_bad_op = @buffer.Buffer()
+  with_bad_op.write_bytes(bad[0:bad.length() - 1].to_owned())
+  with_bad_op.write_byte(b'\x03')
+  assert_true(decode_node_drain_request(with_bad_op.to_bytes()) is Err(_))
+  let trailing = @buffer.Buffer()
+  trailing.write_bytes(
+    encode_node_drain_request("127.0.0.1:1", NODE_DRAIN_START),
+  )
+  trailing.write_byte(b'\x00')
+  assert_true(decode_node_drain_request(trailing.to_bytes()) is Err(_))
+
+  let status = NodeDrainStatus::{ active: true, led: 2, pending: 1, }
+  match decode_node_drain_status(encode_node_drain_status(status)) {
+    Ok(decoded) => assert_eq(decoded, status)
+    Err(e) => abort("decode drain status: \{e}")
+  }
+  let padded = @buffer.Buffer()
+  padded.write_bytes(encode_node_drain_status(status))
+  padded.write_byte(b'\x00')
+  assert_true(decode_node_drain_status(padded.to_bytes()) is Err(_))
+}

@@ -39,7 +39,7 @@ scripts/install-release.sh rollback --prefix /opt/moonflux
 - 归档含 `bin/moonflux-bin`、`operators/<pkg>/<artifact>`（`operator list/describe` 通过 wrapper 设置的 `MOONFLUX_OPERATORS_DIR` 找到它们）与 `VERSION`；校验和与归档不一致按名拒绝。
 - 升级保留旧 `releases/<version>`，`current` 是符号链接，回滚只切链接；spec 里显式写 `_build/wasm/...` 的模块路径仍按进程 cwd 解析（安装不重写 spec）。
 - 签名是**可选**的：不给 `--verify-key` 仍可安装，但归档旁存在 `.sig` 时会明确警告 `NOT checked`；给了 `--verify-key` 则缺签名/坏签名/换公钥都按名拒绝且不动 `current`。`.sha256` 只证明与随附摘要一致（两者可一起被替换），签名证明**谁签的**；不提供密钥管理/吊销/时间戳。
-- **未做**：跨版本协议兼容/滚动升级/在线排空测试、内置 wasmtime（`libwasmtime` 需宿主提供）。
+- **未做**：跨版本协议兼容/跨版本滚动升级测试（同版本在线排空见 §3.2）、内置 wasmtime（`libwasmtime` 需宿主提供）。
 
 ## 2. 五分钟上手：单机管道
 
@@ -188,6 +188,30 @@ cli.exe profile remove local                         # 移除
   决定，档案不会隐式把人切进远端。
 - 分区是复制的单元：3 分区 RF=2 时，杀掉一个节点只停它持有的分区，其余分区照常推进；新 leader 由最小滞后副本自我提升（提名随心跳下发）。
 - 数据节点离开控制面也能跑（自持已应用管道的 partition 0），日志会写明这是退化自放置。
+
+### 3.2 在线排空：滚动升级前先移交领导权（决策 202）
+
+```bash
+# 只读查看：该节点是否在排空，还有几个分区由它领导、几个提名未确认
+cli.exe cluster drain --node 127.0.0.1:19453 --status --remote 127.0.0.1:19451
+# 把自己的领导权交给已追上的副本，并等到 led=0 pending=0（Root 凭据）
+cli.exe cluster drain --node 127.0.0.1:19453 --wait --remote 127.0.0.1:19451
+# 此时再停止/升级这个数据节点；升级完成后把它放回候选集合
+cli.exe cluster drain --node 127.0.0.1:19453 --cancel --remote 127.0.0.1:19451
+```
+
+- `--node` 是数据节点的监听地址（`cluster nodes` 里 `spu` 行的地址列）。命令是 **Root-only**
+  的控制面操作；节点进程不会被它停止，`--wait` 返回只表示"现在可以安全停"。
+- 排空是**节点级、全有或全无**：只要它领导的任一分区没有在线且追得上的替代副本，命令就按名
+  列出该分区并拒绝，不改变当前 leader。移交分两步：先隐藏 leader 视图让旧节点经心跳退位，
+  控制面收到它后续两次心跳后才提名继任者（第二次证明退位应答已被处理）；排空标记随
+  `cluster-state.json` 持久化，SC 重启后仍生效。
+- 被排空的节点继续以 follower 复制并保留副本，但**不再参与选举**，直到 `--cancel`；若提名
+  已发出但尚未确认，取消会被拒绝（避免旧 leader 重新上任造成双主）。`--wait` 期望输出
+  `active=true led=0 pending=0`。
+- **边界**：退位到继任者提升之间有短暂无 leader 窗口（无 VIP）；命令只是计划内领导移交，
+  不自动停止进程，也不编排跨版本滚动升级；SC-HA 切换途中未测；与批任务源游标的 `--drain`
+  无关（那是"消费到当前 HW 再退出"）。
 
 ## 4. 消费组（至少一次）
 

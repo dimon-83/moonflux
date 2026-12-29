@@ -1716,6 +1716,14 @@ pub const CMD_SCHEDULE_LIST = 41
 pub const CMD_TASK_ENABLED = 42
 
 ///|
+/// Planned leadership handoff (online drain). Root-only by omission from the
+/// non-root tables: an operator action, like task enable. The data node is
+/// never dialed — the control plane withdraws its leader view first and only
+/// nominates a replacement after the node has confirmed the step-down through
+/// a later heartbeat.
+pub const CMD_NODE_DRAIN = 44
+
+///|
 /// Fetch one function set by name (P11/T54). The control plane holds
 /// the authoritative copy; a node that needs one pulls it and validates
 /// it locally, so the publish-time check runs where the asset runs.
@@ -2501,4 +2509,98 @@ pub fn decode_task_enabled(payload : Bytes) -> Result[(String, Bool), String] {
     1 => Ok((name, true))
     _ => Err("enabled flag must be 0 or 1")
   }
+}
+
+///|
+/// `cluster drain`: ask the control plane for the current state of a node's
+/// drain, start one, or cancel one.
+pub const NODE_DRAIN_STATUS : Int32 = 0
+
+///|
+pub const NODE_DRAIN_START : Int32 = 1
+
+///|
+pub const NODE_DRAIN_CANCEL : Int32 = 2
+
+///|
+/// A node's drain state as the control plane sees it. `led` is the number
+/// of partitions whose leader is still this node (the handoff has not
+/// completed); `pending` is how many of those already have an unconfirmed
+/// nomination. Waiting for both to reach zero is what makes `--wait` mean
+/// "safe to stop this node now".
+#derive(Debug, Eq, Show)
+pub(all) struct NodeDrainStatus {
+  active : Bool
+  led : Int32
+  pending : Int32
+}
+
+///|
+pub fn encode_node_drain_request(address : String, op : Int32) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  write_field(buf, address)
+  buf.write_byte(op.to_byte())
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_node_drain_request(
+  payload : Bytes,
+) -> Result[(String, Int32), String] {
+  let reader = @codec.Reader::new(payload)
+  let address = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if address.length() == 0 {
+    return Err("drain node address must not be empty")
+  }
+  let op = match reader.read_byte() {
+    Ok(b) => b.to_int()
+    Err(_) => return Err("truncated drain operation")
+  }
+  if op < 0 || op > 2 {
+    return Err("drain operation must be 0 (status), 1 (start) or 2 (cancel)")
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after drain request")
+  }
+  Ok((address, op))
+}
+
+///|
+pub fn encode_node_drain_status(status : NodeDrainStatus) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_byte(if status.active { b'\x01' } else { b'\x00' })
+  buf.write_leb128(status.led)
+  buf.write_leb128(status.pending)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_node_drain_status(
+  payload : Bytes,
+) -> Result[NodeDrainStatus, String] {
+  let reader = @codec.Reader::new(payload)
+  let flag = match reader.read_byte() {
+    Ok(b) => b
+    Err(_) => return Err("truncated drain active flag")
+  }
+  let active = match flag {
+    0 => false
+    1 => true
+    _ => return Err("drain active flag must be 0 or 1")
+  }
+  let led = match reader.read_uleb128_len() {
+    Ok(n) => n
+    Err(_) => return Err("truncated drain led count")
+  }
+  let pending = match reader.read_uleb128_len() {
+    Ok(n) => n
+    Err(_) => return Err("truncated drain pending count")
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after drain status")
+  }
+  Ok(NodeDrainStatus::{ active, led, pending, })
 }

@@ -122,7 +122,9 @@ fn usage() -> Unit {
   println(
     "  benchmark produce|consume|latency --topic T [--data-dir D | --remote host:port] ...",
   )
-  println("  cluster  nodes|status|leader|offsets|segments|compact|spu ...")
+  println(
+    "  cluster  nodes|status|leader|offsets|segments|compact|drain|spu ...",
+  )
   cli_exit(1)
 }
 
@@ -174,6 +176,10 @@ fn flag_is_boolean(name : String) -> Bool {
   name == "replace" ||
   name == "ha" ||
   name == "force" ||
+  // operator leadership drain: both are switches, not value flags
+  name == "wait" ||
+  name == "cancel" ||
+  name == "status" ||
   // scheduled cron tasks: group sources drain the current HW and exit
   name == "drain" ||
   name == "json"
