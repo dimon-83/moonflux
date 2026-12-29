@@ -388,7 +388,7 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 
 `serve` / `sc` / `spu` 共用 `--max-connections N`（默认 1024，`0` 关闭）：同时打开连接超过上限时新连接在接入 poll 集前被关闭，每第 1000 个拒绝会记录一次 `connection refused at capacity`。它们还共用 `--max-rps N`（默认 0 关闭）：握手之后的应用帧按进程级令牌桶限速，超限时请求不进入 handler，直接返回结构化 `ERR_OVERLOADED`（code 11，可重试），并有限频率记录 `request refused at rate limit`。`--max-rps-reserve N`（默认 0，需要 `--max-rps N>0` 且 N≤max_rps）在同一个桶里预留 N 个令牌：`priority:"high"` 的凭据只需 1 个令牌，其他凭据需要 `1+N` 个，所以 normal 流量不会动用保留额度。这些是进程级保护（优先级不绕过按凭据/租户的配额），不是队列或多级公平调度；HTTP sink 的出站熔断器见本节后部。
 
-`serve` / `sc` / `spu` 共用 `--metrics-listen host:port`：`GET /metrics` 是 `name value` 文本（命令/错误计数标签取自协议闭集，不接受用户数据），`GET /healthz` 返回 200/503。`spu` 额外发布 `moonflux_hosted_partitions`、`moonflux_hosted_leaders`、`moonflux_hosted_log_end`、`moonflux_hosted_committed`、`moonflux_hosted_replication_lag`（按节点汇总，无 topic 标签）；端点默认关闭，非回环地址且开启认证时会警告它无认证。以上服务端 `/metrics` 不含 pipeline 的算子级/状态/watermark 指标（由 `pipeline run --metrics-listen` 自己提供）；没有自动 span 生成/OTLP 导出，W3C trace 上下文头传播见本节末尾。
+`serve` / `sc` / `spu` 共用 `--metrics-listen host:port`：`GET /metrics` 是 `name value` 文本（命令/错误计数标签取自协议闭集，不接受用户数据），`GET /healthz` 返回 200/503。`spu` 额外发布 `moonflux_hosted_partitions`、`moonflux_hosted_leaders`、`moonflux_hosted_log_end`、`moonflux_hosted_committed`、`moonflux_hosted_replication_lag`（按节点汇总，无 topic 标签）；端点默认关闭，非回环地址且开启认证时会警告它无认证。以上服务端 `/metrics` 不含 pipeline 的算子级/状态/watermark 指标（由 `pipeline run --metrics-listen` 自己提供）；W3C trace 上下文头传播见本节末尾，自动 span 生成与 OTLP/HTTP JSON 导出见下文（决策 214）。
 
 `runner` 也支持 `--metrics-listen host:port`（决策 191）：`moonflux_runner_tasks`、`moonflux_runner_children`、`moonflux_runner_scheduled_tasks` 三个 gauge，以及 `moonflux_runner_spawns_total`、`moonflux_runner_restarts_total`、`moonflux_runner_timeouts_total`、`moonflux_runner_missed_ticks_total`、`moonflux_runner_skipped_ticks_total` 计数器；`/healthz` 真读任务文档并报告 `task_set`、`not_stopping`、`metrics`。任务名不会出现在指标里（标签不接受用户输入）。
 
@@ -429,7 +429,16 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 
 - **HTTP callout**：按每条记录把 `traceparent/tracestate/baggage` 转发到出站请求；callout 自身配置的同名 header 优先，记录里的畸形或带 CR/LF 的值不会转发。
 - **HTTP sink**：按批次转发，只有当整批每条记录都携带同名且完全相同的值时才转发；混合 trace 的批次不猜、不归因给首条。配置 header 优先。
-- 不传 flag 时不合成任何 trace 头。**边界**：这是上下文的产生与传播，不是自动埋点；没有 span 生成、采样控制、OTLP/Jaeger 导出；目前只接 HTTP callout 与 HTTP sink，MQTT/Kafka 汇和 HTTP source 未接；一次 produce 给整批记录同一个 trace 上下文。
+- 不传 flag 时不合成任何 trace 头。**边界**：这是上下文的产生与传播；自动 span/采样/OTLP 导出由下一小节提供；目前只接 HTTP callout 与 HTTP sink，MQTT/Kafka 汇和 HTTP source 未接；一次 produce 给整批记录同一个 trace 上下文。
+
+**自动 span 与 OTLP/HTTP JSON 导出（决策 214）**：`pipeline run --otlp-endpoint URL`（opt-in）把每个**已交付批次**变成 span 并 POST 到给定 OTLP traces URL（如 `http://collector:4318/v1/traces`）。可选：
+
+- `--trace-sample 0..100`：确定性百分比采样，缺省 100；先看记录的 `traceparent` sampled 最低位（0 不采），再按 traceId 的 CRC-32C 采样。0/100 精确。
+- `--otlp-timeout-ms N`：单次导出期限，缺省 1000（正整数）。
+
+生成规则：同一批里相同 trace+parent 的记录合成一个子 span；没有 traceparent 的记录共用一个本批根 trace。span 名为 `pipeline.batch`，kind=INTERNAL，`traceId`/`parentSpanId` 来自记录的 W3C 头；`spanId` 由 pipeline、运行 seed、batch_seq 与分组确定性派生（16 位小写 hex、非零）。属性为 `moonflux.pipeline`、`moonflux.batch_seq`、`moonflux.records_in`、`moonflux.records_out`、`moonflux.dead_letters`、`moonflux.apply_ms`。导出体是最小 OTLP/HTTP JSON（`resourceSpans` → `resource`/`scopeSpans`；`service.name=moonflux`，scope `moonflux.pipeline`）。
+
+**失败语义**：导出在 sink 成功、状态提交之后进行。collector 返回非 2xx 或传输失败时只在 stderr 警告一次（含 HTTP 状态），**不使批次失败**，数据仍交付；该批 span 丢弃，没有重试队列。未给 `--otlp-endpoint` 时无额外时钟/ID/HTTP；`--trace-sample`/`--otlp-timeout-ms` 单独出现、采样越界、timeout≤0、非 `http://` endpoint 或非法 URL 都在启动时按名拒绝。**边界**：仅 `pipeline run`；不是逐记录/逐算子 span；只支持 OTLP/HTTP **JSON** + 明文 HTTP（无 OTLP/gRPC、TLS 或 Jaeger 原生端点）；不修改记录/不回写下游采样头；无尾采样或跨进程聚合。
 
 ### 7.2 控制面备份、恢复与运维边界
 

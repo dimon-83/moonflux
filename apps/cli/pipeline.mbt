@@ -2671,7 +2671,8 @@ fn BatchDelivery::new(
 fn BatchDelivery::timed(self : BatchDelivery) -> Bool {
   self.telemetry ||
   pipeline_metrics_surface.metrics is Some(_) ||
-  pipeline_alerts_active()
+  pipeline_alerts_active() ||
+  pipeline_trace_enabled()
 }
 
 ///|
@@ -2956,6 +2957,14 @@ fn BatchDelivery::deliver(
     apply_ms,
     batch.node_ms,
   )
+  pipeline_trace_batch(
+    self.applied.pipeline,
+    self.batch_seq,
+    pulled,
+    batch.records.length().to_int64(),
+    batch.dead_letters.length().to_int64(),
+    apply_ms,
+  )
   confirm_extra_feeds(feeds)
   self.last_activity_ms = now_ms()
   Ok(true)
@@ -3039,6 +3048,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   pipeline_metrics_reset()
   pipeline_alerts_init(flags)
+  pipeline_trace_init(flags)
   // SIGTERM/SIGINT is a GRACEFUL stop, not a kill: both loops below notice the
   // flag, fall out, and write run-stop + the stopped report — so a supervisor's
   // `task stop` ends the run as "stopped", while a SIGKILL leaves it to be

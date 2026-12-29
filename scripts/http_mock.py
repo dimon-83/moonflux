@@ -79,6 +79,11 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length) if length else b""
         self._record(body)
+        if self.path.startswith("/v1/traces"):
+            # OTLP/HTTP JSON trace collector endpoint. The gate inspects the
+            # recorded body; the peer only has to acknowledge the export.
+            self._send(200, {})
+            return
         if self.path.startswith("/v1/chat"):
             try:
                 request = json.loads(body.decode("utf-8", "replace"))

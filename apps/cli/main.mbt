@@ -110,7 +110,7 @@ fn usage() -> Unit {
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
   println(
-    "  pipeline apply|plan|run|list|delete -f spec.json ... (run: --metrics-listen host:port, --alert-rules FILE)",
+    "  pipeline apply|plan|run|list|delete -f spec.json ... (run: --metrics-listen host:port, --alert-rules FILE, --otlp-endpoint URL [--trace-sample 0..100] [--otlp-timeout-ms N])",
   )
   println("  flow     plan|apply|list|run -f flow.json ...")
   println("  run      list --remote host:port")

@@ -199,7 +199,13 @@
 #### 3.3.9 落地回填（2026-12-30，trace 上下文）
 
 - `produce --traceparent V / --tracestate V / --baggage V`：将 W3C trace 头写入记录 headers；traceparent 只接受 version 00、小写 hex、非零 trace/parent，tracestate/baggage 必须单行非空。非法值启动即拒绝。
-- HTTP callout 按记录转发三个 trace 头（配置头优先）；HTTP sink 仅在整批记录同名同值时转发（混合批省略）。core/protocol 提供唯一 `valid_traceparent` 校验。门禁 `scripts/e2e-p121-trace-context.sh`（4 腿）；README 决策 207。边界：无自动 span/OTLP 导出，未接 MQTT/Kafka 汇与 HTTP source。
+- HTTP callout 按记录转发三个 trace 头（配置头优先）；HTTP sink 仅在整批记录同名同值时转发（混合批省略）。core/protocol 提供唯一 `valid_traceparent` 校验。门禁 `scripts/e2e-p121-trace-context.sh`（4 腿）；README 决策 207。边界：自动 span/OTLP 导出已由下一节补齐；未接 MQTT/Kafka 汇与 HTTP source。
+
+#### 3.3.10 落地回填（2026-12-30，自动 span 与 OTLP/HTTP JSON 导出）
+
+- `pipeline run --otlp-endpoint URL [--trace-sample 0..100] [--otlp-timeout-ms N]`（opt-in）：每个已交付批次按入站记录的 traceparent 分组生成 `pipeline.batch` span；无 traceparent 时生成确定性根 trace。span 属性含 pipeline/batch/records/dead_letters/apply_ms；OTLP JSON 以 `service.name=moonflux` 与 scope `moonflux.pipeline` 导出。
+- 采样先尊重 W3C sampled 位，再按 traceId CRC-32C 做确定性百分比；0/100 精确。导出在 sink 与状态提交之后；collector 非 2xx/传输错误只警告一次，不使批次失败。非法参数（单独采样 flag、越界、timeout≤0、https/非法 URL）启动即拒。
+- 门禁 `scripts/e2e-p128-otlp-export.sh`（4 腿）；README 决策 214。边界：仅 pipeline run、OTLP/HTTP JSON + 明文 http、非逐记录/逐算子 span、失败不重试、无 gRPC/TLS/Jaeger 原生端点或集中日志。
 
 ### 3.4 P4（全平台体验）
 

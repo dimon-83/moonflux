@@ -521,6 +521,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p126-global-function-set-scope.sh" scripts/e2e-p126-global-function-set-scope.sh
   # global cluster node view and node drain: tenant-bound credentials denied
   step "e2e-p127-cluster-view-scope.sh" scripts/e2e-p127-cluster-view-scope.sh
+  # pipeline span generation + sampling + OTLP/HTTP JSON export
+  step "e2e-p128-otlp-export.sh" scripts/e2e-p128-otlp-export.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
