@@ -24,7 +24,7 @@ $EXE pipeline run --data-dir "$D" --spec $O/spec-notify.json       # 3 篇文章
 | `process-articles` 的 `flat-map`（`title.split_whitespace()` → 每词一条 ArticleData） | **`wordkeys` 的新 `field` 选项**（`field=title` + `keep_value=true` + `lowercase=true`） |
 | `filter-map`：按词查 `notify_table`，命中才继续 | **`apps/operator-notify`**（ABI v3，**只读**：命中的词 → 每位订阅者一条事件） |
 | 第三个 `flat-map`：把 `email-list` 拆成多条事件 | 同一个算子内部完成（事件形状 `{email, word, link, title}`） |
-| 两个服务 `states: ... from:` 共享订阅表 | 两条管道指向**同一条状态主题**（`notify-table`）——与案例 16 同一手法 |
+| 两个服务 `states: ... from:` 共享订阅表 | 两条管道指向**同一条状态主题**（`notify-table`）并声明同一个 `state.scope`——与案例 16 同一手法 |
 
 **凭什么说匹配是真的**（门禁腿 40/41）：订阅管道的状态表恰好是两行、且 `rust` 的列表是
 `ada,bob`（重复订阅**没有**变成第三次）;通知管道恰好 5 条，逐字节对拍——其中 `fluvio` 只有 1 位订阅者、

@@ -368,8 +368,45 @@ test "a pipeline may declare where its state lives, and only sanely" {
   }
   // present: the topic is parsed as written
   match parse_spec(base.replace(old="STATE", new=with_state)) {
-    Ok(spec) => assert_true(spec.state is Some("counters"))
+    Ok(spec) => {
+      assert_true(spec.state is Some("counters"))
+      assert_true(spec.state_scope is None)
+    }
     Err(errors) => abort("a state topic was rejected: \{errors}")
+  }
+  // explicit scope: the opt-in for two pipelines sharing state rows
+  match
+    parse_spec(
+      base.replace(
+        old="STATE",
+        new=",\"state\":{\"topic\":\"counters\",\"scope\":\"shared\"}",
+      ),
+    ) {
+    Ok(spec) => assert_true(spec.state_scope is Some("shared"))
+    Err(errors) => abort("a state scope was rejected: \{errors}")
+  }
+  // a scope must be a valid single token, and must be a string
+  match
+    parse_spec(
+      base.replace(
+        old="STATE",
+        new=",\"state\":{\"topic\":\"counters\",\"scope\":\"Bad Name\"}",
+      ),
+    ) {
+    Ok(_) => abort("an invalid state scope was accepted")
+    Err(errors) =>
+      assert_true(errors.any(fn(e) { e.path == "$.spec.state.scope" }))
+  }
+  match
+    parse_spec(
+      base.replace(
+        old="STATE",
+        new=",\"state\":{\"topic\":\"counters\",\"scope\":1}",
+      ),
+    ) {
+    Ok(_) => abort("a non-string state scope was accepted")
+    Err(errors) =>
+      assert_true(errors.any(fn(e) { e.path == "$.spec.state.scope" }))
   }
   // a state topic equal to the data topic is a ring, not a configuration
   match

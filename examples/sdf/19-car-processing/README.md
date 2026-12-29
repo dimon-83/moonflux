@@ -17,7 +17,7 @@ $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-speed.json          #
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-location-sunnyvale.json  # 2 条
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-location-saratoga.json   # 4 条
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-color-windows.json  # 每色 × 每 30 秒窗口
-# 参考表：先加载，再比对（两条管道共享同一条状态主题）
+# 参考表：先加载，再比对（两条管道共享同一条状态主题 + 同一个 state.scope）
 $EXE pipeline run --data-dir "$DATA" --spec $O/spec-licenses.json
 $EXE pipeline run --data-dir "$DATA" --spec $O/spec-stolen.json
 # {"license":"0VTI452","owner":"Fiat 500","violator":"Toyota Camry"}

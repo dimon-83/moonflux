@@ -29,7 +29,8 @@
       "type": "stdout"
     },
     "state": {
-      "topic": "count-per-word"
+      "topic": "count-per-word",
+      "scope": "word-probe"
     }
   }
 }

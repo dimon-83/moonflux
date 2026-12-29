@@ -34,6 +34,17 @@ struct Applied {
 }
 
 ///|
+/// The first component of a stateful node's namespace: the spec's explicit
+/// scope when it declares one, otherwise the pipeline name. An explicit scope
+/// is the opt-in for two pipelines sharing a state topic to share rows.
+fn state_scope_of(applied : Applied) -> String {
+  match applied.spec.state_scope {
+    Some(scope) => scope
+    None => applied.pipeline
+  }
+}
+
+///|
 fn topology_path(data_dir : String) -> String {
   "\{data_dir}/\{TOPOLOGY_FILE}"
 }
@@ -2493,6 +2504,7 @@ fn BatchDelivery::deliver(
       Some(rights),
       finish,
       self.applied.pipeline,
+      state_scope_of(self.applied),
       None,
       finish && self.applied.spec.watermark_eof_flush,
     ) {
@@ -2567,6 +2579,7 @@ fn BatchDelivery::maybe_idle_watermark(
       Some(Map([])),
       false,
       self.applied.pipeline,
+      state_scope_of(self.applied),
       Some(now),
       false,
     ) {

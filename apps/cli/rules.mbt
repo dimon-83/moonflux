@@ -291,8 +291,10 @@ fn compile_node(
 /// must not hand a guest an unbounded batch. Measured while porting the
 /// Unreal Engine counter: a JSON-reading operator cost ~312k instructions
 /// per record at the time, i.e. ~160 records reached the internal tier's
-/// 50M — so the cap is 128, which leaves headroom for the same work on
-/// slightly bigger values.
+/// 50M. The 128-record cap made that case pass, but the same example's
+/// tumble operator (it reads a JSON `time_field` per record) still hit the
+/// 50M budget at 128 records on 2026-12-29; 96 and 64 both complete. The
+/// default is therefore 64, leaving headroom for the heavier field scan.
 ///
 /// This is a policy knob, not a semantic claim. Operators must never assume
 /// a whole pull arrives in one call: a file read already arrives as one
@@ -340,7 +342,7 @@ fn op_batches(
 }
 
 ///|
-const DEFAULT_OP_BATCH_RECORDS : Int32 = 128
+const DEFAULT_OP_BATCH_RECORDS : Int32 = 64
 
 ///|
 /// The result of applying a chain to one batch before the sink flush: the
@@ -360,6 +362,7 @@ fn apply_nodes(
   join_rights : Map[String, Array[@protocol.Record]]?,
   finish_joins : Bool,
   pipeline_name : String,
+  state_scope : String,
 ) -> Result[AppliedBatch, String] {
   apply_nodes_watermark(
     nodes,
@@ -368,6 +371,7 @@ fn apply_nodes(
     join_rights,
     finish_joins,
     pipeline_name,
+    state_scope,
     None,
     false,
   )
@@ -386,6 +390,7 @@ fn apply_nodes_watermark(
   join_rights : Map[String, Array[@protocol.Record]]?,
   finish_joins : Bool,
   pipeline_name : String,
+  state_scope : String,
   watermark : Int64?,
   finish_windows : Bool,
 ) -> Result[AppliedBatch, String] {
@@ -497,8 +502,9 @@ fn apply_nodes_watermark(
             )
         }
         let mut collected : Array[@protocol.Record] = []
-        // per-node state namespace: same state topic, isolated key spaces
-        let ns = op_state_prefix(pipeline_name, idx)
+        // per-node state namespace: pipeline name by default; an explicit
+        // spec.state.scope opts two pipelines into the same key space
+        let ns = op_state_prefix(state_scope, idx)
         for piece in op_batches(current) {
           let keys = match state_batch_keys(piece) {
             Ok(keys) => keys

@@ -660,6 +660,10 @@ pub(all) struct PipelineSpec {
   /// state, and a stateful module in the chain is then refused at apply
   /// time rather than silently running without it (P30/T114).
   state : String?
+  /// Optional explicit state scope: the first component of the per-node state
+  /// namespace. None = the pipeline name (per-pipeline isolation). Two pipelines
+  /// sharing a state topic and a scope deliberately share operator state.
+  state_scope : String?
   /// Optional host watermark policy: emit an explicit watermark after this
   /// many idle milliseconds. The host clock is used only here, never in the
   /// core or an operator.
@@ -1225,6 +1229,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             sink,
             sinks,
             state,
+            state_scope,
             dead_letter,
             watermark_idle_ms,
             watermark_eof_flush,
@@ -1273,6 +1278,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             sink,
             sinks,
             state,
+            state_scope,
             dead_letter,
             watermark_idle_ms,
             watermark_eof_flush,
@@ -1471,7 +1477,7 @@ fn parse_http_interval(
 }
 
 ///|
-/// The optional `state` object: `{"topic": "..."}`. The state topic must
+/// The optional `state` object: `{"topic": "...", "scope": "..."}`. The state topic must
 /// be a valid topic name and must differ from the pipeline's data topic —
 /// a state log that is also the data log is a ring, and a ring in a log is
 /// how a pipeline ends up reading its own output (P30/T114).
@@ -1483,7 +1489,7 @@ fn parse_state(
   match body.get("state") {
     None => None
     Some(Object(st)) => {
-      reject_unknown_keys("$.spec.state", st, ["topic"], errors)
+      reject_unknown_keys("$.spec.state", st, ["topic", "scope"], errors)
       match st.get("topic") {
         Some(String(name)) =>
           if !valid_topic_name(name) {
@@ -1529,6 +1535,43 @@ fn parse_state(
       })
       None
     }
+  }
+}
+
+///|
+/// The optional state scope: the first component of each stateful node's
+/// namespace. It defaults to the pipeline name; two pipelines that declare the
+/// same scope and share a state topic can deliberately read and write the same
+/// operator state (the SDF word-probe shape). Absent = per-pipeline isolation.
+fn parse_state_scope(
+  body : Map[String, Json],
+  errors : Array[SpecError],
+) -> String? {
+  match body.get("state") {
+    Some(Object(st)) =>
+      match st.get("scope") {
+        None => None
+        Some(String(scope)) =>
+          if valid_topic_name(scope) {
+            Some(scope)
+          } else {
+            errors.push(SpecError::{
+              path: "$.spec.state.scope",
+              code: "bad-value",
+              message: "state scope must be 1..128 of [a-z0-9._-] (ASCII)",
+            })
+            None
+          }
+        Some(_) => {
+          errors.push(SpecError::{
+            path: "$.spec.state.scope",
+            code: "bad-type",
+            message: "state scope must be a string",
+          })
+          None
+        }
+      }
+    _ => None
   }
 }
 
@@ -2055,6 +2098,7 @@ fn parse_body(
   TopicSpec,
   SinkSpec,
   Array[SinkSpec],
+  String?,
   String?,
   String?,
   Int64?,
@@ -2776,6 +2820,7 @@ fn parse_body(
   match (source, topic, sink) {
     (Some(source), Some(topic), Some(sink)) => {
       let state = parse_state(body, topic, errors)
+      let state_scope = parse_state_scope(body, errors)
       let dead_letter = match body.get("dead_letter") {
         None => None
         Some(Object(o)) => {
@@ -2860,8 +2905,8 @@ fn parse_body(
       }
       Some(
         (
-          source, sources, cursors, transforms, topic, sink, sinks, state, dead_letter,
-          watermark_idle_ms, watermark_eof_flush, outbox,
+          source, sources, cursors, transforms, topic, sink, sinks, state, state_scope,
+          dead_letter, watermark_idle_ms, watermark_eof_flush, outbox,
         ),
       )
     }

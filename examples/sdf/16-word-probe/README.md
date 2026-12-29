@@ -4,14 +4,14 @@
 第一个把句子切成词并累加每个词的出现次数，第二个**读同一份状态**回答探测词的数量。
 
 **What moonflux does here**: 「状态跨服务」在本平台有一条现成的答案——**两条管道共享同一条
-状态主题**。计数管道写它，探测管道读它，两边都不需要知道对方存在：
+状态主题，并声明同一个显式 `state.scope`**。计数管道写它，探测管道读它，两边都不需要知道对方存在：
 
 ```bash
 EXE=_build/native/debug/build/apps/cli/cli.exe
 DATA=$(mktemp -d)
-# 1. 计数：sentences → 设键(wordkeys) → 计数(counter，ABI v3)   [写 state: count-per-word]
+# 1. 计数：sentences → 设键(wordkeys) → 计数(counter，ABI v3)   [写 state: count-per-word, scope=word-probe]
 $EXE pipeline run --data-dir "$DATA" --spec examples/sdf/16-word-probe/spec-count.json
-# 2. 探测：words → 设键(wordkeys) → 查表(probe，ABI v3，只读)   [读同一 state]
+# 2. 探测：words → 设键(wordkeys) → 查表(probe，ABI v3，只读)   [读同一 state/scope]
 $EXE pipeline run --data-dir "$DATA" --spec examples/sdf/16-word-probe/spec-probe.json
 # {"word":"eyes","count":3}
 # {"word":"stars","count":1}
@@ -26,7 +26,8 @@ $EXE pipeline run --data-dir "$DATA" --spec examples/sdf/16-word-probe/spec-prob
 
 SDF 的服务各自持有 `states:`，第二个服务用 `from: count-words.count-per-word` **引用**第一个
 服务的状态。moonflux 的状态**本来就是一条主题**（[`operator-abi-v3-state.md`](../docs/operator-abi-v3-state.md)），
-所以「引用另一个服务的状态」= **指向同一条主题名**。于是：
+所以「引用另一个服务的状态」= **指向同一条主题名 + 声明同一个 `state.scope`**（不写 scope 时默认
+是 pipeline 名，两条管道就会互相隔离，这是默认的安全行为）。于是：
 
 - 探测管道启动时**重放**该主题（宿主视图 = 缓存），因此它看到的是计数管道**已经写下**的值；
 - `operator-probe` 返回**空的状态更新列表**——读就是读。门禁断言探测前后状态主题的记录数不变

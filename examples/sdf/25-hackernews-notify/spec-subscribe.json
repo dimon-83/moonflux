@@ -14,7 +14,8 @@
       "name": "user-request-stream"
     },
     "state": {
-      "topic": "notify-table"
+      "topic": "notify-table",
+      "scope": "notify-table"
     },
     "transforms": [
       {

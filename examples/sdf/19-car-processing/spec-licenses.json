@@ -13,7 +13,8 @@
       "name": "licenses"
     },
     "state": {
-      "topic": "license-plates"
+      "topic": "license-plates",
+      "scope": "license-plates"
     },
     "transforms": [
       {

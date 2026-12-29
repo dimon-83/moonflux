@@ -9,6 +9,9 @@
 #      starts from zero), state topic has two namespaced rows and no raw `a`
 #   2. running the same task again resumes BOTH namespaces ('2')
 #   3. a second task sharing the same state topic starts its own namespace ('1')
+#   4. two different pipelines that declare the same explicit state scope share
+#      the operator rows (the word-probe shape) while the default stays isolated
+#   5. an invalid state scope is refused at apply by name
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -27,8 +30,12 @@ COUNTER="$ROOT/_build/wasm/debug/build/apps/operator-counter/operator-counter.wa
   { "$ROOT/scripts/build-operators.sh" > "$WORK/build.log" 2>&1 || { tail -10 "$WORK/build.log" >&2; fail "could not build operators"; }; }
 
 printf '{"point":"a"}\n' > "$WORK/in.jsonl"
-# make_spec <task-name> <state-topic>
+# make_spec <task-name> <state-topic> [scope]
 make_spec() {
+  local scope=""
+  if [ -n "${3:-}" ]; then
+    scope=", \"scope\": \"$3\""
+  fi
   cat > "$WORK/$1.json" <<EOF
 {
   "apiVersion": "moonflux.io/v1alpha1",
@@ -37,7 +44,7 @@ make_spec() {
   "spec": {
     "source": {"type": "file", "path": "$WORK/in.jsonl"},
     "topic": {"name": "p99-in"},
-    "state": {"topic": "$2"},
+    "state": {"topic": "$2"$scope},
     "transforms": [
       {"type": "wasm", "module": "$KEYFIELD", "config": {"field": "point"}},
       {"type": "wasm", "module": "$COUNTER", "config": {}},
@@ -87,5 +94,32 @@ grep -q "^__moonflux_op__/ns-other/1/a	1$" "$WORK/state3.txt" ||
 grep -q "^__moonflux_op__/ns-task/1/a	2$" "$WORK/state3.txt" ||
   { cat "$WORK/state3.txt" >&2; fail "3: second task overwrote the first task's row"; }
 pass "3. a separate task sharing the state topic gets its own namespace and leaves the first intact"
+
+make_spec scope-a p99-shared shared
+run_task scope-a
+[ "$(cat "$WORK/out")" = "1" ] || { cat "$WORK/out" >&2; fail "4: first scoped task started from a non-zero state"; }
+state_rows p99-shared > "$WORK/state4.txt"
+grep -q "^__moonflux_op__/shared/1/a	1$" "$WORK/state4.txt" ||
+  { cat "$WORK/state4.txt" >&2; fail "4: shared scope did not write node 1's row"; }
+grep -q "^__moonflux_op__/shared/2/a	1$" "$WORK/state4.txt" ||
+  { cat "$WORK/state4.txt" >&2; fail "4: shared scope did not write node 2's row"; }
+
+make_spec scope-b p99-shared shared
+run_task scope-b
+[ "$(cat "$WORK/out")" = "2" ] || { cat "$WORK/out" >&2; fail "4: a different pipeline with the same scope did not continue the state"; }
+state_rows p99-shared > "$WORK/state4b.txt"
+grep -q "^__moonflux_op__/shared/1/a	2$" "$WORK/state4b.txt" ||
+  { cat "$WORK/state4b.txt" >&2; fail "4: shared scope node 1 did not advance to 2"; }
+grep -q "^__moonflux_op__/shared/2/a	2$" "$WORK/state4b.txt" ||
+  { cat "$WORK/state4b.txt" >&2; fail "4: shared scope node 2 did not advance to 2"; }
+pass "4. an explicit shared scope lets two pipeline names continue the same namespaced rows"
+
+make_spec bad-scope p99-state "bad/scope"
+if "$EXE" pipeline apply --data-dir "$WORK/d-bad" --file "$WORK/bad-scope.json" > "$WORK/badscope.out" 2>&1; then
+  fail "5: an invalid state scope was accepted"
+fi
+grep -q "state scope must be 1..128" "$WORK/badscope.out" ||
+  { cat "$WORK/badscope.out" >&2; fail "5: the invalid-scope refusal lacks its rule"; }
+pass "5. an invalid state scope is refused at apply by name"
 
 echo "E2E-P99-STATE-NAMESPACE: $PASS passed"
