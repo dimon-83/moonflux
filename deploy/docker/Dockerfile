@@ -18,11 +18,21 @@
 # modules: they are the paths the catalog names.
 #
 # Two facts this Dockerfile inherits rather than re-decides:
-#   * the MoonBit toolchain is installed as `latest`, because the CDN refuses
-#     versioned binaries (README decision 80) — CI and this image agree on it;
+#   * the MoonBit toolchain comes from the dated community image
+#     ghcr.io/gaato/moonbit:nightly-20261218-bookworm (the upstream CDN refuses
+#     versioned binaries and its installer only follows "latest"; this image is
+#     the same 0.1.20261218 generation the host/CI installs). Only /opt/moon is
+#     taken from it — the rest of the builder stays debian:bookworm-slim, so
+#     the wasmtime/C toolchain layers are the ones measured here;
 #   * the operator host dlopens libwasmtime (no link-time dependency), so the
 #     runtime image carries the shared library and names it in
 #     MOONFLUX_WASMTIME_LIB, the same variable CI sets.
+
+# ---- toolchain -----------------------------------------------------------
+# Pinned by date. Override with --build-arg MOONBIT_IMAGE=... if the date needs
+# to move; the moon version printed in the builder makes the choice visible.
+ARG MOONBIT_IMAGE=ghcr.io/gaato/moonbit:nightly-20261218-bookworm
+FROM ${MOONBIT_IMAGE} AS moonbit
 
 # ---- builder -------------------------------------------------------------
 FROM debian:bookworm-slim AS builder
@@ -67,8 +77,9 @@ RUN set -eux; \
     test -f /usr/local/lib/libwasmtime.so; \
     ldconfig
 
-RUN curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-ENV PATH="/root/.moon/bin:${PATH}"
+COPY --from=moonbit /opt/moon /opt/moon
+ENV PATH="/opt/moon/bin:${PATH}"
+RUN moon version --all
 
 WORKDIR /src
 # the registry index first, so a source change does not re-fetch the world

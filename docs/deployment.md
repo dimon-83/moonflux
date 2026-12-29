@@ -159,9 +159,16 @@ wasmtime C API **按构建架构**选包并在装完后 `ldconfig`、基础镜�
 `--target wasm` 在冷树产出 0 个 `.wasm`，而 `--output-wat` 只产 `.wat`；是镜像构建第一次
 从纯净树构建才暴露出来的。
 
-**怎么被证明的（以及为什么不在本机）**：本机只有 docker **客户端、没有守护进程**，
-所以容器路径由 **CI 的 `docker` 作业**证明（`MOONFLUX_REQUIRE_DOCKER=1`）：从干净检出
-构建镜像 → `doctor` 断言平台事实 → 目录里的 spec 编出视图模型 → broker 容器答 `/healthz`
-与无标签 metrics → **在容器里跑一个真实用例并与 `expected.txt` 逐字节对拍**。
-`scripts/e2e-p42-docker.sh` 在 `gates.sh` 里只做静态（并在输出里**明确说动态那半没跑**）；
+**怎么被证明的**：CI 的 `docker` 作业以 `MOONFLUX_REQUIRE_DOCKER=1` 强制动态（从干净检出构建镜像 →
+`doctor` 断言平台事实 → 目录里的 spec 编出视图模型 → broker 容器答 `/healthz`
+与无标签 metrics → **在容器里跑一个真实用例并与 `expected.txt` 逐字节对拍**）。
+`scripts/e2e-p42-docker.sh` 在 `gates.sh` 里默认只做静态（并在输出里**明确说动态那半没跑**）；
 `REQUIRE_DOCKER=1` 时没有守护进程就是**失败**——所以"没有守护进程"不会悄悄放过一个容器门禁。
+
+**2026-12-30 本地动态验证**：本机 Docker 守护进程已可用。Dockerfile 原先从 CDN 安装 `latest`
+的 MoonBit（decision 80 的无法固定版本问题）；现改为从固定日期的社区镜像
+`ghcr.io/gaato/moonbit:nightly-20261218-bookworm` 只 COPY `/opt/moon` 进原有 builder
+（`ARG MOONBIT_IMAGE` 可按日期覆盖），builder 内打印 `moon version --all` 以示溯源。
+在 `MOONFLUX_REQUIRE_DOCKER=1 MOONFLUX_DOCKER_TAG=moonflux:gate` 下本地跑通
+p42 动态 **8/8** 与 p49 动态 **13/13**（arm64；CI 为 amd64）。Dockerfile 现在是
+工具链来源唯一依赖社区镜像的地方；CI 仍从 CDN 装 latest（同为 `0.1.20261218` 代）。
