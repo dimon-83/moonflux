@@ -13,6 +13,7 @@ fn cred(name : String, token : String, role : @auth.Role) -> @auth.Credential {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    tenant_prefix: "",
     high_priority: false,
   }
 }
@@ -34,6 +35,7 @@ test "roles resolve from tokens, and nothing else does" {
       max_rps: 0,
       max_connections: 0,
       tenant: "",
+      tenant_prefix: "",
       high_priority: false,
     }),
   )
@@ -154,6 +156,7 @@ test "authorize_topic: no grants means the role alone governs" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    tenant_prefix: "",
     high_priority: false,
   }
   assert_true(@auth.authorize_topic(identity, "events", write=true) is Ok(_))
@@ -165,6 +168,7 @@ test "authorize_topic: no grants means the role alone governs" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    tenant_prefix: "",
     high_priority: false,
   }
   // the ROLE table still governs kind: this second gate narrows, it
@@ -185,6 +189,7 @@ test "authorize_topic: grants narrow to their topics" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    tenant_prefix: "",
     high_priority: false,
   }
   // granted topics: read and write as granted
@@ -216,6 +221,7 @@ test "authorize_topic: nodes and root are infrastructure, not tenants" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    tenant_prefix: "",
     high_priority: false,
   }
   assert_true(@auth.authorize_topic(node, "anything", write=true) is Ok(_))
@@ -226,6 +232,7 @@ test "authorize_topic: nodes and root are infrastructure, not tenants" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    tenant_prefix: "",
     high_priority: false,
   }
   // even a Root whose grants would narrow it stays Root: grants narrow
@@ -243,10 +250,116 @@ test "high priority survives authentication" {
     max_rps: 0,
     max_connections: 0,
     tenant: "",
+    tenant_prefix: "",
     high_priority: true,
   }
   match @auth.authenticate([credential], "high-priority-token") {
     Some(identity) => assert_true(identity.high_priority)
     None => abort("the high-priority credential did not authenticate")
+  }
+}
+
+///|
+test "a tenant topic prefix is a data-plane boundary, and grants still narrow" {
+  let identity = @auth.Identity::{
+    name: "alice",
+    role: ReadWrite,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    high_priority: false,
+  }
+  assert_true(@auth.tenant_allows_topic(identity, "acme-orders"))
+  assert_true(!@auth.tenant_allows_topic(identity, "beta-orders"))
+  assert_true(
+    @auth.authorize_topic(identity, "acme-orders", write=true) is Ok(_),
+  )
+  match @auth.authorize_topic(identity, "beta-orders", write=false) {
+    Err(e) => assert_true(e.contains("outside tenant"))
+    Ok(_) => abort("a tenant credential crossed its topic prefix")
+  }
+  let granted = @auth.Identity::{
+    name: "bob",
+    role: ReadWrite,
+    grants: [
+      @auth.TopicGrant::{ topic: "acme-orders", read: true, write: false, },
+    ],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    high_priority: false,
+  }
+  assert_true(
+    @auth.authorize_topic(granted, "acme-orders", write=false) is Ok(_),
+  )
+  assert_true(
+    @auth.authorize_topic(granted, "acme-orders", write=true) is Err(_),
+  )
+  assert_true(
+    @auth.authorize_topic(granted, "acme-other", write=false) is Err(_),
+  )
+  // no prefix: the tenant stays a quota-only grouping (old behaviour)
+  let quota_only = @auth.Identity::{
+    name: "carol",
+    role: ReadWrite,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "",
+    high_priority: false,
+  }
+  assert_true(
+    @auth.authorize_topic(quota_only, "anything", write=true) is Ok(_),
+  )
+  // A root credential BOUND to a tenant is still inside that tenant; only
+  // Node (infrastructure) and a root without a tenant are global.
+  let root = @auth.Identity::{
+    name: "root",
+    role: Root,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    high_priority: false,
+  }
+  assert_true(@auth.authorize_topic(root, "acme-orders", write=true) is Ok(_))
+  match @auth.authorize_topic(root, "beta-orders", write=true) {
+    Err(e) => assert_true(e.contains("outside tenant"))
+    Ok(_) => abort("a tenant-bound root credential crossed its topic prefix")
+  }
+  let node = @auth.Identity::{
+    name: "spu",
+    role: Node,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    high_priority: false,
+  }
+  assert_true(@auth.authorize_topic(node, "beta-orders", write=true) is Ok(_))
+}
+
+///|
+test "authentication carries the tenant topic prefix" {
+  let credential = @auth.Credential::{
+    name: "alice",
+    token: "tenant-prefix-token",
+    role: ReadWrite,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    high_priority: false,
+  }
+  match @auth.authenticate([credential], "tenant-prefix-token") {
+    Some(identity) => assert_eq(identity.tenant_prefix, "acme-")
+    None => abort("the tenant credential did not authenticate")
   }
 }

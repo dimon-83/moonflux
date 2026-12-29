@@ -37,6 +37,11 @@ pub(all) struct Identity {
   /// max_rps/max_connections are the tenant's shared quotas and credentials
   /// sharing this name share one bucket; empty means per-credential limits.
   tenant : String
+  /// optional tenant topic-prefix boundary (auth.json tenant `topic_prefix`).
+  /// When non-empty this identity may only read/write topics whose names start
+  /// with it; empty keeps the tenant as a quota-only grouping (the old
+  /// behaviour). Root and Node bypass it, like the rest of topic authorization.
+  tenant_prefix : String
   /// true when this credential may use the reserved part of the process-wide
   /// request bucket (auth.json `priority: "high"`). It does not bypass its
   /// own or its tenant's quotas.
@@ -190,6 +195,8 @@ pub(all) struct Credential {
   max_connections : Int32
   /// optional tenant name; when set, limits above are shared by the tenant
   tenant : String
+  /// optional tenant topic prefix; empty means the tenant is quota-only
+  tenant_prefix : String
   /// high-priority marker for the process-wide overload reserve
   high_priority : Bool
 }
@@ -216,6 +223,7 @@ pub fn authenticate(
         max_rps: credential.max_rps,
         max_connections: credential.max_connections,
         tenant: credential.tenant,
+        tenant_prefix: credential.tenant_prefix,
         high_priority: credential.high_priority,
       })
     }
@@ -257,6 +265,15 @@ pub(all) struct TopicGrant {
 }
 
 ///|
+/// Whether this identity's tenant permits access to `topic`. A tenant without
+/// a topic prefix is a quota-only grouping and permits everything here; the
+/// caller's role and grants still decide the rest.
+pub fn tenant_allows_topic(identity : Identity, topic : String) -> Bool {
+  identity.tenant_prefix.length() == 0 ||
+  topic.starts_with(identity.tenant_prefix)
+}
+
+///|
 /// The second, narrower gate for topic-carrying commands: may this
 /// identity touch this topic for read or write?
 ///
@@ -277,6 +294,15 @@ pub fn authorize_topic(
   if identity.role is Node {
     return Ok(())
   }
+  let verb = if write { "write" } else { "read" }
+  // A tenant prefix is a boundary for every credential that carries a tenant,
+  // including a role-root credential bound to one: only an operator without a
+  // tenant is global. Node (infrastructure) was handled above.
+  if !tenant_allows_topic(identity, topic) {
+    return Err(
+      "\{identity.name} (\{role_name(identity.role)}) may not \{verb} topic \{topic}: it is outside tenant \{identity.tenant} (topic prefix \{identity.tenant_prefix})",
+    )
+  }
   if identity.role is Root {
     // Root is the operator: everything by definition (the same rule
     // `permit` applies). Grants narrow tenants, and the operator is
@@ -286,7 +312,6 @@ pub fn authorize_topic(
   if identity.grants.length() == 0 {
     return Ok(())
   }
-  let verb = if write { "write" } else { "read" }
   for grant in identity.grants {
     if grant.topic == topic {
       let allowed = if write { grant.write } else { grant.read }

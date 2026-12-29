@@ -53,7 +53,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
   // optional top-level tenant quotas: {name: {max_rps?, max_connections?}}
   // A credential with `tenant` uses these shared values; credentials in the
   // same tenant share one rate-limit/connection bucket in the hub.
-  let tenants : Map[String, (Int32, Int32)] = {}
+  let tenants : Map[String, (Int32, Int32, String)] = {}
   match json.value("tenants") {
     None => ()
     Some(Object(obj)) =>
@@ -67,10 +67,27 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
         }
         let mut tenant_rps = 0
         let mut tenant_connections = 0
+        let mut tenant_prefix = ""
         for field, value in tenant_obj {
+          if field == "topic_prefix" {
+            let prefix = match value {
+              String(text) => text
+              _ =>
+                return Err(
+                  "\{path}: tenant \{tenant_name} topic_prefix must be a string",
+                )
+            }
+            if !valid_topic(prefix) {
+              return Err(
+                "\{path}: tenant \{tenant_name} topic_prefix must be a non-empty valid topic-name prefix",
+              )
+            }
+            tenant_prefix = prefix
+            continue
+          }
           if field != "max_rps" && field != "max_connections" {
             return Err(
-              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections)",
+              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections, topic_prefix)",
             )
           }
           let quota = match value {
@@ -94,7 +111,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
             tenant_connections = quota
           }
         }
-        tenants[tenant_name] = (tenant_rps, tenant_connections)
+        tenants[tenant_name] = (tenant_rps, tenant_connections, tenant_prefix)
       }
     Some(_) => return Err("corrupt \{path}: tenants must be an object")
   }
@@ -216,11 +233,13 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
     }
     let mut max_rps = 0
     let mut max_connections = 0
+    let mut tenant_prefix = ""
     if tenant.length() > 0 {
       match tenants.get(tenant) {
         Some(quotas) => {
           max_rps = quotas.0
           max_connections = quotas.1
+          tenant_prefix = quotas.2
         }
         None => ()
       }
@@ -266,6 +285,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
       max_rps,
       max_connections,
       tenant,
+      tenant_prefix,
       high_priority,
     })
   }

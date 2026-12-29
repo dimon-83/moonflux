@@ -1190,6 +1190,9 @@ fn dispatch_topic_command(
     match list_topics(store) {
       Ok(topics) =>
         for topic in topics {
+          if !tenant_topic_allowed(identity, topic.name) {
+            continue
+          }
           declared[topic.name] = true
           // the count a listing reports is the one every consumer of
           // this answer relies on — groups (P22) and retention both
@@ -1216,6 +1219,9 @@ fn dispatch_topic_command(
           if !valid_topic(name) || declared.get(name) is Some(_) {
             continue
           }
+          if !tenant_topic_allowed(identity, name) {
+            continue
+          }
           // an auto-created topic: its partitions are whatever is on
           // disk, and it has never had a replica — the disk truth is a
           // max of indexes, not a count of directories
@@ -1237,6 +1243,10 @@ fn dispatch_topic_command(
     Err(e) => return Err((@client.ERR_BAD_PAYLOAD, e))
   }
   if cmd == @client.CMD_TOPIC_CREATE {
+    match authorize_tenant_topic(identity, data_dir, wire.name, cmd) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     if wire.replication_factor > 1 {
       return Err(
         (
@@ -1264,6 +1274,10 @@ fn dispatch_topic_command(
     // delete: an absent declaration is fine — produce auto-creates
     // topics that were never declared, and the operator's intent is
     // that the data goes
+    match authorize_tenant_topic(identity, data_dir, wire.name, cmd) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     if !valid_topic(wire.name) {
       return Err((@client.ERR_BAD_PAYLOAD, "invalid topic name"))
     }

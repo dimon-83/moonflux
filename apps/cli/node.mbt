@@ -1325,29 +1325,39 @@ fn dispatch_control_frame(
       match @client.decode_wire_topic(frame.payload) {
         Ok(wire) =>
           match
-            create_topic(store, ClusterMetadataTopic::{
-              name: wire.name,
-              partitions: wire.partitions,
-              replication_factor: wire.replication_factor,
-            }) {
-            Ok(_) => {
-              note(
-                "topic \{wire.name} declared (\{wire.partitions} partition(s), \{wire.replication_factor} replica(s))",
-              )
-              audit_topic(
-                data_dir,
-                match identity {
-                  Some(identity) => Some(identity.name)
-                  None => None
-                },
-                wire.name,
-                "declare",
-              )
-              // the next reconcile tick turns the declaration into
-              // placement — no further instruction is needed
-              Ok(@client.encode_wire_topic(wire))
-            }
-            Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+            authorize_tenant_topic(
+              identity,
+              data_dir,
+              wire.name,
+              @client.CMD_TOPIC_CREATE,
+            ) {
+            Err(e) => Err(e)
+            Ok(_) =>
+              match
+                create_topic(store, ClusterMetadataTopic::{
+                  name: wire.name,
+                  partitions: wire.partitions,
+                  replication_factor: wire.replication_factor,
+                }) {
+                Ok(_) => {
+                  note(
+                    "topic \{wire.name} declared (\{wire.partitions} partition(s), \{wire.replication_factor} replica(s))",
+                  )
+                  audit_topic(
+                    data_dir,
+                    match identity {
+                      Some(identity) => Some(identity.name)
+                      None => None
+                    },
+                    wire.name,
+                    "declare",
+                  )
+                  // the next reconcile tick turns the declaration into
+                  // placement — no further instruction is needed
+                  Ok(@client.encode_wire_topic(wire))
+                }
+                Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+              }
           }
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
       }
@@ -1356,6 +1366,9 @@ fn dispatch_control_frame(
         Ok(topics) => {
           let wire : Array[@client.WireTopic] = []
           for topic in topics {
+            if !tenant_topic_allowed(identity, topic.name) {
+              continue
+            }
             wire.push(@client.WireTopic::{
               name: topic.name,
               partitions: topic.partitions,
@@ -1369,23 +1382,33 @@ fn dispatch_control_frame(
     @client.CMD_TOPIC_DELETE =>
       match @client.decode_wire_topic(frame.payload) {
         Ok(wire) =>
-          match delete_topic(store, wire.name) {
-            Ok(_) => {
-              note(
-                "topic \{wire.name} undeclared; its partitions will be removed",
-              )
-              audit_topic(
-                data_dir,
-                match identity {
-                  Some(identity) => Some(identity.name)
-                  None => None
-                },
-                wire.name,
-                "undeclare",
-              )
-              Ok(b"")
-            }
-            Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+          match
+            authorize_tenant_topic(
+              identity,
+              data_dir,
+              wire.name,
+              @client.CMD_TOPIC_DELETE,
+            ) {
+            Err(e) => Err(e)
+            Ok(_) =>
+              match delete_topic(store, wire.name) {
+                Ok(_) => {
+                  note(
+                    "topic \{wire.name} undeclared; its partitions will be removed",
+                  )
+                  audit_topic(
+                    data_dir,
+                    match identity {
+                      Some(identity) => Some(identity.name)
+                      None => None
+                    },
+                    wire.name,
+                    "undeclare",
+                  )
+                  Ok(b"")
+                }
+                Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+              }
           }
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
       }

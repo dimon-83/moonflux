@@ -104,6 +104,48 @@ fn audit_topic(
 }
 
 ///|
+/// Whether the (optional) identity's tenant prefix covers `topic`. Trusted
+/// mode (no identity) and a tenant without a prefix allow everything; the
+/// role/grants gates still decide the rest.
+fn tenant_topic_allowed(identity : @auth.Identity?, topic : String) -> Bool {
+  match identity {
+    None => true
+    Some(identity) => @auth.tenant_allows_topic(identity, topic)
+  }
+}
+
+///|
+/// The tenant-scope check for topic metadata commands (create/delete). It is
+/// separate from `authorize_data_command` on purpose: those commands are
+/// governed by the role table, and grants are data-plane narrowing — the
+/// tenant prefix is the one tenant boundary that must also cover metadata.
+fn authorize_tenant_topic(
+  identity : @auth.Identity?,
+  data_dir : String,
+  topic : String,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  match identity {
+    None => Ok(())
+    Some(identity) =>
+      if @auth.tenant_allows_topic(identity, topic) {
+        Ok(())
+      } else {
+        let message = "\{identity.name} (\{@auth.role_name(identity.role)}) may not touch topic \{topic}: it is outside tenant \{identity.tenant} (topic prefix \{identity.tenant_prefix})"
+        audit_deny(
+          data_dir,
+          identity.name,
+          @auth.role_name(identity.role),
+          cmd,
+          Some(topic),
+          message,
+        )
+        Err((@client.ERR_FORBIDDEN, message))
+      }
+  }
+}
+
+///|
 /// The topic-level authorization for data commands (P21): the role
 /// table ran first (the dispatcher's pre-parse gate); this is the
 /// narrower per-topic question. A denial is audited here — once, with

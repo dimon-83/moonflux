@@ -495,6 +495,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p113-release-signing.sh" scripts/e2e-p113-release-signing.sh
   # F4: prefix-digest probe + O(log n) binary localization of a divergent prefix
   step "e2e-p114-prefix-binary-localize.sh" scripts/e2e-p114-prefix-binary-localize.sh
+  # tenant topic-prefix data isolation (data plane + topic declarations/list)
+  step "e2e-p115-tenant-topic-prefix.sh" scripts/e2e-p115-tenant-topic-prefix.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
