@@ -46,6 +46,12 @@ struct TaskDoc {
   /// Default true — a task in the document is desired-running until said
   /// otherwise.
   enabled : Bool
+  /// Optional 5-field UTC cron expression (the task document's `schedule`).
+  /// A scheduled task is a BOUNDED batch: the runner starts it only on a
+  /// matching minute, skips overlapping ticks, does not catch up missed
+  /// minutes, and never applies `restart` to it. None = a normal resident
+  /// task, unchanged.
+  schedule : String?
 }
 
 ///|
@@ -75,6 +81,16 @@ fn restart_of(json : Json) -> String {
 /// The node a stored task document is pinned to, or None for "any".
 fn target_of(json : Json) -> String? {
   match json.value("target") {
+    Some(String(s)) => Some(s)
+    _ => None
+  }
+}
+
+///|
+/// The task's cron schedule expression, when it declares one. Lenient read;
+/// the write paths validate with `validate_schedule_field` first.
+fn schedule_of(json : Json) -> String? {
+  match json.value("schedule") {
     Some(String(s)) => Some(s)
     _ => None
   }
@@ -138,6 +154,10 @@ fn parse_task_set_text(
         return Err(sb.to_string())
       }
     }
+    let schedule = match validate_schedule_field(item.value("schedule")) {
+      Ok(s) => s
+      Err(e) => return Err("corrupt \{label}: task \{name}: \{e}")
+    }
     tasks.push(TaskDoc::{
       name,
       spec,
@@ -145,6 +165,7 @@ fn parse_task_set_text(
       restart: restart_of(item),
       target: target_of(item),
       enabled: enabled_of(item),
+      schedule,
     })
   }
   Ok(TaskSet::{ tasks: sort_tasks(tasks), revision, })
@@ -229,6 +250,7 @@ fn task_json(
   restart : String,
   target : String?,
   enabled : Bool,
+  schedule : String?,
 ) -> Json {
   let doc : Map[String, Json] = {}
   doc["pipeline"] = Json::string(name)
@@ -237,6 +259,10 @@ fn task_json(
   doc["enabled"] = Json::boolean(enabled)
   match target {
     Some(t) => doc["target"] = Json::string(t)
+    None => ()
+  }
+  match schedule {
+    Some(s) => doc["schedule"] = Json::string(s)
     None => ()
   }
   let set_items : Array[Json] = []
@@ -292,6 +318,7 @@ fn task_json_with_enabled(
       task.restart,
       task.target,
       enabled,
+      task.schedule,
     ),
   )
 }
@@ -559,6 +586,14 @@ fn task_docs_from_pipelines(
     let restart = restart_of(item)
     let target = target_of(item)
     let enabled = enabled_of(item)
+    let schedule = match validate_schedule_field(item.value("schedule")) {
+      Ok(s) => s
+      Err(e) => return Err("task \{name}: \{e}")
+    }
+    match validate_schedule_source(name, spec, schedule) {
+      Ok(_) => ()
+      Err(e) => return Err("task \{name}: \{e}")
+    }
     out.push(TaskDoc::{
       name,
       spec,
@@ -570,10 +605,12 @@ fn task_docs_from_pipelines(
         restart,
         target,
         enabled,
+        schedule,
       ),
       restart,
       target,
       enabled,
+      schedule,
     })
   }
   Ok(out)

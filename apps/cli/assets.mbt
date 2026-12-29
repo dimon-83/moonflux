@@ -100,7 +100,16 @@ fn ClusterAsset::load(data_dir : String) -> ClusterAsset {
             _ => 0L
           }
           cluster_document_of([
-            task_json(name, spec, [], applied_at, "on-failure", None, true),
+            task_json(
+              name,
+              spec,
+              [],
+              applied_at,
+              "on-failure",
+              None,
+              true,
+              schedule_of(json),
+            ),
           ])
         }
         None => ""
@@ -342,6 +351,7 @@ fn parse_published_spec(text : String) -> Result[TaskDoc, String] {
     restart: "on-failure",
     target: None,
     enabled: true,
+    schedule: None,
     json: task_json(
       spec.metadata_name,
       json,
@@ -350,6 +360,7 @@ fn parse_published_spec(text : String) -> Result[TaskDoc, String] {
       "on-failure",
       None,
       true,
+      None,
     ),
   })
 }

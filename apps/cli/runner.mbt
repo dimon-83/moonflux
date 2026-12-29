@@ -31,6 +31,10 @@ struct Child {
   /// "died and should stay dead" are the same thing to the reconcile, and
   /// restart: never becomes a no-op — caught by CI on p48's leg 4.
   done : Bool
+  /// The task's cron schedule when it has one. Scheduled runs are one bounded
+  /// batch each: the runner never applies `restart` to them; the next matching
+  /// minute is the retry.
+  schedule : String?
 }
 
 ///|
@@ -82,10 +86,16 @@ fn spawn_task(
   data_dir : String,
   control : String?,
   link : PeerLink,
+  drain : Bool,
 ) -> Int32 {
   let parts : Array[String] = [
     "pipeline", "run", "--name", name, "--data-dir", data_dir,
   ]
+  if drain {
+    // a scheduled batch must end at the target's high watermark (group
+    // source) instead of staying subscribed forever
+    parts.push("--drain")
+  }
   let argv_parts = match control {
     None => parts
     Some(c) => {
@@ -370,7 +380,12 @@ fn cmd_runner(argv : Array[String]) -> Unit {
           "task \{task.name}: restart must be never|on-failure|always (got \{policy})",
         )
       }
-      let pid = spawn_task(cli, task.name, data_dir, control, link)
+      if task.schedule is Some(_) {
+        // a scheduled task is triggered by its cron minute in the reconcile
+        // loop, not spawned eagerly at runner startup
+        continue
+      }
+      let pid = spawn_task(cli, task.name, data_dir, control, link, false)
       if pid <= 0 {
         fail("runner: could not spawn task \{task.name}")
       }
@@ -381,11 +396,16 @@ fn cmd_runner(argv : Array[String]) -> Unit {
         restart: policy,
         stopping: false,
         done: false,
+        schedule: None,
       })
     }
   }
 
   let mut last_sync_ms = 0L
+  // Last UTC minute in which a scheduled task was fired or skipped. A cron
+  // task fires at most once per matching minute; a missed minute (process
+  // stopped, no tick observed) is never replayed.
+  let fired_minutes : Map[String, Int64] = {}
   while true {
     if cli_term_requested() != 0 {
       warn("runner: signal received, stopping \{children.length()} task(s)\n")
@@ -469,59 +489,145 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             restart: c.restart,
             stopping: true,
             done: false,
+            schedule: c.schedule,
           }
         }
       }
       for task in current.tasks {
-        if contains_string(desired, task.name) &&
-          !child_running(children, task.name) &&
-          !child_done(children, task.name) {
-          let policy = match flag_restart {
-            Some(r) => r
-            None => task.restart
-          }
-          if policy != "never" && policy != "on-failure" && policy != "always" {
-            warn(
-              "runner: task \{task.name}: bad restart \{policy}; not started\n",
-            )
-          } else {
-            let pid = spawn_task(cli, task.name, data_dir, control, link)
-            if pid >= 0 {
-              warn("runner: started \{task.name} (pid \{pid})\n")
-              // REUSE a stopped slot for this task when there is one. Pushing a
-              // fresh entry every time left the old one behind as a pid=-1
-              // corpse, so a task that starts and stops repeatedly grew this
-              // array without bound: memory that is never released, and every
-              // reconcile pass paying for the corpses (found by reading the loop
-              // after a "what allocates per cycle" pass — decision 102).
-              let mut reused = false
-              for i in 0..<children.length() {
-                if !reused &&
-                  children[i].name == task.name &&
-                  children[i].pid <= 0 {
-                  children[i] = Child::{
+        if !contains_string(desired, task.name) {
+          continue
+        }
+        match task.schedule {
+          Some(expr) => {
+            let minute = cron_minute_of(now_ms)
+            if fired_minutes.get(task.name) is Some(last) && last == minute {
+              continue
+            }
+            let cron = match parse_cron(expr) {
+              Ok(c) => c
+              Err(e) => {
+                warn(
+                  "runner: task \{task.name}: bad schedule (\{e}); not started\n",
+                )
+                continue
+              }
+            }
+            if cron_matches(cron, now_ms) {
+              fired_minutes[task.name] = minute
+              if child_running(children, task.name) {
+                warn(
+                  "runner: \{task.name} skipped: previous run still active (schedule \{expr})\n",
+                )
+                continue
+              }
+              let policy = match flag_restart {
+                Some(r) => r
+                None => task.restart
+              }
+              if policy != "never" &&
+                policy != "on-failure" &&
+                policy != "always" {
+                warn(
+                  "runner: task \{task.name}: bad restart \{policy}; not started\n",
+                )
+                continue
+              }
+              let pid = spawn_task(
+                cli,
+                task.name,
+                data_dir,
+                control,
+                link,
+                true,
+              )
+              if pid >= 0 {
+                warn("runner: started \{task.name} (pid \{pid})\n")
+                let mut reused = false
+                for i = 0; i < children.length(); i = i + 1 {
+                  if !reused &&
+                    children[i].name == task.name &&
+                    children[i].pid <= 0 {
+                    children[i] = Child::{
+                      name: task.name,
+                      pid,
+                      restart: policy,
+                      stopping: false,
+                      done: false,
+                      schedule: Some(expr),
+                    }
+                    reused = true
+                  }
+                }
+                if !reused {
+                  children.push(Child::{
                     name: task.name,
                     pid,
                     restart: policy,
                     stopping: false,
                     done: false,
-                  }
-                  reused = true
+                    schedule: Some(expr),
+                  })
                 }
+              } else {
+                warn("runner: could not spawn \{task.name}\n")
               }
-              if !reused {
-                children.push(Child::{
-                  name: task.name,
-                  pid,
-                  restart: policy,
-                  stopping: false,
-                  done: false,
-                })
-              }
-            } else {
-              warn("runner: could not spawn \{task.name}\n")
             }
           }
+          None =>
+            if !child_running(children, task.name) &&
+              !child_done(children, task.name) {
+              let policy = match flag_restart {
+                Some(r) => r
+                None => task.restart
+              }
+              if policy != "never" &&
+                policy != "on-failure" &&
+                policy != "always" {
+                warn(
+                  "runner: task \{task.name}: bad restart \{policy}; not started\n",
+                )
+              } else {
+                let pid = spawn_task(
+                  cli,
+                  task.name,
+                  data_dir,
+                  control,
+                  link,
+                  false,
+                )
+                if pid >= 0 {
+                  warn("runner: started \{task.name} (pid \{pid})\n")
+                  let mut reused = false
+                  for i = 0; i < children.length(); i = i + 1 {
+                    if !reused &&
+                      children[i].name == task.name &&
+                      children[i].pid <= 0 {
+                      children[i] = Child::{
+                        name: task.name,
+                        pid,
+                        restart: policy,
+                        stopping: false,
+                        done: false,
+                        schedule: None,
+                      }
+                      reused = true
+                    }
+                  }
+                  if !reused {
+                    children.push(Child::{
+                      name: task.name,
+                      pid,
+                      restart: policy,
+                      stopping: false,
+                      done: false,
+                      schedule: None,
+                    })
+                  }
+                } else {
+                  warn("runner: could not spawn \{task.name}\n")
+                }
+              }
+            }
         }
       }
     }
@@ -543,9 +649,10 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             restart: c.restart,
             stopping: false,
             done: false,
+            schedule: c.schedule,
           }
-        } else if should_restart(c.restart, code) {
-          let pid = spawn_task(cli, c.name, data_dir, control, link)
+        } else if c.schedule is None && should_restart(c.restart, code) {
+          let pid = spawn_task(cli, c.name, data_dir, control, link, false)
           if pid > 0 {
             warn("runner: \{c.name} exited (\{code}), restarted (pid \{pid})\n")
             children[i] = Child::{
@@ -554,20 +661,29 @@ fn cmd_runner(argv : Array[String]) -> Unit {
               restart: c.restart,
               stopping: false,
               done: false,
+              schedule: c.schedule,
             }
           } else {
             warn("runner: \{c.name} exited (\{code}), respawn failed\n")
           }
         } else {
-          warn(
-            "runner: \{c.name} exited (\{code}), left stopped (restart=\{c.restart})\n",
-          )
+          match c.schedule {
+            Some(_) =>
+              warn(
+                "runner: \{c.name} exited (\{code}), scheduled task waits for the next matching minute\n",
+              )
+            None =>
+              warn(
+                "runner: \{c.name} exited (\{code}), left stopped (restart=\{c.restart})\n",
+              )
+          }
           children[i] = Child::{
             name: c.name,
             pid: -1,
             restart: c.restart,
             stopping: false,
             done: true,
+            schedule: c.schedule,
           }
         }
       }
@@ -590,6 +706,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             restart: c.restart,
             stopping: c.stopping,
             done: c.done,
+            schedule: c.schedule,
           }
         } else {
           all_done = false

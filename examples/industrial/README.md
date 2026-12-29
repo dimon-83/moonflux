@@ -26,7 +26,7 @@ scripts/e2e-p78-industrial-scenarios.sh
 - **不做图像处理 / AI 推理 / 视频分析**：这些需要算法基础与模型运行时（eKuiper 用 Python/ONNX/TFLite 插件），
   当前能力未覆盖；本目录只演示数据接入后的规则、聚合与补全。
 - **协议栈**：不做 Modbus/OPC-UA/CAN 采集；现场由网关（如 Neuron/自建采集）转成 HTTP/MQTT/文件后接入。
-- **没有内建 cron**：本目录是**单轮批处理**（文件源耗尽即退出）。按周期触发属于设计稿
-  [`docs/cron-batch-tasks.md`](../../docs/cron-batch-tasks.md) 的范围，尚未实现。
+- **本目录是单轮批处理**：文件源耗尽即退出；按周期触发已由任务文档 `schedule` + runner 实现
+  （见 [`docs/cron-batch-tasks.md`](../../docs/cron-batch-tasks.md)，门禁 `scripts/e2e-p109-cron-batch.sh`），本目录的用例不依赖触发时间，保持可重复。
 - **无 idle/定时器**：告警与窗口都只在数据到达时推进（数据驱动），没有数据不会产生周期性输出。
 - **至少一次**：这些用例是一次性文件源，输出逐字节确定；接上真实流式源后交付语义为至少一次（下游按 `alertId` 等业务键幂等）。

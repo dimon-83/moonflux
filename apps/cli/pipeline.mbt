@@ -76,6 +76,7 @@ fn persist_applied(
     "on-failure",
     None,
     true,
+    None,
   )
   write_task_set(data_dir, [task], cluster_revision)
 }
@@ -356,10 +357,12 @@ fn prepare_task(
       "on-failure",
       None,
       true,
+      None,
     ),
     restart: "on-failure",
     target: None,
     enabled: true,
+    schedule: None,
   }
 }
 
@@ -391,6 +394,10 @@ fn prepare_stored_task(
     Ok(sets) => sets
     Err(e) => fail("task \{doc.name}: transform rejected: \{e}")
   }
+  match validate_schedule_source(doc.name, doc.spec, doc.schedule) {
+    Ok(_) => ()
+    Err(e) => fail("task \{doc.name}: \{e}")
+  }
   TaskDoc::{
     name: doc.name,
     spec: doc.spec,
@@ -402,10 +409,12 @@ fn prepare_stored_task(
       doc.restart,
       doc.target,
       doc.enabled,
+      doc.schedule,
     ),
     restart: doc.restart,
     target: doc.target,
     enabled: doc.enabled,
+    schedule: doc.schedule,
   }
 }
 
@@ -633,6 +642,7 @@ fn group_source_loop(
   session : RunSession?,
   data_dir : String,
   cluster_data : Bool,
+  drain : Bool,
 ) -> Unit {
   let topic = applied.spec.topic.name
   let member = "task-\{applied.pipeline}-\{runner_pid()}"
@@ -689,6 +699,11 @@ fn group_source_loop(
   let commit_ms = 1000L
   let mut last_beat = now_ms()
   let mut idle = false
+  // drain mode (a scheduled batch): each assigned partition has an upper bound
+  // captured at the start of this run; once every cursor has reached it the
+  // member commits, leaves the group and exits. Without --drain the bound map
+  // is unused and the loop stays subscribed.
+  let drain_bounds : Map[String, Int64] = {}
   while cli_term_requested() == 0 {
     let mut read_any = false
     let rights = pull_extra_rights(extra_sources, extra_done)
@@ -702,6 +717,29 @@ fn group_source_loop(
       }
       if leader.length() == 0 {
         continue
+      }
+      let mut drain_bound : Int64? = None
+      if drain {
+        let key = "\{cursor.topic}#\{cursor.partition}"
+        let bound = match drain_bounds.get(key) {
+          Some(b) => b
+          None => {
+            let bound = match
+              watermarks_of(leader, cursor.topic, cursor.partition, link) {
+              Ok((hw, _)) => hw
+              Err(e) =>
+                fail(
+                  "group drain: watermark for \{cursor.topic}[\{cursor.partition}]: \{e}",
+                )
+            }
+            drain_bounds[key] = bound
+            bound
+          }
+        }
+        if cursor.next >= bound {
+          continue
+        }
+        drain_bound = Some(bound)
       }
       let (host, port) = parse_listen_addr(leader)
       let consumer = match
@@ -728,12 +766,31 @@ fn group_source_loop(
           continue
         }
       }
-      if window.entries.length() == 0 || window.scan_end <= cursor.next {
+      let mut entries = window.entries
+      let mut effective_end = window.scan_end
+      if drain_bound is Some(bound) {
+        if effective_end > bound {
+          effective_end = bound
+        }
+        let kept : Array[@log.LogEntry] = []
+        for entry in entries {
+          if entry.offset < bound {
+            kept.push(entry)
+          }
+        }
+        entries = kept
+      }
+      if entries.length() == 0 || effective_end <= cursor.next {
         consumer.close()
+        if drain_bound is Some(_) && effective_end > cursor.next {
+          // no records in the drained prefix (gaps/deleted records), but the
+          // scan genuinely advanced: commit the position so the batch ends
+          cursor.next = effective_end
+        }
         continue
       }
       let pulled : Array[@protocol.Record] = []
-      for entry in window.entries {
+      for entry in entries {
         pulled.push(entry.record)
       }
       let batch_rights = if !rights_used {
@@ -755,7 +812,7 @@ fn group_source_loop(
         break
       }
       cursor.committed = cursor.next
-      cursor.next = window.scan_end
+      cursor.next = effective_end
       read_any = true
       match session {
         Some(run) => run.batch(cursor.next, now_ms())
@@ -840,6 +897,42 @@ fn group_source_loop(
       idle = true
     } else {
       idle = false
+    }
+    if drain {
+      let mut all_done = true
+      for i = 0; i < cursors.length(); i = i + 1 {
+        let cursor = cursors[i]
+        let key = "\{cursor.topic}#\{cursor.partition}"
+        let bound = match drain_bounds.get(key) {
+          Some(b) => b
+          None => {
+            let leader = match
+              leader_address(sc, cursor.topic, cursor.partition, link) {
+              Ok(leader) => leader
+              Err(e) =>
+                fail(
+                  "group drain: leader for \{cursor.topic}[\{cursor.partition}]: \{e}",
+                )
+            }
+            let bound = match
+              watermarks_of(leader, cursor.topic, cursor.partition, link) {
+              Ok((hw, _)) => hw
+              Err(e) =>
+                fail(
+                  "group drain: watermark for \{cursor.topic}[\{cursor.partition}]: \{e}",
+                )
+            }
+            drain_bounds[key] = bound
+            bound
+          }
+        }
+        if cursor.next < bound {
+          all_done = false
+        }
+      }
+      if all_done {
+        break
+      }
     }
   }
   close_extra_feeds(extra_sources)
@@ -2179,6 +2272,10 @@ priv struct BatchDelivery {
   mut records_in_total : Int64
   mut records_out_total : Int64
   mut dead_letters_total : Int64
+  /// For a file-offset source: where the last complete line ended in this
+  /// pull. Written by the source closure and committed with the cursor after
+  /// the sinks flush. None for other sources.
+  mut source_cursor_end : Ref[Int64]?
 }
 
 ///|
@@ -2225,6 +2322,7 @@ fn BatchDelivery::new(
     records_in_total: 0L,
     records_out_total: 0L,
     dead_letters_total: 0L,
+    source_cursor_end: None,
   }
 }
 
@@ -2300,6 +2398,82 @@ fn RuntimePlane::write_dead_letters(
 }
 
 ///|
+/// Advances the task-scoped cursor after a successful sink flush and state
+/// commit. The new value is the maximum of the declared field over this
+/// batch's SOURCE records (not the sink output), and it never moves backwards.
+/// A missing field or mixed types is refused by name: the batch has been
+/// delivered, so the next run repeats it (at-least-once) rather than losing
+/// progress silently.
+fn BatchDelivery::advance_cursors(
+  self : BatchDelivery,
+  pulled : Array[@protocol.Record],
+) -> Result[Unit, String] {
+  match cursor_spec_of(self.applied.spec, "source") {
+    None => Ok(())
+    Some(cfg) =>
+      if cfg.mode == "offset" {
+        match self.source_cursor_end {
+          None => Ok(())
+          Some(end_ref) => {
+            let new_value = end_ref.val.to_string()
+            let current = match
+              load_cursor(
+                self.plane.data_dir,
+                self.applied.pipeline,
+                "source",
+                "0",
+              ) {
+              Ok(v) if v.length() == 0 => "0"
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            if new_value != current && cursor_is_greater(new_value, current) {
+              save_cursor(
+                self.plane.data_dir,
+                self.applied.pipeline,
+                "source",
+                new_value,
+              )
+            } else {
+              Ok(())
+            }
+          }
+        }
+      } else if cfg.mode != "field" {
+        // unknown mode was already refused at spec parse time
+        Ok(())
+      } else {
+        match cursor_max_field(pulled, cfg.field) {
+          Err(e) => Err(e)
+          Ok(None) => Ok(())
+          Ok(Some(new_value)) => {
+            let current = match
+              load_cursor(
+                self.plane.data_dir,
+                self.applied.pipeline,
+                "source",
+                cfg.initial,
+              ) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            if cursor_is_greater(new_value, current) {
+              save_cursor(
+                self.plane.data_dir,
+                self.applied.pipeline,
+                "source",
+                new_value,
+              )
+            } else {
+              Ok(())
+            }
+          }
+        }
+      }
+  }
+}
+
+///|
 /// Delivers one batch and commits its progress. `Ok(true)` means the batch was
 /// applied and committed; `Ok(false)` means the run was stopped while retrying
 /// the sink, so the caller must not advance any cursor.
@@ -2351,6 +2525,10 @@ fn BatchDelivery::deliver(
   match commit_state(self.state, batch.staged, progress) {
     Ok(_) => ()
     Err(e) => return Err("state: \{e}")
+  }
+  match self.advance_cursors(pulled) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   self.batch_seq = seq + 1L
   self.record_telemetry(
@@ -2610,14 +2788,71 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     TopicSource(_, from) => Some(from)
     _ => None
   }
+  let mut file_cursor_end : Ref[Int64]? = None
   let source : @connectors.Source? = match applied.spec.source {
     // A group source reads the CLUSTER at the group's committed offsets; there is
     // no connector to pull from (same shape as a topic source).
     GroupSource(_, _) => None
     TopicSource(_, _) => None
-    FileSource(path) => Some(@connectors.file_source(path, now))
+    FileSource(path) =>
+      match cursor_spec_of(applied.spec, "source") {
+        Some(cfg) if cfg.mode == "offset" => {
+          let start = match
+            load_cursor(data_dir, applied.pipeline, "source", "") {
+            Ok(text) if text.length() == 0 => 0L
+            Ok(text) =>
+              match
+                (Ok(@string.parse_int64(text[0:text.length()])) catch {
+                  e => Err(e)
+                }) {
+                Ok(n) if n >= 0L => n
+                _ =>
+                  fail(
+                    "cursor for file source: stored offset \"\{text}\" is not a non-negative integer",
+                  )
+              }
+            Err(e) => fail(e)
+          }
+          let length = match file_byte_length(path) {
+            Ok(n) => n
+            Err(e) => fail(e)
+          }
+          let mut offset = start
+          if length < offset {
+            if cfg.on_rotate == "restart" {
+              warn(
+                "cursor: file \{path} is shorter than stored offset \{offset}; on_rotate=restart, re-reading from 0\n",
+              )
+              offset = 0L
+            } else {
+              fail(
+                "cursor: file \{path} is shorter than stored offset \{offset} (on_rotate=refuse; set on_rotate=restart to re-read from 0)",
+              )
+            }
+          }
+          let end_ref = Ref::new(offset)
+          file_cursor_end = Some(end_ref)
+          Some(file_offset_source(path, now, offset, end_ref))
+        }
+        Some(_) =>
+          fail(
+            "cursor: file source supports mode \"offset\" only; fix the spec",
+          )
+        None => Some(@connectors.file_source(path, now))
+      }
     HttpSource(url, interval_ms, headers, ca) =>
-      Some(@connectors.http_source(url, now, interval_ms, headers, ca))
+      match cursor_spec_of(applied.spec, "source") {
+        Some(cfg) =>
+          match load_cursor(data_dir, applied.pipeline, "source", cfg.initial) {
+            Ok(value) => {
+              let (u, h) = http_apply_cursor(url, headers, value)
+              Some(@connectors.http_source(u, now, interval_ms, h, ca))
+            }
+            Err(e) => fail(e)
+          }
+        None =>
+          Some(@connectors.http_source(url, now, interval_ms, headers, ca))
+      }
     StdinSource => Some(@connectors.stdin_source(now))
     MqttSource(url) => Some(@connectors.mqtt_source(url))
     KafkaSource(url) => Some(@connectors.kafka_source(url))
@@ -2696,6 +2931,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Ok(_) => ()
     Err(e) => fail(e)
   }
+  let drain = flags.get("drain") is Some(_)
   match group_source {
     Some(group) =>
       match control {
@@ -2708,7 +2944,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
           // transport are independent).
           group_source_loop(
             applied, sinks, chain, state, sc, sink_link, group, "beginning", session,
-            data_dir, cluster_data,
+            data_dir, cluster_data, drain,
           )
         None =>
           // A group needs a coordinator. Locally there is none, so this is
@@ -2763,6 +2999,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Err(e) => fail(e)
   }
   let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
+  delivery.source_cursor_end = file_cursor_end
   let extra_done : Map[String, Bool] = {}
   let source_retry = RetryState::new()
   let mut main_done = false

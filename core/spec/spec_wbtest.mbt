@@ -791,3 +791,77 @@ test "multiple sinks parse and fanout, both sink and sinks are rejected" {
     Ok(_) => abort("both sink and sinks accepted")
   }
 }
+
+///|
+test "cursor: http source parses field mode with placeholder" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cursor-http\"},\"spec\":{\"source\":{\"type\":\"http\",\"url\":\"http://127.0.0.1/rows?since={cursor}\",\"cursor\":{\"field\":\"updated_at\",\"initial\":\"2026-01-01\"}},\"topic\":{\"name\":\"events\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Ok(spec) => {
+      assert_eq(spec.cursors.length(), 1)
+      let (name, cursor) = spec.cursors[0]
+      assert_eq(name, "source")
+      assert_eq(cursor.mode, "field")
+      assert_eq(cursor.field, "updated_at")
+      assert_eq(cursor.initial, "2026-01-01")
+    }
+    Err(errors) => abort("valid http cursor spec rejected: \{errors}")
+  }
+}
+
+///|
+test "cursor: http placeholder without cursor rule is refused" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cursor-http-bad\"},\"spec\":{\"source\":{\"type\":\"http\",\"url\":\"http://127.0.0.1/rows?since={cursor}\"},\"topic\":{\"name\":\"events\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Ok(_) => abort("placeholder without cursor rule was accepted")
+    Err(errors) => {
+      let mut found = false
+      for e in errors {
+        if e.code == "missing-field" && e.path.has_suffix(".cursor") {
+          found = true
+        }
+      }
+      assert_true(found)
+    }
+  }
+}
+
+///|
+test "cursor: http cursor needs a placeholder and a known mode" {
+  let no_placeholder = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cursor-http-np\"},\"spec\":{\"source\":{\"type\":\"http\",\"url\":\"http://127.0.0.1/rows\",\"cursor\":{\"field\":\"updated_at\"}},\"topic\":{\"name\":\"events\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(no_placeholder) {
+    Ok(_) => abort("cursor config without placeholder was accepted")
+    Err(_) => ()
+  }
+  let bad_mode = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cursor-http-mode\"},\"spec\":{\"source\":{\"type\":\"http\",\"url\":\"http://127.0.0.1/rows?since={cursor}\",\"cursor\":{\"mode\":\"offset\",\"field\":\"updated_at\"}},\"topic\":{\"name\":\"events\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(bad_mode) {
+    Ok(_) => abort("bad http cursor mode was accepted")
+    Err(_) => ()
+  }
+}
+
+///|
+test "cursor: file offset cursor parses and defaults to refuse on rotation" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cursor-file\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"events.jsonl\",\"cursor\":{\"mode\":\"offset\"}},\"topic\":{\"name\":\"events\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Ok(spec) => {
+      let (_, cursor) = spec.cursors[0]
+      assert_eq(cursor.mode, "offset")
+      assert_eq(cursor.on_rotate, "refuse")
+    }
+    Err(errors) => abort("valid file cursor spec rejected: \{errors}")
+  }
+  let bad_rotate = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cursor-file-bad\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"events.jsonl\",\"cursor\":{\"mode\":\"offset\",\"on_rotate\":\"skip\"}},\"topic\":{\"name\":\"events\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(bad_rotate) {
+    Ok(_) => abort("bad on_rotate was accepted")
+    Err(_) => ()
+  }
+}
+
+///|
+test "cursor: unsupported source types are refused by name" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cursor-stdin\"},\"spec\":{\"source\":{\"type\":\"stdin\",\"cursor\":{\"mode\":\"offset\"}},\"topic\":{\"name\":\"events\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Ok(_) => abort("cursor on stdin was accepted")
+    Err(_) => ()
+  }
+}

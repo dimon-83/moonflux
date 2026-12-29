@@ -483,6 +483,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p107-tenant-quota.sh" scripts/e2e-p107-tenant-quota.sh
   # runner child process limits (RLIMIT_CPU / NOFILE / best-effort memory)
   step "e2e-p108-runner-limits.sh" scripts/e2e-p108-runner-limits.sh
+  # scheduled batch tasks: task-document cron + source cursors (HTTP field, file offset, group drain)
+  step "e2e-p109-cron-batch.sh" scripts/e2e-p109-cron-batch.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

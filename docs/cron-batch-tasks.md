@@ -1,12 +1,12 @@
 # 定时批任务（cron）与统一增量游标方案
 
-> **定位**：回答"moonflux 内建 cron 语义"——按 cron 定期触发一次**有界**批运行，源从上次的水位/标记继续**增量**拉取，计算后落盘（汇）；对标 eKuiper 边缘采集/规则场景（[IIoT](https://ekuiper.org/docs/zh/v2.0/usecases/iiot.html)、[IoV](https://ekuiper.org/docs/zh/v2.0/usecases/iov.html)）里"设备侧定时取数、转换、上云/本地留存"的形态。**状态**：设计稿，未实现（语义先定，按 §7 切片落地）。**规约依据**：AGENTS.md §1（金规则）、§5（内核红线：零 IO、零时钟）、§8.1（算子与状态纪律）、§10（文档与留痕）。**边界**：不新增算子 ABI；不改变常驻任务的现有语义；cron 判定只在宿主（runner），内核与 guest 都不读时钟。日期 2026-12-28。
+> **定位**：回答"moonflux 内建 cron 语义"——按 cron 定期触发一次**有界**批运行，源从上次的水位/标记继续**增量**拉取，计算后落盘（汇）；对标 eKuiper 边缘采集/规则场景（[IIoT](https://ekuiper.org/docs/zh/v2.0/usecases/iiot.html)、[IoV](https://ekuiper.org/docs/zh/v2.0/usecases/iov.html)）里"设备侧定时取数、转换、上云/本地留存"的形态。**状态**：**已实现**（S1–S4；统一门禁 `scripts/e2e-p109-cron-batch.sh` 4 腿，决策 183；落地细节与边界见 §6–§7）。**规约依据**：AGENTS.md §1（金规则）、§5（内核红线：零 IO、零时钟）、§8.1（算子与状态纪律）、§10（文档与留痕）。**边界**：不新增算子 ABI；不改变常驻任务的现有语义；cron 判定只在宿主（runner），内核与 guest 都不读时钟。日期 2026-12-28。
 
 ## 0. 决策摘要
 
 | 问题 | 决定 |
 | :--- | :--- |
-| cron 放哪 | 任务集文档的 `cron` 字段（部署关注点，与 `restart`/`target` 同级），**不进** `PipelineSpec`；字段名用 `cron` 避免与已有 `task schedule`（放置对账表展示）命令撞名 |
+| cron 放哪 | 任务集文档的 `schedule` 字段（部署关注点，与 `restart`/`target` 同级），**不进** `PipelineSpec` |
 | 谁判定时间 | runner（宿主，已有 `@env.now()`）；`core` 与算子保持不读时钟 |
 | cron 语法 | 5 段（分 时 日 月 周），**UTC**；不支持秒级与 `@reboot`/`@daily` 别名 |
 | 触发语义 | 分钟粒度、同一分钟只触发一次；上一轮仍在跑 ⇒ **跳过**本轮（不排队）；停机错过 ⇒ **不补跑**；失败 ⇒ 不立即重启，下一个匹配分钟即重试 |
@@ -25,12 +25,12 @@
 
 ### 1.1 cron 在任务文档，不在 PipelineSpec
 
-`cron` 与 `restart`、`target` 同属部署关注点：
+`schedule` 与 `restart`、`target` 同属部署关注点：
 
 ```json
 {
   "name": "daily-orders",
-  "cron": "0 2 * * *",
+  "schedule": "0 2 * * *",
   "target": "edge-1",
   "spec": {
     "source": {
@@ -52,8 +52,8 @@
 ### 1.2 一次触发 = 一次有界运行
 
 - 每次触发启动一个普通的 `pipeline run --name <task>` 子进程（沿用 runner 现有 spawn/监督/run-log/登记路径）。
-- 该进程必须**有界**：源的 `pull` 最终返回 `Exhausted`（一次性源），或租约内的 `group` drain 模式（§2.3）达到本轮上界后退出 0。常驻循环型源（无上界的 topic、MQTT 订阅、Kafka、`interval_ms>0` 的 HTTP 轮询）在带 `cron` 的任务里**按名拒绝或要求改用 drain 模式**，否则一次触发会变成永不退出的常驻任务，与"定时一轮"矛盾。
-- 对带 `cron` 的任务，runner 不应用 `restart` 的即时重启语义：退出码非 0 也不立刻拉起，等下一个匹配分钟再试（`restart` 字段对这类任务不生效，文档明示）。需要"一轮内重试"的源（如 HTTP 5xx）沿用已有的源/汇重试与退避，那是批内语义。
+- 该进程必须**有界**：源的 `pull` 最终返回 `Exhausted`（一次性源），或租约内的 `group` drain 模式（§2.3）达到本轮上界后退出 0。常驻循环型源（无上界的 topic、MQTT 订阅、Kafka、`interval_ms>0` 的 HTTP 轮询）在带 `schedule` 的任务里**按名拒绝或要求改用 drain 模式**，否则一次触发会变成永不退出的常驻任务，与"定时一轮"矛盾。
+- 对带 `schedule` 的任务，runner 不应用 `restart` 的即时重启语义：退出码非 0 也不立刻拉起，等下一个匹配分钟再试（`restart` 字段对这类任务不生效，文档明示）。需要"一轮内重试"的源（如 HTTP 5xx）沿用已有的源/汇重试与退避，那是批内语义。
 
 ### 1.3 重叠、错过与启停
 
@@ -99,8 +99,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `http` | `{"mode":"field","field":"updated_at","initial":""}` | 首次用 `initial`；之后把游标值代入 `url` 与 `headers` 值里的 `{cursor}` 占位符（沿用既有 `{标识符}` 约定，字面替换，不做二次转义） | 取本批**源记录**中 `field` 的最大值（JSON 数字按数值、字符串按字典序；类型混合按名拒绝） | `{cursor}` 出现则必须配 `cursor`（否则 apply 拒绝）；配了 `cursor` 但没有任何 `{cursor}` 占位符也拒绝（推进了却用不上是笔误）；`field` 在记录上缺失 ⇒ 本批按名拒绝，不静默沿用旧值；无 `cursor` 配置 = 现状一次性 GET，每轮全量 |
 | `file` | `{"mode":"offset","on_rotate":"refuse\|restart"}` | 首次 0；之后从字节偏移继续读 NDJSON（读到 EOF 即 `Exhausted`） | 已消费的字节偏移 | 文件变短或 inode 变化视为轮换：`on_rotate=refuse`（**缺省**）按名拒绝并保留游标；`restart` 才从 0 重读（可见地记一条）；无 `cursor` 配置 = 现状每轮整文件重读 |
-| `topic`（集群或本地） | `{"group":"<group>"}` 或建议直接用 `group` 源 | 复用消费组已提交偏移 | 消费组提交（协调者持久化） | cron 下拒绝固定 `from` 的 `topic` 源（无持久进度）；`group` 源在带 `cron` 的任务里进入 **drain** 模式：拉到本轮开始时观测到的各分区高水位即提交并退出 0，无新数据的分区不阻塞，取不到上界按名失败（不当作空）；仍是至少一次 |
-| `stdin` | — | — | — | 不能增量，带 `cron` 的任务按名拒绝 |
+| `topic`（集群或本地） | `{"group":"<group>"}` 或建议直接用 `group` 源 | 复用消费组已提交偏移 | 消费组提交（协调者持久化） | cron 下拒绝固定 `from` 的 `topic` 源（无持久进度）；`group` 源在带 `schedule` 的任务里进入 **drain** 模式：拉到本轮开始时观测到的各分区高水位即提交并退出 0，无新数据的分区不阻塞，取不到上界按名失败（不当作空）；仍是至少一次 |
+| `stdin` | — | — | — | 不能增量，带 `schedule` 的任务按名拒绝 |
 | `mqtt` | —（v1 拒绝） | — | — | 订阅没有"从某标记开始"的起点；要求增量请桥接进集群 topic 后用 `group` 源；后续可加 `mode:"field"`（仅对端支持按标记订阅时） |
 | `kafka` | —（v1 拒绝） | — | — | 当前客户端无消费组、偏移在进程内存（README 决策 44）；桥接进 topic 走 `group`，或后续接 consumer group 偏移 |
 
@@ -145,23 +145,23 @@ eKuiper 的 [IIoT](https://ekuiper.org/docs/zh/v2.0/usecases/iiot.html) 与 [IoV
 
 **边缘运行实测（本机 macOS arm64，release）**：CLI 二进制 4.1 MB（仅链接 libSystem）；`doctor` 峰值 RSS ≈ 2.7 MB、`serve` ≈ 3.25 MB、`pipeline run`（文件源→stdout）≈ 3.5 MB；Docker 运行时镜像 arm64 70.5 MB（README 决策 87，含 wasmtime、示例与 Web 编辑器产物，不是最小边缘镜像）。wasmtime 经 dlopen 可选，非 WASM 算子路径不加载。因此单机/边缘形态的内存与体积与 eKuiper 文档中的"~20 MB 级内存"同量级，甚至更小；代价是边缘最小部署需要自备构建产物（native 依赖 C/clang 构建，未见 ARM32/musl 目标证据），协议生态靠网关补齐，Web 编辑器不必随边缘部署。
 
-## 6. 落地切片（每步带门禁，完成后回填）
+## 6. 落地切片（已全部落地，回填）
 
-| 切片 | 内容 | 门禁形态（脚本名按 next 号，落到 `scripts/gates.sh`） |
+| 切片 | 内容 | 门禁与测试（`scripts/e2e-p109-cron-batch.sh` 4 腿 + wbtest） |
 | :--- | :--- | :--- |
-| S1 | 任务文档 `cron` + 纯函数 cron 解析/匹配（5 段 UTC）+ runner 触发（同分钟去重、重叠跳过、错过不补、失败不立即重启、stop 禁用）；`pipeline apply` 写入/往返 | `e2e-p79-cron.sh`：到点起、未到点不起、重叠跳过、坏表达式 apply 拒绝、`task stop` 后不再起；`cron` 纯函数 wbtest（边界/非法/cron 语法） |
-| S2 | 游标文件（原子写、损坏拒绝）+ HTTP `mode:"field"` + `{cursor}` 占位符（url/headers）+ 源记录取最大字段 + sink 成功后推进 | `e2e-p80-cron-cursor.sh`：两轮 `since` 只取增量、sink 失败游标不动、坏游标拒绝、占位符/配置不匹配 apply 拒绝 |
-| S3 | 文件 `mode:"offset"`（byte offset 续读）+ 轮换 `on_rotate` | `e2e-p81-file-cursor.sh`：追加文件第二轮只读新增、截短/换 inode 缺省拒绝、`restart` 重读 |
-| S4 | `group` 源 drain（到本轮 HW 提交退出）+ 任务文档与调度整合 | `e2e-p82-group-drain.sh`：两轮不发重复、停机期间到达记录下一轮读到、无新数据立即退出 |
-| S5（后续） | 集群游标归属（控制面元数据或状态主题）、Kafka/MQTT 游标模式 | 另立项 |
+| S1 ✅ | 任务文档 `schedule` + 纯函数 cron 解析/匹配（5 段 UTC，`apps/cli/cron.mbt`）+ runner 按分钟触发（同分钟去重、重叠跳过、错过不补、失败不立即重启、`restart` 对 scheduled 任务不生效、stop 禁用） | 腿 1：坏表达式 apply 按名拒绝；当前分钟表达式触发一次且 `restart:always` 不复活；wbtest `cron_wbtest.mbt`（5 条） |
+| S2 ✅ | 游标文件 `<data_dir>/cursors/<task>.json`（原子写、损坏按名拒绝）+ HTTP `mode:"field"` + `{cursor}` 占位符（url/headers）+ 源记录字段最大 + sink flush 成功后推进（`BatchDelivery.advance_cursors`） | 腿 2：两轮 `since={cursor}` 只取增量、第三轮无新数据空跑、sink 持续失败时游标不落盘；`cursors_wbtest.mbt` 5 条 + `core/spec` 游标解析测试 5 条 |
+| S3 ✅ | 文件 `mode:"offset"`（从字节偏移读到最后一个完整行；尾行不完整不推进）+ `on_rotate:"refuse\|restart"`（`refuse` 缺省） | 腿 3：首轮两行、追加只读新增、无换行尾行不交付、补齐换行后交付、截短按名拒绝；`on_rotate:"restart"` 由 spec 解析测试覆盖 |
+| S4 ✅ | `group` 源 drain：scheduled 任务由 runner 传 `--drain`；每分区首见时取本轮 HW 为上界，过滤上界之后的记录，全部追平后提交/离组/退出 0 | 腿 4：两轮不重放已提交偏移、新记录只来一次、无新数据 drain 立即退出；wbtest 走既有 group 源门禁 |
 
-验收口径沿用 AGENTS §6：内核不变（S1–S4 都在 `apps/cli` + 现有连接器/`core/spec` 的源级配置），`moon test` ≥2 后端、`scripts/gates.sh fast` 全绿、README 决策与 feature-matrix 同步（未实现期间矩阵不标 ✅）。
+验收口径沿用 AGENTS §6：内核只新增 `core/spec` 的 `CursorSpec` 声明解析（仍零 IO/零时钟），调度/游标存储/文件/HTTP/group 逻辑都在 `apps/cli` 与既有源。`moon test --target native apps/cli` 79/79、`core/spec` 34/34；`scripts/e2e-p109-cron-batch.sh` 4/4 并已接入 `scripts/gates.sh`。README 决策 183 / feature-matrix 已同步。
 
 ## 7. 待决/开放问题
 
-1. 集群内 cron 任务的 `cron` 判定在 runner（每个 worker 本地 UTC 时钟）还是在控制面统一出触发事件？本方案取 runner（不新增协议命令、不主动拨号），代价是节点时钟偏差要求 NTP；后续若需要"全集群单点触发"再评估。
+1. 调度判定在 runner（每个 worker 本地 UTC 时钟）而非控制面统一出触发事件——已按此实现（不新增协议命令、不主动拨号）；代价是节点时钟偏差要求 NTP。
 2. 游标跨 worker：v1 钉住 `target`；后续与控制面元数据/状态主题放在一起时，需要定义"游标写入归属"的围栏（避免旧 worker 覆盖新 worker 的游标）。
-3. HTTP 占位符的转义：v1 字面替换（与既有 `{标识符}` 约定一致），对 `&`/空格等不安全值要求操作员选安全格式（epoch ms、ISO-8601）；需要自动编码时再加 `{cursor:urlencode}` 一类显式形式，不改变默认。
+3. HTTP 占位符转义：已按字面替换实现（与既有 `{标识符}` 约定一致）；对 `&`/空格等不安全值要求操作员选安全格式（epoch ms、ISO-8601）。需要自动编码时再加显式形式，不改变默认。
+4. S1–S4 的如实边界（不在本版）：cron **只按 UTC、分钟粒度**；**重叠跳过**只在 runner 的 stderr 记一行（run-log 是子进程单写者主题，runner 不写它）；**文件轮换只按"文件变短"检测**（未查 inode，同长度替换检测不到）；**跨 worker 游标迁移未做**；**附加源游标**在 apply 期按名拒绝（只有主源游标）；**MQTT/Kafka 源**仍拒绝 scheduled 任务（桥接进 topic 走 group）；`on_rotate:"restart"` 在截短时重读但与"文件变短"之外的轮换无缘。
 
 ---
 

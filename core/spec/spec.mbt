@@ -70,6 +70,23 @@ pub(all) enum SourceSpec {
 }
 
 ///|
+#derive(Debug, Eq, Show)
+/// Incremental-start configuration declared by a source (`source.cursor`).
+/// The cursor VALUE is host runtime state (apps/cli); the spec only declares
+/// how the source interprets it and how a batch advances it. Unknown modes or
+/// fields are refused at parse time.
+pub(all) struct CursorSpec {
+  /// "field" (http) or "offset" (file)
+  mode : String
+  /// http: record field whose max becomes the next cursor
+  field : String
+  /// http: cursor value used before any cursor has been stored
+  initial : String
+  /// file: what to do when the file shrinks or is replaced: refuse|restart
+  on_rotate : String
+}
+
+///|
 /// Deployment traps the platform can SEE, as text the operator should read.
 ///
 /// The one that costs real money: a topic source that starts from the beginning
@@ -625,6 +642,9 @@ pub(all) struct PipelineSpec {
   /// Named extra sources used as join inputs. The primary `source` is still
   /// the left/streaming input; these are the right sides.
   sources : Array[(String, SourceSpec)]
+  /// Source cursor declarations, keyed by source name ("source" for the
+  /// primary, the extra-source name otherwise). Absent = no cursor semantics.
+  cursors : Array[(String, CursorSpec)]
   transforms : Array[TransformSpec]
   topic : TopicSpec
   /// Primary sink (first of `sinks`); kept for source compatibility.
@@ -1199,6 +1219,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
           (
             source,
             sources,
+            cursors,
             transforms,
             topic,
             sink,
@@ -1246,6 +1267,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             metadata_name: name,
             source,
             sources,
+            cursors,
             transforms,
             topic,
             sink,
@@ -1524,6 +1546,7 @@ fn parse_source_object(
     src,
     [
       "type", "path", "url", "interval_ms", "name", "from", "group", "headers", "ca",
+      "cursor",
     ],
     errors,
   )
@@ -1838,12 +1861,196 @@ fn parse_sink_object(
 ///|
 
 ///|
+/// Parses a source's optional `cursor` object. The source type decides which
+/// modes are meaningful; anything unsupported is refused by name here (at
+/// apply time, not when the first scheduled run discovers it). An HTTP source
+/// that uses `{cursor}` without declaring the cursor rule is also refused.
+fn parse_source_cursor(
+  src : Map[String, Json],
+  path : String,
+  errors : Array[SpecError],
+) -> CursorSpec? {
+  let typ = match src.get("type") {
+    Some(String(t)) => t
+    _ => ""
+  }
+  let url_has = match src.get("url") {
+    Some(String(url)) => url.find("{cursor}") is Some(_)
+    _ => false
+  }
+  let header_has = match src.get("headers") {
+    Some(Object(headers)) => {
+      let mut found = false
+      for _, value in headers {
+        match value {
+          String(v) => if v.find("{cursor}") is Some(_) { found = true }
+          _ => ()
+        }
+      }
+      found
+    }
+    _ => false
+  }
+  let has_placeholder = url_has || header_has
+  match src.get("cursor") {
+    None => {
+      if has_placeholder {
+        errors.push(SpecError::{
+          path: "\{path}.cursor",
+          code: "missing-field",
+          message: "{cursor} placeholder used in url/headers, but no cursor rule is declared",
+        })
+      }
+      None
+    }
+    Some(Object(m)) =>
+      match typ {
+        "http" => {
+          reject_unknown_keys(
+            "\{path}.cursor",
+            m,
+            ["mode", "field", "initial"],
+            errors,
+          )
+          let mode = match m.get("mode") {
+            None => "field"
+            Some(String("field")) => "field"
+            Some(String(other)) => {
+              errors.push(SpecError::{
+                path: "\{path}.cursor.mode",
+                code: "bad-value",
+                message: "http cursor mode \"\{other}\" is not supported (supported: field)",
+              })
+              return None
+            }
+            Some(_) => {
+              errors.push(SpecError::{
+                path: "\{path}.cursor.mode",
+                code: "bad-type",
+                message: "mode must be a string",
+              })
+              return None
+            }
+          }
+          let field = match m.get("field") {
+            Some(String(f)) if f.length() > 0 => f
+            Some(String(_)) => {
+              errors.push(SpecError::{
+                path: "\{path}.cursor.field",
+                code: "bad-value",
+                message: "field must not be empty",
+              })
+              return None
+            }
+            _ => {
+              errors.push(SpecError::{
+                path: "\{path}.cursor.field",
+                code: "missing-field",
+                message: "http cursor requires field (the record field whose max advances the cursor)",
+              })
+              return None
+            }
+          }
+          let initial = match m.get("initial") {
+            None => ""
+            Some(String(v)) => v
+            Some(_) => {
+              errors.push(SpecError::{
+                path: "\{path}.cursor.initial",
+                code: "bad-type",
+                message: "initial must be a string",
+              })
+              return None
+            }
+          }
+          if !has_placeholder {
+            errors.push(SpecError::{
+              path: "\{path}.cursor",
+              code: "bad-value",
+              message: "cursor rule declared but neither url nor headers contain the {cursor} placeholder",
+            })
+            return None
+          }
+          Some(CursorSpec::{ mode, field, initial, on_rotate: "", })
+        }
+        "file" => {
+          reject_unknown_keys(
+            "\{path}.cursor",
+            m,
+            ["mode", "on_rotate"],
+            errors,
+          )
+          let mode = match m.get("mode") {
+            None => "offset"
+            Some(String("offset")) => "offset"
+            Some(String(other)) => {
+              errors.push(SpecError::{
+                path: "\{path}.cursor.mode",
+                code: "bad-value",
+                message: "file cursor mode \"\{other}\" is not supported (supported: offset)",
+              })
+              return None
+            }
+            Some(_) => {
+              errors.push(SpecError::{
+                path: "\{path}.cursor.mode",
+                code: "bad-type",
+                message: "mode must be a string",
+              })
+              return None
+            }
+          }
+          let on_rotate = match m.get("on_rotate") {
+            None => "refuse"
+            Some(String("refuse")) => "refuse"
+            Some(String("restart")) => "restart"
+            Some(String(other)) => {
+              errors.push(SpecError::{
+                path: "\{path}.cursor.on_rotate",
+                code: "bad-value",
+                message: "on_rotate must be refuse or restart (got \"\{other}\")",
+              })
+              return None
+            }
+            Some(_) => {
+              errors.push(SpecError::{
+                path: "\{path}.cursor.on_rotate",
+                code: "bad-type",
+                message: "on_rotate must be a string",
+              })
+              return None
+            }
+          }
+          Some(CursorSpec::{ mode, field: "", initial: "", on_rotate, })
+        }
+        _ => {
+          errors.push(SpecError::{
+            path: "\{path}.cursor",
+            code: "bad-value",
+            message: "cursor is not supported for \{typ} sources",
+          })
+          None
+        }
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.cursor",
+        code: "bad-type",
+        message: "cursor must be an object",
+      })
+      None
+    }
+  }
+}
+
+///|
 fn parse_body(
   body : Map[String, Json],
   errors : Array[SpecError],
 ) -> (
   SourceSpec,
   Array[(String, SourceSpec)],
+  Array[(String, CursorSpec)],
   Array[TransformSpec],
   TopicSpec,
   SinkSpec,
@@ -1968,6 +2175,15 @@ fn parse_body(
       None
     }
   }
+  let cursors : Array[(String, CursorSpec)] = []
+  match body.get("source") {
+    Some(Object(src)) =>
+      match parse_source_cursor(src, "$.spec.source", errors) {
+        Some(c) => cursors.push(("source", c))
+        None => ()
+      }
+    _ => ()
+  }
   // named extra sources for join inputs (optional); the primary source is
   // still `source`. Names are the join's `right` handle, so they must be
   // unique and non-empty; a duplicate would make one source unreachable.
@@ -1993,11 +2209,21 @@ fn parse_body(
         } else {
           names.push(name)
           match value {
-            Object(src) =>
+            Object(src) => {
               match parse_source_object(src, "$.spec.sources.\{name}", errors) {
                 Some(spec) => out.push((name, spec))
                 None => ()
               }
+              match parse_source_cursor(src, "$.spec.sources.\{name}", errors) {
+                Some(_) =>
+                  errors.push(SpecError::{
+                    path: "$.spec.sources.\{name}.cursor",
+                    code: "bad-value",
+                    message: "cursor on extra sources is not supported yet; only the primary source has task-level cursors",
+                  })
+                None => ()
+              }
+            }
             _ =>
               errors.push(SpecError::{
                 path: "$.spec.sources.\{name}",
@@ -2634,8 +2860,8 @@ fn parse_body(
       }
       Some(
         (
-          source, sources, transforms, topic, sink, sinks, state, dead_letter, watermark_idle_ms,
-          watermark_eof_flush, outbox,
+          source, sources, cursors, transforms, topic, sink, sinks, state, dead_letter,
+          watermark_idle_ms, watermark_eof_flush, outbox,
         ),
       )
     }

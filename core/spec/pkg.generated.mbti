@@ -33,6 +33,14 @@ pub(all) struct CalloutSpec {
 }
 
 #derive(Eq, Show, @debug.Debug)
+pub(all) struct CursorSpec {
+  mode : String
+  field : String
+  initial : String
+  on_rotate : String
+}
+
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct JoinSpec {
   right : String
   how : String
@@ -51,6 +59,7 @@ pub(all) struct PipelineSpec {
   metadata_name : String
   source : SourceSpec
   sources : Array[(String, SourceSpec)]
+  cursors : Array[(String, CursorSpec)]
   transforms : Array[TransformSpec]
   topic : TopicSpec
   sink : SinkSpec
