@@ -62,7 +62,7 @@ mf_op_state_apply(input_ptr) -> ptr       // 走 v1 的 alloc/output_len/last_st
 - 视图是**缓存**，主题是**真相**：任何不一致都以主题重放为准（P16 的"打开一次、句柄归缓存"同源纪律）。
 - 状态主题的 retention 由应用给定；`cluster compact` / 后台压实对它同样生效（P28）——"每键最新"因此天然是状态的物化形态。
 - 视图重建是 O(状态主题可读记录数)：这是 **floor 的意义**——压得越紧，重启越快。
-- **每算子命名空间（决策 170，已实现；显式共享见决策 184）**：逻辑上 guest 仍以记录 key（或窗口键）读写状态；物理状态主题里的键默认是 `__moonflux_op__/<pipeline>/<node-index>/<guest-key>`。宿主在读入、写回与显式 watermark 三处加/剥前缀，因此共享同一状态主题的多个有状态节点默认不再共享键空间，watermark 也只把本节点命名空间的状态交给本节点。spec 可选 `state.scope` 替换 `<pipeline>` 这一段；**显式共享**要求同状态主题、同 scope、同 stateful 节点索引三者一致（不写 scope 时默认按 pipeline 名隔离）。保留键（`__moonflux_host__/`、`__moonflux_progress__`、`__moonflux_op__/`）与空键在加前缀前拒绝。迁移边界：既有未前缀状态行不自动读取，重排 stateful 节点会改变节点索引（需迁移或换状态主题）。
+- **每算子命名空间（决策 170，已实现；显式共享见决策 184）**：逻辑上 guest 仍以记录 key（或窗口键）读写状态；物理状态主题里的键默认是 `__moonflux_op__/<pipeline>/<node-index>/<guest-key>`。宿主在读入、写回与显式 watermark 三处加/剥前缀，因此共享同一状态主题的多个有状态节点默认不再共享键空间，watermark 也只把本节点命名空间的状态交给本节点。spec 可选 `state.scope` 替换 `<pipeline>` 这一段；**显式共享**要求同状态主题、同 scope、同 stateful 节点索引三者一致（不写 scope 时默认按 pipeline 名隔离）。共享只共享键空间，不提供并发写协调；状态主题仍遵守**一个写入者/分区**的前提（P16），典型形状是一个写入者 + 只读观察者。保留键（`__moonflux_host__/`、`__moonflux_progress__`、`__moonflux_op__/`）与空键在加前缀前拒绝。迁移边界：既有未前缀状态行不自动读取，重排 stateful 节点会改变节点索引（需迁移或换状态主题）。
 
 ## 5. 窗口：不是宿主特性，是库用法
 
