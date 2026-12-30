@@ -300,6 +300,55 @@ pub fn stdout_sink() -> Sink {
 }
 
 ///|
+/// A local file sink: append one line per record (the same value text the
+/// stdout sink writes). The parent directory is created on demand. This is
+/// host-local and not a replicated topic; a failed write fails the batch like
+/// any other sink.
+pub fn file_sink(path : String) -> Sink {
+  Sink::{
+    name: "file:\{path}",
+    flush: fn(records) {
+      if records.length() == 0 {
+        return Ok(())
+      }
+      match path.rev_split_once("/") {
+        Some((parent, _)) =>
+          if parent.length() > 0 {
+            match @fs.mkdirs(parent.to_owned()) {
+              Ok(_) => ()
+              Err(e) => return Err("file sink parent \{parent}: \{e}")
+            }
+          } else {
+            ()
+          }
+        None => ()
+      }
+      let body = Buffer::Buffer()
+      for r in records {
+        let line = value_text(r)
+        body.write_bytes(@utf8.encode(line[0:line.length()]))
+        body.write_byte(b'\n')
+      }
+      let file = match @fs.File::open_append(path) {
+        Ok(file) => file
+        Err(e) => return Err("file sink \{path}: \{e}")
+      }
+      let written = file.write_all(body.to_bytes())
+      let flushed = file.flush()
+      let _ = file.close()
+      match written {
+        Err(e) => Err("file sink \{path}: \{e}")
+        Ok(_) =>
+          match flushed {
+            Err(e) => Err("file sink \{path}: \{e}")
+            Ok(_) => Ok(())
+          }
+      }
+    },
+  }
+}
+
+///|
 /// A trace-context value is going into an HTTP header. Empty or multi-line
 /// values are refused at this boundary; the names forwarded are a closed set.
 fn trace_context_value_ok(value : String) -> Bool {

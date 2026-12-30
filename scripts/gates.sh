@@ -593,6 +593,10 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p162-ha-metadata-mirror.sh" scripts/e2e-p162-ha-metadata-mirror.sh
   # JSON HTTP API source: token acquisition, POST body, items, pagination
   step "e2e-p163-http-api-source.sh" scripts/e2e-p163-http-api-source.sh
+  # inbound webhook receiver: authenticated POST -> Moonflux topic
+  step "e2e-p164-http-webhook.sh" scripts/e2e-p164-http-webhook.sh
+  # file sink: append value lines, create parent, never truncate
+  step "e2e-p165-file-sink.sh" scripts/e2e-p165-file-sink.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

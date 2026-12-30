@@ -129,6 +129,7 @@ pub(all) struct RecordSpec {
 #derive(Eq, Show, @debug.Debug)
 pub(all) enum SinkSpec {
   StdoutSink
+  FileSink(String)
   HttpSink(String, Array[(String, String)], String, Int32, Int32)
   MqttSink(String)
   KafkaSink(String)

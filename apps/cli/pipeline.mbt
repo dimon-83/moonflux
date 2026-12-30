@@ -1674,6 +1674,7 @@ fn configured_sink(
 ) -> Result[@connectors.Sink, String] {
   match spec_sink {
     StdoutSink => Ok(@connectors.stdout_sink())
+    FileSink(path) => Ok(@connectors.file_sink(path))
     HttpSink(url, headers, ca, breaker_failures, breaker_cooldown_ms) =>
       Ok(
         @connectors.http_sink(

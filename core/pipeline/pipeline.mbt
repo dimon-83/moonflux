@@ -142,6 +142,7 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
   }
   let sink_detail = match spec.sink {
     StdoutSink => "stdout sink"
+    FileSink(path) => "file sink: \{path} (append, local to this process)"
     HttpSink(url, headers, ca, breaker_failures, breaker_cooldown_ms) =>
       "http sink: \{url}" +
       (if ca.length() > 0 { " (TLS)" } else { "" }) +

@@ -114,6 +114,9 @@ fn usage() -> Unit {
   println(
     "  gateway  --listen host:port --ha-dir DIR [--max-connections N]  (stable TCP entry to the active SC; not a VIP)",
   )
+  println(
+    "  webhook  --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /webhook] [--format json|ndjson|raw]",
+  )
   println("  group    list|describe|commit --remote host:port ...")
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
@@ -271,6 +274,7 @@ fn main {
     text == "spu" ||
     text == "sc" ||
     text == "gateway" ||
+    text == "webhook" ||
     text == "cluster" ||
     text == "topic" ||
     text == "state" ||
@@ -314,6 +318,7 @@ fn main {
     "spu" => cmd_spu(rest)
     "sc" => cmd_sc(rest)
     "gateway" => cmd_gateway(rest)
+    "webhook" => cmd_webhook(rest)
     "cluster" => cmd_cluster(rest)
     "topic" => cmd_topic(rest)
     "state" => cmd_state(rest)

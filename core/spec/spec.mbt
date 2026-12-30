@@ -177,6 +177,7 @@ pub fn replay_warnings(spec : PipelineSpec) -> Array[String] {
             Some("an HTTP sink (a webhook or an API call)")
           MqttSink(_) => Some("an MQTT publish")
           KafkaSink(_) => Some("a Kafka produce")
+          FileSink(_) => Some("a file sink (an append to a local file)")
           _ => None
         }
         match effect {
@@ -608,6 +609,10 @@ pub(all) struct TopicSpec {
 pub(all) enum SinkSpec {
   /// Write one line per record to standard output.
   StdoutSink
+  /// Append one line per record (the record's value text) to a local file.
+  /// The path is on the pipeline process's host; it is not a replicated
+  /// cluster topic.
+  FileSink(String)
   /// HTTP POST the batch (newline-joined values) to a URL (P1).
   /// HTTP POST sink: url, request headers and the trust anchor for https.
   /// Symmetric with the source because a real alert webhook is https and
@@ -2527,11 +2532,47 @@ fn parse_sink_object(
     sk,
     [
       "type", "url", "name", "headers", "ca", "breaker_failures", "breaker_cooldown_ms",
+      "path",
     ],
     errors,
   )
+  if !(sk.get("type") is Some(String("file"))) && sk.get("path") is Some(_) {
+    errors.push(SpecError::{
+      path: "\{path}.path",
+      code: "bad-value",
+      message: "only file sinks use the path field",
+    })
+  }
   match (sk.get("type"), sk.get("url")) {
     (Some(String("stdout")), _) => Some(StdoutSink)
+    (Some(String("file")), _) =>
+      match sk.get("path") {
+        Some(String(path)) if path.length() > 0 => Some(FileSink(path))
+        Some(String(_)) => {
+          errors.push(SpecError::{
+            path: "\{path}.path",
+            code: "bad-value",
+            message: "file sink path must be non-empty",
+          })
+          None
+        }
+        Some(_) => {
+          errors.push(SpecError::{
+            path: "\{path}.path",
+            code: "bad-type",
+            message: "file sink path must be a string",
+          })
+          None
+        }
+        None => {
+          errors.push(SpecError::{
+            path: "\{path}.path",
+            code: "missing-field",
+            message: "file sinks require a path",
+          })
+          None
+        }
+      }
     (Some(String("topic")), _) =>
       match sk.get("name") {
         Some(String(name)) =>

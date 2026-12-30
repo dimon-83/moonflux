@@ -1015,3 +1015,39 @@ test "http_api refuses invalid methods, unbounded page traversal and old http-on
   )
   assert_true(parse_spec(api_field_on_http) is Err(_))
 }
+
+///|
+test "file sink parses a path and other sinks reject path" {
+  let template = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"fs\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"/tmp/in\"},\"topic\":{\"name\":\"t\"},\"transforms\":[],\"sink\":SINK}}"
+  let good = template.replace(
+    old="SINK",
+    new="{\"type\":\"file\",\"path\":\"/tmp/out/result.jsonl\"}",
+  )
+  match parse_spec(good) {
+    Ok(spec) =>
+      match spec.sink {
+        FileSink(path) => assert_eq(path, "/tmp/out/result.jsonl")
+        _ => abort("expected a file sink")
+      }
+    Err(errors) => abort("file sink should have parsed: \{errors}")
+  }
+  assert_true(
+    parse_spec(template.replace(old="SINK", new="{\"type\":\"file\"}"))
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      template.replace(old="SINK", new="{\"type\":\"file\",\"path\":\"\"}"),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      template.replace(
+        old="SINK",
+        new="{\"type\":\"stdout\",\"path\":\"/tmp/out\"}",
+      ),
+    )
+    is Err(_),
+  )
+}

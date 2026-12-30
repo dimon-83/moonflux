@@ -139,6 +139,10 @@ JSON
 - `pagination.mode` 为 `none`（缺省）、`page`、`offset` 或 `cursor`。page/offset 必须给正 `size`，空页或短页停止；cursor 需要 `next` 字段，响应给的下一 token 写入下一次请求；`max_pages` 到达时停止并警告。`interval_ms>0` 为轮询源，按间隔重开一轮；`min_request_interval_ms` 只做请求节流，未到期返回 Quiet 不阻塞。HTTP/网络错误由 pipeline 的源重试承担（轮询源可重试，一次性源失败退出）；没有 429 Retry-After 专用处理。
 - `http_api` 暂不支持 `source.cursor`（按名拒绝）和 FlowSpec（FlowSpec 仍只认旧 `http`）。旧 `http` source 的方法、轮询、行格式和 cursor 行为完全不变。
 
+**HTTP 入站 webhook receiver（决策 253）**：需要外部系统主动 POST 时，运行独立的 `moonflux webhook`（它不是 pipeline source）：`moonflux webhook --listen 127.0.0.1:PORT --topic T --data-dir DIR --secret S`（集群目标用 `--control SC`）。只接受 POST 到 `--path`（缺省 `/webhook`）；必须配置共享密钥（`--secret` 或 `MOONFLUX_WEBHOOK_SECRET`），请求带 `Authorization: Bearer S` 或 `X-Webhook-Secret: S`；`X-Moonflux-Key` 会作为这批记录的 key。`--format json`（缺省的 JSON 对象或顶层数组）、`ndjson`（每行合法 JSON）或 `raw`（整个 body 一条）决定记录映射。接收器在 append 到目标 topic 成功后返回 `202 {"accepted":N}`，失败 503；body 上限 4 MiB，最多 10000 条记录；没有 TLS（放在受信网络或 TLS 终止代理后）、没有 sender 幂等/持久队列，集群目标主题需先声明并有 leader。它是“入站 POST → 主题队列”的桥，下游继续用 `topic`/`group` source 消费。
+
+**file sink（决策 253）**：PipelineSpec 可声明 `"sink":{"type":"file","path":"/var/data/out.jsonl"}`（或放进 `sinks` 数组作为多路输出之一）；每个记录的 value 追加一行，父目录自动创建，重复运行不截断。它是 pipeline 进程所在主机的普通文件，**不参与集群复制**，不写 key/headers，也没有 fsync/原子 rename/日志轮转；需要这些保证时使用 topic sink 或外部管道。`path` 只能用于 file sink，其他 sink 带 `path` 或 file sink 缺/空 path 都在 apply 期按名拒绝。
+
 **spec 形态**（`core/spec::parse_spec` 是唯一权威）：
 
 | 字段 | 取值 |
@@ -153,7 +157,7 @@ JSON
 | `spec.dead_letter.topic` | 可选 dead-letter topic；`mbel-record` 的 `on_error:"dead_letter"` 需要它，且必须区别于数据/状态/sink topic |
 | `mbel-record.on_error` | `fail`（缺省，整批失败）或 `dead_letter`（坏记录写 DLQ envelope，好记录继续；`filter=false`/空数组不算错误） |
 | `spec.topic.name` | 主题名（白名单校验，`core/spec::valid_topic_name`） |
-| `spec.sink.type` | `stdout` · `http`（配 `url`；HTTP sink 可选 `breaker_failures` + `breaker_cooldown_ms`，两者必须同时给且为正整数，缺省关闭） |
+| `spec.sink.type` | `stdout` · `file`（配 `path`，按行追加 value）· `http`（配 `url`；HTTP sink 可选 `breaker_failures` + `breaker_cooldown_ms`，两者必须同时给且为正整数，缺省关闭） |
 
 ## 3. 最小集群：1 控制面 + 2 数据节点
 

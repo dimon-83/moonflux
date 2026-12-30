@@ -359,6 +359,11 @@
 
 - 新增 source 类型 `http_api`（旧 `http` 不变）：`method` GET/POST、`body` 模板、`interval_ms`、`min_request_interval_ms`、`ca`；`auth` token endpoint（env 展开、token 缓存、`expires_in` 提前刷新、401 重新认证重试一次）；`response` json/lines、items/key 点路径；`pagination` none/page/offset/cursor（`{page}`/`{offset}`/`{cursor}`/`{size}` 精确替换，短页/空页或响应 `next` 停止，`max_pages` 警告）。JSON item→record、key 提取、环境变量凭证、POST 默认 JSON/token 默认 form Content-Type。门禁 `scripts/e2e-p163-http-api-source.sh`（2 腿：page 模式 401 刷新/重试 + JSON items + key + 最小请求间隔；cursor 模式 next 驱动）；`core/spec` 2 条解析测试。**边界**：FlowSpec 未接、`source.cursor` 拒绝；无数组路径/next-link/并行页；无 429 Retry-After；token/分页进程内；无 HTTP client mTLS。无新协议/ABI；README 决策 252。
 
+#### 3.3.41 落地回填（2026-12-31，HTTP 入站 webhook receiver + file sink）
+
+- 新增独立命令 `webhook --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /webhook] [--format json|ndjson|raw]`：共享密钥必需（flag/env，Bearer/X-Webhook-Secret），POST+Content-Length、4 MiB/10000 条上限、`X-Moonflux-Key` 作 key；json/ndjson/raw 映射；append 到本地或集群 topic 成功才返回 202，失败 503；poll 非阻塞读、最多 64 连接；无 TLS/持久队列/sender 去重。门禁 `scripts/e2e-p164-http-webhook.sh`（3 腿：对象+数组本地追加、拒绝路径、SC 集群追加）；README 决策 253。
+- PipelineSpec 新增 `file` sink（`path`）：逐行追加 record value，父目录自动创建、不截断；不是集群复制主题，不写 key/headers，无 fsync/轮转；非 file sink 带 path、缺/空 path 拒绝。门禁 `scripts/e2e-p165-file-sink.sh`（2 腿：嵌套父目录写出、二跑追加）；`core/spec` 解析测试；README 决策 253。两项暂未接入 FlowSpec。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；
