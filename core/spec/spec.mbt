@@ -629,20 +629,86 @@ pub(all) enum SinkSpec {
 }
 
 ///|
-/// The spec-level shape check for an MQTT URL (P19): scheme plus a
-/// non-empty authority and topic. The connector parses the parts; the
-/// spec merely refuses to *store* a URL the connector would refuse to
-/// open — a spec that validates is a spec whose failures happen at
-/// apply time, not at 3 a.m.
+/// The spec-level shape check for an MQTT URL: mqtt:// plain or mqtts://
+/// TLS (which requires ?ca=). The optional query accepts qos, retain and the
+/// will_* settings; unknown keys are refused here, where the operator can
+/// still see the typo.
 fn mqtt_url_ok(url : String) -> Bool {
-  if !url.has_prefix("mqtt://") || url.length() <= 7 {
+  let (tls, skip) = if url.has_prefix("mqtts://") && url.length() > 8 {
+    (true, 8)
+  } else if url.has_prefix("mqtt://") && url.length() > 7 {
+    (false, 7)
+  } else {
     return false
   }
-  let rest = url[7:url.length()].to_owned()
-  match rest.split_once("/") {
-    Some((authority, topic)) => authority.length() > 0 && topic.length() > 0
-    None => false
+  let rest = url[skip:url.length()].to_owned()
+  let (head, query) = match rest.split_once("?") {
+    Some((head, query)) => (head.to_owned(), query.to_owned())
+    None => (rest, "")
   }
+  let (authority, topic) = match head.split_once("/") {
+    Some((authority, topic)) => (authority.to_owned(), topic.to_owned())
+    None => return false
+  }
+  if authority.length() == 0 || topic.length() == 0 {
+    return false
+  }
+  let mut has_ca = false
+  let mut has_will_topic = false
+  let mut has_will_dep = false
+  if query.length() > 0 {
+    for pair in query.split("&") {
+      if pair.length() == 0 {
+        continue
+      }
+      let (key, value) = match pair.split_once("=") {
+        Some((key, value)) => (key.to_owned(), value.to_owned())
+        None => (pair.to_owned(), "")
+      }
+      match key {
+        "ca" => if value.length() == 0 { return false } else { has_ca = true }
+        "qos" => if value != "0" && value != "1" { return false }
+        "retain" =>
+          if value != "0" && value != "1" && value != "true" && value != "false" {
+            return false
+          }
+        "will_qos" => {
+          if value != "0" && value != "1" {
+            return false
+          }
+          if value == "1" {
+            has_will_dep = true
+          }
+        }
+        "will_retain" => {
+          if value != "0" && value != "1" && value != "true" && value != "false" {
+            return false
+          }
+          if value == "1" || value == "true" {
+            has_will_dep = true
+          }
+        }
+        "will_topic" =>
+          if value.length() == 0 {
+            return false
+          } else {
+            has_will_topic = true
+          }
+        "will_payload" => has_will_dep = true
+        _ => return false
+      }
+    }
+  }
+  if tls && !has_ca {
+    return false
+  }
+  if !tls && has_ca {
+    return false
+  }
+  if !has_will_topic && has_will_dep {
+    return false
+  }
+  true
 }
 
 ///|
@@ -2468,7 +2534,7 @@ fn parse_source_object(
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "mqtt urls look like mqtt://[user:pass@]host[:port]/topic",
+          message: "mqtt urls look like mqtt://[user:pass@]host[:port]/topic or mqtts://... with ?ca=...",
         })
         None
       }
@@ -2653,7 +2719,7 @@ fn parse_sink_object(
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "mqtt urls look like mqtt://[user:pass@]host[:port]/topic",
+          message: "mqtt urls look like mqtt://[user:pass@]host[:port]/topic or mqtts://... with ?ca=...",
         })
         None
       }

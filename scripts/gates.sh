@@ -597,6 +597,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p164-http-webhook.sh" scripts/e2e-p164-http-webhook.sh
   # file sink: append value lines, create parent, never truncate
   step "e2e-p165-file-sink.sh" scripts/e2e-p165-file-sink.sh
+  # MQTT hardening: mqtts CA, QoS 1, will/retain, reconnect after a drop
+  step "e2e-p166-mqtt-hardening.sh" scripts/e2e-p166-mqtt-hardening.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

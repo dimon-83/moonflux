@@ -180,10 +180,10 @@
 **P19 连接器纪律（改连接器 / `pipeline run` / 源汇相关代码前先读；决策依据见 README 决策 43）**
 
 - **三态 pull 是契约**：`Records` / `Quiet` / `Exhausted`——流式源用 `Quiet` 表达"此刻没有"，一次性源第二次 pull 必须报 `Exhausted`。不要把"没有"折叠成"耗尽"（订阅源会立刻退出），也不要把"重读"当"新数据"（file 源每 pull 都重读整文件，循环会无限重放）。新增源必须明确自己是哪种，并让 wbtest 钉住第二次 pull 的行为。
-- **连接是会话**：流式源/汇 lazy 连接、跨 pull/flush 复用（每 pull 重连会把每个静默窗变成一次握手）；断线 = **结构化错误**，重试是调用者下一轮的事——不要引入静默重连循环（与集群纪律同源：失败是下一个 tick 的问题，不是藏起来的重试）。
+- **连接是会话**：流式源/汇 lazy 连接、跨 pull/flush 复用（每 pull 重连会把每个静默窗变成一次握手）；断线 = **结构化错误**，重试是调用者下一轮的事——不要引入静默重连循环（与集群纪律同源：失败是下一个 tick 的问题，不是藏起来的重试）。MQTT 加固（决策 254）的**唯一例外**：已建立的 MQTT 连接失败时，允许在同一 pull/flush 内关闭、重连并重试当前工作一次；初始连接失败仍是结构化错误，不得变成无限重试/后台循环。
 - **每批 flush stdout**：被重定向的 stdout 是块缓冲的（P4 教训的重述）——流式 run 不会自己退出，不 flush 的门禁是在断言"没有输出"。任何新 sink 走 stdout 都要 flush。
-- **QoS 0 边界写进文档，不写 TODO**：订阅 QoS 0 ⇒ broker 按 min(publish, subscribe) 降级，入站只需处理 QoS 0（防御性 PUBACK 防止 packet id 被读成 payload）；出站 QoS 1（packet id + PUBACK 等待）是明示的后续候选。URL 内嵌凭据会随 spec 落入 `topology.json`——受信网络或 broker 侧 ACL，别把 URL 当保险箱。
-- **门禁的对端是独立实现**：MQTT 门禁用 `scripts/mqtt_test_broker.py`（标准库、按规范说话）断言**线上字节**（CONNECT 形状、SUBSCRIBE topic、PUBLISH 内容）——同 `mfs_probe.py` 的精神：断言属于服务端视角，不属于客户端的意愿。
+- **QoS/TLS 边界写进文档，不写 TODO**：MQTT 支持 `mqtts://`（显式 CA，校验链与主机名；无系统 CA）、QoS 0/1、will 与 retain；订阅 QoS 1 时入站 PUBLISH 先 PUBACK，出站 QoS 1 用 packet id 并等待 PUBACK。clean session=1，无持久会话/离线队列；源在 pipeline 提交前 PUBACK，崩溃窗口可丢、整体至少一次且重试可重复。QoS 2、MQTT 5、mTLS 仍未做。URL 内嵌凭据会随 spec 落入 `topology.json`——受信网络或 broker 侧 ACL，别把 URL 当保险箱。
+- **门禁的对端是独立实现**：MQTT 门禁用 `scripts/mqtt_test_broker.py`（标准库、按规范说话，支持 QoS 1 推送、TLS 与强制断线）断言**线上字节**（CONNECT 形状/will、SUBSCRIBE topic/QoS、PUBLISH 的 QoS/retain/packet id、PUBACK）——同 `mfs_probe.py` 的精神：断言属于服务端视角，不属于客户端的意愿。
 
 **P20 对接生态纪律（做任何"与外部系统说别人的协议"的客户端前先读；决策依据见 README 决策 44）**
 

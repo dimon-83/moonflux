@@ -23,6 +23,7 @@ to a subscription.
 """
 import argparse
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -90,12 +91,31 @@ def read_mqtt_string(body, at):
 
 
 class Broker:
-    def __init__(self, publishes, facts_path, received_path, refuse):
+    def __init__(
+        self,
+        publishes,
+        facts_path,
+        received_path,
+        refuse,
+        tls_cert=None,
+        tls_key=None,
+        push_qos=0,
+        drop_after_ack=False,
+    ):
         self.publishes = publishes  # [(topic, payload bytes)]
         self.facts_path = facts_path
         self.received_path = received_path
         self.refuse = refuse
+        self.tls_cert = tls_cert
+        self.tls_key = tls_key
+        self.push_qos = push_qos
+        self.drop_after_ack = drop_after_ack
+        self.push_index = 0
         self.lock = threading.Lock()
+        self.tls_context = None
+        if tls_cert and tls_key:
+            self.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.tls_context.load_cert_chain(tls_cert, tls_key)
 
     def fact(self, line):
         if self.facts_path:
@@ -122,13 +142,35 @@ class Broker:
             keepalive = struct.unpack(">H", body[at : at + 2])[0]
             at += 2
             client_id, at = read_mqtt_string(body, at)
+            will_topic = "-"
+            will_payload = "-"
+            if flags & 0x04:
+                will_topic, at = read_mqtt_string(body, at)
+                will_payload, at = read_mqtt_string(body, at)
             user = "-"
             if flags & 0x80:
                 user, at = read_mqtt_string(body, at)
+            password = "-"
+            if flags & 0x40:
+                password, at = read_mqtt_string(body, at)
             self.fact(
                 "connect client_id=%s name=%s level=%d clean=%d keepalive=%d user=%s"
                 % (client_id, name, level, 1 if flags & 0x02 else 0, keepalive, user)
             )
+            if will_topic != "-":
+                self.fact(
+                    "connect_will client_id=%s will_topic=%s will_payload=%s will_qos=%d will_retain=%d password=%s"
+                    % (
+                        client_id,
+                        will_topic,
+                        will_payload,
+                        (flags >> 3) & 0x03,
+                        1 if flags & 0x20 else 0,
+                        password,
+                    )
+                )
+            elif password != "-":
+                self.fact("connect_password client_id=%s password=%s" % (client_id, password))
             if self.refuse:
                 conn.sendall(packet(TYPE_CONNACK << 4, bytes([0, 5])))  # not authorized
                 return
@@ -138,28 +180,65 @@ class Broker:
                 kind = type_flags >> 4
                 if kind == TYPE_SUBSCRIBE:
                     packet_id = body[0:2]
-                    topic, _ = read_mqtt_string(body, 2)
+                    topic, at = read_mqtt_string(body, 2)
+                    requested_qos = body[at] if at < len(body) else 0
                     self.fact("subscribe topic=%s" % topic)
-                    conn.sendall(
-                        packet(TYPE_SUBACK << 4, packet_id + bytes([0]))
+                    self.fact(
+                        "subscribe_qos topic=%s requested=%d"
+                        % (topic, requested_qos)
                     )
-                    for pub_topic, payload in self.publishes:
-                        if pub_topic == topic:
-                            conn.sendall(
-                                packet(
-                                    TYPE_PUBLISH << 4,
-                                    mqtt_string(topic) + payload,
-                                )
+                    granted_qos = 1 if requested_qos == 1 and self.push_qos == 1 else 0
+                    conn.sendall(
+                        packet(TYPE_SUBACK << 4, packet_id + bytes([granted_qos]))
+                    )
+                    to_send = []
+                    with self.lock:
+                        if self.drop_after_ack:
+                            # One push per connection: after the client's PUBACK
+                            # the broker closes, so the source must reconnect and
+                            # resubscribe to receive the next one.
+                            while self.push_index < len(self.publishes):
+                                candidate = self.publishes[self.push_index]
+                                self.push_index += 1
+                                if candidate[0] == topic:
+                                    to_send.append(candidate)
+                                    break
+                        else:
+                            to_send = [p for p in self.publishes if p[0] == topic]
+                    push_pid = 1
+                    for pub_topic, payload in to_send:
+                        if self.push_qos == 1:
+                            pub_type = (TYPE_PUBLISH << 4) | 0x02
+                            pub_body = (
+                                mqtt_string(topic)
+                                + struct.pack(">H", push_pid)
+                                + payload
                             )
+                            push_pid += 1
+                        else:
+                            pub_type = TYPE_PUBLISH << 4
+                            pub_body = mqtt_string(topic) + payload
+                        conn.sendall(packet(pub_type, pub_body))
                 elif kind == TYPE_PUBLISH:
                     qos = (type_flags >> 1) & 0x03
                     topic, at = read_mqtt_string(body, 0)
+                    pub_packet_id = 0
                     if qos > 0:
                         packet_id = body[at : at + 2]
+                        pub_packet_id = struct.unpack(">H", packet_id)[0]
                         at += 2
                         conn.sendall(packet(TYPE_PUBACK << 4, packet_id))
                     self.fact("publish topic=%s" % topic)
+                    self.fact(
+                        "publish_detail topic=%s qos=%d retain=%d packet_id=%d"
+                        % (topic, qos, 1 if type_flags & 0x01 else 0, pub_packet_id)
+                    )
                     self.received(body[at:])
+                elif kind == TYPE_PUBACK:
+                    ack_id = body[0:2]
+                    self.fact("puback packet_id=%d" % struct.unpack(">H", ack_id)[0])
+                    if self.drop_after_ack:
+                        return
                 elif kind == TYPE_PINGREQ:
                     conn.sendall(packet(TYPE_PINGRESP << 4, b""))
                 elif kind == TYPE_DISCONNECT:
@@ -178,6 +257,12 @@ class Broker:
         print("mqtt test broker listening on %s:%d" % (host, port), flush=True)
         while True:
             conn, _ = listener.accept()
+            if self.tls_context is not None:
+                try:
+                    conn = self.tls_context.wrap_socket(conn, server_side=True)
+                except (ssl.SSLError, OSError):
+                    conn.close()
+                    continue
             threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
 
 
@@ -193,13 +278,26 @@ def main():
     ap.add_argument("--facts", default=None)
     ap.add_argument("--received", default=None)
     ap.add_argument("--refuse", action="store_true")
+    ap.add_argument("--tls-cert", default=None)
+    ap.add_argument("--tls-key", default=None)
+    ap.add_argument("--push-qos", type=int, choices=[0, 1], default=0)
+    ap.add_argument("--drop-after-ack", action="store_true")
     args = ap.parse_args()
     host, port = args.listen.rsplit(":", 1)
     publishes = []
     for item in args.publish:
         topic, payload = item.split(":", 1)
         publishes.append((topic, payload.encode("utf-8")))
-    Broker(publishes, args.facts, args.received, args.refuse).serve(host, int(port))
+    Broker(
+        publishes,
+        args.facts,
+        args.received,
+        args.refuse,
+        tls_cert=args.tls_cert,
+        tls_key=args.tls_key,
+        push_qos=args.push_qos,
+        drop_after_ack=args.drop_after_ack,
+    ).serve(host, int(port))
 
 
 if __name__ == "__main__":

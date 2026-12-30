@@ -186,7 +186,7 @@ test "mqtt remaining-length varint round-trips its boundaries" {
 
 ///|
 test "mqtt CONNECT carries the protocol name, flags, and credentials" {
-  let plain = build_connect("client-1", None, None)
+  let plain = build_connect("client-1", None, None, None, None, 0, false)
   // fixed header: CONNECT (0x10) + remaining length 0x14 = 20 body
   // bytes (MQTT string 6 + level + flags + keepalive 2 + client id 10)
   assert_eq(plain[0], 0x10)
@@ -194,8 +194,75 @@ test "mqtt CONNECT carries the protocol name, flags, and credentials" {
   // protocol name "MQTT", level 4, clean-session flag, keepalive 30
   assert_eq(plain[1:11], b"\x14\x00\x04MQTT\x04\x02\x00")
   // with credentials the flags gain user|password bits
-  let authed = build_connect("client-1", Some("u"), Some("p"))
+  let authed = build_connect(
+    "client-1",
+    Some("u"),
+    Some("p"),
+    None,
+    None,
+    0,
+    false,
+  )
   assert_eq(authed[9], 0xC2)
+  // will flags: will, will QoS 1, will retain, plus user/password/clean session
+  let willed = build_connect(
+    "client-1",
+    Some("u"),
+    Some("p"),
+    Some("down/client-1"),
+    Some("gone"),
+    1,
+    true,
+  )
+  assert_eq(willed[9], 0xEE)
+  assert_true(willed.length() > plain.length())
+}
+
+///|
+test "mqtt URLs parse TLS, QoS, retain and will options" {
+  match
+    parse_mqtt_url(
+      "mqtts://broker:8884/sensors?ca=/tmp/ca.pem&qos=1&retain=true&will_topic=down&will_payload=gone&will_qos=1&will_retain=1",
+    ) {
+    Ok(broker) => {
+      assert_true(broker.tls)
+      assert_eq(broker.port, 8884)
+      assert_eq(broker.ca, "/tmp/ca.pem")
+      assert_eq(broker.qos, 1)
+      assert_true(broker.retain)
+      assert_eq(broker.will_topic, Some("down"))
+      assert_eq(broker.will_payload, Some("gone"))
+      assert_eq(broker.will_qos, 1)
+      assert_true(broker.will_retain)
+    }
+    Err(e) => abort("mqtt URL options failed: \{e}")
+  }
+  match parse_mqtt_url("mqtts://broker/t?ca=/tmp/ca.pem") {
+    Ok(broker) => assert_eq(broker.port, 8883)
+    Err(e) => abort("mqtts default port failed: \{e}")
+  }
+  // TLS needs an explicit anchor; a plain URL may not claim one
+  assert_true(parse_mqtt_url("mqtts://broker/t") is Err(_))
+  assert_true(parse_mqtt_url("mqtt://broker/t?ca=/tmp/ca.pem") is Err(_))
+  assert_true(parse_mqtt_url("mqtt://broker/t?qos=2") is Err(_))
+  assert_true(parse_mqtt_url("mqtt://broker/t?qos=1") is Ok(_))
+  assert_true(parse_mqtt_url("mqtt://broker/t?retain=maybe") is Err(_))
+  assert_true(parse_mqtt_url("mqtt://broker/t?unknown=1") is Err(_))
+  assert_true(parse_mqtt_url("mqtt://broker/t?will_payload=x") is Err(_))
+}
+
+///|
+test "mqtt SUBSCRIBE, QoS 1 PUBLISH and PUBACK carry their flags" {
+  assert_eq(build_subscribe(5, "t", 1), b"\x82\x06\x00\x05\x00\x01t\x01")
+  assert_eq(
+    build_publish("t", b"hi", 1, 42, true),
+    b"\x33\x07\x00\x01t\x00\x2ahi",
+  )
+  assert_eq(
+    build_publish("t", b"hi", 1, 42, false),
+    b"\x32\x07\x00\x01t\x00\x2ahi",
+  )
+  assert_eq(build_puback(42), b"\x40\x02\x00\x2a")
 }
 
 ///|

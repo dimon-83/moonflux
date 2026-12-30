@@ -32,17 +32,48 @@ pub(all) struct MqttUrl {
   topic : String
   user : String?
   password : String?
+  /// mqtts:// requires ?ca=<bundle>; plain mqtt:// always verifies nothing.
+  tls : Bool
+  ca : String
+  /// Requested subscription QoS (source) or publish QoS (sink); 0 or 1.
+  qos : Int32
+  /// Publish retain bit (sink).
+  retain : Bool
+  /// Last-will settings carried in CONNECT, optional.
+  will_topic : String?
+  will_payload : String?
+  will_qos : Int32
+  will_retain : Bool
+}
+
+///|
+fn mqtt_bool_value(value : String) -> Bool? {
+  if value == "1" || value == "true" {
+    Some(true)
+  } else if value == "0" || value == "false" {
+    Some(false)
+  } else {
+    None
+  }
 }
 
 ///|
 pub fn parse_mqtt_url(url : String) -> Result[MqttUrl, String] {
-  if !url.has_prefix("mqtt://") {
-    return Err("url must start with mqtt:// (the P19 client speaks plain TCP)")
+  let (tls, skip) = if url.has_prefix("mqtts://") {
+    (true, 8)
+  } else if url.has_prefix("mqtt://") {
+    (false, 7)
+  } else {
+    return Err("url must start with mqtt:// or mqtts://")
   }
-  let rest = url[7:url.length()].to_owned()
-  let (authority, topic) = match rest.split_once("/") {
-    Some((authority, topic)) => (authority.to_owned(), topic.to_owned())
+  let rest = url[skip:url.length()].to_owned()
+  let (authority, path_query) = match rest.split_once("/") {
+    Some((authority, path)) => (authority.to_owned(), path.to_owned())
     None => return Err("mqtt url needs a topic: mqtt://host:port/topic")
+  }
+  let (topic, query) = match path_query.split_once("?") {
+    Some((topic, query)) => (topic.to_owned(), query.to_owned())
+    None => (path_query, "")
   }
   if authority.length() == 0 || topic.length() == 0 {
     return Err(
@@ -73,12 +104,98 @@ pub fn parse_mqtt_url(url : String) -> Result[MqttUrl, String] {
           }
         Err(_) => return Err("bad port in mqtt url")
       }
-    None => (hostport, 1883)
+    None => (hostport, if tls { 8883 } else { 1883 })
   }
   if host.length() == 0 {
     return Err("mqtt url needs a host")
   }
-  Ok(MqttUrl::{ host, port, topic, user, password, })
+  let mut ca = ""
+  let mut qos = 0
+  let mut retain = false
+  let mut will_topic : String? = None
+  let mut will_payload : String? = None
+  let mut will_qos = 0
+  let mut will_retain = false
+  if query.length() > 0 {
+    for pair in query.split("&") {
+      if pair.length() == 0 {
+        continue
+      }
+      let (key, value) = match pair.split_once("=") {
+        Some((key, value)) => (key.to_owned(), value.to_owned())
+        None => (pair.to_owned(), "")
+      }
+      match key {
+        "ca" =>
+          if value.length() == 0 {
+            return Err("mqtt ca must be non-empty")
+          } else {
+            ca = value
+          }
+        "qos" =>
+          match
+            (Ok(@string.parse_int(value[0:value.length()])) catch {
+              e => Err(e)
+            }) {
+            Ok(n) if n == 0 || n == 1 => qos = n
+            _ => return Err("mqtt qos must be 0 or 1")
+          }
+        "retain" =>
+          match mqtt_bool_value(value) {
+            Some(value) => retain = value
+            None => return Err("mqtt retain must be 0/1/true/false")
+          }
+        "will_topic" =>
+          if value.length() == 0 {
+            return Err("mqtt will_topic must not be empty")
+          } else {
+            will_topic = Some(value)
+          }
+        "will_payload" => will_payload = Some(value)
+        "will_qos" =>
+          match
+            (Ok(@string.parse_int(value[0:value.length()])) catch {
+              e => Err(e)
+            }) {
+            Ok(n) if n == 0 || n == 1 => will_qos = n
+            _ => return Err("mqtt will_qos must be 0 or 1")
+          }
+        "will_retain" =>
+          match mqtt_bool_value(value) {
+            Some(value) => will_retain = value
+            None => return Err("mqtt will_retain must be 0/1/true/false")
+          }
+        _ => return Err("unknown mqtt url parameter \{key}")
+      }
+    }
+  }
+  if tls && ca.length() == 0 {
+    return Err(
+      "mqtts needs a trust anchor: add ?ca=<bundle> (no implicit system store)",
+    )
+  }
+  if !tls && ca.length() > 0 {
+    return Err("mqtt ?ca= is only valid with mqtts://")
+  }
+  if will_topic is None &&
+    (will_payload is Some(_) || will_qos > 0 || will_retain) {
+    return Err("mqtt will_payload/will_qos/will_retain require will_topic")
+  }
+  Ok(MqttUrl::{
+    host,
+    port,
+    topic,
+    user,
+    password,
+    tls,
+    ca,
+    qos,
+    retain,
+    will_topic,
+    will_payload,
+    will_qos,
+    will_retain,
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +244,10 @@ fn build_connect(
   client_id : String,
   user : String?,
   password : String?,
+  will_topic : String?,
+  will_payload : String?,
+  will_qos : Int32,
+  will_retain : Bool,
 ) -> Bytes {
   let body = Buffer::Buffer()
   write_mqtt_string(body, "MQTT")
@@ -138,10 +259,27 @@ fn build_connect(
   if password is Some(_) {
     flags = flags | 0x40
   }
+  if will_topic is Some(_) {
+    flags = flags | 0x04
+    flags = flags | ((will_qos & 0x03) << 3)
+    if will_retain {
+      flags = flags | 0x20
+    }
+  }
   body.write_byte(flags.to_byte())
   body.write_byte(b'\x00') // keepalive 30 s, big-endian
   body.write_byte(b'\x1e')
   write_mqtt_string(body, client_id)
+  match will_topic {
+    Some(topic) => {
+      write_mqtt_string(body, topic)
+      match will_payload {
+        Some(payload) => write_mqtt_string(body, payload)
+        None => write_mqtt_string(body, "")
+      }
+    }
+    None => ()
+  }
   match user {
     Some(user) => write_mqtt_string(body, user)
     None => ()
@@ -154,21 +292,32 @@ fn build_connect(
 }
 
 ///|
-fn build_subscribe(packet_id : Int32, topic : String) -> Bytes {
+fn build_subscribe(packet_id : Int32, topic : String, qos : Int32) -> Bytes {
   let body = Buffer::Buffer()
   body.write_byte((packet_id >> 8).to_byte())
   body.write_byte((packet_id & 0xFF).to_byte())
   write_mqtt_string(body, topic)
-  body.write_byte(b'\x00') // requested QoS 0
+  body.write_byte((qos & 0x01).to_byte()) // requested QoS 0 or 1
   mqtt_packet(0x82, body.to_bytes())
 }
 
 ///|
-fn build_publish(topic : String, payload : Bytes) -> Bytes {
+fn build_publish(
+  topic : String,
+  payload : Bytes,
+  qos : Int32,
+  packet_id : Int32,
+  retain : Bool,
+) -> Bytes {
   let body = Buffer::Buffer()
   write_mqtt_string(body, topic)
+  if qos > 0 {
+    body.write_byte((packet_id >> 8).to_byte())
+    body.write_byte((packet_id & 0xFF).to_byte())
+  }
   body.write_bytes(payload)
-  mqtt_packet(0x30, body.to_bytes())
+  let flags = 0x30 | ((qos & 0x03) << 1) | (if retain { 1 } else { 0 })
+  mqtt_packet(flags, body.to_bytes())
 }
 
 ///|
@@ -185,65 +334,242 @@ fn read_uint16_be(bytes : Bytes, at : Int32) -> Int32 {
 }
 
 // ---------------------------------------------------------------------------
+// Transport: plaintext blocking socket or a non-blocking TLS session
+
+///|
+priv enum MqttTransport {
+  Plain(@net.TcpStream)
+  Tls(@net.TcpStream, @tls.TlsContext, @tls.TlsSession)
+}
+
+///|
+fn mqtt_now_ms() -> Int64 {
+  @env.now().reinterpret_as_int64()
+}
+
+///|
+fn mqtt_transport_close(transport : MqttTransport) -> Unit {
+  match transport {
+    Plain(stream) => {
+      let _ = stream.close()
+    }
+    Tls(stream, context, session) => {
+      session.close()
+      let _ = stream.close()
+      context.free()
+    }
+  }
+}
+
+///|
+fn mqtt_transport_send_all(
+  transport : MqttTransport,
+  data : Bytes,
+  timeout_ms : Int32,
+) -> Result[Unit, String] {
+  match transport {
+    Plain(stream) => {
+      match stream.set_send_timeout_ms(timeout_ms) {
+        Ok(_) => ()
+        Err(e) => return Err("set send timeout: \{e}")
+      }
+      match stream.send_all(data) {
+        Ok(_) => Ok(())
+        Err(e) => Err("\{e}")
+      }
+    }
+    Tls(_, _, session) => {
+      let deadline = mqtt_now_ms() + timeout_ms.to_int64()
+      let mut sent = 0
+      while sent < data.length() {
+        match session.write_some(data[sent:data.length()].to_owned()) {
+          Ok(Some(n)) =>
+            if n <= 0 {
+              return Err("TLS write made no progress")
+            } else {
+              sent += n
+            }
+          Ok(None) => {
+            let left = deadline - mqtt_now_ms()
+            if left <= 0L {
+              return Err("TLS write timed out")
+            }
+            let wait = if left > 50L { 50 } else { left.to_int() }
+            let _ = @net.poll_fds([session.fd()], wait, true)
+          }
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+///|
+fn mqtt_transport_recv_some(
+  transport : MqttTransport,
+  buf : FixedArray[Byte],
+  len : Int32,
+  timeout_ms : Int32,
+) -> Result[Int32?, String] {
+  match transport {
+    Plain(stream) => {
+      match stream.set_recv_timeout_ms(timeout_ms) {
+        Ok(_) => ()
+        Err(e) => return Err("set recv timeout: \{e}")
+      }
+      match stream.recv(buf, len) {
+        Ok(n) => Ok(Some(n))
+        Err(TimedOut) => Ok(None)
+        Err(e) => Err("recv: \{e}")
+      }
+    }
+    Tls(_, _, session) => {
+      let deadline = mqtt_now_ms() + timeout_ms.to_int64()
+      while true {
+        let left = deadline - mqtt_now_ms()
+        if session.pending() == 0 && left <= 0L {
+          return Ok(None)
+        }
+        match session.read_some(buf, len) {
+          Ok(Some(n)) => return Ok(Some(n))
+          Ok(None) => {
+            if mqtt_now_ms() >= deadline {
+              return Ok(None)
+            }
+            let wait = if left > 50L { 50 } else { 50 }
+            let _ = @net.poll_fds([session.fd()], wait, false)
+          }
+          Err(e) => return Err(e)
+        }
+      } nobreak {
+        Err("unreachable: TLS receive loop returns on data or deadline")
+      }
+    }
+  }
+}
+
+///|
+fn mqtt_open_transport(broker : MqttUrl) -> Result[MqttTransport, String] {
+  let stream = match @net.TcpStream::connect(broker.host, broker.port) {
+    Ok(stream) => stream
+    Err(e) => return Err("connect \{broker.host}:\{broker.port}: \{e}")
+  }
+  if !broker.tls {
+    return Ok(Plain(stream))
+  }
+  let context = match @tls.client_context(broker.ca, None, None) {
+    Ok(context) => context
+    Err(e) => {
+      let _ = stream.close()
+      return Err(e)
+    }
+  }
+  match stream.set_nonblocking(true) {
+    Ok(_) => ()
+    Err(e) => {
+      context.free()
+      let _ = stream.close()
+      return Err("mqtt TLS nonblocking: \{e}")
+    }
+  }
+  let session = match context.attach(stream.raw_fd()) {
+    Ok(session) => session
+    Err(e) => {
+      context.free()
+      let _ = stream.close()
+      return Err(e)
+    }
+  }
+  session.set_host(broker.host)
+  let deadline = mqtt_now_ms() + 2000L
+  let mut done = false
+  let mut failure = ""
+  while !done {
+    match session.connect() {
+      Ok(Done) => done = true
+      Ok(Pending(want_write)) => {
+        let _ = @net.poll_fds([session.fd()], 50, want_write)
+        if mqtt_now_ms() >= deadline {
+          failure = "TLS handshake timed out"
+          break
+        }
+      }
+      Err(e) => {
+        failure = e
+        break
+      }
+    }
+  }
+  if !done {
+    session.close()
+    let _ = stream.close()
+    context.free()
+    return Err("MQTT TLS to \{broker.host}:\{broker.port}: \{failure}")
+  }
+  Ok(Tls(stream, context, session))
+}
+
+// ---------------------------------------------------------------------------
 // Packet reading
 
 ///|
-/// Reads exactly `n` bytes; a timeout mid-packet is an error — a
-/// partial packet is a broken packet, and the caller has already
-/// decided what "nothing at all" means before it gets here.
-fn read_exact(stream : @net.TcpStream, n : Int32) -> Result[Bytes, String] {
+fn mqtt_read_exact(
+  transport : MqttTransport,
+  n : Int32,
+) -> Result[Bytes, String] {
   let out = Buffer::Buffer()
   let chunk : FixedArray[Byte] = FixedArray::make(n, b'\x00')
   let mut need = n
   while need > 0 {
-    match stream.recv(chunk, need) {
-      Ok(0) => return Err("connection closed mid-packet")
-      Ok(got) => {
+    match mqtt_transport_recv_some(transport, chunk, need, 2000) {
+      Ok(None) => return Err("broker stalled mid-packet")
+      Ok(Some(0)) => return Err("connection closed mid-packet")
+      Ok(Some(got)) => {
         out.write_bytes(Bytes::from_fixedarray(chunk, len=got)[0:got])
         need -= got
       }
-      Err(e) => return Err("recv: \{e}")
+      Err(e) => return Err("\{e}")
     }
   }
   Ok(out.to_bytes())
 }
 
 ///|
-/// One control packet as `(type_flags, body)`, or `None` when the
-/// socket is quiet for the receive deadline. Only the *first* byte may
-/// time out; after that a stall is a broken packet, not a quiet broker.
-fn read_packet(stream : @net.TcpStream) -> Result[(Int32, Bytes)?, String] {
+/// One control packet as `(type_flags, body)`, or `None` when the socket is
+/// quiet for the requested first-byte deadline. Only the first byte may time
+/// out; after that a stall is a broken packet.
+fn mqtt_read_packet(
+  transport : MqttTransport,
+  quiet_timeout_ms : Int32,
+) -> Result[(Int32, Bytes)?, String] {
   let head : FixedArray[Byte] = FixedArray::make(1, b'\x00')
-  match stream.recv(head, 1) {
-    Ok(0) => return Err("broker closed the connection")
-    Ok(_) => ()
-    Err(TimedOut) => return Ok(None)
-    Err(e) => return Err("recv: \{e}")
+  match mqtt_transport_recv_some(transport, head, 1, quiet_timeout_ms) {
+    Ok(None) => return Ok(None)
+    Ok(Some(0)) => return Err("broker closed the connection")
+    Ok(Some(_)) => ()
+    Err(e) => return Err("\{e}")
   }
   let first = head[0].to_int()
   let mut remaining = 0
   let mut multiplier = 1
   let mut digits = 0
-  let len_byte : FixedArray[Byte] = FixedArray::make(1, b'\x00')
   while true {
-    match stream.recv(len_byte, 1) {
-      Ok(0) => return Err("broker closed mid-length")
-      Ok(_) => ()
-      Err(TimedOut) => return Err("broker stalled mid-packet")
-      Err(e) => return Err("recv: \{e}")
+    let length_byte = match mqtt_read_exact(transport, 1) {
+      Ok(bytes) => bytes[0].to_int()
+      Err(e) => return Err(e)
     }
-    let digit = len_byte[0].to_int()
-    remaining = remaining + (digit & 0x7F) * multiplier
+    remaining = remaining + (length_byte & 0x7F) * multiplier
     multiplier = multiplier * 128
     digits += 1
-    if (digit & 0x80) == 0 {
+    if (length_byte & 0x80) == 0 {
       break
     }
     if digits == 4 {
       return Err("remaining length overflows four bytes")
     }
   }
-  match read_exact(stream, remaining) {
+  match mqtt_read_exact(transport, remaining) {
     Ok(body) => Ok(Some((first, body)))
     Err(e) => Err(e)
   }
@@ -253,9 +579,9 @@ fn read_packet(stream : @net.TcpStream) -> Result[(Int32, Bytes)?, String] {
 // The connector pair
 
 ///|
-/// How a publish is decoded: topic, payload, and its QoS (from the
-/// fixed header's low bits, so the body parser knows whether a packet
-/// id sits between the topic and the payload).
+/// How a publish is decoded: topic, payload, and its QoS (from the fixed
+/// header's low bits, so the body parser knows whether a packet id sits
+/// between the topic and the payload).
 priv struct Publish {
   topic : String
   payload : Bytes
@@ -292,23 +618,22 @@ fn decode_publish(type_flags : Int32, body : Bytes) -> Result[Publish, String] {
 }
 
 ///|
-/// A source's connection state: one broker session, reused across
-/// pulls (the same reason the log cache exists — opening is not free,
-/// and a per-pull reconnect would turn every quiet window into a
-/// handshake).
+/// A source's connection state: one broker session, reused across pulls. A
+/// session that was established and then drops may be reopened once within
+/// the same pull; an initial connect failure remains a structured error.
 priv struct MqttSourceState {
-  mut stream : @net.TcpStream?
+  mut transport : MqttTransport?
   mut last_io_ms : Int64
 }
 
 ///|
-/// MQTT source: subscribe once, then each pull drains whatever the
-/// broker has sent and says `Quiet` when nothing arrived before the
-/// read deadline. The record timestamp is the *arrival* time, not the
-/// run's start — a subscription outlives any single instant.
+/// MQTT source: subscribe once, then each pull drains whatever the broker has
+/// sent and says `Quiet` when nothing arrived before the read deadline. The
+/// record timestamp is the arrival time. `?qos=1` subscribes at QoS 1 (the
+/// inbound PUBLISH is PUBACKed); `?will_*` is sent in CONNECT.
 pub fn mqtt_source(url : String) -> Source {
   let parsed = parse_mqtt_url(url)
-  let state = MqttSourceState::{ stream: None, last_io_ms: 0L, }
+  let state = MqttSourceState::{ transport: None, last_io_ms: 0L, }
   Source::{
     name: "mqtt:\{url}",
     retryable: false,
@@ -317,74 +642,101 @@ pub fn mqtt_source(url : String) -> Source {
         Ok(broker) => broker
         Err(e) => return Err(e)
       }
-      let stream = match state.stream {
-        Some(stream) => stream
-        None => {
-          let opened = match mqtt_open(broker, "moonflux-source") {
-            Ok(stream) => stream
-            Err(e) => return Err(e)
-          }
-          state.stream = Some(opened)
-          state.last_io_ms = @env.now().reinterpret_as_int64()
-          opened
-        }
-      }
-      // keepalive: the protocol's silence limit is the broker's
-      // patience, and a quiet window longer than 1.5x keepalive would
-      // have the broker drop us
-      let now = @env.now().reinterpret_as_int64()
-      if now - state.last_io_ms > 10000L {
-        match stream.send_all(b"\xc0\x00") {
-          Ok(_) => state.last_io_ms = now
-          Err(e) => {
-            state.stream = None
-            return Err("ping: \{e}")
-          }
-        }
-      }
       let records : Array[@protocol.Record] = []
-      let mut quiet = false
-      while !quiet {
-        match read_packet(stream) {
-          Ok(None) => quiet = true
-          Ok(Some((type_flags, body))) => {
-            state.last_io_ms = @env.now().reinterpret_as_int64()
-            let packet_type = (type_flags >> 4) & 0x0F
-            if packet_type == 3 {
-              // PUBLISH
-              match decode_publish(type_flags, body) {
-                Ok(publish) => {
-                  if publish.qos == 1 {
-                    // defensive: our subscription is QoS 0, so this
-                    // should not happen; ACK it rather than let two
-                    // packet-id bytes be read as payload
-                    let _ = stream.send_all(build_puback(publish.packet_id))
-                  }
-                  records.push(@protocol.Record::{
-                    timestamp: @env.now().reinterpret_as_int64(),
-                    key: b"",
-                    value: publish.payload,
-                    headers: [],
-                  })
+      let mut reconnects = 0
+      let mut last_error = ""
+      while true {
+        let transport = match state.transport {
+          Some(transport) => transport
+          None => {
+            let opened = match mqtt_connect(broker, "moonflux-source", true) {
+              Ok(transport) => transport
+              Err(e) => {
+                if records.length() > 0 {
+                  return Ok(Records(records))
                 }
-                Err(e) => return Err("bad publish: \{e}")
+                return Err(e)
               }
             }
-            // everything else (PINGRESP, broker quirks) is ignored:
-            // the only packet this client acts on inbound is PUBLISH
-          }
-          Err(e) => {
-            // any error drops the session: a half-read packet leaves
-            // the stream unparsable, and "retry" is the next run's job
-            state.stream = None
-            return Err(e)
+            state.transport = Some(opened)
+            state.last_io_ms = mqtt_now_ms()
+            opened
           }
         }
+        let now = mqtt_now_ms()
+        let mut connection_failed = false
+        if now - state.last_io_ms > 10000L {
+          match mqtt_transport_send_all(transport, b"\xc0\x00", 2000) {
+            Ok(_) => state.last_io_ms = now
+            Err(e) => {
+              last_error = e
+              connection_failed = true
+            }
+          }
+        }
+        if !connection_failed {
+          let mut quiet = false
+          while !quiet {
+            match mqtt_read_packet(transport, 300) {
+              Ok(None) => quiet = true
+              Ok(Some((type_flags, body))) => {
+                state.last_io_ms = mqtt_now_ms()
+                let packet_type = (type_flags >> 4) & 0x0F
+                if packet_type == 3 {
+                  match decode_publish(type_flags, body) {
+                    Ok(publish) => {
+                      if publish.qos == 1 {
+                        match
+                          mqtt_transport_send_all(
+                            transport,
+                            build_puback(publish.packet_id),
+                            2000,
+                          ) {
+                          Ok(_) => ()
+                          Err(e) => {
+                            last_error = e
+                            connection_failed = true
+                            quiet = true
+                          }
+                        }
+                      }
+                      records.push(@protocol.Record::{
+                        timestamp: mqtt_now_ms(),
+                        key: b"",
+                        value: publish.payload,
+                        headers: [],
+                      })
+                    }
+                    Err(e) => return Err("bad publish: \{e}")
+                  }
+                }
+              }
+              Err(e) => {
+                last_error = e
+                connection_failed = true
+                quiet = true
+              }
+            }
+          }
+        }
+        if connection_failed {
+          mqtt_transport_close(transport)
+          state.transport = None
+          if reconnects == 0 {
+            reconnects = 1
+            continue
+          }
+          if records.length() > 0 {
+            return Ok(Records(records))
+          }
+          return Err(last_error)
+        }
+        break
       }
-      if records.length() == 0 {
-        Ok(Quiet)
-      } else {
+      if records.length() > 0 {
         Ok(Records(records))
+      } else {
+        Ok(Quiet)
       }
     },
   }
@@ -393,18 +745,46 @@ pub fn mqtt_source(url : String) -> Source {
 ///|
 /// A sink's connection state (one session, reused across flushes).
 priv struct MqttSinkState {
-  mut stream : @net.TcpStream?
+  mut transport : MqttTransport?
+  mut next_packet_id : Int32
 }
 
 ///|
-/// MQTT sink: publish each record's value to the URL's topic, QoS 0.
-/// The connection is lazy and kept: a streaming run publishes many
-/// batches over one session. A broken connection is an error — the
-/// pipeline fails loudly rather than silently dropping messages into
-/// a reconnect loop.
+fn mqtt_wait_puback(
+  transport : MqttTransport,
+  packet_id : Int32,
+  timeout_ms : Int32,
+) -> Result[Unit, String] {
+  let deadline = mqtt_now_ms() + timeout_ms.to_int64()
+  while true {
+    let left = deadline - mqtt_now_ms()
+    if left <= 0L {
+      return Err("timed out waiting for PUBACK")
+    }
+    let wait = if left > 50L { 50 } else { left.to_int() }
+    match mqtt_read_packet(transport, wait) {
+      Ok(None) => ()
+      Ok(Some((type_flags, body))) =>
+        if ((type_flags >> 4) & 0x0F) == 4 &&
+          body.length() >= 2 &&
+          read_uint16_be(body, 0) == packet_id {
+          return Ok(())
+        }
+      Err(e) => return Err(e)
+    }
+  } nobreak {
+    Err("unreachable: PUBACK wait returns on match or timeout")
+  }
+}
+
+///|
+/// MQTT sink: publish each record's value. `?qos=1` assigns a packet id and
+/// waits for PUBACK; `?retain=1` sets the retain bit. A broken established
+/// session is reconnected once for the current record; a reconnect failure
+/// (or an initial connect failure) is returned to the pipeline.
 pub fn mqtt_sink(url : String) -> Sink {
   let parsed = parse_mqtt_url(url)
-  let state = MqttSinkState::{ stream: None, }
+  let state = MqttSinkState::{ transport: None, next_packet_id: 1, }
   Sink::{
     name: "mqtt-publish:\{url}",
     flush: fn(records) {
@@ -412,23 +792,58 @@ pub fn mqtt_sink(url : String) -> Sink {
         Ok(broker) => broker
         Err(e) => return Err(e)
       }
-      let stream = match state.stream {
-        Some(stream) => stream
-        None => {
-          let opened = match mqtt_open(broker, "moonflux-sink") {
-            Ok(stream) => stream
-            Err(e) => return Err(e)
-          }
-          state.stream = Some(opened)
-          opened
-        }
-      }
       for record in records {
-        match stream.send_all(build_publish(broker.topic, record.value)) {
-          Ok(_) => ()
-          Err(e) => {
-            state.stream = None
-            return Err("publish: \{e}")
+        let mut reconnects = 0
+        while true {
+          let transport = match state.transport {
+            Some(transport) => transport
+            None => {
+              let opened = match mqtt_connect(broker, "moonflux-sink", false) {
+                Ok(transport) => transport
+                Err(e) => return Err(e)
+              }
+              state.transport = Some(opened)
+              opened
+            }
+          }
+          let packet_id = if broker.qos == 1 {
+            let current = state.next_packet_id
+            state.next_packet_id = if current >= 65535 {
+              1
+            } else {
+              current + 1
+            }
+            current
+          } else {
+            0
+          }
+          let packet = build_publish(
+            broker.topic,
+            record.value,
+            broker.qos,
+            packet_id,
+            broker.retain,
+          )
+          let outcome = match mqtt_transport_send_all(transport, packet, 2000) {
+            Ok(_) =>
+              if broker.qos == 1 {
+                mqtt_wait_puback(transport, packet_id, 2000)
+              } else {
+                Ok(())
+              }
+            Err(e) => Err(e)
+          }
+          match outcome {
+            Ok(_) => break
+            Err(e) => {
+              mqtt_transport_close(transport)
+              state.transport = None
+              if reconnects == 0 {
+                reconnects = 1
+              } else {
+                return Err("publish: \{e}")
+              }
+            }
           }
         }
       }
@@ -438,82 +853,89 @@ pub fn mqtt_sink(url : String) -> Sink {
 }
 
 ///|
-/// Opens the session: TCP connect, CONNECT/CONNACK, SUBSCRIBE/SUBACK,
-/// then the read deadline relaxes to the pull loop's quiet window
-/// (handshake answers must arrive promptly; an idle broker must not).
-fn mqtt_open(broker : MqttUrl, role : String) -> Result[@net.TcpStream, String] {
-  let stream = match @net.TcpStream::connect(broker.host, broker.port) {
-    Ok(stream) => stream
-    Err(e) => return Err("connect \{broker.host}:\{broker.port}: \{e}")
-  }
-  match stream.set_recv_timeout_ms(2000) {
-    Ok(_) => ()
-    Err(e) => {
-      let _ = stream.close()
-      return Err("set handshake deadline: \{e}")
-    }
+/// Opens the session: TCP/TLS connect, CONNECT/CONNACK, optional SUBSCRIBE,
+/// and returns the transport. A failed handshake closes every handle it
+/// acquired before returning the structured reason.
+fn mqtt_connect(
+  broker : MqttUrl,
+  role : String,
+  subscribe : Bool,
+) -> Result[MqttTransport, String] {
+  let transport = match mqtt_open_transport(broker) {
+    Ok(transport) => transport
+    Err(e) => return Err(e)
   }
   let client_id = "\{role}-\{@env.now()}"
   match
-    stream.send_all(build_connect(client_id, broker.user, broker.password)) {
+    mqtt_transport_send_all(
+      transport,
+      build_connect(
+        client_id,
+        broker.user,
+        broker.password,
+        broker.will_topic,
+        broker.will_payload,
+        broker.will_qos,
+        broker.will_retain,
+      ),
+      2000,
+    ) {
     Ok(_) => ()
     Err(e) => {
-      let _ = stream.close()
+      mqtt_transport_close(transport)
       return Err("send CONNECT: \{e}")
     }
   }
-  // CONNACK: type 2, body = flags + return code
-  match read_packet(stream) {
+  match mqtt_read_packet(transport, 2000) {
     Ok(Some((type_flags, body))) =>
       if ((type_flags >> 4) & 0x0F) != 2 || body.length() < 2 {
-        let _ = stream.close()
+        mqtt_transport_close(transport)
         return Err("expected CONNACK, got packet type \{type_flags >> 4}")
       } else if body[1].to_int() != 0 {
         let code = body[1].to_int()
-        let _ = stream.close()
+        mqtt_transport_close(transport)
         return Err("broker refused CONNECT (code \{code})")
       }
     Ok(None) => {
-      let _ = stream.close()
+      mqtt_transport_close(transport)
       return Err("broker said nothing to CONNECT")
     }
     Err(e) => {
-      let _ = stream.close()
+      mqtt_transport_close(transport)
       return Err(e)
     }
   }
-  match stream.send_all(build_subscribe(1, broker.topic)) {
-    Ok(_) => ()
-    Err(e) => {
-      let _ = stream.close()
-      return Err("send SUBSCRIBE: \{e}")
-    }
-  }
-  match read_packet(stream) {
-    Ok(Some((type_flags, body))) =>
-      if ((type_flags >> 4) & 0x0F) != 9 || body.length() < 3 {
-        let _ = stream.close()
-        return Err("expected SUBACK, got packet type \{type_flags >> 4}")
-      } else if body[2].to_int() == 0x80 {
-        let _ = stream.close()
-        return Err("broker refused the subscription to \{broker.topic}")
+  if subscribe {
+    match
+      mqtt_transport_send_all(
+        transport,
+        build_subscribe(1, broker.topic, broker.qos),
+        2000,
+      ) {
+      Ok(_) => ()
+      Err(e) => {
+        mqtt_transport_close(transport)
+        return Err("send SUBSCRIBE: \{e}")
       }
-    Ok(None) => {
-      let _ = stream.close()
-      return Err("broker said nothing to SUBSCRIBE")
     }
-    Err(e) => {
-      let _ = stream.close()
-      return Err(e)
+    match mqtt_read_packet(transport, 2000) {
+      Ok(Some((type_flags, body))) =>
+        if ((type_flags >> 4) & 0x0F) != 9 || body.length() < 3 {
+          mqtt_transport_close(transport)
+          return Err("expected SUBACK, got packet type \{type_flags >> 4}")
+        } else if body[2].to_int() == 0x80 {
+          mqtt_transport_close(transport)
+          return Err("broker refused the subscription to \{broker.topic}")
+        }
+      Ok(None) => {
+        mqtt_transport_close(transport)
+        return Err("broker said nothing to SUBSCRIBE")
+      }
+      Err(e) => {
+        mqtt_transport_close(transport)
+        return Err(e)
+      }
     }
   }
-  // subscribed: relax the deadline to the pull loop's quiet window
-  match stream.set_recv_timeout_ms(300) {
-    Ok(_) => ()
-    Err(e) => {
-      let _ = stream.close()
-      return Err("set read deadline: \{e}")
-    }
-  }
-  Ok(stream)
+  Ok(transport)
 }

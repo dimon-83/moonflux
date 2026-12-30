@@ -364,6 +364,10 @@
 - 新增独立命令 `webhook --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /webhook] [--format json|ndjson|raw]`：共享密钥必需（flag/env，Bearer/X-Webhook-Secret），POST+Content-Length、4 MiB/10000 条上限、`X-Moonflux-Key` 作 key；json/ndjson/raw 映射；append 到本地或集群 topic 成功才返回 202，失败 503；poll 非阻塞读、最多 64 连接；无 TLS/持久队列/sender 去重。门禁 `scripts/e2e-p164-http-webhook.sh`（3 腿：对象+数组本地追加、拒绝路径、SC 集群追加）；README 决策 253。
 - PipelineSpec 新增 `file` sink（`path`）：逐行追加 record value，父目录自动创建、不截断；不是集群复制主题，不写 key/headers，无 fsync/轮转；非 file sink 带 path、缺/空 path 拒绝。门禁 `scripts/e2e-p165-file-sink.sh`（2 腿：嵌套父目录写出、二跑追加）；`core/spec` 解析测试；README 决策 253。两项暂未接入 FlowSpec。
 
+#### 3.3.42 落地回填（2026-12-31，MQTT 3.1.1 加固）
+
+- MQTT 客户端新增 `mqtts://`（默认 8883，显式 `?ca=`，校验证书链与主机名；无隐式系统 CA）；`?qos=0|1`、`?retain`、`?will_topic/will_payload/will_qos/will_retain`，未知键/非法值与 will 交叉约束在 apply/解析期拒绝；CONNECT 发 will，SUBSCRIBE 请求 QoS 1，入站 QoS 1 PUBACK，出站 QoS 1 packet id+等待 PUBACK，retain 位按配置设置。已建立连接失败时同一 pull/flush 内关闭重连并重试一次（初始连接失败仍结构化错误，三态 pull 不变；源 10s 无 I/O 发 PINGREQ）。门禁 `scripts/e2e-p166-mqtt-hardening.sh`（3 腿：TLS 源 will/QoS1/断线后 beta 到达；TLS 汇 QoS1+retain+packet id 1/2；缺 CA/错 CA fail-closed），p19 回归。**边界**：MQTT 3.1.1、QoS≤1、clean session=1 无离线队列、无 mTLS/MQTT 5/QoS 2；源在 pipeline 提交前 PUBACK（崩溃窗口可丢、重试可重复）；will/retain 无 broker 侧实现；FlowSpec 暂未暴露新 URL 选项。无新协议/ABI；README 决策 254。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

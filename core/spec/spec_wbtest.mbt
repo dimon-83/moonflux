@@ -101,6 +101,18 @@ test "mqtt sources and sinks parse, and their urls are validated at apply time" 
     }
     Err(errors) => abort("valid mqtt spec rejected: \{errors}")
   }
+  // hardened MQTT options are shape-checked at apply time too: TLS needs an
+  // explicit CA, and a will payload/QoS/retain needs a will topic.
+  let tls = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"mqtt\",\"url\":\"mqtts://broker/sensors?ca=/tmp/ca.pem&qos=1&will_topic=down&will_payload=gone&will_qos=1&will_retain=1\"},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  assert_true(parse_spec(tls) is Ok(_))
+  assert_true(
+    parse_spec(tls.replace(old="?ca=/tmp/ca.pem&qos=1", new="?qos=1")) is Err(_),
+  )
+  assert_true(parse_spec(tls.replace(old="will_topic=down&", new="")) is Err(_))
+  assert_true(
+    parse_spec(tls.replace(old="&will_qos=1&will_retain=1", new="&qos=2"))
+    is Err(_),
+  )
   // a url the connector would refuse to open is refused here, where the
   // failure is cheap
   let no_topic = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"mqtt\",\"url\":\"mqtt://127.0.0.1:1884\"},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
