@@ -245,7 +245,7 @@
 #### 3.3.18 落地回填（2026-12-30，自动多目标再均衡）
 
 - `cluster rebalance --auto [--topic T] [--max-moves N] [--dry-run] [--wait|--status|--cancel] --remote SC`（Root-only `CMD_CLUSTER_BALANCE=49`）：按节点副本数（含 leader、计入在途迁移）挑收益 ≥2 的 follower 迁移，from 为分区非 leader 副本中负载最高者、to 为不在副本集合的在线 spu 中负载最低者；可多目标，leader 不动，RF=1 跳过，确定性排序/平手。`--dry-run` 只返回计划；start 持久化 `auto` 标记迁移、重启可续；status 统计 auto pending，cancel 只撤回 auto 迁移；`--wait` 轮询 pending=0（20 秒上限）。
-- 门禁 `scripts/e2e-p141-auto-balance.sh`（4 腿）；README 决策 228。边界：手动触发、按副本数量平衡在线 spu；不动 leader、不平衡 leader 分布；无带宽限速、周期触发、自动扩缩容、单次计划身份或按字节/CPU/机架加权；节点退役由决策 229 单独提供。
+- 门禁 `scripts/e2e-p141-auto-balance.sh`（4 腿）；README 决策 228。边界：手动 `cluster rebalance --auto`，或由决策 238 的 `sc --auto-follower-balance-ms` 周期运行（opt-in）；按副本数量平衡在线 spu；不动 leader、不平衡 leader 分布；无带宽限速、自动扩缩容、单次计划身份或按字节/CPU/机架加权；节点退役由决策 229 单独提供。
 
 #### 3.3.19 落地回填（2026-12-30，节点退役）
 
@@ -292,6 +292,11 @@
 - `sc --auto-repair-ms N`（正整数；缺省关闭）与 `--auto-repair-max-moves M`（1..1024，缺省 8）：活跃 SC 的 housekeeping 每 N ms 调用 `start_repair(table, "", M)`，对所有主题规划离线副本修复；日志 `auto-repair: started N offline-replica migration(s) (max M)`。
 - 复用决策 235 的 `repair:true` 迁移与 learner/tick（重启可续、standby 不跑、`replica_load` 计入在途迁移）；没有新协议。非法间隔/批量在启动时按名拒绝。
 - 门禁 `scripts/e2e-p149-auto-repair.sh`（2 腿）；README 决策 237。边界：opt-in、仅活跃 SC、计时不持久化、每轮最多 M；不自动扩缩容/节点替换；leader 离线/RF=1/无目标不修；源恢复后仍替换；手动 cancel 后节拍仍开则可能重新规划；无租户/主题过滤、无 quorum/epoch。
+
+#### 3.3.27 落地回填（2026-12-30，周期自动 follower 均衡）
+
+- `sc --auto-follower-balance-ms N`（正整数，缺省关闭）与 `--auto-follower-balance-max-moves M`（1..1024，缺省 8）：活跃 SC 的 housekeeping 每 N ms 调用与手动 `--auto` 相同的 `start_balance(table,"",M)`，只搬 follower、leader 不动、每轮最多 M 个，日志 `auto-follower-balance: started N learner migration(s) (max M)`。复用 `auto:true` 迁移与 learner/tick，重启可续、standby 不跑；没有新协议。
+- 门禁 `scripts/e2e-p150-auto-follower-balance.sh`（2 腿）；README 决策 238。边界：opt-in、仅活跃 SC、计时不持久化、每轮最多 M；只 follower 不平衡 leader；不搬字节/键空间；与 auto-repair 独立；手动 cancel 后节拍仍开可能重新规划；无自动扩缩容/节点替换。
 
 ### 3.4 P4（全平台体验）
 

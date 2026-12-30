@@ -565,6 +565,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p148-member-prefix.sh" scripts/e2e-p148-member-prefix.sh
   # automatic offline-replica repair: SC --auto-repair-ms runs the repair planner
   step "e2e-p149-auto-repair.sh" scripts/e2e-p149-auto-repair.sh
+  # automatic follower balance: SC --auto-follower-balance-ms runs the balance planner
+  step "e2e-p150-auto-follower-balance.sh" scripts/e2e-p150-auto-follower-balance.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
