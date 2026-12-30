@@ -342,3 +342,51 @@ test "the longest matching tenant prefix wins over a shorter quota prefix" {
   assert_true(sched_row(scheduler.rows, "acme-prod-1").owner.length() > 0)
   assert_true(sched_row(scheduler.rows, "acme-prod-2").owner.length() > 0)
 }
+
+///|
+/// A task-set document with explicit priorities, for the scheduling tests.
+fn sched_doc_priority(specs : Array[(String, String, Bool, Int32)]) -> String {
+  let parts : Array[String] = []
+  for spec in specs {
+    let (name, target, enabled, priority) = spec
+    let t = if target == "" { "" } else { ",\"target\":\"\{target}\"" }
+    let e = if enabled { "true" } else { "false" }
+    parts.push(
+      "{\"pipeline\":\"\{name}\"\{t},\"priority\":\{priority},\"enabled\":\{e},\"spec\":{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"\{name}\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"in-\{name}\",\"from\":\"beginning\"},\"topic\":{\"name\":\"in-\{name}\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}}",
+    )
+  }
+  "{\"pipelines\":[" + parts.join(",") + "]}"
+}
+
+///|
+test "higher priority takes a scarce tenant quota first" {
+  let scheduler = Scheduler::new()
+  let workers = WorkerRegistry::new(3000L)
+  let _ = workers.observe("worker-a", 0L)
+  let caps = [("acme", "acme-", 1)]
+  let doc = sched_doc_priority([
+    ("acme-a", "", true, 1),
+    ("acme-b", "", true, 9),
+  ])
+  scheduler.tick(doc, 7L, workers, [], [], caps)
+  assert_true(sched_row(scheduler.rows, "acme-b").owner.length() > 0)
+  let low = sched_row(scheduler.rows, "acme-a")
+  assert_eq(low.owner, "")
+  assert_true(low.reason.contains("tenant acme task quota reached"))
+}
+
+///|
+test "higher priority takes the last worker capacity credit" {
+  let scheduler = Scheduler::new()
+  let workers = WorkerRegistry::new(3000L)
+  let _ = workers.observe_with_capacity("worker-a", 0L, 1)
+  let doc = sched_doc_priority([
+    ("relay-a", "", true, 1),
+    ("relay-b", "", true, 9),
+  ])
+  scheduler.tick(doc, 7L, workers, [], [], [])
+  assert_eq(sched_row(scheduler.rows, "relay-b").owner, "worker-a")
+  let low = sched_row(scheduler.rows, "relay-a")
+  assert_eq(low.owner, "")
+  assert_true(low.reason.contains("every live worker is at capacity"))
+}

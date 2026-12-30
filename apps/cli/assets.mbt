@@ -112,6 +112,7 @@ fn ClusterAsset::load(data_dir : String) -> ClusterAsset {
               timeout_ms_of(json),
               overlap_of(json),
               max_concurrent_of(json),
+              priority_of_json(json),
             ),
           ])
         }
@@ -370,6 +371,7 @@ fn parse_published_spec(text : String) -> Result[TaskDoc, String] {
       None,
       None,
       None,
+      0,
     ),
   })
 }

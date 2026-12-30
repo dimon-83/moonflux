@@ -207,6 +207,46 @@ fn enabled_of(json : Json) -> Bool {
 }
 
 ///|
+/// Strict `priority` field: absent = 0, an integer 0..100. Higher values are
+/// scheduled first when capacity or a tenant quota must choose between tasks.
+fn priority_field_of(
+  item : Json,
+  name : String,
+  label : String,
+) -> Result[Int32, String] {
+  match item.value("priority") {
+    None => Ok(0)
+    Some(Number(n)) => {
+      let value = n.to_int()
+      if value.to_double() != n || value < 0 || value > 100 {
+        Err("corrupt \{label}: task \{name} priority must be an integer 0..100")
+      } else {
+        Ok(value)
+      }
+    }
+    Some(_) => Err("corrupt \{label}: task \{name} priority must be a number")
+  }
+}
+
+///|
+/// Lenient read of a task's priority (0 when absent or malformed; the write
+/// paths above validate it strictly).
+fn task_priority(task : TaskDoc) -> Int32 {
+  match task.json.value("priority") {
+    Some(Number(n)) => n.to_int()
+    _ => 0
+  }
+}
+
+///|
+fn priority_of_json(json : Json) -> Int32 {
+  match json.value("priority") {
+    Some(Number(n)) => n.to_int()
+    _ => 0
+  }
+}
+
+///|
 /// Parses a task-set document. Shared by the file loader and by
 /// `pipeline list --remote` (the control plane serves the same document), so
 /// both read a set the same way.
@@ -254,6 +294,10 @@ fn parse_task_set_text(
         }
         return Err(sb.to_string())
       }
+    }
+    let _ = match priority_field_of(item, name, label) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
     }
     let schedule = match validate_schedule_field(item.value("schedule")) {
       Ok(s) => s
@@ -363,12 +407,16 @@ fn task_json(
   timeout_ms : Int64?,
   overlap : String?,
   max_concurrent : Int64?,
+  priority : Int32,
 ) -> Json {
   let doc : Map[String, Json] = {}
   doc["pipeline"] = Json::string(name)
   doc["applied_at"] = Json::number(applied_at.to_double())
   doc["restart"] = Json::string(restart)
   doc["enabled"] = Json::boolean(enabled)
+  if priority > 0 {
+    doc["priority"] = Json::number(priority.to_double())
+  }
   match target {
     Some(t) => doc["target"] = Json::string(t)
     None => ()
@@ -446,6 +494,7 @@ fn task_json_with_enabled(
       task.timeout_ms,
       task.overlap,
       task.max_concurrent,
+      task_priority(task),
     ),
   )
 }
@@ -710,6 +759,10 @@ fn task_docs_from_pipelines(
     // {pipeline, applied_at, functions, spec}. Leaving it bare would make the
     // stored document depend on how it arrived, and a later reader that wants
     // applied_at/functions would find neither.
+    let priority = match priority_field_of(item, name, "task set") {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
     let restart = restart_of(item)
     let target = target_of(item)
     let enabled = enabled_of(item)
@@ -741,6 +794,7 @@ fn task_docs_from_pipelines(
         timeout_ms,
         overlap,
         max_concurrent,
+        priority,
       ),
       restart,
       target,

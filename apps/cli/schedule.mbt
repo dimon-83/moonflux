@@ -214,6 +214,19 @@ fn Scheduler::tick(
   for id in live {
     load[id] = 0
   }
+  // Priority order: higher priority tasks are placed first when a worker's
+  // capacity credit or a tenant task quota is scarce; ties keep the stable
+  // name order (sort_tasks). The table itself is still reported sorted.
+  let ordered : Array[TaskDoc] = tasks.copy()
+  ordered.sort_by(fn(a, b) {
+    let pa = task_priority(a)
+    let pb = task_priority(b)
+    if pa != pb {
+      pb.compare(pa)
+    } else {
+      a.name.compare(b.name)
+    }
+  })
   let capacities : Map[String, Int32] = {}
   for id in live {
     capacities[id] = workers.capacity_of(id)
@@ -222,7 +235,7 @@ fn Scheduler::tick(
   let rows : Array[@client.ScheduleRow] = []
   // Pinned tasks are placed FIRST: a pin is a declaration, and it must not
   // lose its worker to a floating task that happened to be sorted earlier.
-  for task in tasks {
+  for task in ordered {
     match task.target {
       None | Some("any") => ()
       Some(_) =>
@@ -233,7 +246,7 @@ fn Scheduler::tick(
         )
     }
   }
-  for task in tasks {
+  for task in ordered {
     match task.target {
       Some(t) if t != "any" => ()
       _ =>
