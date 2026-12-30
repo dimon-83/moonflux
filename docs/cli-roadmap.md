@@ -355,6 +355,10 @@
 
 - `--ha-witness` 下 `fenced_metadata_store` 先把 `encode_metadata_text` 快照原子写到各 witness `sc-metadata.json`，多数接受才写共享 `metadata.json`；不足报 `metadata not committed: only C of N witness copies accepted (quorum Q)`；`load` 采用多数持有且文本相同的最高版本快照（与本地版本比较）；`decode_metadata_text` 共用解析。门禁 `scripts/e2e-p162-ha-metadata-mirror.sh`（3 腿：三份一致；杀 active/删共享 metadata 后 standby 从多数快照恢复；2/3 成功、1/3 按名拒绝且不可见）；README 决策 250。**边界**：最新快照多数派非复制日志/共识，无 fsync/落后见证自动修复/leader epoch/线性一致读；仅 `--ha-witness`，共享目录仍为基准。
 
+#### 3.3.40 落地回填（2026-12-31，HTTP API source）
+
+- 新增 source 类型 `http_api`（旧 `http` 不变）：`method` GET/POST、`body` 模板、`interval_ms`、`min_request_interval_ms`、`ca`；`auth` token endpoint（env 展开、token 缓存、`expires_in` 提前刷新、401 重新认证重试一次）；`response` json/lines、items/key 点路径；`pagination` none/page/offset/cursor（`{page}`/`{offset}`/`{cursor}`/`{size}` 精确替换，短页/空页或响应 `next` 停止，`max_pages` 警告）。JSON item→record、key 提取、环境变量凭证、POST 默认 JSON/token 默认 form Content-Type。门禁 `scripts/e2e-p163-http-api-source.sh`（2 腿：page 模式 401 刷新/重试 + JSON items + key + 最小请求间隔；cursor 模式 next 驱动）；`core/spec` 2 条解析测试。**边界**：FlowSpec 未接、`source.cursor` 拒绝；无数组路径/next-link/并行页；无 429 Retry-After；token/分页进程内；无 HTTP client mTLS。无新协议/ABI；README 决策 252。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

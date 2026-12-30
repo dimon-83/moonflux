@@ -120,11 +120,30 @@ JSON
 
 **Kafka 连接器（P20）**：spec 的源/汇可以是 Kafka——`{"type":"kafka","url":"kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>]"}`。**源是消费**：`pipeline run` 首拉建连、解析元数据与起始偏移（默认 earliest），之后每拉一轮从 broker 取一批——同样是**流式运行**（Ctrl-C 停止），空应答是安静、不是结束。**汇是发布**：每批记录打成一个 RecordBatch v2 发到 URL 的分区（默认 0），acks=1。**压缩（P25）**：产生端可在 URL 加 `?compression=gzip`（RecordBatch 以 gzip 容器压缩，真实 broker 生产者的默认形态）；读取端按批的压缩列行动——gzip 批解压后解析，snappy/lz4/zstd **仍按 codec 名拒绝**，未知 codec 在 apply 期拒绝。解压输出以单一批预算为上界（炸弹防护）。**边界（决策 44）**：**无消费组**（偏移在本进程内存里，重启按 `from` 重开）、无幂等/事务、无 TLS/SASL。连上先做版本探针：broker 不支持锁定的协议版本会在**连接期**按名报错。本地自测需一个真实 broker（本仓库门禁用 `scripts/kafka_test_broker.py` 这个最小实现）。
 
+**HTTP API source（`http_api`，决策 252）**：除旧的行式 `http` GET 源外，新增 JSON API 源 `{"type":"http_api"}`，覆盖“token 登录 → POST 查询 → 分页取 JSON”的常见 REST 路径：
+
+```json
+{"type":"http_api","url":"https://api.example.com/query","method":"POST",
+ "body":"{\"query\":\"items\",\"page\":{page},\"size\":{size}}",
+ "auth":{"token_url":"https://auth.example.com/token","method":"POST",
+   "body":"grant_type=client_credentials&client_id=${API_ID}&client_secret=${API_SECRET}",
+   "token_field":"access_token","expires_in_field":"expires_in"},
+ "response":{"format":"json","items":"data.items","key":"id"},
+ "pagination":{"mode":"page","start":1,"size":100,"max_pages":1000},
+ "min_request_interval_ms":100}
+```
+
+- `method` 支持 GET/POST；`body`/`url`/headers 可含精确占位符 `{page}`、`{offset}`、`{cursor}`、`{size}`；JSON 字符串里使用 `{cursor}` 时请自行写引号。
+- `auth` 的 token URL 是独立 POST/GET 请求；`auth.body`/headers 中的 `${VAR}` 只在该请求时从节点环境展开，缺变量按名失败；token 在进程内缓存、按 `expires_in` 与 `refresh_before_ms` 提前刷新，遇到 401 会重新认证并重试当前业务请求一次。HTTPS 仍需显式 `ca`；没有隐式系统信任库。
+- `response.items` 是点分隔 JSON 字段路径（空=根数组）；每个 item 序列化为 record value，`response.key` 可作为 record key。`format:"lines"` 保留按行记录。
+- `pagination.mode` 为 `none`（缺省）、`page`、`offset` 或 `cursor`。page/offset 必须给正 `size`，空页或短页停止；cursor 需要 `next` 字段，响应给的下一 token 写入下一次请求；`max_pages` 到达时停止并警告。`interval_ms>0` 为轮询源，按间隔重开一轮；`min_request_interval_ms` 只做请求节流，未到期返回 Quiet 不阻塞。HTTP/网络错误由 pipeline 的源重试承担（轮询源可重试，一次性源失败退出）；没有 429 Retry-After 专用处理。
+- `http_api` 暂不支持 `source.cursor`（按名拒绝）和 FlowSpec（FlowSpec 仍只认旧 `http`）。旧 `http` source 的方法、轮询、行格式和 cursor 行为完全不变。
+
 **spec 形态**（`core/spec::parse_spec` 是唯一权威）：
 
 | 字段 | 取值 |
 | :--- | :--- |
-| `spec.source.type` | `file`（配 `path`）· `http`（配 `url`，http/1.1；可选 `interval_ms`：0/缺省 = 一次性 GET，正数 = 按间隔轮询，轮询时不返回 `Exhausted` 而返回 `Quiet`）· `stdin` |
+| `spec.source.type` | `file`（配 `path`）· `http`（配 `url`，http/1.1；可选 `interval_ms`：0/缺省 = 一次性 GET，正数 = 按间隔轮询，轮询时不返回 `Exhausted` 而返回 `Quiet`）· `http_api`（JSON API：method/body/token/items/pagination；见上）· `stdin` |
 | `spec.transforms[].expr` | mbel 表达式（可选 `functions`：按名引用函数集） |
 | `spec.transforms[].operator` | wasm 算子文件路径（配 `config`，原样透传给算子） |
 | `spec.transforms[].pattern` | `{"type":"regex","pattern":"…"}`：内核自带引擎的**匹配过滤器**（可选 `"invert":true` 取反）；模式在 **apply 期编译**，不支持的构造按名拒绝（子集与边界见 `core/regex` 与案例 14） |

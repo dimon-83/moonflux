@@ -1800,6 +1800,7 @@ fn extra_source_of(
     FileSource(path) => Ok(@connectors.file_source(path, now))
     HttpSource(url, interval_ms, headers, ca) =>
       Ok(@connectors.http_source(url, now, interval_ms, headers, ca))
+    HttpApiSource(api) => Ok(http_api_source(api))
     StdinSource => Ok(@connectors.stdin_source(now))
     MqttSource(url) => Ok(@connectors.mqtt_source(url))
     KafkaSource(url) => Ok(@connectors.kafka_source(url))
@@ -3357,6 +3358,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         None =>
           Some(@connectors.http_source(url, now, interval_ms, headers, ca))
       }
+    HttpApiSource(api) => Some(http_api_source(api))
     StdinSource => Some(@connectors.stdin_source(now))
     MqttSource(url) => Some(@connectors.mqtt_source(url))
     KafkaSource(url) => Some(@connectors.kafka_source(url))
@@ -3619,6 +3621,7 @@ fn source_kind_text(source : @spec.SourceSpec) -> String {
     GroupSource(_, _) => "group"
     FileSource(_) => "file"
     HttpSource(_, _, _, _) => "http"
+    HttpApiSource(_) => "http_api"
     StdinSource => "stdin"
     MqttSource(_) => "mqtt"
     KafkaSource(_) => "kafka"

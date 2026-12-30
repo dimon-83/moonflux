@@ -26,6 +26,67 @@ pub(all) struct SpecError {
 }
 
 ///|
+
+///|
+/// Token acquisition for the native HTTP API source. The token endpoint is a
+/// separate request; its headers/body may contain `${VAR}` references, which
+/// are expanded from the node environment at request time (never persisted).
+#derive(Debug, Eq, Show)
+pub(all) struct HttpApiAuthSpec {
+  token_url : String
+  method : String
+  headers : Array[(String, String)]
+  body : String
+  token_field : String
+  expires_in_field : String
+  header : String
+  prefix : String
+  refresh_before_ms : Int64
+}
+
+///|
+/// How an `http_api` response becomes records. `json` is the default: items at
+/// `items_path` (empty means the root array) each become one record. `lines`
+/// keeps the old newline-oriented shape for compatibility/convenience.
+#derive(Debug, Eq, Show)
+pub(all) struct HttpResponseSpec {
+  format : String
+  items_path : String
+  key_path : String
+}
+
+///|
+/// Declarative page/offset/cursor traversal for an `http_api` source.
+#derive(Debug, Eq, Show)
+pub(all) struct HttpPaginationSpec {
+  mode : String
+  start : Int64
+  size : Int64
+  next_path : String
+  initial_cursor : String
+  max_pages : Int64
+}
+
+///|
+/// The `http_api` source: a JSON API pull with optional token acquisition,
+/// POST bodies, response item extraction and one-page-at-a-time pagination.
+/// The request is a template over `{url}`-style placeholders `{page}`,
+/// `{offset}`, `{cursor}` and `{size}` in url/headers/body.
+#derive(Debug, Eq, Show)
+pub(all) struct HttpApiSpec {
+  url : String
+  method : String
+  headers : Array[(String, String)]
+  body : String
+  interval_ms : Int64
+  ca : String
+  auth : HttpApiAuthSpec?
+  response : HttpResponseSpec
+  pagination : HttpPaginationSpec
+  min_request_interval_ms : Int64
+}
+
+///|
 #derive(Debug, Eq, Show)
 pub(all) enum SourceSpec {
   /// Read newline-delimited text from a local file path.
@@ -42,6 +103,9 @@ pub(all) enum SourceSpec {
   /// system trust store: a spec is reviewed, so "which certificates do we
   /// trust" has to be visible in it.
   HttpSource(String, Int64, Array[(String, String)], String)
+  /// Flexible JSON HTTP API source (POST/body, token acquisition, JSON items,
+  /// pagination). See HttpApiSpec; plain GET `http` above stays unchanged.
+  HttpApiSource(HttpApiSpec)
   /// Read newline-delimited text from standard input (P1).
   StdinSource
   /// Subscribe to an MQTT broker topic (P19); messages become records.
@@ -1555,6 +1619,586 @@ fn parse_http_interval(
 }
 
 ///|
+fn parse_http_api_nonneg_int(
+  obj : Map[String, Json],
+  key : String,
+  errors : Array[SpecError],
+  path : String,
+  fallback : Int64,
+  positive : Bool,
+) -> Int64? {
+  match obj.get(key) {
+    None => Some(fallback)
+    Some(Number(n)) =>
+      if n < 0.0 || n != n.to_int64().to_double() || (positive && n <= 0.0) {
+        let requirement = if positive {
+          "a positive integer"
+        } else {
+          "a non-negative integer"
+        }
+        errors.push(SpecError::{
+          path,
+          code: "bad-value",
+          message: "\{key} must be \{requirement}",
+        })
+        None
+      } else {
+        Some(n.to_int64())
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path,
+        code: "bad-type",
+        message: "\{key} must be a number",
+      })
+      None
+    }
+  }
+}
+
+///|
+fn parse_http_api_auth(
+  src : Map[String, Json],
+  ca : String,
+  errors : Array[SpecError],
+  path : String,
+) -> (Bool, HttpApiAuthSpec?) {
+  let obj = match src.get("auth") {
+    None => return (true, None)
+    Some(Object(obj)) => obj
+    Some(_) => {
+      errors.push(SpecError::{
+        path,
+        code: "bad-type",
+        message: "auth must be an object describing the token endpoint",
+      })
+      return (false, None)
+    }
+  }
+  let before = errors.length()
+  reject_unknown_keys(
+    path,
+    obj,
+    [
+      "token_url", "method", "headers", "body", "token_field", "expires_in_field",
+      "header", "prefix", "refresh_before_ms",
+    ],
+    errors,
+  )
+  let token_url = match obj.get("token_url") {
+    Some(String(url)) if url.length() > 0 =>
+      if (url.has_prefix("http://") && url.length() > 7) ||
+        (url.has_prefix("https://") && url.length() > 8) {
+        if url.has_prefix("https://") && ca.length() == 0 {
+          errors.push(SpecError::{
+            path: "\{path}.token_url",
+            code: "bad-value",
+            message: "https token_url needs ca: the source CA bundle also signs the token endpoint",
+          })
+        }
+        url
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.token_url",
+          code: "bad-value",
+          message: "token_url must start with http:// or https://",
+        })
+        ""
+      }
+    _ => {
+      errors.push(SpecError::{
+        path: "\{path}.token_url",
+        code: "missing-field",
+        message: "auth requires a non-empty token_url",
+      })
+      ""
+    }
+  }
+  let method = match obj.get("method") {
+    None => "POST"
+    Some(String(m)) if m == "GET" || m == "POST" => m
+    Some(String(_)) => {
+      errors.push(SpecError::{
+        path: "\{path}.method",
+        code: "bad-value",
+        message: "auth method must be GET or POST",
+      })
+      "POST"
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.method",
+        code: "bad-type",
+        message: "auth method must be a string",
+      })
+      "POST"
+    }
+  }
+  let body = match obj.get("body") {
+    None => ""
+    Some(String(b)) => {
+      if method == "GET" && b.length() > 0 {
+        errors.push(SpecError::{
+          path: "\{path}.body",
+          code: "bad-value",
+          message: "a GET token request must not have a body",
+        })
+      }
+      b
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.body",
+        code: "bad-type",
+        message: "auth body must be a string",
+      })
+      ""
+    }
+  }
+  let headers = match parse_http_headers(obj, errors, "\{path}.headers") {
+    Some(headers) => headers
+    None => []
+  }
+  let token_field = match obj.get("token_field") {
+    None => "access_token"
+    Some(String(f)) if f.length() > 0 => f
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.token_field",
+        code: "bad-value",
+        message: "token_field must be a non-empty string",
+      })
+      "access_token"
+    }
+  }
+  let expires_in_field = match obj.get("expires_in_field") {
+    None => "expires_in"
+    Some(String(f)) => f
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.expires_in_field",
+        code: "bad-type",
+        message: "expires_in_field must be a string (empty means no expiry)",
+      })
+      "expires_in"
+    }
+  }
+  let header = match obj.get("header") {
+    None => "Authorization"
+    Some(String(h)) =>
+      match header_name_problem(h) {
+        Some(reason) => {
+          errors.push(SpecError::{
+            path: "\{path}.header",
+            code: "bad-value",
+            message: "auth header name \{h} \{reason}",
+          })
+          "Authorization"
+        }
+        None => h
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.header",
+        code: "bad-type",
+        message: "auth header must be a string",
+      })
+      "Authorization"
+    }
+  }
+  let prefix = match obj.get("prefix") {
+    None => "Bearer "
+    Some(String(p)) =>
+      match header_value_problem(p) {
+        Some(reason) => {
+          errors.push(SpecError::{
+            path: "\{path}.prefix",
+            code: "bad-value",
+            message: "auth prefix \{reason}",
+          })
+          "Bearer "
+        }
+        None => p
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.prefix",
+        code: "bad-type",
+        message: "auth prefix must be a string",
+      })
+      "Bearer "
+    }
+  }
+  let refresh_before_ms = match
+    parse_http_api_nonneg_int(
+      obj,
+      "refresh_before_ms",
+      errors,
+      "\{path}.refresh_before_ms",
+      30000L,
+      false,
+    ) {
+    Some(v) => v
+    None => 30000L
+  }
+  if errors.length() > before {
+    return (false, None)
+  }
+  (
+    true,
+    Some(HttpApiAuthSpec::{
+      token_url,
+      method,
+      headers,
+      body,
+      token_field,
+      expires_in_field,
+      header,
+      prefix,
+      refresh_before_ms,
+    }),
+  )
+}
+
+///|
+fn parse_http_api_response(
+  src : Map[String, Json],
+  errors : Array[SpecError],
+  path : String,
+) -> HttpResponseSpec? {
+  let obj = match src.get("response") {
+    None =>
+      return Some(HttpResponseSpec::{
+        format: "json",
+        items_path: "",
+        key_path: "",
+      })
+    Some(Object(obj)) => obj
+    Some(_) => {
+      errors.push(SpecError::{
+        path,
+        code: "bad-type",
+        message: "response must be an object describing items/format/key",
+      })
+      return None
+    }
+  }
+  let before = errors.length()
+  reject_unknown_keys(path, obj, ["format", "items", "key"], errors)
+  let format = match obj.get("format") {
+    None => "json"
+    Some(String(f)) if f == "json" || f == "lines" => f
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.format",
+        code: "bad-value",
+        message: "response format must be json or lines",
+      })
+      "json"
+    }
+  }
+  let items_path = match obj.get("items") {
+    None => ""
+    Some(String(p)) => p
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.items",
+        code: "bad-type",
+        message: "response items must be a dot-separated JSON field path",
+      })
+      ""
+    }
+  }
+  let key_path = match obj.get("key") {
+    None => ""
+    Some(String(p)) => p
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.key",
+        code: "bad-type",
+        message: "response key must be a dot-separated JSON field path",
+      })
+      ""
+    }
+  }
+  if format == "lines" && items_path.length() > 0 {
+    errors.push(SpecError::{
+      path: "\{path}.items",
+      code: "bad-value",
+      message: "response items only applies to format=json; lines ignores it",
+    })
+  }
+  if errors.length() > before {
+    return None
+  }
+  Some(HttpResponseSpec::{ format, items_path, key_path, })
+}
+
+///|
+fn parse_http_api_pagination(
+  src : Map[String, Json],
+  errors : Array[SpecError],
+  path : String,
+) -> HttpPaginationSpec? {
+  let obj = match src.get("pagination") {
+    None =>
+      return Some(HttpPaginationSpec::{
+        mode: "none",
+        start: 0L,
+        size: 0L,
+        next_path: "",
+        initial_cursor: "",
+        max_pages: 1000L,
+      })
+    Some(Object(obj)) => obj
+    Some(_) => {
+      errors.push(SpecError::{
+        path,
+        code: "bad-type",
+        message: "pagination must be an object",
+      })
+      return None
+    }
+  }
+  let before = errors.length()
+  reject_unknown_keys(
+    path,
+    obj,
+    ["mode", "start", "size", "next", "initial_cursor", "max_pages"],
+    errors,
+  )
+  let mode = match obj.get("mode") {
+    None => "none"
+    Some(String(m)) if m == "none" ||
+      m == "page" ||
+      m == "offset" ||
+      m == "cursor" => m
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.mode",
+        code: "bad-value",
+        message: "pagination mode must be none/page/offset/cursor",
+      })
+      "none"
+    }
+  }
+  let fallback_start = if mode == "page" { 1L } else { 0L }
+  let start = match
+    parse_http_api_nonneg_int(
+      obj,
+      "start",
+      errors,
+      "\{path}.start",
+      fallback_start,
+      false,
+    ) {
+    Some(v) => v
+    None => fallback_start
+  }
+  let size = match
+    parse_http_api_nonneg_int(obj, "size", errors, "\{path}.size", 0L, false) {
+    Some(v) => v
+    None => 0L
+  }
+  let next_path = match obj.get("next") {
+    None => ""
+    Some(String(p)) => p
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.next",
+        code: "bad-type",
+        message: "pagination next must be a JSON field path",
+      })
+      ""
+    }
+  }
+  let initial_cursor = match obj.get("initial_cursor") {
+    None => ""
+    Some(String(c)) => c
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.initial_cursor",
+        code: "bad-type",
+        message: "pagination initial_cursor must be a string",
+      })
+      ""
+    }
+  }
+  let max_pages = match
+    parse_http_api_nonneg_int(
+      obj,
+      "max_pages",
+      errors,
+      "\{path}.max_pages",
+      1000L,
+      true,
+    ) {
+    Some(v) => v
+    None => 1000L
+  }
+  if mode == "cursor" && next_path.length() == 0 {
+    errors.push(SpecError::{
+      path: "\{path}.next",
+      code: "missing-field",
+      message: "cursor pagination requires next (the response field holding the next token)",
+    })
+  }
+  if (mode == "page" || mode == "offset") && size <= 0L {
+    errors.push(SpecError::{
+      path: "\{path}.size",
+      code: "missing-field",
+      message: "page/offset pagination requires a positive size (the request page size)",
+    })
+  }
+  if errors.length() > before {
+    return None
+  }
+  Some(HttpPaginationSpec::{
+    mode,
+    start,
+    size,
+    next_path,
+    initial_cursor,
+    max_pages,
+  })
+}
+
+///|
+fn parse_http_api_spec(
+  src : Map[String, Json],
+  url : String,
+  errors : Array[SpecError],
+  path : String,
+) -> HttpApiSpec? {
+  let before = errors.length()
+  let ok_scheme = (url.has_prefix("http://") && url.length() > 7) ||
+    (url.has_prefix("https://") && url.length() > 8)
+  if !ok_scheme {
+    errors.push(SpecError::{
+      path: "\{path}.url",
+      code: "bad-value",
+      message: "url must start with http:// or https://",
+    })
+    return None
+  }
+  if src.get("cursor") is Some(_) {
+    errors.push(SpecError::{
+      path: "\{path}.cursor",
+      code: "bad-value",
+      message: "http_api uses pagination instead of source.cursor; remove cursor or use the legacy http source",
+    })
+  }
+  let ca = match parse_http_ca(src, errors, "\{path}.ca") {
+    Some(ca) => ca
+    None => ""
+  }
+  if url.has_prefix("https://") && ca.length() == 0 {
+    errors.push(SpecError::{
+      path: "\{path}.ca",
+      code: "bad-value",
+      message: "https sources need ca: the path to the CA bundle that signs the server",
+    })
+  }
+  let method = match src.get("method") {
+    None => "GET"
+    Some(String(m)) if m == "GET" || m == "POST" => m
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.method",
+        code: "bad-value",
+        message: "method must be GET or POST",
+      })
+      "GET"
+    }
+  }
+  let body = match src.get("body") {
+    None => ""
+    Some(String(b)) => {
+      if method == "GET" && b.length() > 0 {
+        errors.push(SpecError::{
+          path: "\{path}.body",
+          code: "bad-value",
+          message: "a GET source must not have a body",
+        })
+      }
+      b
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.body",
+        code: "bad-type",
+        message: "body must be a string",
+      })
+      ""
+    }
+  }
+  let headers = match parse_http_headers(src, errors, "\{path}.headers") {
+    Some(headers) => headers
+    None => []
+  }
+  let interval_ms = match
+    parse_http_api_nonneg_int(
+      src,
+      "interval_ms",
+      errors,
+      "\{path}.interval_ms",
+      0L,
+      false,
+    ) {
+    Some(v) => v
+    None => 0L
+  }
+  let min_request_interval_ms = match
+    parse_http_api_nonneg_int(
+      src,
+      "min_request_interval_ms",
+      errors,
+      "\{path}.min_request_interval_ms",
+      0L,
+      false,
+    ) {
+    Some(v) => v
+    None => 0L
+  }
+  let auth = match parse_http_api_auth(src, ca, errors, "\{path}.auth") {
+    (true, auth) => auth
+    (false, _) => return None
+  }
+  let response = match
+    parse_http_api_response(src, errors, "\{path}.response") {
+    Some(response) => response
+    None => return None
+  }
+  let pagination = match
+    parse_http_api_pagination(src, errors, "\{path}.pagination") {
+    Some(pagination) => pagination
+    None => return None
+  }
+  if pagination.mode == "cursor" && response.format != "json" {
+    errors.push(SpecError::{
+      path: "\{path}.pagination.mode",
+      code: "bad-value",
+      message: "cursor pagination requires response.format=json (a next cursor needs a JSON response field)",
+    })
+  }
+  if errors.length() > before {
+    return None
+  }
+  Some(HttpApiSpec::{
+    url,
+    method,
+    headers,
+    body,
+    interval_ms,
+    ca,
+    auth,
+    response,
+    pagination,
+    min_request_interval_ms,
+  })
+}
+
+///|
 /// The optional `state` object: `{"topic": "...", "scope": "..."}`. The state topic must
 /// be a valid topic name and must differ from the pipeline's data topic —
 /// a state log that is also the data log is a ring, and a ring in a log is
@@ -1667,10 +2311,25 @@ fn parse_source_object(
     src,
     [
       "type", "path", "url", "interval_ms", "name", "from", "group", "headers", "ca",
-      "cursor",
+      "cursor", "method", "body", "auth", "response", "pagination", "min_request_interval_ms",
     ],
     errors,
   )
+  let is_http_api = src.get("type") is Some(String("http_api"))
+  if !is_http_api {
+    for
+      key in [
+        "method", "body", "auth", "response", "pagination", "min_request_interval_ms",
+      ] {
+      if src.get(key) is Some(_) {
+        errors.push(SpecError::{
+          path: "\{path}.\{key}",
+          code: "bad-value",
+          message: "only http_api sources use the http_api field '\{key}'",
+        })
+      }
+    }
+  }
   match (src.get("type"), src.get("path"), src.get("url")) {
     (Some(String("file")), Some(String(path)), _) =>
       if path.length() == 0 {
@@ -1726,6 +2385,19 @@ fn parse_source_object(
         path: "\{path}.url",
         code: "missing-field",
         message: "http sources require a url",
+      })
+      None
+    }
+    (Some(String("http_api")), _, Some(String(url))) =>
+      match parse_http_api_spec(src, url, errors, path) {
+        Some(api) => Some(HttpApiSource(api))
+        None => None
+      }
+    (Some(String("http_api")), _, _) => {
+      errors.push(SpecError::{
+        path: "\{path}.url",
+        code: "missing-field",
+        message: "http_api sources require a url",
       })
       None
     }

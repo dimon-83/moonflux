@@ -319,6 +319,12 @@ fn validate_schedule_source(
               "scheduled task cannot use an http source with interval_ms > 0: a polling source never exhausts; use interval_ms 0 (one-shot GET)",
             )
           }
+        @spec.HttpApiSource(api) =>
+          if api.interval_ms > 0L {
+            return Err(
+              "scheduled task cannot use an http_api source with interval_ms > 0: a polling source never exhausts; use interval_ms 0 (one-shot pages)",
+            )
+          }
         _ => ()
       }
       for pair in spec.sources {
@@ -336,6 +342,12 @@ fn validate_schedule_source(
             if interval_ms > 0L {
               return Err(
                 "scheduled task: extra source \{extra} is an http poller (interval_ms > 0); a scheduled run needs a one-shot source",
+              )
+            }
+          @spec.HttpApiSource(api) =>
+            if api.interval_ms > 0L {
+              return Err(
+                "scheduled task: extra source \{extra} is an http_api poller (interval_ms > 0); a scheduled run needs a one-shot source",
               )
             }
           _ => ()

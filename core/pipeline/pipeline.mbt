@@ -68,6 +68,18 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
           ""
         }),
       )
+    HttpApiSource(api) =>
+      (
+        "source-runner",
+        "http_api source: \{api.url} (\{api.method}" +
+        (if api.auth is Some(_) { ", token auth" } else { "" }) +
+        (if api.pagination.mode != "none" {
+          ", pagination \{api.pagination.mode}"
+        } else {
+          ""
+        }) +
+        ")",
+      )
     StdinSource => ("source-runner", "stdin source")
     MqttSource(url) => ("source-runner", "mqtt subscription: \{url}")
     KafkaSource(url) => ("source-runner", "kafka consumer: \{url}")

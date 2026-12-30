@@ -41,6 +41,50 @@ pub(all) struct CursorSpec {
 }
 
 #derive(Eq, Show, @debug.Debug)
+pub(all) struct HttpApiAuthSpec {
+  token_url : String
+  method : String
+  headers : Array[(String, String)]
+  body : String
+  token_field : String
+  expires_in_field : String
+  header : String
+  prefix : String
+  refresh_before_ms : Int64
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct HttpApiSpec {
+  url : String
+  method : String
+  headers : Array[(String, String)]
+  body : String
+  interval_ms : Int64
+  ca : String
+  auth : HttpApiAuthSpec?
+  response : HttpResponseSpec
+  pagination : HttpPaginationSpec
+  min_request_interval_ms : Int64
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct HttpPaginationSpec {
+  mode : String
+  start : Int64
+  size : Int64
+  next_path : String
+  initial_cursor : String
+  max_pages : Int64
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct HttpResponseSpec {
+  format : String
+  items_path : String
+  key_path : String
+}
+
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct JoinSpec {
   right : String
   how : String
@@ -95,6 +139,7 @@ pub(all) enum SinkSpec {
 pub(all) enum SourceSpec {
   FileSource(String)
   HttpSource(String, Int64, Array[(String, String)], String)
+  HttpApiSource(HttpApiSpec)
   StdinSource
   MqttSource(String)
   KafkaSource(String)

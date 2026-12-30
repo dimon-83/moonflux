@@ -955,3 +955,63 @@ test "cursor: unsupported source types are refused by name" {
     Err(_) => ()
   }
 }
+
+///|
+test "http_api source parses POST, token auth, JSON items and pagination" {
+  let body = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"api\"},\"spec\":{\"source\":{\"type\":\"http_api\",\"url\":\"http://127.0.0.1:1/api\",\"method\":\"POST\",\"headers\":{\"Accept\":\"application/json\"},\"body\":\"{\\\"page\\\":{page}}\",\"auth\":{\"token_url\":\"http://127.0.0.1:1/token\",\"method\":\"POST\",\"body\":\"grant_type=client_credentials\",\"token_field\":\"access_token\",\"expires_in_field\":\"expires_in\",\"refresh_before_ms\":1000},\"response\":{\"format\":\"json\",\"items\":\"data.items\",\"key\":\"id\"},\"pagination\":{\"mode\":\"page\",\"start\":1,\"size\":2,\"max_pages\":9},\"min_request_interval_ms\":100},\"topic\":{\"name\":\"api-in\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(body) {
+    Ok(spec) =>
+      match spec.source {
+        HttpApiSource(api) => {
+          assert_eq(api.url, "http://127.0.0.1:1/api")
+          assert_eq(api.method, "POST")
+          assert_eq(api.body, "{\"page\":{page}}")
+          assert_eq(api.response.format, "json")
+          assert_eq(api.response.items_path, "data.items")
+          assert_eq(api.response.key_path, "id")
+          assert_eq(api.pagination.mode, "page")
+          assert_eq(api.pagination.start, 1L)
+          assert_eq(api.pagination.size, 2L)
+          assert_eq(api.pagination.max_pages, 9L)
+          assert_eq(api.min_request_interval_ms, 100L)
+          match api.auth {
+            Some(auth) => {
+              assert_eq(auth.token_url, "http://127.0.0.1:1/token")
+              assert_eq(auth.token_field, "access_token")
+              assert_eq(auth.header, "Authorization")
+              assert_eq(auth.prefix, "Bearer ")
+              assert_eq(auth.refresh_before_ms, 1000L)
+            }
+            None => abort("http_api auth did not parse")
+          }
+        }
+        _ => abort("expected an http_api source")
+      }
+    Err(errors) => abort("valid http_api source rejected: \{errors}")
+  }
+}
+
+///|
+test "http_api refuses invalid methods, unbounded page traversal and old http-only fields" {
+  let template = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"api\"},\"spec\":{\"source\":SOURCE,\"topic\":{\"name\":\"api-in\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  let bad_method = template.replace(
+    old="SOURCE",
+    new="{\"type\":\"http_api\",\"url\":\"http://127.0.0.1:1/api\",\"method\":\"PUT\"}",
+  )
+  assert_true(parse_spec(bad_method) is Err(_))
+  let cursor_without_next = template.replace(
+    old="SOURCE",
+    new="{\"type\":\"http_api\",\"url\":\"http://127.0.0.1:1/api\",\"pagination\":{\"mode\":\"cursor\"}}",
+  )
+  assert_true(parse_spec(cursor_without_next) is Err(_))
+  let page_without_size = template.replace(
+    old="SOURCE",
+    new="{\"type\":\"http_api\",\"url\":\"http://127.0.0.1:1/api\",\"pagination\":{\"mode\":\"page\"}}",
+  )
+  assert_true(parse_spec(page_without_size) is Err(_))
+  let api_field_on_http = template.replace(
+    old="SOURCE",
+    new="{\"type\":\"http\",\"url\":\"http://127.0.0.1:1/api\",\"method\":\"POST\"}",
+  )
+  assert_true(parse_spec(api_field_on_http) is Err(_))
+}
