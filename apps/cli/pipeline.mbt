@@ -3615,14 +3615,16 @@ fn write_state_to_cluster(
   link : PeerLink,
   partitions : Int32,
 ) -> Result[Unit, String] {
-  // A keyed state topic may be partitioned: every record goes to the shard
-  // chosen by its key, and the caller's view (StateContext::open_remote)
+  // A keyed state topic may be partitioned: ordinary records go to the shard
+  // chosen by their key, and the caller's view (StateContext::open_remote)
   // replays all partitions. Single-partition/local state passes 1 and keeps
-  // the old append-to-partition-0 behaviour. A multi-partition batch is several
+  // the old append-to-partition-0 behaviour. Host-reserved records (progress
+  // marker and __moonflux_host__/*: source cursors, join state, outbox) share
+  // one metadata shard appended LAST, so no commit coordinate lands before the
+  // regular state shards it describes. A multi-partition batch is still several
   // per-shard appends, not one atomic append across shards: a failure can leave
-  // earlier shards durable. The progress-marker shard is appended last so the
-  // cursor never advances past a shard whose update was not written; a retry
-  // may still re-apply updates already durable in an earlier shard.
+  // earlier regular shards durable, and a retry may re-apply them; but the
+  // metadata (and every cursor in it) stays in the one last frame.
   if partitions <= 1 {
     match append_to_cluster(sc, topic, records, link) {
       Ok(_) => Ok(())
@@ -3631,7 +3633,7 @@ fn write_state_to_cluster(
   } else {
     let groups : Map[Int32, Array[@protocol.Record]] = {}
     for record in records {
-      let shard = state_shard_of(record.key, partitions)
+      let shard = state_record_shard(record.key, partitions)
       let group = match groups.get(shard) {
         Some(group) => group
         None => {
@@ -3646,7 +3648,7 @@ fn write_state_to_cluster(
     // LAST: only after every other shard's state update is durable. This does
     // not make the append atomic across shards (see the comment above), but it
     // keeps a failure from advancing progress past state that was never written.
-    for shard in state_shard_append_order(records, partitions) {
+    for shard in state_shard_append_order(partitions) {
       match groups.get(shard) {
         Some(group) =>
           if group.length() > 0 {
@@ -3664,28 +3666,20 @@ fn write_state_to_cluster(
 
 ///|
 /// The order in which a sharded state batch appends its shards. Every shard is
-/// visited once; the shard holding the source progress marker goes last, after
-/// all other shards are durable.
-fn state_shard_append_order(
-  records : Array[@protocol.Record],
-  partitions : Int32,
-) -> Array[Int32] {
-  let marker = @utf8.encode(STATE_PROGRESS_KEY)
-  let mut marker_shard = -1
-  for record in records {
-    if record.key == marker {
-      marker_shard = state_shard_of(record.key, partitions)
-    }
-  }
+/// visited once; the metadata shard holding the progress marker and all
+/// `__moonflux_host__/*` records goes last, after every operator-state shard.
+fn state_shard_append_order(partitions : Int32) -> Array[Int32] {
+  let metadata_shard = state_shard_of(
+    @utf8.encode(STATE_PROGRESS_KEY),
+    partitions,
+  )
   let order : Array[Int32] = []
   for shard in 0..<partitions {
-    if shard != marker_shard {
+    if shard != metadata_shard {
       order.push(shard)
     }
   }
-  if marker_shard >= 0 {
-    order.push(marker_shard)
-  }
+  order.push(metadata_shard)
   order
 }
 

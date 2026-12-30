@@ -51,23 +51,8 @@ test "prefixed operator state keys use the full physical key for routing" {
 }
 
 ///|
-test "a sharded batch appends the progress-marker shard last" {
-  let records : Array[@protocol.Record] = []
-  for key in ["alpha", "beta", "gamma"] {
-    records.push(@protocol.Record::{
-      timestamp: 0L,
-      key: @utf8.encode(key),
-      value: b"1",
-      headers: [],
-    })
-  }
-  records.push(@protocol.Record::{
-    timestamp: 0L,
-    key: @utf8.encode(STATE_PROGRESS_KEY),
-    value: b"2",
-    headers: [],
-  })
-  let order = state_shard_append_order(records, 3)
+test "a sharded batch appends the metadata shard last" {
+  let order = state_shard_append_order(3)
   let marker_shard = state_shard_of(@utf8.encode(STATE_PROGRESS_KEY), 3)
   assert_eq(order.length(), 3)
   assert_eq(order[2], marker_shard)
@@ -77,15 +62,31 @@ test "a sharded batch appends the progress-marker shard last" {
   assert_true(
     order[0] != order[1] && order[1] != order[2] && order[0] != order[2],
   )
-  // without a marker every shard is still visited exactly once
-  let plain : Array[@protocol.Record] = []
-  for key in ["alpha", "beta", "gamma"] {
-    plain.push(@protocol.Record::{
-      timestamp: 0L,
-      key: @utf8.encode(key),
-      value: b"1",
-      headers: [],
-    })
+  // every shard is visited exactly once even when a batch has no host state
+  assert_eq(state_shard_append_order(3).length(), 3)
+}
+
+///|
+test "host cursor, outbox and progress state share the metadata shard" {
+  let metadata = state_shard_of(@utf8.encode(STATE_PROGRESS_KEY), 3)
+  assert_eq(state_record_shard(@utf8.encode(STATE_PROGRESS_KEY), 3), metadata)
+  for
+    key in [
+      "__moonflux_host__/source/p/side", "__moonflux_host__/join/p/0/bucket", "__moonflux_host__/outbox/p/seq",
+      "__moonflux_host__/outbox/p/batch/7/0",
+    ] {
+    assert_eq(state_record_shard(@utf8.encode(key), 3), metadata)
   }
-  assert_eq(state_shard_append_order(plain, 3).length(), 3)
+  // operator state is not pulled into the metadata shard
+  let alpha = state_shard_of(
+    @utf8.encode("__moonflux_op__/p157-shard/1/alpha"),
+    3,
+  )
+  assert_eq(
+    state_record_shard(@utf8.encode("__moonflux_op__/p157-shard/1/alpha"), 3),
+    alpha,
+  )
+  // one partition keeps every key on partition 0
+  assert_eq(state_record_shard(@utf8.encode(STATE_PROGRESS_KEY), 1), 0)
+  assert_eq(state_record_shard(@utf8.encode("alpha"), 1), 0)
 }

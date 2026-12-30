@@ -330,8 +330,8 @@
 
 #### 3.3.34 落地回填（2026-12-30，状态主题键空间分片）
 
-- 远程 cluster-data 的 state 主题声明多分区（P）时，`StateContext::open_remote` 先经 `CMD_TOPIC_LIST` 捕获 P；写入按完整物理 key 的标准 FNV-1a 64（`UInt64`，offset basis `14695981039346656037`、prime `1099511628211`）`% P` 分 shard，各 shard 查自己的 `CMD_LEADER` 并经 `Producer::send_partition`（`CMD_PRODUCE_PARTITION`）追加；marker shard 最后；view 启动时重放全部分区。本地 state、`--data-dir --state-remote` 与单分区路径不变。
-- 门禁 `scripts/e2e-p157-state-keyspace-sharding.sh`（2 腿：3 分区首轮每分区有非 progress key 记录、第二次运行四个 key 计数都为 2 证明全分区重放）；`state_wbtest` 3 条；README 决策 245。**边界**：多分区批是每 shard 独立追加，**不是跨分区原子事务**（失败可能留下已写 shard，重试可能重复应用；marker 最后以不越过未写 shard）；P 在 open 时固定，改分区数不自动迁移/重哈希；无存量键迁移/再均衡、无跨实例 owner 转移；无协议/ABI 变化。
+- 远程 cluster-data 的 state 主题声明多分区（P）时，`StateContext::open_remote` 先经 `CMD_TOPIC_LIST` 捕获 P；普通算子状态按完整物理 key 的标准 FNV-1a 64（`UInt64`，offset basis `14695981039346656037`、prime `1099511628211`）`% P` 分 shard，宿主保留键（进度、附加源游标、join、outbox）统一到 `state_shard_of(__moonflux_progress__)` 的元数据 shard 且最后追加；各 shard 查自己的 `CMD_LEADER` 并经 `Producer::send_partition`（`CMD_PRODUCE_PARTITION`）追加；view 启动时重放全部分区。本地 state、`--data-dir --state-remote` 与单分区路径不变。
+- 门禁 `scripts/e2e-p157-state-keyspace-sharding.sh`（2 腿：3 分区首轮每分区有非 progress key 记录、第二次运行四个 key 计数都为 2 证明全分区重放）；`state_wbtest` 4 条；README 决策 245。**边界**：多分区批是每 shard 独立追加，**不是跨分区原子事务**（失败可能留下已写普通 shard，重试可能重复应用；元数据 shard 最后且同帧，游标/outbox 不越过普通状态）；P 在 open 时固定，改分区数不自动迁移/重哈希；无存量键迁移/再均衡、无跨实例 owner 转移；无协议/ABI 变化。
 
 ### 3.4 P4（全平台体验）
 

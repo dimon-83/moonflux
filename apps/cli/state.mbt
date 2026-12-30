@@ -176,6 +176,26 @@ fn state_shard_of(key : Bytes, partitions : Int32) -> Int32 {
 }
 
 ///|
+/// The shard a state record is written to. Ordinary operator state is hashed by
+/// its complete physical key. Host-reserved state (the source progress marker
+/// and every `__moonflux_host__/*` key: extra-source cursors, join buffers and
+/// the outbox) shares ONE metadata shard, whose shard is appended last. Those
+/// records are commit coordinates, not a key space to spread: a cursor or
+/// outbox sequence must never become durable before the regular state shards it
+/// depends on.
+fn state_record_shard(key : Bytes, partitions : Int32) -> Int32 {
+  if partitions <= 1 {
+    return 0
+  }
+  let text = @utf8.decode_lossy(key)
+  if text == STATE_PROGRESS_KEY || text.has_prefix(HOST_STATE_PREFIX) {
+    state_shard_of(@utf8.encode(STATE_PROGRESS_KEY), partitions)
+  } else {
+    state_shard_of(key, partitions)
+  }
+}
+
+///|
 /// Replays one partition of a remote state topic into the shared view.
 fn replay_state_partition(
   sc : String,
@@ -543,10 +563,12 @@ fn StateContext::stage_scoped(
 /// staged, plus the runner's progress marker when there is one (a topic source
 /// has offsets; a file has none). The local and single-partition paths use ONE
 /// append. A remote state topic with several partitions appends one frame per
-/// shard (decision 245): this is NOT atomic across shards. The marker's shard
-/// is appended last, after every other shard's state is durable, so the cursor
-/// never advances past unwritten state; a failure before that can still leave
-/// earlier shards written, and a retry may re-apply them.
+/// shard (decision 245): this is NOT atomic across shards. All host-reserved
+/// state (the marker, extra-source cursors, join state and the outbox) shares
+/// one metadata shard appended last, after every operator-state shard is
+/// durable, so no cursor or outbox sequence advances past unwritten state; a
+/// failure before that can still leave earlier operator shards written, and a
+/// retry may re-apply them.
 ///
 /// Commit happens only AFTER the sink flush succeeded (sink-first, at-least-once,
 /// README decision 145). The marker is written last, in the same frame as the
