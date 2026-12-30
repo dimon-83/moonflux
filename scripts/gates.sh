@@ -563,6 +563,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p147-repair-offline-replica.sh" scripts/e2e-p147-repair-offline-replica.sh
   # tenant group-member prefix: member ids are scoped per tenant
   step "e2e-p148-member-prefix.sh" scripts/e2e-p148-member-prefix.sh
+  # automatic offline-replica repair: SC --auto-repair-ms runs the repair planner
+  step "e2e-p149-auto-repair.sh" scripts/e2e-p149-auto-repair.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -280,12 +280,18 @@
 
 - `cluster rebalance --repair [--topic T] [--max-moves N] [--dry-run] [--wait|--status|--cancel] --remote SC`（复用 `CMD_CLUSTER_BALANCE` op 8..11）：按 topic/index 扫描，把 node table 报告离线的非 leader 副本槽换成副本集外负载最低的在线 spu learner；leader 不动、数据不动、HW 不回退；`--max-moves` 1..1024（缺省 8）。
 - `ReplicaMigration.repair` 持久化：dry-run 不写、start 再校验后启动、status 统计 repair、cancel 只撤 repair、wait 轮询 repair pending=0（20 秒）；与 `--auto`/`--leaders`/`--to` 互斥。
-- 门禁 `scripts/e2e-p147-repair-offline-replica.sh`（4 腿）；README 决策 235。边界：手动触发；只修 node table 报告离线的副本；需在线 leader 与副本集外健康目标；leader 离线/RF=1/无目标先选举再重跑；目标为 learner 不需 LRS 资格；源恢复后仍替换；不自动扩缩容/退役/周期自愈；一次最多 max_moves；不修键空间/状态；无 quorum/leader epoch。
+- 门禁 `scripts/e2e-p147-repair-offline-replica.sh`（4 腿）；README 决策 235。边界：手动 `cluster rebalance --repair`，或 opt-in 的 `sc --auto-repair-ms N` 周期运行同一规划（决策 237）；只修 node table 报告离线的副本；需在线 leader 与副本集外健康目标；leader 离线/RF=1/无目标先选举再重跑；目标为 learner 不需 LRS 资格；源恢复后仍替换；不自动扩缩容/退役/周期自愈；一次最多 max_moves；不修键空间/状态；无 quorum/leader epoch。
 
 #### 3.3.25 落地回填（2026-12-30，租户成员前缀）
 
 - tenant 可选 `member_prefix`（非空；缺省空=旧共享命名空间），经 TenantPolicy/Identity/Credential 继承；`tenant_allows_member` 要求成员 id 以它为前缀。SC 与 serve 的 group join/heartbeat/leave/commit 在 group 前缀检查之后、registry 之前经 `authorize_tenant_member` 拒绝（code 10，消息含 member/group/tenant/prefix），审计带 group+member 字段；group list/describe 的可见性不变。
 - 门禁 `scripts/e2e-p148-member-prefix.sh`（2 腿）；README 决策 236。边界：opt-in；共享组仍共享数据/成员列表；describe 仍显示全部成员 id；不改分配/世代/围栏；无存储/cgroup 隔离。
+
+#### 3.3.26 落地回填（2026-12-30，周期自动修复离线副本）
+
+- `sc --auto-repair-ms N`（正整数；缺省关闭）与 `--auto-repair-max-moves M`（1..1024，缺省 8）：活跃 SC 的 housekeeping 每 N ms 调用 `start_repair(table, "", M)`，对所有主题规划离线副本修复；日志 `auto-repair: started N offline-replica migration(s) (max M)`。
+- 复用决策 235 的 `repair:true` 迁移与 learner/tick（重启可续、standby 不跑、`replica_load` 计入在途迁移）；没有新协议。非法间隔/批量在启动时按名拒绝。
+- 门禁 `scripts/e2e-p149-auto-repair.sh`（2 腿）；README 决策 237。边界：opt-in、仅活跃 SC、计时不持久化、每轮最多 M；不自动扩缩容/节点替换；leader 离线/RF=1/无目标不修；源恢复后仍替换；手动 cancel 后节拍仍开则可能重新规划；无租户/主题过滤、无 quorum/epoch。
 
 ### 3.4 P4（全平台体验）
 

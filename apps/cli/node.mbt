@@ -707,6 +707,22 @@ fn cmd_sc(argv : Array[String]) -> Unit {
   log_otlp_init(flags, "sc")
   let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
   let addr = flags.require("listen")
+  // opt-in periodic offline-replica repair (0/absent = disabled; the
+  // cluster rebalance --repair command remains available manually)
+  let auto_repair_ms = match flags.get("auto-repair-ms") {
+    Some(text) => parse_positive(text, "auto-repair-ms")
+    None => 0
+  }
+  let auto_repair_moves = match flags.get("auto-repair-max-moves") {
+    Some(text) => {
+      let value = parse_positive(text, "auto-repair-max-moves")
+      if value > 1024 {
+        fail("--auto-repair-max-moves must be at most 1024")
+      }
+      value
+    }
+    None => 8
+  }
   let (host, port) = parse_listen_addr(addr)
   let listener = match @net.TcpListener::bind_listen(host, port) {
     Ok(l) => l
@@ -894,6 +910,7 @@ fn cmd_sc(argv : Array[String]) -> Unit {
   }
   let rotator = RotationWatch::for_server(flags, data_dir)
   let mut last_rotation : Int64 = -1L
+  let mut last_auto_repair : Int64 = -1L
   let mut last_role : LeaseRole? = None
   while true {
     // the lease is stepped BEFORE anything is served: a command must never
@@ -959,6 +976,24 @@ fn cmd_sc(argv : Array[String]) -> Unit {
       note("worker \{worker} is offline (no beat within \{NODE_TIMEOUT_MS}ms)")
     }
     placement.tick(table)
+    // opt-in periodic repair: only on an active control plane, on the same
+    // tick that already elected/placed, with the same persisted, cancelable
+    // repair-owned migrations as the manual command.
+    if auto_repair_ms > 0 {
+      let now_auto = now_ms()
+      if last_auto_repair < 0L ||
+        now_auto - last_auto_repair >= auto_repair_ms.to_int64() {
+        last_auto_repair = now_auto
+        let (started, _plan) = placement.start_repair(
+          table, "", auto_repair_moves,
+        )
+        if started > 0 {
+          note(
+            "auto-repair: started \{started} offline-replica migration(s) (max \{auto_repair_moves})",
+          )
+        }
+      }
+    }
     // the reconciliation itself: desired (the cluster's task set) against
     // actual (the run table), recomputed every round. Placement replies do
     // not wait for this tick — the dispatch path re-ticks before answering a
