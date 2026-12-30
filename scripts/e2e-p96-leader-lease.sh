@@ -12,8 +12,11 @@
 #   1. sc + 2 spu, RF=2 topic: writes go to the leader
 #   2. a write to the follower is structured-refused with the leader address
 #   3. pause sc (> lease): the old leader refuses writes ("fenced")
-#   4. resume sc: the leader re-adopts after a heartbeat and writes succeed
-#      again; records written before and after are both readable
+#   4. resume sc: writes succeed again under the current leader (the old
+#      leader usually re-adopts; if the pause outlasted the node-offline
+#      window the control plane may legitimately elect the other node, so the
+#      check asks the control plane who leads now); records written before and
+#      after are both readable
 #   5. a standalone spu (no control plane) has NO lease and still accepts
 #      writes after the same wait
 set -uo pipefail
@@ -113,20 +116,29 @@ grep -q "fenced: leadership lease expired" "$FROZEN_LOG" ||
   { cat "$FROZEN_LOG" >&2; fail "3: node log does not report the lease fencing"; }
 pass "3. with sc paused past 1000ms, the old leader refused writes and logged the fencing"
 
-# ---- 4. resume sc: leader re-adopts and writes work again ----
+# ---- 4. resume sc: writes work again under whoever leads now ----
+# Under load the pause can outlast NODE_TIMEOUT_MS (3000ms): the control plane
+# then legally elects the other node while the old leader is fenced. The point
+# of this leg is that writes resume after the control plane is back, so ask it
+# who leads now instead of pinning the pre-pause address.
 kill -CONT "$SC_PID"
 OK=0
-for _ in $(seq 1 60); do
-  if "$EXE" produce --topic events --file "$WORK/in1.txt" --remote "$LEADER" \
-    > "$WORK/reproduce.out" 2>&1; then OK=1; break; fi
+CURRENT=""
+for _ in $(seq 1 80); do
+  CURRENT="$("$EXE" cluster leader --topic events --remote "127.0.0.1:$SC_PORT" 2>/dev/null || true)"
+  if [ -n "$CURRENT" ] && "$EXE" produce --topic events --file "$WORK/in1.txt" \
+    --remote "$CURRENT" > "$WORK/reproduce.out" 2>&1; then OK=1; break; fi
   sleep 0.25
 done
-[ "$OK" = "1" ] || { cat "$WORK/reproduce.out" >&2; fail "4: leader did not resume after sc came back"; }
-"$EXE" consume --topic events --remote "$LEADER" > "$WORK/read.out" 2> "$WORK/read.err" ||
+[ "$OK" = "1" ] || { cat "$WORK/reproduce.out" >&2; fail "4: no leader accepted writes after sc came back"; }
+if [ "$CURRENT" != "$LEADER" ]; then
+  echo "note: the control plane elected a new leader after the pause: $CURRENT (was $LEADER)"
+fi
+"$EXE" consume --topic events --remote "$CURRENT" > "$WORK/read.out" 2> "$WORK/read.err" ||
   { cat "$WORK/read.err" >&2; fail "4: consume after resume failed"; }
 BEFORE="$(grep -c $'\tbefore' "$WORK/read.out" || true)"
 [ "$BEFORE" -ge 1 ] || { cat "$WORK/read.out" >&2; fail "4: pre-fence record is missing"; }
-pass "4. after sc resumed, the leader re-adopted and accepted writes; earlier records are readable"
+pass "4. after sc resumed, the current leader ($CURRENT) accepted writes again; earlier records are readable"
 
 # ---- 5. standalone spu (no sc) has no lease ----
 cat > "$WORK/in.jsonl" <<'EOF'
