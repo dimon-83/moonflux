@@ -153,7 +153,7 @@ cli.exe cluster leader  --topic events --partition 0 --remote 127.0.0.1:19451
 cli.exe cluster offsets --topic events --partition 0 --remote 127.0.0.1:19452   # 问 leader
 ```
 
-- **放置与选主都是控制面的决定**：节点只上报、只采纳；写入只认 leader，打错节点会得到带 leader 地址的结构化拒绝。
+- **放置与选主都是控制面的决定**：节点只上报、只采纳；写入只认 leader，打错节点会得到带 leader 地址的结构化拒绝。**扩容**：新增数据节点只承接**新声明的分区**（新主题，或 `topic alter` 新增加的分区）；已存在分区的副本集合与 leader 不会因为节点加入而被重排（决策 222——否则哈希重算可能把 RF=1 的存量分区交给空的新节点当 leader，旧数据就不再被服务）。当前没有节点退役/移除命令，也没有存量副本迁移/再均衡命令。
 
 ### 3.1 观测平表与连接档案（P23）
 

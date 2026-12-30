@@ -219,19 +219,6 @@ fn desired_partitions(spec : ClusterSpec) -> Array[PartitionId] {
 }
 
 ///|
-fn same_replicas(a : Array[String], b : Array[String]) -> Bool {
-  if a.length() != b.length() {
-    return false
-  }
-  for i in 0..<a.length() {
-    if a[i] != b[i] {
-      return false
-    }
-  }
-  true
-}
-
-///|
 fn find_replica_set(
   state : ClusterState,
   partition : PartitionId,
@@ -263,31 +250,42 @@ pub fn reconcile(
   let wanted = desired_partitions(spec)
   let actions : Array[Action] = []
   for partition in wanted {
-    let desired = place(
-      partition.topic,
-      partition.index,
-      replication_factor_of(spec, partition.topic),
-      node_ids,
-    )
     match find_replica_set(state, partition) {
       None => {
+        // A partition that has never been placed may use the whole current
+        // pool — including a node that joined after its topic was declared.
+        let desired = place(
+          partition.topic,
+          partition.index,
+          replication_factor_of(spec, partition.topic),
+          node_ids,
+        )
         // new partition: placement first, then its initial leader
         actions.push(PlacePartition(partition, desired))
         actions.push(AssignLeader(partition, desired[0]))
       }
       Some(current) =>
-        if same_replicas(current.replicas, desired) {
-          // converged — but a leader that is no longer a member (its
-          // node left the cluster) must be reassigned
-          if !desired.contains(current.leader) {
-            actions.push(AssignLeader(partition, desired[0]))
-          }
-        } else {
-          // the node set changed under this partition
+        // Existing partitions keep their replica set and leader. A node-set
+        // change must never move a partition to a node that holds no data
+        // yet: with rf=1 the hash made an empty new node the leader (LEO 0)
+        // and the only copy stopped being served; with rf>1 a new leader
+        // picked by the hash can equally outweigh a replica that is still
+        // catching up. New nodes earn work through newly declared partitions
+        // (including topic growth); deliberate migration is a separate
+        // operation with its own safety story.
+        if current.replicas.length() == 0 {
+          let desired = place(
+            partition.topic,
+            partition.index,
+            replication_factor_of(spec, partition.topic),
+            node_ids,
+          )
           actions.push(PlacePartition(partition, desired))
-          if !desired.contains(current.leader) {
-            actions.push(AssignLeader(partition, desired[0]))
-          }
+          actions.push(AssignLeader(partition, desired[0]))
+        } else if !current.replicas.contains(current.leader) {
+          // an invalid state (leader outside its own replica set): fall back
+          // to a replica that holds the data, never to the hash's first node
+          actions.push(AssignLeader(partition, current.replicas[0]))
         }
     }
   }

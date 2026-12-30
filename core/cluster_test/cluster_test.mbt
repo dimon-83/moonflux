@@ -116,35 +116,57 @@ test "placement spreads replicas and rotates across partitions" {
 }
 
 ///|
-test "adding a node reshapes placement and keeps a surviving leader" {
+test "adding a node leaves existing partitions in place" {
   let before = spec([spu("spu-a"), spu("spu-b")], [topic("events", 2, 2)])
   let state = converge(empty_state(), before)
   let after = spec([spu("spu-a"), spu("spu-b"), spu("spu-c")], [
     topic("events", 2, 2),
   ])
-  let actions = reconcile_ok(state, after)
-  assert_true(actions.length() > 0)
-  let reshaped = converge(state, after)
-  // invariants hold after the reshape: rf members, leader is a member
-  for rs in reshaped.partitions {
-    assert_eq(rs.replicas.length(), 2)
-    assert_true(rs.replicas.contains(rs.leader))
+  // no new partition and no declaration change: the new node does not move
+  // existing data (moving a partition to an empty node as leader lost the
+  // only copy in an rf=1 cluster)
+  assert_eq(reconcile_ok(state, after).length(), 0)
+  // a newly declared topic is placed from the new pool and may use spu-c
+  let grown = spec([spu("spu-a"), spu("spu-b"), spu("spu-c")], [
+    topic("events", 2, 2),
+    topic("logs", 3, 1),
+  ])
+  let actions = reconcile_ok(state, grown)
+  let mut new_partitions = 0
+  for action in actions {
+    match action {
+      PlacePartition(pid, _) => {
+        assert_eq(pid.topic, "logs")
+        new_partitions += 1
+      }
+      AssignLeader(pid, _) => assert_eq(pid.topic, "logs")
+      RemovePartition(_) => abort("no partition should be removed")
+    }
   }
-  // the new node earns work: a two-slot walk over three nodes must
-  // reach it on at least one partition
+  assert_eq(new_partitions, 3)
+  let reshaped = converge(state, grown)
   let mut uses_new = false
   for rs in reshaped.partitions {
-    if rs.replicas.contains("spu-c") {
+    if rs.partition.topic == "logs" && rs.replicas.contains("spu-c") {
       uses_new = true
     }
   }
   assert_true(uses_new)
-  // converged again
-  assert_eq(reconcile_ok(reshaped, after).length(), 0)
+  // every existing events partition kept its exact replica set and leader
+  for rs in state.partitions {
+    let mut found = false
+    for other in reshaped.partitions {
+      if other == rs {
+        found = true
+      }
+    }
+    assert_true(found)
+  }
+  assert_eq(reconcile_ok(reshaped, grown).length(), 0)
 }
 
 ///|
-test "removing the leader's node reassigns the leader" {
+test "removing a node from the spec does not silently move a partition" {
   let before = spec([spu("spu-a"), spu("spu-b"), spu("spu-c")], [
     topic("events", 1, 2),
   ])
@@ -158,24 +180,11 @@ test "removing the leader's node reassigns the leader" {
     }
   }
   let after = spec(survivors, [topic("events", 1, 2)])
-  let actions = reconcile_ok(state, after)
-  let mut reassigned : String? = None
-  for action in actions {
-    match action {
-      AssignLeader(_, new_leader) => reassigned = Some(new_leader)
-      _ => ()
-    }
-  }
-  match reassigned {
-    Some(new_leader) => assert_true(new_leader != leader)
-    None => abort("expected the leader to be reassigned")
-  }
-  // and the leader is a member of the new replica set
-  let reshaped = converge(state, after)
-  assert_true(
-    reshaped.partitions[0].replicas.contains(reshaped.partitions[0].leader),
-  )
-  assert_true(!reshaped.partitions[0].replicas.contains(leader))
+  // the existing replica set (leader included) stays exactly where it is;
+  // an assigned replica that is gone stays in the set like a silent node
+  // does, and no empty hash pick becomes the new leader.
+  assert_eq(reconcile_ok(state, after).length(), 0)
+  assert_eq(state.partitions[0].leader, leader)
 }
 
 ///|
