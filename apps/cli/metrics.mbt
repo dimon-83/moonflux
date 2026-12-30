@@ -480,6 +480,7 @@ pub fn preregister_server_counters(metrics : Metrics) -> Unit {
       @client.CMD_TOPIC_CREATE,
       @client.CMD_TOPIC_LIST,
       @client.CMD_TOPIC_DELETE,
+      @client.CMD_TOPIC_ALTER,
       @client.CMD_FETCH_COMMITTED,
       @client.CMD_PRODUCE_PARTITION,
       @client.CMD_FETCH_PARTITION,

@@ -523,3 +523,38 @@ test "a coordinator whose data dir hosts no logs enumerates declarations only" {
   }
   assert_eq(view.partitions.length(), 2)
 }
+
+///|
+test "altering a topic only grows partitions and keeps the replication factor" {
+  let store = memory_metadata_store()
+  let _ = create_topic(store, decl("orders", 2, 3))
+  let _ = create_topic(store, decl("events", 1, 1))
+  match alter_topic_partitions(store, "orders", 5) {
+    Ok((metadata, updated)) => {
+      assert_eq(metadata.version, 3L)
+      assert_eq(updated.partitions, 5)
+      assert_eq(updated.replication_factor, 3)
+      let listed = match list_topics(store) {
+        Ok(topics) => topics
+        Err(e) => abort("list: \{e}")
+      }
+      assert_eq(listed.length(), 2)
+      assert_eq(listed[0].name, "events")
+      assert_eq(listed[1].name, "orders")
+      assert_eq(listed[1].partitions, 5)
+      assert_eq(listed[1].replication_factor, 3)
+    }
+    Err(e) => abort("alter: \{e}")
+  }
+  // shrinking, an unchanged count, an unknown topic and invalid counts are
+  // refused and nothing is written
+  assert_true(alter_topic_partitions(store, "orders", 4) is Err(Rejected(_)))
+  assert_true(alter_topic_partitions(store, "orders", 5) is Err(Rejected(_)))
+  assert_true(alter_topic_partitions(store, "missing", 3) is Err(Rejected(_)))
+  assert_true(alter_topic_partitions(store, "orders", 0) is Err(Rejected(_)))
+  assert_true(alter_topic_partitions(store, "orders", 2000) is Err(Rejected(_)))
+  match (store.load)() {
+    Ok(metadata) => assert_eq(metadata.version, 3L)
+    Err(e) => abort("load: \{e}")
+  }
+}

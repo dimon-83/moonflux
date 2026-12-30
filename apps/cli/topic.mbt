@@ -9,7 +9,7 @@
 /// `moonflux topic <verb> [flags]`
 fn cmd_topic(argv : Array[String]) -> Unit {
   if argv.length() == 0 {
-    fail("topic: missing verb (create, list, delete)")
+    fail("topic: missing verb (create, alter, list, delete)")
   }
   let verb = argv[0]
   let rest = if argv.length() > 1 {
@@ -19,9 +19,11 @@ fn cmd_topic(argv : Array[String]) -> Unit {
   }
   match verb {
     "create" => topic_create(rest)
+    "alter" => topic_alter(rest)
     "list" => topic_list(rest)
     "delete" => topic_delete(rest)
-    _ => fail("topic: unknown verb '\{verb}' (known: create, list, delete)")
+    _ =>
+      fail("topic: unknown verb '\{verb}' (known: create, alter, list, delete)")
   }
 }
 
@@ -56,6 +58,44 @@ fn topic_create(argv : Array[String]) -> Unit {
   }
   println(
     "declared topic \{created.name} (\{created.partitions} partition(s), \{created.replication_factor} replica(s)); on a cluster, placement follows on the next reconcile",
+  )
+  cli_exit(0)
+}
+
+///|
+/// `moonflux topic alter --name T --partitions N --remote host:port`
+/// Grows an existing declaration. Existing partitions keep their index and
+/// their data; only indexes >= the old count are new. The replication factor
+/// is not alterable here, and shrinking is refused. Placement of the new
+/// partitions follows on the control plane's next reconcile.
+fn topic_alter(argv : Array[String]) -> Unit {
+  let flags = parse_flags(argv)
+  let remote = resolve_remote(flags)
+  let name = flags.require("name")
+  let partitions = match flags.get("partitions") {
+    Some(text) => parse_positive(text, "partitions")
+    None =>
+      fail(
+        "topic alter: --partitions N is required (only partition growth is supported)",
+      )
+  }
+  let wire = @client.WireTopic::{ name, partitions, replication_factor: 0, }
+  let payload = match
+    control_call_secure(
+      remote,
+      @client.CMD_TOPIC_ALTER,
+      @client.encode_wire_topic(wire),
+      peer_link(flags),
+    ) {
+    Ok(payload) => payload
+    Err(e) => fail("topic alter: \{e}")
+  }
+  let updated = match @client.decode_wire_topic(payload) {
+    Ok(updated) => updated
+    Err(e) => fail("topic alter: \{e}")
+  }
+  println(
+    "topic \{updated.name} now has \{updated.partitions} partition(s), \{updated.replication_factor} replica(s); new partitions are placed on the next reconcile, existing data is untouched",
   )
   cli_exit(0)
 }

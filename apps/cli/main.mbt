@@ -107,7 +107,7 @@ fn usage() -> Unit {
   println(
     "  sc       --listen host:port [--data-dir D] [--max-connections N] [--max-rps N] [--max-rps-reserve N]",
   )
-  println("  topic    create|list|delete --name T ...")
+  println("  topic    create|alter|list|delete --name T ...")
   println("  group    list|describe|commit --remote host:port ...")
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")

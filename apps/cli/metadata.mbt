@@ -292,6 +292,80 @@ pub fn create_topic(
 }
 
 ///|
+/// Grows a declared topic's partition count. This is a declaration change,
+/// not an event: the new count is written to the same metadata document and
+/// the next reconcile places the new partitions. Existing partition indexes,
+/// their replica assignments and their data are untouched; only indexes
+/// >= the old count are new. Shrinking (or an unchanged count) is refused by
+/// name, and the replication factor is not alterable here — moving replicas is
+/// a different operation with its own safety story.
+pub fn alter_topic_partitions(
+  store : MetadataStore,
+  name : String,
+  partitions : Int32,
+) -> Result[(ClusterMetadata, ClusterMetadataTopic), MetadataError] {
+  if !@spec.valid_topic_name(name) {
+    return Err(Rejected("invalid topic name '\{name}' (1..128 of [a-z0-9._-])"))
+  }
+  if partitions <= 0 || partitions > 1024 {
+    return Err(Rejected("partitions must be 1..1024"))
+  }
+  let current = match (store.load)() {
+    Ok(metadata) => metadata
+    Err(e) => return Err(e)
+  }
+  let mut found : ClusterMetadataTopic? = None
+  for topic in current.topics {
+    if topic.name == name {
+      found = Some(topic)
+    }
+  }
+  let old = match found {
+    Some(topic) => topic
+    None =>
+      return Err(
+        Rejected("no such topic \{name}; declare it first with topic create"),
+      )
+  }
+  if partitions < old.partitions {
+    return Err(
+      Rejected(
+        "cannot shrink topic \{name} from \{old.partitions} to \{partitions} partition(s); only partition growth is supported",
+      ),
+    )
+  }
+  if partitions == old.partitions {
+    return Err(
+      Rejected(
+        "topic \{name} already has \{partitions} partition(s); nothing to change",
+      ),
+    )
+  }
+  let updated = ClusterMetadataTopic::{
+    name,
+    partitions,
+    replication_factor: old.replication_factor,
+  }
+  let topics : Array[ClusterMetadataTopic] = []
+  for topic in current.topics {
+    if topic.name == name {
+      topics.push(updated)
+    } else {
+      topics.push(topic)
+    }
+  }
+  let next = ClusterMetadata::{
+    topics,
+    function_sets: current.function_sets,
+    version: current.version + 1L,
+  }
+  match (store.save)(next) {
+    Ok(_) => Ok((next, updated))
+    Err(e) => Err(e)
+  }
+}
+
+///|
 /// Removes a topic. Removing them from the declarations is what makes
 /// the control plane reconcile the partitions away (level-triggered:
 /// the absence is the instruction, there is no delete event).

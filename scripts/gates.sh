@@ -533,6 +533,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p132-survivor-proof.sh" scripts/e2e-p132-survivor-proof.sh
   # centralized diagnostics: opt-in OTLP/HTTP JSON log export
   step "e2e-p133-otlp-log-export.sh" scripts/e2e-p133-otlp-log-export.sh
+  # topic partition growth: topic alter --partitions (standalone + cluster)
+  step "e2e-p134-topic-partition-growth.sh" scripts/e2e-p134-topic-partition-growth.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

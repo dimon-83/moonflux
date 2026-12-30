@@ -99,10 +99,11 @@ pub const CMD_CONFIRM = 14
 
 ///|
 /// Metadata verbs: declare a topic, read back what has been declared,
-/// undeclare one. Authors state intent; the control plane turns it
-/// into placement on the next reconcile. There is deliberately no
-/// "create partitions" command — that would be an event, and this
-/// design is level-triggered.
+/// undeclare one, and grow a declaration's partition count. Authors state
+/// intent; the control plane turns it into placement on the next reconcile.
+/// There is deliberately no "create one partition" command — partitions are
+/// declared in the document, never created as events, and the design stays
+/// level-triggered.
 pub const CMD_TOPIC_CREATE = 15
 
 ///|
@@ -110,6 +111,13 @@ pub const CMD_TOPIC_LIST = 16
 
 ///|
 pub const CMD_TOPIC_DELETE = 17
+
+///|
+/// Grows an existing topic declaration's partition count (additive: an old
+/// control plane refuses the unknown command). Like `topic create` this only
+/// writes a declaration — placement of the new partitions follows on the next
+/// reconcile, which keeps the design level-triggered.
+pub const CMD_TOPIC_ALTER = 46
 
 ///|
 /// A read that stops at the high watermark: the same request shape as

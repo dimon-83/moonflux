@@ -547,7 +547,8 @@ fn dispatch_session_frame(
     // declarations, in the same store its function sets use
     @client.CMD_TOPIC_CREATE
     | @client.CMD_TOPIC_LIST
-    | @client.CMD_TOPIC_DELETE =>
+    | @client.CMD_TOPIC_DELETE
+    | @client.CMD_TOPIC_ALTER =>
       match
         dispatch_topic_command(frame.cmd, frame.payload, data_dir, identity) {
         Ok(payload) => reply_frame(frame.rid, @client.CMD_OK, payload)
@@ -1339,6 +1340,27 @@ fn dispatch_topic_command(
         )
         audit_topic(data_dir, Some(user), wire.name, "declare")
         Ok(@client.encode_wire_topic(wire))
+      }
+      Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+    }
+  } else if cmd == @client.CMD_TOPIC_ALTER {
+    match authorize_tenant_topic(identity, data_dir, wire.name, cmd) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match alter_topic_partitions(store, wire.name, wire.partitions) {
+      Ok((_, updated)) => {
+        note(
+          "topic \{updated.name} grown to \{updated.partitions} partition(s) on this broker",
+        )
+        audit_topic(data_dir, Some(user), updated.name, "alter partitions")
+        Ok(
+          @client.encode_wire_topic(@client.WireTopic::{
+            name: updated.name,
+            partitions: updated.partitions,
+            replication_factor: updated.replication_factor,
+          }),
+        )
       }
       Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
     }

@@ -64,7 +64,7 @@
 
 | 命令 | 对标 | 前置 / 说明 |
 | :--- | :--- | :--- |
-| `topic create/list/describe/delete` | §2.2.3、§2.2.4 | 无（现有 `<data-dir>/topics/` 布局即可）；命名校验复用 `core/spec.valid_topic_name`；list/describe 先输出本地可见字段（分区数=1、段大小、水位），retention/compression 等字段待 P3 元数据 |
+| `topic create/alter/list/describe/delete` | §2.2.3、§2.2.4 | 无（现有 `<data-dir>/topics/` 布局即可）；命名校验复用 `core/spec.valid_topic_name`；list/describe 先输出本地可见字段（分区数=1、段大小、水位），retention/compression 等字段待 P3 元数据 |
 | `consume` 对标补齐 | §2.4.5 | 起点/终点 `-B/--beginning`、`-H/--head N`、`-T/--tail N`、`--end N`（现仅 `--from N`）；输出 `-O json/table`、`-F` 模板（现为固定 TSV）；`-d` 读完退出在本地路径即现行为 |
 | `produce` 输入形态补齐 | §2.3.4 | stdin 逐行（`produce <topic>` 无 `-f` 时）、`--key-separator`、`--raw`；connectors 已有 stdin/file source 可复用 |
 | `profile` 连接配置 | §2.10.5 | 多环境 profile（本地文件，如 `~/.moonflux/config` 或 data-dir 内），替代每次裸传 `--remote`；`sync k8\|local` 属远期 |
@@ -216,6 +216,11 @@
 
 - `serve`/`sc`/`spu`/`runner`/`pipeline run` 支持 opt-in `--log-otlp-endpoint URL [--log-otlp-timeout-ms N]`：`warn()`/`note()` 诊断额外进入上限 512 的进程内队列，约每秒由各自循环 flush 为 OTLP/HTTP JSON LogRecords（service.name=moonflux、scope=moonflux.logs、severityText/body/moonflux.component）；队列空不发请求，collector 失败只警告一次且不影响服务。
 - 门禁 `scripts/e2e-p133-otlp-log-export.sh`（4 腿）；README 决策 220。边界：仅 warn/note（不截 println 数据）、明文 http、约 1 秒同步批量（最坏阻塞 timeout，默认 200ms）、退出可能丢尾批、无重试/采样/脱敏/持久化。
+
+#### 3.3.13 落地回填（2026-12-30，topic alter 分区增长）
+
+- `topic alter --name T --partitions N --remote host`：只允许增长（1..1024，拒绝缩小/相同/未知主题），复制因子不变；metadata revision +1；新命令 `CMD_TOPIC_ALTER=46`（Root-only）由 SC 与 serve 的 topic 分发器处理，租户 `topic_prefix` 仍生效；审计记 `alter partitions`。
+- 新分区由下一次 reconcile 放置并指派 leader，旧分区数据/偏移不变；键控状态不自动重分布。门禁 `scripts/e2e-p134-topic-partition-growth.sh`（2 腿）；README 决策 221。边界：手动、只增、不改 RF；无自动扩缩容/键空间 shuffle/自动分区扩展。
 
 ### 3.4 P4（全平台体验）
 

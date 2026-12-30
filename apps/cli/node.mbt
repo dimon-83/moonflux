@@ -1485,6 +1485,45 @@ fn dispatch_control_frame(
           }
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
       }
+    @client.CMD_TOPIC_ALTER =>
+      match @client.decode_wire_topic(frame.payload) {
+        Ok(wire) =>
+          match
+            authorize_tenant_topic(
+              identity,
+              data_dir,
+              wire.name,
+              @client.CMD_TOPIC_ALTER,
+            ) {
+            Err(e) => Err(e)
+            Ok(_) =>
+              match alter_topic_partitions(store, wire.name, wire.partitions) {
+                Ok((_, updated)) => {
+                  note(
+                    "topic \{updated.name} grown to \{updated.partitions} partition(s), \{updated.replication_factor} replica(s); new partitions are placed on the next reconcile",
+                  )
+                  audit_topic(
+                    data_dir,
+                    match identity {
+                      Some(identity) => Some(identity.name)
+                      None => None
+                    },
+                    updated.name,
+                    "alter partitions",
+                  )
+                  Ok(
+                    @client.encode_wire_topic(@client.WireTopic::{
+                      name: updated.name,
+                      partitions: updated.partitions,
+                      replication_factor: updated.replication_factor,
+                    }),
+                  )
+                }
+                Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+              }
+          }
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+      }
     // the cluster's task set (P11 + P37): published here, pulled by nodes.
     // Three shapes arrive on one verb, and the shape is what the CLI said:
     //   bare spec text              -> upsert (the pre-P37 payload, still valid)

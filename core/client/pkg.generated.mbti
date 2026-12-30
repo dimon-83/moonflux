@@ -88,6 +88,8 @@ pub const CMD_SYNC_SURVIVOR : Int32 = 45
 
 pub const CMD_TASK_ENABLED : Int32 = 42
 
+pub const CMD_TOPIC_ALTER : Int32 = 46
+
 pub const CMD_TOPIC_CREATE : Int32 = 15
 
 pub const CMD_TOPIC_DELETE : Int32 = 17
