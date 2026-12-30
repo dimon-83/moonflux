@@ -343,6 +343,10 @@
 - `state migrate --from-topic A --to-topic B --remote SC [--dry-run]`：经 `StateContext::open_remote` 取源主题最新活键视图；按目标已声明分区数用 `state_record_shard` 重哈希普通键，宿主元数据（进度/附加源游标/join/outbox）统一到最后追加的元数据分片；目标必须已放置且每分区 log end 0，源/目标须不同；真实运行逐 shard `append_to_cluster_partition`，只写目标，源/声明不变；`--dry-run` 只打印计数与布局。无协议/ABI 变化。
 - 门禁 `scripts/e2e-p159-state-migrate.sh`（4 腿：3 分区源计数 1 + 进度标记；dry-run 不写；3→5 迁移后恰一个进度标记且重启计数全到 2；非空目标与同源目标按名拒绝）；README 决策 247。**边界**：必须离线（工具不强制锁）、仅最新活键视图、目标必须新建/为空、失败后换新目标、不原地/不自动/不删除源、记录时间戳重写；无协议/ABI 变化。
 
+#### 3.3.37 落地回填（2026-12-30，端到端单批信用/背压可见性）
+
+- 复核确认 `pipeline run` 为单批同步交付（credit=1，无预取队列）；新增 `moonflux_pipeline_pulled_records_total` 计数器与 `moonflux_pipeline_inflight_batches`/`_inflight_records` gauge，`BatchDelivery::deliver` 占用/释放唯一交付槽。门禁 `scripts/e2e-p160-credit-backpressure.sh`（2 腿：慢 HTTP sink 阻塞首批时源端新增记录不被预取；恢复后才拉取下一批并提交 4 条/2 批，HTTP 5 POST=3 失败+2 成功）；README 决策 248。**边界**：credit=1 非可配置多信用；无跨节点 credit/异步预取/并行 sink/队列化重试；慢 sink 冻结该 pipeline 的源拉取但外部仍可写源日志；未改重试/liveness/outbox 语义。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

@@ -585,6 +585,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p158-acks-quorum.sh" scripts/e2e-p158-acks-quorum.sh
   # offline state migration: copy the live view to a new partition layout
   step "e2e-p159-state-migrate.sh" scripts/e2e-p159-state-migrate.sh
+  # credit=1 backpressure: a blocked sink must stop source pulls, not queue
+  step "e2e-p160-credit-backpressure.sh" scripts/e2e-p160-credit-backpressure.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -71,6 +71,12 @@ priv struct PipelineMetricState {
   /// consumer's next offset). 0 for non-topic sources and for an older leader
   /// that does not send the watermark tail. Report-only; never a delivery rule.
   mut topic_backlog : Int64
+  /// End-to-end backpressure visibility. A pipeline has exactly one delivery
+  /// slot (credit = 1 batch): the next pull happens only after this batch is
+  /// committed. These report that slot while a slow sink holds it.
+  mut inflight_batches : Int64
+  mut inflight_records : Int64
+  mut pulled_records_total : Int64
   mut alerts_fired_total : Int64
   mut alerts_resolved_total : Int64
   mut alerts_active : Int32
@@ -92,6 +98,9 @@ let pipeline_metric_state : PipelineMetricState = PipelineMetricState::{
   batch_seq: 0L,
   outbox: false,
   topic_backlog: 0L,
+  inflight_batches: 0L,
+  inflight_records: 0L,
+  pulled_records_total: 0L,
   alerts_fired_total: 0L,
   alerts_resolved_total: 0L,
   alerts_active: 0,
@@ -127,6 +136,9 @@ fn pipeline_metrics_reset() -> Unit {
   pipeline_metric_state.batch_seq = 0L
   pipeline_metric_state.outbox = false
   pipeline_metric_state.topic_backlog = 0L
+  pipeline_metric_state.inflight_batches = 0L
+  pipeline_metric_state.inflight_records = 0L
+  pipeline_metric_state.pulled_records_total = 0L
   pipeline_metric_state.alerts_fired_total = 0L
   pipeline_metric_state.alerts_resolved_total = 0L
   pipeline_metric_state.alerts_active = 0
@@ -170,6 +182,7 @@ fn pipeline_metrics_init(
   metrics.inc_by("moonflux_pipeline_records_in_total", 0L)
   metrics.inc_by("moonflux_pipeline_records_out_total", 0L)
   metrics.inc_by("moonflux_pipeline_dead_letters_total", 0L)
+  metrics.inc_by("moonflux_pipeline_pulled_records_total", 0L)
   metrics.inc_by("moonflux_pipeline_alerts_fired_total", 0L)
   metrics.inc_by("moonflux_pipeline_alerts_resolved_total", 0L)
   metrics.gauge("moonflux_pipeline_alerts_active", fn() {
@@ -205,6 +218,12 @@ fn pipeline_metrics_init(
   })
   metrics.gauge("moonflux_pipeline_topic_backlog_records", fn() {
     pipeline_metric_state.topic_backlog.to_double()
+  })
+  metrics.gauge("moonflux_pipeline_inflight_batches", fn() {
+    pipeline_metric_state.inflight_batches.to_double()
+  })
+  metrics.gauge("moonflux_pipeline_inflight_records", fn() {
+    pipeline_metric_state.inflight_records.to_double()
   })
   for i in 0..<node_count {
     register_pipeline_node_gauge(metrics, i)
@@ -2927,6 +2946,20 @@ fn BatchDelivery::deliver(
   progress : Int64?,
   finish : Bool,
 ) -> Result[Bool, String] {
+  // The single delivery slot is now occupied. Nothing else is pulled from any
+  // source until this batch's sink flush and commit finish (or the run stops),
+  // so a blocked sink propagates back to the source with no queue in between.
+  pipeline_metric_state.inflight_batches = 1L
+  pipeline_metric_state.inflight_records = pulled.length().to_int64()
+  pipeline_metric_state.pulled_records_total += pulled.length().to_int64()
+  match pipeline_metrics_surface.metrics {
+    Some(metrics) =>
+      metrics.inc_by(
+        "moonflux_pipeline_pulled_records_total",
+        pulled.length().to_int64(),
+      )
+    None => ()
+  }
   let timed = self.timed()
   let apply_started = if timed { now_ms() } else { 0L }
   let batch = match
@@ -2978,6 +3011,8 @@ fn BatchDelivery::deliver(
     Err(e) => return Err(e)
   }
   self.batch_seq = seq + 1L
+  pipeline_metric_state.inflight_batches = 0L
+  pipeline_metric_state.inflight_records = 0L
   self.record_telemetry(
     pulled.length().to_int64(),
     batch.records.length().to_int64(),
