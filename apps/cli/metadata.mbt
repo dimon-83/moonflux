@@ -100,6 +100,77 @@ pub(all) struct MetadataStore {
 }
 
 ///|
+/// The canonical on-disk text of a metadata document. The local store and the
+/// HA witness mirror use the same encoder so a snapshot's bytes are identical
+/// wherever they are written.
+pub fn encode_metadata_text(metadata : ClusterMetadata) -> String {
+  let items : Array[Json] = []
+  for topic in metadata.topics {
+    let doc_map : Map[String, Json] = {}
+    doc_map["name"] = Json::string(topic.name)
+    doc_map["partitions"] = Json::number(topic.partitions.to_double())
+    doc_map["replication_factor"] = Json::number(
+      topic.replication_factor.to_double(),
+    )
+    items.push(Json::object(doc_map))
+  }
+  let set_items : Array[Json] = []
+  for set in metadata.function_sets {
+    set_items.push(encode_function_set_doc(set))
+  }
+  let root_map : Map[String, Json] = {}
+  root_map["version"] = Json::number(metadata.version.to_double())
+  root_map["topics"] = Json::array(items)
+  root_map["function_sets"] = Json::array(set_items)
+  Json::object(root_map).stringify(indent=2)
+}
+
+///|
+/// Parses the canonical metadata text. Used by the witness majority mirror;
+/// malformed text is refused rather than turned into an empty cluster.
+pub fn decode_metadata_text(
+  text : String,
+) -> Result[ClusterMetadata, MetadataError] {
+  let json = @json.parse(text[0:text.length()]) catch {
+    e => return Err(Corrupt("metadata document is not valid JSON: \{e}"))
+  }
+  let obj = match json {
+    Object(obj) => obj
+    _ => return Err(Corrupt("metadata document must be a JSON object"))
+  }
+  let version = match obj.get("version") {
+    Some(Number(n)) => n.to_int64()
+    _ => 0L
+  }
+  let topics : Array[ClusterMetadataTopic] = []
+  match obj.get("topics") {
+    Some(Array(items)) =>
+      for item in items {
+        match decode_topic_doc(item) {
+          Ok(topic) => topics.push(topic)
+          Err(e) => return Err(e)
+        }
+      }
+    Some(_) => return Err(Corrupt("metadata document: topics must be an array"))
+    None => ()
+  }
+  let function_sets : Array[ClusterMetadataFunctionSet] = []
+  match obj.get("function_sets") {
+    Some(Array(items)) =>
+      for item in items {
+        match decode_function_set_doc(item) {
+          Ok(set) => function_sets.push(set)
+          Err(e) => return Err(e)
+        }
+      }
+    Some(_) =>
+      return Err(Corrupt("metadata document: function_sets must be an array"))
+    None => ()
+  }
+  Ok(ClusterMetadata::{ topics, function_sets, version, })
+}
+
+///|
 /// The local backend: one JSON document beside the placement state.
 /// Atomic via temp-file + rename, because a control plane that can
 /// lose half a metadata write is worse than one that cannot write.
@@ -156,25 +227,7 @@ pub fn file_metadata_store(data_dir : String) -> MetadataStore {
       Ok(ClusterMetadata::{ topics, function_sets, version, })
     },
     save: fn(metadata) {
-      let items : Array[Json] = []
-      for topic in metadata.topics {
-        let doc_map : Map[String, Json] = {}
-        doc_map["name"] = Json::string(topic.name)
-        doc_map["partitions"] = Json::number(topic.partitions.to_double())
-        doc_map["replication_factor"] = Json::number(
-          topic.replication_factor.to_double(),
-        )
-        items.push(Json::object(doc_map))
-      }
-      let set_items : Array[Json] = []
-      for set in metadata.function_sets {
-        set_items.push(encode_function_set_doc(set))
-      }
-      let root_map : Map[String, Json] = {}
-      root_map["version"] = Json::number(metadata.version.to_double())
-      root_map["topics"] = Json::array(items)
-      root_map["function_sets"] = Json::array(set_items)
-      let text = Json::object(root_map).stringify(indent=2)
+      let text = encode_metadata_text(metadata)
       match @fs.mkdirs(data_dir) {
         Ok(_) => ()
         Err(e) => return Err(Storage("mkdir \{data_dir}: \{e}"))

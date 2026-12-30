@@ -463,7 +463,7 @@ cli.exe cluster metadata restore --data-dir sc-new  --in metadata-snapshot.json 
 
 - 快照带 `kind` 与 CRC-32C，篡改/损坏按名拒绝；恢复到空目录是 `revision = max(本地, 快照)+1`，不回退（旧快照覆盖本地需显式 `--force`）。
 - **快照只含控制面元数据**（主题声明、函数集等），不含 SC 内存态（节点表、组成员）、消费组进度或数据面日志；恢复后节点靠心跳重新注册、放置重建，数据仍在各 spu 自己的 data dir 里。演练见 `scripts/e2e-p95-sc-dr-drill.sh`。
-- `sc --ha` 是共享目录上的租约 active/standby，**默认无 quorum**（可选 `--ha-witness DIR1,DIR2,...` 多数派见证锁，决策 240：需 `len/2+1` 个见证目录排他锁才能持租约；暂停的 holder 保留锁，接管要等进程退出；仍依赖共享数据目录、无共识日志）、**无虚拟地址**：VIP/LB 由外部提供；也可以把两个端点写成逗号分隔列表交给客户端和节点（`--remote host1:port1,host2:port2`、`spu --sc host1:port1,host2:port2`）——调用按序尝试，active 失效后由接管者继续服务（代价是每次调用可能多等一个死端点的连接超时）。SC 重启期间消费组冻结、无新提名、不能建主题，但已放置的数据面继续服务。
+- `sc --ha` 是共享目录上的租约 active/standby，**默认无 quorum**；可选 `--ha-witness DIR1,DIR2,...` 多数派见证锁（决策 240：需 `len/2+1` 个见证目录排他锁才能持租约；暂停的 holder 保留锁，接管要等进程退出）。使用 `--ha-witness` 时，每次元数据保存还会先把快照原子写入多数 witness 目录的 `sc-metadata.json`，多数接受后才写共享的 `metadata.json`；接管时会采用多数 witness 持有的最高版本快照（决策 250）。这仍是**最新快照的多数派提交**，不是复制日志/共识，也没有 fsync/落后见证自动修复。**无虚拟地址**：VIP/LB 由外部提供；也可以把两个端点写成逗号分隔列表交给客户端和节点（`--remote host1:port1,host2:port2`、`spu --sc host1:port1,host2:port2`）——调用按序尝试，active 失效后由接管者继续服务（代价是每次调用可能多等一个死端点的连接超时）；或运行 `moonflux gateway --listen <固定地址> --ha-dir <共享 SC 数据目录>`（决策 249）：网关读取租约并转发到当前 active，holder 变化时关闭现有连接，客户端重连即可到新 active。它是应用层稳定 TCP 入口，不是内核 VIP，不解析 MFS/TLS、不认证；上游连接是阻塞 connect，且网关必须能读到共享 HA 目录。SC 重启期间消费组冻结、无新提名、不能建主题，但已放置的数据面继续服务。
 - 明确的非目标：多区域/跨集群镜像、整站数据面备份恢复（决策 78）。
 
 ## 8. Web 编辑器

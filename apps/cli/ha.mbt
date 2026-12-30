@@ -344,6 +344,101 @@ pub fn LeaseKeeper::step(
 }
 
 ///|
+/// Where a witness directory keeps the metadata snapshot the active has
+/// committed. Under `--ha-witness` every save must reach a majority of these
+/// copies before it reaches the shared metadata file; a takeover reads the
+/// highest-version copy that a majority still holds.
+fn witness_metadata_path(dir : String) -> String {
+  "\{dir}/sc-metadata.json"
+}
+
+///|
+fn mirror_metadata_to_witnesses(
+  keeper : LeaseKeeper,
+  metadata : ClusterMetadata,
+) -> Result[Unit, MetadataError] {
+  let dirs = keeper.witness_dirs
+  if dirs.length() == 0 {
+    return Ok(())
+  }
+  let text = encode_metadata_text(metadata)
+  let quorum = dirs.length() / 2 + 1
+  let mut copies = 0
+  let mut failures = 0
+  for dir in dirs {
+    let path = witness_metadata_path(dir)
+    let tmp = "\{path}.tmp.\{sanitize_for_path(keeper.addr)}"
+    let written = match
+      @fs.write_file(tmp, @utf8.encode(text[0:text.length()])) {
+      Ok(_) =>
+        match @fs.rename(tmp, path) {
+          Ok(_) => true
+          Err(_) => false
+        }
+      Err(_) => false
+    }
+    if written {
+      copies = copies + 1
+    } else {
+      failures = failures + 1
+    }
+  }
+  if copies >= quorum {
+    Ok(())
+  } else {
+    Err(
+      Conflict(
+        "metadata not committed: only \{copies} of \{dirs.length()} witness copies accepted (quorum \{quorum}); the shared metadata file was not advanced",
+      ),
+    )
+  }
+}
+
+///|
+fn load_witness_majority_metadata(keeper : LeaseKeeper) -> ClusterMetadata? {
+  let dirs = keeper.witness_dirs
+  if dirs.length() == 0 {
+    return None
+  }
+  let quorum = dirs.length() / 2 + 1
+  let mut best : ClusterMetadata? = None
+  for dir in dirs {
+    let path = witness_metadata_path(dir)
+    let bytes = match @fs.read_file(path) {
+      Ok(bytes) => bytes
+      Err(_) => continue
+    }
+    let text = @utf8.decode_lossy(bytes[0:bytes.length()])
+    let meta = match decode_metadata_text(text) {
+      Ok(meta) => meta
+      Err(_) => continue
+    }
+    let mut copies = 0
+    for other in dirs {
+      match @fs.read_file(witness_metadata_path(other)) {
+        Ok(ob) =>
+          if @utf8.decode_lossy(ob[0:ob.length()]) == text {
+            copies = copies + 1
+          }
+        Err(_) => ()
+      }
+    }
+    if copies >= quorum {
+      best = match best {
+        None => Some(meta)
+        Some(current) =>
+          if meta.version > current.version {
+            Some(meta)
+          } else {
+            Some(current)
+          }
+      }
+    }
+  }
+  best
+}
+
+///|
 /// The metadata store an ACTIVE control plane writes through: every save
 /// re-reads the lease and refuses unless this process still holds it at the
 /// epoch it was granted.
@@ -359,7 +454,22 @@ pub fn fenced_metadata_store(
 ) -> MetadataStore {
   let inner = file_metadata_store(data_dir)
   MetadataStore::{
-    load: fn() { (inner.load)() },
+    load: fn() {
+      let local = (inner.load)()
+      match load_witness_majority_metadata(keeper) {
+        None => local
+        Some(mirrored) =>
+          match local {
+            Ok(loaded) =>
+              if loaded.version > mirrored.version {
+                Ok(loaded)
+              } else {
+                Ok(mirrored)
+              }
+            Err(_) => Ok(mirrored)
+          }
+      }
+    },
     save: fn(metadata) {
       let current = match read_lease(data_dir) {
         Ok(current) => current
@@ -397,7 +507,10 @@ pub fn fenced_metadata_store(
               ),
             )
           } else {
-            (inner.save)(metadata)
+            match mirror_metadata_to_witnesses(keeper, metadata) {
+              Err(e) => Err(e)
+              Ok(_) => (inner.save)(metadata)
+            }
           }
       }
     },

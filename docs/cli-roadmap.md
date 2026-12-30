@@ -347,6 +347,14 @@
 
 - 复核确认 `pipeline run` 为单批同步交付（credit=1，无预取队列）；新增 `moonflux_pipeline_pulled_records_total` 计数器与 `moonflux_pipeline_inflight_batches`/`_inflight_records` gauge，`BatchDelivery::deliver` 占用/释放唯一交付槽。门禁 `scripts/e2e-p160-credit-backpressure.sh`（2 腿：慢 HTTP sink 阻塞首批时源端新增记录不被预取；恢复后才拉取下一批并提交 4 条/2 批，HTTP 5 POST=3 失败+2 成功）；README 决策 248。**边界**：credit=1 非可配置多信用；无跨节点 credit/异步预取/并行 sink/队列化重试；慢 sink 冻结该 pipeline 的源拉取但外部仍可写源日志；未改重试/liveness/outbox 语义。
 
+#### 3.3.38 落地回填（2026-12-30，SC-HA 稳定接入网关）
+
+- `gateway --listen host:port --ha-dir DIR [--max-connections N]`：每 100ms 读共享 HA 租约 holder，对新连接代理到 active，双向非阻塞转发，每方向 1 MiB 高水位，holder 变化关闭现有连接；默认/上限 60 连接（poll 限制）；不解析 MFS/TLS/认证、不参与租约/元数据；门禁 `scripts/e2e-p161-sc-gateway.sh`（2 腿：经网关建题/列出；杀 active 后同一网关地址成功）；README 决策 249。**边界**：应用层稳定端点非 VIP；依赖共享 HA 目录；上游 connect 阻塞；租约变化断连、不重试/缓存；无跨网关 HA/配额。
+
+#### 3.3.39 落地回填（2026-12-30，`--ha-witness` 元数据多数派快照）
+
+- `--ha-witness` 下 `fenced_metadata_store` 先把 `encode_metadata_text` 快照原子写到各 witness `sc-metadata.json`，多数接受才写共享 `metadata.json`；不足报 `metadata not committed: only C of N witness copies accepted (quorum Q)`；`load` 采用多数持有且文本相同的最高版本快照（与本地版本比较）；`decode_metadata_text` 共用解析。门禁 `scripts/e2e-p162-ha-metadata-mirror.sh`（3 腿：三份一致；杀 active/删共享 metadata 后 standby 从多数快照恢复；2/3 成功、1/3 按名拒绝且不可见）；README 决策 250。**边界**：最新快照多数派非复制日志/共识，无 fsync/落后见证自动修复/leader epoch/线性一致读；仅 `--ha-witness`，共享目录仍为基准。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

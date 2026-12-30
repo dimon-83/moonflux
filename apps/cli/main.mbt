@@ -111,6 +111,9 @@ fn usage() -> Unit {
   println(
     "  state    migrate --from-topic A --to-topic B --remote SC [--dry-run]",
   )
+  println(
+    "  gateway  --listen host:port --ha-dir DIR [--max-connections N]  (stable TCP entry to the active SC; not a VIP)",
+  )
   println("  group    list|describe|commit --remote host:port ...")
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
@@ -267,6 +270,7 @@ fn main {
     text == "run" ||
     text == "spu" ||
     text == "sc" ||
+    text == "gateway" ||
     text == "cluster" ||
     text == "topic" ||
     text == "state" ||
@@ -309,6 +313,7 @@ fn main {
     "run" => cmd_run(rest)
     "spu" => cmd_spu(rest)
     "sc" => cmd_sc(rest)
+    "gateway" => cmd_gateway(rest)
     "cluster" => cmd_cluster(rest)
     "topic" => cmd_topic(rest)
     "state" => cmd_state(rest)

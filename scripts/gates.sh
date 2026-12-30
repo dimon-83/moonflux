@@ -587,6 +587,10 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p159-state-migrate.sh" scripts/e2e-p159-state-migrate.sh
   # credit=1 backpressure: a blocked sink must stop source pulls, not queue
   step "e2e-p160-credit-backpressure.sh" scripts/e2e-p160-credit-backpressure.sh
+  # stable SC endpoint: a gateway resolves the active HA control plane
+  step "e2e-p161-sc-gateway.sh" scripts/e2e-p161-sc-gateway.sh
+  # HA metadata majority: snapshots committed to witnesses before the local file
+  step "e2e-p162-ha-metadata-mirror.sh" scripts/e2e-p162-ha-metadata-mirror.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
