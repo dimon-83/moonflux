@@ -573,6 +573,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p152-ha-quorum-witness.sh" scripts/e2e-p152-ha-quorum-witness.sh
   # tenant topic quota: auth.json tenant max_topics caps declared topics by prefix
   step "e2e-p153-tenant-topic-quota.sh" scripts/e2e-p153-tenant-topic-quota.sh
+  # automatic scale-in: SC --auto-retire-target-spus retires surplus data nodes
+  step "e2e-p154-auto-scale-in.sh" scripts/e2e-p154-auto-scale-in.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -313,6 +313,11 @@
 - auth.json tenant 可选 `max_topics`（非负整数，0=不限；必须带 `topic_prefix`，否则启动按名拒绝）；`tenant_topic_caps` + `tenant_topic_cap` 读取。SC 与 serve 的 `CMD_TOPIC_CREATE` 在 `authorize_tenant_topic` 后经 `authorize_tenant_topic_quota` 统计已声明前缀内主题数，达到上限 code 10 `tenant <name> topic quota reached (max_topics=N); delete a topic in prefix <prefix> first` 并审计；删除释放、其他前缀/global root 不受影响；tenant-bound root 受限。
 - 门禁 `scripts/e2e-p153-tenant-topic-quota.sh`（3 腿）；README 决策 241。边界：仅显式 topic create，produce 自动建题不计入/不受限；删除才释放、alter 不改计数；重叠前缀按 starts_with 统计全部；不限制分区/复制因子/存储字节/cgroup；无存储隔离。
 
+#### 3.3.31 落地回填（2026-12-30，自动 scale-in）
+
+- `sc --auto-retire-target-spus N`（正整数，缺省关闭；0/非法启动按名拒绝）：活跃 SC 最多每秒检查在线 spu（排除 retiring/retired/draining），数量超过 N 时按副本数最少→leader 数最少→地址挑候选，调用 `retire_start` 安全预检后退役；日志 `auto-scale-in: retiring X to keep N active spu(s)`；预检失败静默重试。只缩容、不创建节点，复用退役状态机（leader drain + learner 迁移）。
+- 门禁 `scripts/e2e-p154-auto-scale-in.sh`（3 腿）；README 决策 242。边界：仅 scale-in、固定目标非负载驱动；不扩容/不创建或删除节点；目标需通过 `retire_start` 预检（RF 不满足时反复失败）；仅活跃 SC、计时不持久化、最多每秒一次；候选按副本/leader 数非租户/机架；不改 RF/键空间；无 epoch/quorum ack。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

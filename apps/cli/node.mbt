@@ -754,6 +754,12 @@ fn cmd_sc(argv : Array[String]) -> Unit {
     }
     None => 8
   }
+  // opt-in automatic scale-in: retire surplus online spus down to this count
+  // (never creates a node; each retirement uses the existing safe preflight)
+  let auto_retire_target_spus = match flags.get("auto-retire-target-spus") {
+    Some(text) => parse_positive(text, "auto-retire-target-spus")
+    None => 0
+  }
   let (host, port) = parse_listen_addr(addr)
   let listener = match @net.TcpListener::bind_listen(host, port) {
     Ok(l) => l
@@ -974,6 +980,7 @@ fn cmd_sc(argv : Array[String]) -> Unit {
   let mut last_auto_repair : Int64 = -1L
   let mut last_auto_balance : Int64 = -1L
   let mut last_auto_leader_balance : Int64 = -1L
+  let mut last_auto_retire_attempt : Int64 = -1L
   let mut last_role : LeaseRole? = None
   while true {
     // the lease is stepped BEFORE anything is served: a command must never
@@ -1088,6 +1095,66 @@ fn cmd_sc(argv : Array[String]) -> Unit {
           note(
             "auto-leader-balance: started \{started} leader move(s) (max \{auto_leader_balance_moves})",
           )
+        }
+      }
+    }
+    // opt-in automatic scale-in: while more active spus than the target are
+    // online, retire the least-loaded one through the same safe preflight as
+    // `cluster retire` (retiring/retired/draining nodes do not count). One
+    // attempt per second at most, so a topology that cannot retire yet does
+    // not hammer the preflight.
+    if auto_retire_target_spus > 0 {
+      let now_retire = now_ms()
+      if last_auto_retire_attempt < 0L ||
+        now_retire - last_auto_retire_attempt >= 1000L {
+        let online_spus : Array[String] = []
+        for node in table.snapshot() {
+          if node.role is Spu &&
+            !placement.is_retiring(node.address) &&
+            !placement.is_retired(node.address) &&
+            !placement.is_draining(node.address) {
+            online_spus.push(node.address)
+          }
+        }
+        if online_spus.length() > auto_retire_target_spus {
+          last_auto_retire_attempt = now_retire
+          let mut candidate = ""
+          let mut best_replicas = 0
+          let mut best_leaders = 0
+          for addr in online_spus {
+            let mut replicas = 0
+            let mut leaders = 0
+            for rs in placement.state.partitions {
+              if rs.replicas.contains(addr) {
+                replicas += 1
+                if rs.leader == addr {
+                  leaders += 1
+                }
+              }
+            }
+            if candidate.length() == 0 ||
+              replicas < best_replicas ||
+              (
+                replicas == best_replicas &&
+                (
+                  leaders < best_leaders ||
+                  (leaders == best_leaders && addr.compare(candidate) < 0)
+                )
+              ) {
+              candidate = addr
+              best_replicas = replicas
+              best_leaders = leaders
+            }
+          }
+          if candidate.length() > 0 {
+            match placement.retire_start(candidate, table) {
+              Ok(_) =>
+                note(
+                  "auto-scale-in: retiring \{candidate} to keep \{auto_retire_target_spus} active spu(s)",
+                )
+              Err(_) => ()
+            }
+          }
         }
       }
     }
