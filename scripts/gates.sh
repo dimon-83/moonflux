@@ -577,6 +577,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p154-auto-scale-in.sh" scripts/e2e-p154-auto-scale-in.sh
   # automatic scale-out hook: SC --auto-scale-min-spus calls an external provisioner
   step "e2e-p155-auto-scale-out-hook.sh" scripts/e2e-p155-auto-scale-out-hook.sh
+  # tenant partition quota: max_partitions caps create/alter totals by topic prefix
+  step "e2e-p156-tenant-partition-quota.sh" scripts/e2e-p156-tenant-partition-quota.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

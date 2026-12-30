@@ -293,6 +293,110 @@ fn authorize_tenant_topic_quota(
 }
 
 ///|
+/// The tenant total-partition quota. The store's existing declared partitions
+/// in the identity's topic_prefix are summed (subtracting the target topic's
+/// old count when it already exists, so topic alter is judged on the new
+/// total); requested is the topic's new total partition count. A positive
+/// max_partitions cap rejects with code 10 and an audit record. Topic deletion
+/// releases capacity; the count is always read from the declared store.
+fn authorize_tenant_partition_quota(
+  identity : @auth.Identity?,
+  data_dir : String,
+  topic : String,
+  requested : Int32,
+  store : MetadataStore,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  match identity {
+    None => Ok(())
+    Some(identity) =>
+      if identity.tenant_prefix.length() == 0 {
+        Ok(())
+      } else {
+        let cap = tenant_partition_cap(
+          data_dir,
+          identity.tenant,
+          identity.tenant_prefix,
+        )
+        if cap <= 0 {
+          Ok(())
+        } else {
+          let declared = match list_topics(store) {
+            Ok(topics) => topics
+            Err(_) => []
+          }
+          let mut total = 0
+          let mut existing = 0
+          for entry in declared {
+            if entry.name.starts_with(identity.tenant_prefix) {
+              total += entry.partitions
+              if entry.name == topic {
+                existing = entry.partitions
+              }
+            }
+          }
+          let proposed = total - existing + requested
+          if proposed > cap {
+            let message = "tenant \{identity.tenant} partition quota reached (max_partitions=\{cap}): \{proposed} would exceed it; delete a topic in prefix \{identity.tenant_prefix} first"
+            audit_deny(
+              data_dir,
+              identity.name,
+              @auth.role_name(identity.role),
+              cmd,
+              Some(topic),
+              message,
+            )
+            Err((@client.ERR_FORBIDDEN, message))
+          } else {
+            Ok(())
+          }
+        }
+      }
+  }
+}
+
+///|
+/// Topic creation's full tenant quota check: max_topics (existing count at
+/// cap) then max_partitions (requested partitions added to the prefix total).
+fn authorize_tenant_topic_creation(
+  identity : @auth.Identity?,
+  data_dir : String,
+  topic : String,
+  partitions : Int32,
+  store : MetadataStore,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  match authorize_tenant_topic_quota(identity, data_dir, topic, store, cmd) {
+    Err(e) => Err(e)
+    Ok(_) =>
+      authorize_tenant_partition_quota(
+        identity, data_dir, topic, partitions, store, cmd,
+      )
+  }
+}
+
+///|
+/// Topic alter's tenant check: the topic-prefix boundary, then the total
+/// partition quota on the new partition count (replacing the old count of the
+/// same topic in the prefix total).
+fn authorize_tenant_topic_change(
+  identity : @auth.Identity?,
+  data_dir : String,
+  topic : String,
+  partitions : Int32,
+  store : MetadataStore,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  match authorize_tenant_topic(identity, data_dir, topic, cmd) {
+    Err(e) => Err(e)
+    Ok(_) =>
+      authorize_tenant_partition_quota(
+        identity, data_dir, topic, partitions, store, cmd,
+      )
+  }
+}
+
+///|
 /// The tenant boundary for group member ids. Runs after the group-name check
 /// and before the group registry is touched. Empty member_prefix keeps the old
 /// shared namespace; non-empty requires every member id — join, heartbeat,

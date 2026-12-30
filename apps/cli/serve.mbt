@@ -1370,7 +1370,14 @@ fn dispatch_topic_command(
       Err(e) => return Err(e)
     }
     match
-      authorize_tenant_topic_quota(identity, data_dir, wire.name, store, cmd) {
+      authorize_tenant_topic_creation(
+        identity,
+        data_dir,
+        wire.name,
+        wire.partitions,
+        store,
+        cmd,
+      ) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }
@@ -1398,7 +1405,15 @@ fn dispatch_topic_command(
       Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
     }
   } else if cmd == @client.CMD_TOPIC_ALTER {
-    match authorize_tenant_topic(identity, data_dir, wire.name, cmd) {
+    match
+      authorize_tenant_topic_change(
+        identity,
+        data_dir,
+        wire.name,
+        wire.partitions,
+        store,
+        cmd,
+      ) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }

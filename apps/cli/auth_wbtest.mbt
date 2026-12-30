@@ -233,3 +233,36 @@ test "tenant max_topics parses with topic_prefix and requires one" {
       assert_true(e.contains("max_topics requires a non-empty topic_prefix"))
   }
 }
+
+///|
+test "tenant max_partitions parses with topic_prefix and requires one" {
+  let dir = auth_priority_dir("max-partitions")
+  let body = "{\"tenants\":{\"acme\":{\"topic_prefix\":\"acme-\",\"max_partitions\":3}},\"credentials\":[]}"
+  let _ = @fs.write_file(
+    "\{dir}/auth.json",
+    @utf8.encode(body[0:body.length()]),
+  )
+  match AuthConfig::load_result(dir) {
+    Ok(config) => {
+      assert_eq(config.tenant_partition_caps.length(), 1)
+      let (tenant, prefix, cap) = config.tenant_partition_caps[0]
+      assert_eq(tenant, "acme")
+      assert_eq(prefix, "acme-")
+      assert_eq(cap, 3)
+    }
+    Err(e) => abort("valid tenant max_partitions was rejected: \{e}")
+  }
+  let no_prefix = auth_priority_dir("max-partitions-no-prefix")
+  let no_prefix_body = "{\"tenants\":{\"acme\":{\"max_partitions\":1}},\"credentials\":[]}"
+  let _ = @fs.write_file(
+    "\{no_prefix}/auth.json",
+    @utf8.encode(no_prefix_body[0:no_prefix_body.length()]),
+  )
+  match AuthConfig::load_result(no_prefix) {
+    Ok(_) => abort("max_partitions without a topic_prefix was accepted")
+    Err(e) =>
+      assert_true(
+        e.contains("max_partitions requires a non-empty topic_prefix"),
+      )
+  }
+}

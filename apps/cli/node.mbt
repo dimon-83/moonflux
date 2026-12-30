@@ -1672,10 +1672,11 @@ fn dispatch_control_frame(
             Err(e) => Err(e)
             Ok(_) =>
               match
-                authorize_tenant_topic_quota(
+                authorize_tenant_topic_creation(
                   identity,
                   data_dir,
                   wire.name,
+                  wire.partitions,
                   store,
                   frame.cmd,
                 ) {
@@ -1765,10 +1766,12 @@ fn dispatch_control_frame(
       match @client.decode_wire_topic(frame.payload) {
         Ok(wire) =>
           match
-            authorize_tenant_topic(
+            authorize_tenant_topic_change(
               identity,
               data_dir,
               wire.name,
+              wire.partitions,
+              store,
               @client.CMD_TOPIC_ALTER,
             ) {
             Err(e) => Err(e)

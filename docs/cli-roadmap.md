@@ -323,6 +323,11 @@
 - `sc --auto-scale-min-spus N --scale-hook PATH`（正整数；两者必须成对，0/缺一启动拒绝）：活跃 SC 最多每秒统计在线 spu（排除 retiring/retired/draining），活跃数 < N 时用 `cli_spawn_to` 调用 `PATH scale-out <current> <N>`（stderr 到 `<data_dir>/scale-hook.log`，不等待/不读取退出码），日志 `auto-scale-out: asked ...`；SC 不创建节点，钩子负责启动并注册 spu；达到 N 后不再调用；默认关闭无新协议。
 - 门禁 `scripts/e2e-p155-auto-scale-out-hook.sh`（2 腿）；README 决策 243。边界：仅外部 provisioner 触发钩子；不等待/不跟踪钩子退出；钩子必须幂等/自限速/以相同 auth/地址启动并注册节点；最多每秒一次、低于 N 重复调用；固定 minimum 非负载驱动；不含 scale-in（决策 242）；计时不持久化、standby 不运行；无 quorum/epoch。
 
+#### 3.3.33 落地回填（2026-12-30，租户分区数量配额）
+
+- auth.json tenant 可选 `max_partitions`（非负整数，0=不限；必须带 `topic_prefix`，否则启动按名拒绝）；`tenant_partition_caps` + `tenant_partition_cap`。SC 与 serve 的 topic create/topic alter 经 `authorize_tenant_topic_creation`/`authorize_tenant_topic_change` 用 `authorize_tenant_partition_quota` 统计前缀内分区总数（alter 减旧计数加新总数），超限 code 10 并审计；删除释放、其他前缀/global root 不受限。
+- 门禁 `scripts/e2e-p156-tenant-partition-quota.sh`（3 腿）；README 决策 244。边界：仅显式声明主题，produce 自动建题不计入/不受限；删除才释放、alter 不能缩小；重叠前缀按 starts_with 统计全部；非每主题上限、非存储字节/cgroup/存储隔离；与 max_topics 独立、无跨 SC 独立计数。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；
