@@ -40,7 +40,10 @@ pub(all) struct Identity {
   /// optional tenant topic-prefix boundary (auth.json tenant `topic_prefix`).
   /// When non-empty this identity may only read/write topics whose names start
   /// with it; empty keeps the tenant as a quota-only grouping (the old
-  /// behaviour). Root and Node bypass it, like the rest of topic authorization.
+  /// behaviour). An unbound Root or Node bypasses it as infrastructure; a
+  /// tenant-bound Node is refused the cluster node commands entirely
+  /// (decision 234), and still obeys this prefix where topic authorization is
+  /// consulted.
   tenant_prefix : String
   /// optional tenant consumer-group boundary (auth.json tenant
   /// `group_prefix`). When non-empty this identity may only join, commit,
@@ -194,6 +197,48 @@ pub fn is_node_command(cmd : Int32) -> Bool {
 }
 
 ///|
+/// The Node-role commands that make a process part of the cluster data plane:
+/// registration and liveness, replication reads/acks/proofs, election
+/// confirmation, and the placement lookup. Worker beats and run reports are
+/// deliberately outside this set — a scoped worker still reports under its
+/// run prefix.
+pub fn is_cluster_node_infrastructure_command(cmd : Int32) -> Bool {
+  cmd == @client.CMD_REGISTER ||
+  cmd == @client.CMD_HEARTBEAT ||
+  cmd == @client.CMD_SYNC_FETCH ||
+  cmd == @client.CMD_SYNC_ACK ||
+  cmd == @client.CMD_SYNC_DIGEST ||
+  cmd == @client.CMD_SYNC_SURVIVOR ||
+  cmd == @client.CMD_CONFIRM ||
+  cmd == @client.CMD_LEADER
+}
+
+///|
+/// Whether this identity may issue a cluster node infrastructure command. A
+/// tenant-bound credential is not a cluster-wide data node: tenant prefixes
+/// bound topics/groups/runs, and a credential that could register, replicate
+/// any topic, forge SYNC_ACK or confirm an election would bypass that boundary.
+/// Every tenant-bound credential is refused the registration/heartbeat,
+/// replication, proof and confirm commands; only the read-only LEADER lookup
+/// remains available to a non-Node tenant-bound credential (a tenant operator
+/// still asks where its partition leads). A tenant-bound Node loses LEADER too,
+/// because it must not act as a data node at all. An unbound credential remains
+/// the infrastructure identity.
+pub fn tenant_bound_may_issue_node_infrastructure(
+  identity : Identity,
+  cmd : Int32,
+) -> Bool {
+  if identity.tenant.length() == 0 ||
+    !is_cluster_node_infrastructure_command(cmd) {
+    true
+  } else if cmd == @client.CMD_LEADER {
+    !(identity.role is Node)
+  } else {
+    false
+  }
+}
+
+///|
 /// One binding: a name, the secret it presents, and what it becomes.
 #derive(Debug, Eq, Show)
 pub(all) struct Credential {
@@ -330,6 +375,11 @@ pub fn authorize_topic(
   write~ : Bool,
 ) -> Result[Unit, String] {
   if identity.role is Node {
+    if !tenant_allows_topic(identity, topic) {
+      return Err(
+        "\{identity.name} (node) may not \{if write { "write" } else { "read" }} topic \{topic}: it is outside tenant \{identity.tenant} (topic prefix \{identity.tenant_prefix})",
+      )
+    }
     return Ok(())
   }
   let verb = if write { "write" } else { "read" }

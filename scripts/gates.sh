@@ -557,6 +557,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p144-move-leader.sh" scripts/e2e-p144-move-leader.sh
   # automatic leader balance: --leaders moves leadership by leader count
   step "e2e-p145-leader-balance.sh" scripts/e2e-p145-leader-balance.sh
+  # tenant-bound Node is not a cluster data node (infrastructure commands refused)
+  step "e2e-p146-tenant-node-infra.sh" scripts/e2e-p146-tenant-node-infra.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

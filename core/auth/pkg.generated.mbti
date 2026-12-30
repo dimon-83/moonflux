@@ -12,6 +12,8 @@ pub fn authorize_topic(Identity, String, write~ : Bool) -> Result[Unit, String]
 
 pub fn constant_time_eq(String, String) -> Bool
 
+pub fn is_cluster_node_infrastructure_command(Int32) -> Bool
+
 pub fn is_node_command(Int32) -> Bool
 
 pub fn parse_role(String) -> Result[Role, String]
@@ -25,6 +27,8 @@ pub fn tenant_allows_group(Identity, String) -> Bool
 pub fn tenant_allows_run(Identity, String) -> Bool
 
 pub fn tenant_allows_topic(Identity, String) -> Bool
+
+pub fn tenant_bound_may_issue_node_infrastructure(Identity, Int32) -> Bool
 
 // Errors
 

@@ -534,6 +534,37 @@ fn authorize_global_cluster_infra(
 }
 
 ///|
+/// A tenant-bound Node credential is not a cluster-wide data node. Refuse the
+/// Node infrastructure commands (register/heartbeat, replication fetch/ack and
+/// proofs, confirm, leader lookup) by name; worker beats and run reports stay
+/// governed by their own checks. The decision is made before any payload is
+/// parsed, and is audited without credentials.
+fn authorize_cluster_node_identity(
+  identity : @auth.Identity?,
+  data_dir : String,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  match identity {
+    None => Ok(())
+    Some(identity) =>
+      if @auth.tenant_bound_may_issue_node_infrastructure(identity, cmd) {
+        Ok(())
+      } else {
+        let message = "\{identity.name} (\{@auth.role_name(identity.role)}) is bound to tenant \{identity.tenant} and may not issue cluster node infrastructure command \{cmd}; cluster data nodes and replication must use an unbound Node credential"
+        audit_deny(
+          data_dir,
+          identity.name,
+          @auth.role_name(identity.role),
+          cmd,
+          None,
+          message,
+        )
+        Err((@client.ERR_FORBIDDEN, message))
+      }
+  }
+}
+
+///|
 /// The topic-level authorization for data commands (P21): the role
 /// table ran first (the dispatcher's pre-parse gate); this is the
 /// narrower per-topic question. A denial is audited here — once, with

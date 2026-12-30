@@ -237,6 +237,25 @@ test "authorize_topic: nodes and root are infrastructure, not tenants" {
     high_priority: false,
   }
   assert_true(@auth.authorize_topic(node, "anything", write=true) is Ok(_))
+  // a tenant-bound Node does not inherit that infrastructure bypass
+  let scoped_node = @auth.Identity::{
+    name: "nodeacme",
+    role: Node,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    group_prefix: "",
+    run_prefix: "",
+    high_priority: false,
+  }
+  assert_true(
+    @auth.authorize_topic(scoped_node, "acme-orders", write=true) is Ok(_),
+  )
+  assert_true(
+    @auth.authorize_topic(scoped_node, "beta-orders", write=false) is Err(_),
+  )
   let root = @auth.Identity::{
     name: "root",
     role: Root,
@@ -338,7 +357,8 @@ test "a tenant topic prefix is a data-plane boundary, and grants still narrow" {
     @auth.authorize_topic(quota_only, "anything", write=true) is Ok(_),
   )
   // A root credential BOUND to a tenant is still inside that tenant; only
-  // Node (infrastructure) and a root without a tenant are global.
+  // an unbound Node and a root without a tenant are global; a tenant-bound
+  // Node no longer inherits the infrastructure bypass.
   let root = @auth.Identity::{
     name: "root",
     role: Root,
@@ -368,7 +388,11 @@ test "a tenant topic prefix is a data-plane boundary, and grants still narrow" {
     run_prefix: "",
     high_priority: false,
   }
-  assert_true(@auth.authorize_topic(node, "beta-orders", write=true) is Ok(_))
+  assert_true(@auth.authorize_topic(node, "acme-orders", write=true) is Ok(_))
+  match @auth.authorize_topic(node, "beta-orders", write=true) {
+    Err(e) => assert_true(e.contains("outside tenant"))
+    Ok(_) => abort("a tenant-bound Node credential crossed its topic prefix")
+  }
 }
 
 ///|
@@ -470,4 +494,129 @@ test "a tenant run prefix bounds run and task names" {
     high_priority: false,
   }
   assert_true(@auth.tenant_allows_run(legacy, "anything"))
+}
+
+///|
+test "a tenant-bound Node cannot issue cluster node infrastructure commands" {
+  let scoped = @auth.Identity::{
+    name: "nodeacme",
+    role: Node,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    group_prefix: "",
+    run_prefix: "acme-",
+    high_priority: false,
+  }
+  for
+    cmd in [
+      @client.CMD_REGISTER,
+      @client.CMD_HEARTBEAT,
+      @client.CMD_LEADER,
+      @client.CMD_SYNC_FETCH,
+      @client.CMD_SYNC_ACK,
+      @client.CMD_SYNC_DIGEST,
+      @client.CMD_SYNC_SURVIVOR,
+      @client.CMD_CONFIRM,
+    ] {
+    assert_true(@auth.is_cluster_node_infrastructure_command(cmd))
+    assert_true(!@auth.tenant_bound_may_issue_node_infrastructure(scoped, cmd))
+  }
+  // worker/report commands are outside the infrastructure boundary
+  assert_true(
+    @auth.tenant_bound_may_issue_node_infrastructure(
+      scoped,
+      @client.CMD_WORKER_HEARTBEAT,
+    ),
+  )
+  assert_true(
+    @auth.tenant_bound_may_issue_node_infrastructure(
+      scoped,
+      @client.CMD_RUN_REPORT,
+    ),
+  )
+  assert_true(
+    !@auth.is_cluster_node_infrastructure_command(@client.CMD_WORKER_HEARTBEAT),
+  )
+  // an unbound Node credential remains the cluster infrastructure identity
+  let global = @auth.Identity::{
+    name: "nodeglobal",
+    role: Node,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "",
+    tenant_prefix: "",
+    group_prefix: "",
+    run_prefix: "",
+    high_priority: false,
+  }
+  for
+    cmd in [
+      @client.CMD_REGISTER,
+      @client.CMD_HEARTBEAT,
+      @client.CMD_LEADER,
+      @client.CMD_SYNC_FETCH,
+      @client.CMD_SYNC_ACK,
+      @client.CMD_SYNC_DIGEST,
+      @client.CMD_SYNC_SURVIVOR,
+      @client.CMD_CONFIRM,
+    ] {
+    assert_true(@auth.tenant_bound_may_issue_node_infrastructure(global, cmd))
+  }
+}
+
+///|
+test "a tenant-bound Root cannot forge node infrastructure, but may still ask for leaders" {
+  let root = @auth.Identity::{
+    name: "rootacme",
+    role: Root,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    group_prefix: "",
+    run_prefix: "acme-",
+    high_priority: false,
+  }
+  for
+    cmd in [
+      @client.CMD_REGISTER,
+      @client.CMD_HEARTBEAT,
+      @client.CMD_SYNC_FETCH,
+      @client.CMD_SYNC_ACK,
+      @client.CMD_SYNC_DIGEST,
+      @client.CMD_SYNC_SURVIVOR,
+      @client.CMD_CONFIRM,
+    ] {
+    assert_true(!@auth.tenant_bound_may_issue_node_infrastructure(root, cmd))
+  }
+  // the read-only leader lookup is still available to a tenant-bound operator
+  assert_true(
+    @auth.tenant_bound_may_issue_node_infrastructure(root, @client.CMD_LEADER),
+  )
+  assert_true(
+    @auth.tenant_bound_may_issue_node_infrastructure(
+      root,
+      @client.CMD_RUN_REPORT,
+    ),
+  )
+  let writer = @auth.Identity::{
+    name: "alice",
+    role: ReadWrite,
+    grants: [],
+    max_rps: 0,
+    max_connections: 0,
+    tenant: "acme",
+    tenant_prefix: "acme-",
+    group_prefix: "",
+    run_prefix: "acme-",
+    high_priority: false,
+  }
+  assert_true(
+    @auth.tenant_bound_may_issue_node_infrastructure(writer, @client.CMD_LEADER),
+  )
 }

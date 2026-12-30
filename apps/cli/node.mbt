@@ -1289,6 +1289,13 @@ fn dispatch_control_frame(
       }
     None => ()
   }
+  // Tenant-bound Node credentials are not cluster-wide data nodes: refuse the
+  // node infrastructure commands before any payload is parsed.
+  match authorize_cluster_node_identity(identity, data_dir, frame.cmd) {
+    Err((code, message)) =>
+      return (@client.CMD_ERR, @client.encode_error(code, message))
+    Ok(_) => ()
+  }
   // The cluster task-set document is global. Check its three commands before
   // any arm parses a payload or reads the asset.
   let global_task_set_action = match frame.cmd {
@@ -4499,6 +4506,11 @@ fn dispatch_data_frame(
         )
       }
     None => ()
+  }
+  match authorize_cluster_node_identity(identity, data_dir, frame.cmd) {
+    Err((code, message)) =>
+      return (@client.CMD_ERR, @client.encode_error(code, message))
+    Ok(_) => ()
   }
   match frame.cmd {
     @client.CMD_HELLO => {

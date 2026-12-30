@@ -270,6 +270,12 @@
 - `LeaderMove.auto` 持久化：dry-run 不启动、start 标记 auto、status 统计 auto、cancel 全有/全无（任一 auto move 提名在途则拒绝；只撤 auto，保留手动 move-leader）；wait 轮询 auto pending=0（20 秒上限）。与 `--auto`/`--to` 互斥；--leaders 与 --auto follower 平衡是两个独立命令。
 - 门禁 `scripts/e2e-p145-leader-balance.sh`（4 腿）；README 决策 233。边界：手动触发；只在现有副本间移动 leader；不搬数据/副本；不自动扩缩容/节点替换；旧 leader 先退位→target 当选的视图空窗；无 leader epoch/quorum ack/零停机；status/cancel 只涉及 leader-balance 的 auto move；提名在途不可取消；离线 leader 槽计数静态；无按机架/权重/字节加权。
 
+#### 3.3.23 落地回填（2026-12-30，节点基础设施的租户围栏）
+
+- `core/auth`：`is_cluster_node_infrastructure_command` 与 `tenant_bound_may_issue_node_infrastructure`——任何带 tenant 的凭据不得 REGISTER/HEARTBEAT/SYNC_FETCH/SYNC_ACK/SYNC_DIGEST/SYNC_SURVIVOR/CONFIRM；tenant-bound Node 也不得 LEADER，tenant-bound Root/ReadWrite 保留只读 LEADER；未绑定 Node/Root 保持基础设施；`authorize_topic` 对 tenant-bound Node 强制 topic_prefix。
+- SC 控制分发与 spu 数据分发在角色表后、解析前调用 `authorize_cluster_node_identity`（code 10，审计）；worker heartbeat/run report 与全局资产 fetch 仍走各自既有规则。
+- 门禁 `scripts/e2e-p146-tenant-node-infra.sh`（3 腿）；README 决策 234。边界：不做按租户节点分配；数据节点必须使用未绑定 tenant 的 Node 凭据；tenant-bound Node 仍可 worker/run report（受 run_prefix 约束）；升级前用 tenant-bound Node 注册的节点需改用未绑定凭据。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；
