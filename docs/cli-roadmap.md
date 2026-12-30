@@ -262,7 +262,7 @@
 
 - `cluster move-leader --topic T [--partition P] --to ADDR [--wait|--status|--cancel] --remote SC`（Root-only `CMD_MOVE_LEADER=51`）：只把一个分区的 leader 换到指定且按 LRS 已追平的副本，副本集合不变。旧 leader 先在视图中隐藏，两次心跳证明后退位，再提名 target；确认后完成。预检拒绝当前 leader、未注册/非副本、draining/retiring/retired、已有迁移/待提名/进行中的 leader move；与 replica migration、自动平衡、退役和 drain 的互斥/跳过规则见决策 232。
 - `--status` 显示 active/leader/target；`--wait` 轮询到 inactive 且要求最终 leader=target（20 秒上限）；`--cancel` 只在提名前可用；`leader_moves` 持久化但心跳证明重启后重置。
-- 门禁 `scripts/e2e-p144-move-leader.sh`（3 腿）；README 决策 232。边界：手动单分区；自动 leader 分布均衡由下方 3.3.22 提供；target 必须为副本且已追平；旧 leader 先退位再提名 target，存在短暂无 leader 视图窗；无 leader epoch/quorum ack；提名后不可取消；`--wait` 20 秒。
+- 门禁 `scripts/e2e-p144-move-leader.sh`（3 腿）；README 决策 232。边界：手动单分区；自动 leader 分布均衡由下方 3.3.22 及决策 239 的周期节拍提供；target 必须为副本且已追平；旧 leader 先退位再提名 target，存在短暂无 leader 视图窗；无 leader epoch/quorum ack；提名后不可取消；`--wait` 20 秒。
 
 #### 3.3.22 落地回填（2026-12-30，自动 leader 分布均衡）
 
@@ -297,6 +297,11 @@
 
 - `sc --auto-follower-balance-ms N`（正整数，缺省关闭）与 `--auto-follower-balance-max-moves M`（1..1024，缺省 8）：活跃 SC 的 housekeeping 每 N ms 调用与手动 `--auto` 相同的 `start_balance(table,"",M)`，只搬 follower、leader 不动、每轮最多 M 个，日志 `auto-follower-balance: started N learner migration(s) (max M)`。复用 `auto:true` 迁移与 learner/tick，重启可续、standby 不跑；没有新协议。
 - 门禁 `scripts/e2e-p150-auto-follower-balance.sh`（2 腿）；README 决策 238。边界：opt-in、仅活跃 SC、计时不持久化、每轮最多 M；只 follower 不平衡 leader；不搬字节/键空间；与 auto-repair 独立；手动 cancel 后节拍仍开可能重新规划；无自动扩缩容/节点替换。
+
+#### 3.3.28 落地回填（2026-12-30，周期自动 leader 均衡）
+
+- `sc --auto-leader-balance-ms N`（正整数，缺省关闭）与 `--auto-leader-balance-max-moves M`（1..1024，缺省 8）：活跃 SC 的 housekeeping 每 N ms 调用同手动 `--leaders` 的 `start_leader_balance(table,"",M)`；只移 leader、不改副本集/数据、每轮最多 M 个，日志 `auto-leader-balance: started N leader move(s) (max M)`；复用 `LeaderMove.auto` 持久化、重启 beats 重置、standby 不跑；无新协议。
+- 门禁 `scripts/e2e-p151-auto-leader-balance.sh`（2 腿）；README 决策 239。边界：opt-in、仅活跃 SC、间隔与证明不持久化、每轮最多 M；只现有副本间移 leader；旧 leader 退位→target 当选空窗、无 epoch/quorum/零停机；手动 cancel 后节拍仍开可能重新规划；与 follower 均衡/repair 独立；不自动扩缩容/节点替换；无按机架/权重/字节加权。
 
 ### 3.4 P4（全平台体验）
 

@@ -738,6 +738,22 @@ fn cmd_sc(argv : Array[String]) -> Unit {
     }
     None => 8
   }
+  // opt-in periodic leader balance (never changes replica sets; absent = off)
+  let auto_leader_balance_ms = match flags.get("auto-leader-balance-ms") {
+    Some(text) => parse_positive(text, "auto-leader-balance-ms")
+    None => 0
+  }
+  let auto_leader_balance_moves = match
+    flags.get("auto-leader-balance-max-moves") {
+    Some(text) => {
+      let value = parse_positive(text, "auto-leader-balance-max-moves")
+      if value > 1024 {
+        fail("--auto-leader-balance-max-moves must be at most 1024")
+      }
+      value
+    }
+    None => 8
+  }
   let (host, port) = parse_listen_addr(addr)
   let listener = match @net.TcpListener::bind_listen(host, port) {
     Ok(l) => l
@@ -927,6 +943,7 @@ fn cmd_sc(argv : Array[String]) -> Unit {
   let mut last_rotation : Int64 = -1L
   let mut last_auto_repair : Int64 = -1L
   let mut last_auto_balance : Int64 = -1L
+  let mut last_auto_leader_balance : Int64 = -1L
   let mut last_role : LeaseRole? = None
   while true {
     // the lease is stepped BEFORE anything is served: a command must never
@@ -1023,6 +1040,23 @@ fn cmd_sc(argv : Array[String]) -> Unit {
         if started > 0 {
           note(
             "auto-follower-balance: started \{started} learner migration(s) (max \{auto_balance_moves})",
+          )
+        }
+      }
+    }
+    // opt-in periodic leader balance: move leadership among existing replicas
+    // by leader count; the replica sets and data never move.
+    if auto_leader_balance_ms > 0 {
+      let now_auto = now_ms()
+      if last_auto_leader_balance < 0L ||
+        now_auto - last_auto_leader_balance >= auto_leader_balance_ms.to_int64() {
+        last_auto_leader_balance = now_auto
+        let (started, _plan) = placement.start_leader_balance(
+          table, "", auto_leader_balance_moves,
+        )
+        if started > 0 {
+          note(
+            "auto-leader-balance: started \{started} leader move(s) (max \{auto_leader_balance_moves})",
           )
         }
       }
