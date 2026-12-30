@@ -185,6 +185,8 @@ pub fn is_node_command(cmd : Int32) -> Bool {
   cmd == @client.CMD_SYNC_FETCH ||
   cmd == @client.CMD_SYNC_ACK ||
   cmd == @client.CMD_SYNC_DIGEST ||
+  // compaction-aware record-level prefix proof (wave 2): peers only
+  cmd == @client.CMD_SYNC_SURVIVOR ||
   cmd == @client.CMD_CONFIRM ||
   cmd == @client.CMD_LEADER ||
   cmd == @client.CMD_CLUSTER_PIPELINE_FETCH ||

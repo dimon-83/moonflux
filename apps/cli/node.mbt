@@ -1961,6 +1961,28 @@ struct PartitionHost {
   /// SYNC_ACK (an older leader rejects unknown trailing bytes after the
   /// anchor).
   mut peer_supports_chain : Bool
+  /// Compaction-aware record-level prefix proof cache (wave 2): digests over
+  /// the *surviving* records from `survivor_first` up to `survivor_upto`.
+  /// `survivor_sealed_sig` signatures the sealed segments: compaction and
+  /// retention only rewrite those, so an unchanged signature keeps the cached
+  /// prefix valid (appends to the active segment do not move it).
+  mut survivor_valid : Bool
+  mut survivor_first : Int64
+  mut survivor_upto : Int64
+  mut survivor_content : UInt32
+  mut survivor_offsets : UInt32
+  mut survivor_count : Int64
+  mut survivor_sealed_sig : UInt32
+  /// CMD_SYNC_SURVIVOR capability of the current leader: -1 = not tried yet,
+  /// 0 = refused (older leader), 1 = answered a survivor probe.
+  mut peer_supports_survivor : Int32
+  /// Says the "survivor proof accepted" line once per successful proof run.
+  mut survivor_proven : Bool
+  /// LEO at which a survivor mismatch was seen beyond the committed prefix.
+  /// While the follower still holds exactly this LEO the probe yields its
+  /// rounds to the record-level walk, which localizes and repairs the
+  /// divergence; once the LEO moves the proof is asked again.
+  mut survivor_mismatch_leo : Int64
   /// F4 digest-probe capability of the current leader: 0 = not tried yet,
   /// 1 = answered a digest request, -1 = refused it (older leader). The
   /// record-level probe is the fallback whenever this is not 1.
@@ -2025,6 +2047,16 @@ fn PartitionHost::new(
     chain_digest: 0U,
     chain_points: [],
     peer_supports_chain: false,
+    survivor_valid: false,
+    survivor_first: 0L,
+    survivor_upto: 0L,
+    survivor_content: 0U,
+    survivor_offsets: 0U,
+    survivor_count: 0L,
+    survivor_sealed_sig: 0U,
+    peer_supports_survivor: -1,
+    survivor_proven: false,
+    survivor_mismatch_leo: -1L,
     digest_probe: 0,
     digest_next_try: 0,
     locate_active: false,
@@ -2237,6 +2269,128 @@ fn PartitionHost::chain_digest_at(
 }
 
 ///|
+/// The signature of this log's sealed segments: compaction and retention only
+/// rewrite sealed segments (the active segment is append-only), so a cached
+/// record-level prefix stays valid until this signature moves.
+fn sealed_segments_signature(log : @log.SegmentedLog) -> UInt32 {
+  let summaries = log.segment_summaries()
+  let buf = @buffer.Buffer::Buffer()
+  for i, summary in summaries {
+    if i + 1 == summaries.length() {
+      break
+    }
+    buf.write_int64_be(summary.base)
+    buf.write_int64_be(summary.records)
+    buf.write_uint_be(summary.bytes.reinterpret_as_uint())
+  }
+  @codec.crc32c(buf.to_bytes())
+}
+
+///|
+/// The compaction-aware record-level prefix proof at `target` (the surviving
+/// records with offset < target). The cache advances only across whole frames;
+/// a target inside a frame is answered without mutating the cache. `None`
+/// means the proof cannot be built here: the offset is past this log's end or
+/// a read failed. Callers fall back — never read this as a divergence.
+fn PartitionHost::survivor_proof_at(
+  self : PartitionHost,
+  log : @log.SegmentedLog,
+  target : Int64,
+) -> @client.SurvivorProof? {
+  let first = log.first_offset()
+  let sig = sealed_segments_signature(log)
+  if !(self.survivor_valid &&
+    self.survivor_first == first &&
+    self.survivor_sealed_sig == sig &&
+    target >= self.survivor_upto) {
+    self.survivor_valid = true
+    self.survivor_first = first
+    self.survivor_upto = first
+    self.survivor_content = 0U
+    self.survivor_offsets = 0U
+    self.survivor_count = 0L
+    self.survivor_sealed_sig = sig
+  }
+  let mut content = self.survivor_content
+  let mut offsets = self.survivor_offsets
+  let mut count = self.survivor_count
+  let mut upto = self.survivor_upto
+  while upto < target {
+    let window = match
+      log.read_raw_bounded(upto, 512, @protocol.MAX_BATCH_BYTES) {
+      Ok(window) => window
+      Err(_) => return None
+    }
+    if window.record_count == 0 {
+      return None
+    }
+    let reader = @codec.Reader::new(window.bytes)
+    let mut progressed = false
+    let mut stop = false
+    while reader.remaining() > 0 {
+      let batch = match @protocol.decode_frame(reader) {
+        Ok(batch) => batch
+        Err(_) => return None
+      }
+      if batch.base_offset >= target {
+        stop = true
+        break
+      }
+      let frame_end = batch.base_offset + batch.records.length().to_int64()
+      if frame_end <= target {
+        for i, record in batch.records {
+          let (next_content, next_offsets) = @protocol.survivor_digest_step(
+            content,
+            offsets,
+            batch.base_offset + i.to_int64(),
+            record,
+          )
+          content = next_content
+          offsets = next_offsets
+          count += 1L
+        }
+        upto = frame_end
+        progressed = true
+      } else {
+        for i, record in batch.records {
+          let offset = batch.base_offset + i.to_int64()
+          if offset < target {
+            let (next_content, next_offsets) = @protocol.survivor_digest_step(
+              content, offsets, offset, record,
+            )
+            content = next_content
+            offsets = next_offsets
+            count += 1L
+          }
+        }
+        return Some(@client.SurvivorProof::{
+          first_offset: self.survivor_first,
+          count,
+          offsets_digest: offsets,
+          content_digest: content,
+        })
+      }
+    }
+    if stop {
+      break
+    }
+    if !progressed {
+      return None
+    }
+  }
+  self.survivor_upto = upto
+  self.survivor_content = content
+  self.survivor_offsets = offsets
+  self.survivor_count = count
+  Some(@client.SurvivorProof::{
+    first_offset: self.survivor_first,
+    count,
+    offsets_digest: offsets,
+    content_digest: content,
+  })
+}
+
+///|
 /// Fills the content-anchor cache from the log's last frame when unknown
 /// (process start, or after a truncation changed the tail). Reads only the
 /// last segment.
@@ -2278,6 +2432,12 @@ fn PartitionHost::adopt_view(
     self.digest_probe = 0
     self.digest_next_try = 0
     self.locate_active = false
+    // A different peer may not speak the survivor proof at all. Forget the
+    // old leader's capability before the next ACK, so a new follower never
+    // appends a section an older leader's strict decoder would refuse.
+    self.peer_supports_survivor = -1
+    self.survivor_mismatch_leo = -1L
+    self.survivor_proven = false
   }
   self.replicas = view.replicas
   self.nominated = view.nominated
@@ -2414,6 +2574,87 @@ fn PartitionHost::probe_digest(
 }
 
 ///|
+/// Compaction-aware record-level probe (wave 2): ask the leader for its
+/// survivor proof at this follower's LEO and compare. When both logs kept the
+/// same surviving records at the same offsets the whole readable prefix is
+/// proven in one call even after compaction removed records (a frame-byte
+/// chain cannot build across holes). A legitimate difference in what each side
+/// has compacted is "not comparable" and falls back to the record probe; equal
+/// sets with different content are a real divergence: inside the committed
+/// prefix it fails closed (G5), otherwise the record probe still localizes it.
+fn PartitionHost::probe_survivor(
+  self : PartitionHost,
+  pump : () -> Unit,
+  link : SyncLink,
+  log : @log.SegmentedLog,
+  my_leo : Int64,
+) -> Int32 {
+  if self.peer_supports_survivor == 0 || my_leo == self.survivor_mismatch_leo {
+    // The record-level walk owns the probe rounds while this LEO is known to
+    // differ; a moved LEO asks the proof again.
+    return 0
+  }
+  let local = match self.survivor_proof_at(log, my_leo) {
+    Some(proof) => proof
+    None => return 0
+  }
+  let response = match
+    sync_survivor(pump, link, self.topic, self.partition, my_leo) {
+    Ok(response) => response
+    Err(e) => {
+      if e.starts_with("rejected (code ") {
+        self.peer_supports_survivor = 0
+        note(
+          "survivor proof probe unavailable at \{self.leader_addr} (\{e}); \{self.label()} falls back to the record-level probe",
+        )
+        return 1
+      }
+      link.close()
+      self.sync = None
+      return 1
+    }
+  }
+  self.peer_supports_survivor = 1
+  if !response.available {
+    return 1
+  }
+  match @client.compare_survivor_proofs(local, response.proof) {
+    Proven => {
+      self.survivor_mismatch_leo = -1L
+      if !self.survivor_proven {
+        self.survivor_proven = true
+        note(
+          "survivor proof accepted for \{self.label()} at leo \{my_leo}: the surviving record set matches the leader across compaction",
+        )
+      }
+    }
+    NotComparable => {
+      // Legitimate: the two logs compacted different record sets. The
+      // frame-level/record-level probes remain the fallback; never divergence.
+      self.survivor_mismatch_leo = -1L
+      self.survivor_proven = false
+    }
+    Diverged => {
+      self.survivor_proven = false
+      if my_leo <= self.committed_from_leader {
+        self.committed_divergence = true
+        self.last_acked = -1L
+        note(
+          "committed divergence: \{self.label()} surviving records differ from the leader below the committed prefix (hw \{self.committed_from_leader}); refusing automatic rollback and committed reads until operator recovery",
+        )
+        self.send_ack(pump, link, log)
+      } else {
+        self.survivor_mismatch_leo = my_leo
+        note(
+          "survivor proof mismatch: \{self.label()} surviving records differ from the leader at leo \{my_leo} beyond the committed prefix; the record-level probe localizes it",
+        )
+      }
+    }
+  }
+  1
+}
+
+///|
 /// F4: one step of the binary localization. Boundary 0 is `locate_first`
 /// (the empty prefix); boundary i is the end of `chain_points[i-1]`. `lo` is
 /// known common, `hi` known divergent; converge to `hi - lo == 1`, whose
@@ -2469,6 +2710,7 @@ fn PartitionHost::locate_step(
         self.chain_upto = 0L
         self.chain_digest = 0U
         self.chain_points = []
+        self.survivor_valid = false
         note(
           "divergent prefix: rolled back \{self.label()} from \{before} to \{base} (dropped \{report.dropped_records} records, \{report.dropped_bytes} bytes; first mismatch at frame base \{base}; prefix digest localization, \{probes} probe(s))",
         )
@@ -2639,6 +2881,7 @@ fn PartitionHost::verify_prefix_once(
       self.chain_upto = 0L
       self.chain_digest = 0U
       self.chain_points = []
+      self.survivor_valid = false
       note(
         "divergent prefix: rolled back \{self.label()} from \{my_leo} to \{base} (dropped \{report.dropped_records} records, \{report.dropped_bytes} bytes; first mismatch at frame base \{base})",
       )
@@ -2722,12 +2965,18 @@ fn PartitionHost::replicate_once(
     return
   }
   if my_leo > 0L && self.ticks % VERIFY_EVERY == 0 {
-    if self.digest_probe >= 0 &&
+    let chain_probe_spent = if self.digest_probe >= 0 &&
       self.peer_supports_chain &&
       self.ticks >= self.digest_next_try {
-      if self.probe_digest(pump, link, log, my_leo) != 0 {
-        return
-      }
+      self.probe_digest(pump, link, log, my_leo) != 0
+    } else {
+      false
+    }
+    if chain_probe_spent {
+      return
+    }
+    if self.probe_survivor(pump, link, log, my_leo) != 0 {
+      return
     }
     self.verify_prefix_once(pump, link, log, my_leo)
     return
@@ -2785,6 +3034,7 @@ fn PartitionHost::replicate_once(
         self.chain_upto = 0L
         self.chain_digest = 0U
         self.chain_points = []
+        self.survivor_valid = false
         note(
           "divergent tail: truncated \{self.label()} from \{my_leo} to \{window.log_end_offset} (dropped \{report.dropped_records} records, \{report.dropped_bytes} bytes)",
         )
@@ -2857,6 +3107,19 @@ fn PartitionHost::send_ack(
     Some(digest) => digest
     None => 0U
   }
+  // Wave 2: when the leader answered a survivor probe, carry the record-level
+  // prefix proof too. It survives compaction holes the frame-byte chain cannot
+  // cross; the leader compares it before counting this LEO.
+  let survivor_proof = if has_anchor && self.peer_supports_survivor == 1 {
+    self.survivor_proof_at(log, acked)
+  } else {
+    None
+  }
+  let has_survivor = survivor_proof is Some(_)
+  let survivor = match survivor_proof {
+    Some(proof) => proof
+    None => @client.survivor_proof_empty()
+  }
   match
     sync_ack(
       pump,
@@ -2873,6 +3136,8 @@ fn PartitionHost::send_ack(
       self.chain_first,
       chain_digest_value,
       self.committed_divergence,
+      has_survivor,
+      survivor,
     ) {
     Ok(_) => {
       self.last_acked = acked
@@ -2985,6 +3250,34 @@ fn sync_digest(
 }
 
 ///|
+/// Wave 2: asks the leader for its compaction-aware record-level prefix proof
+/// at one offset. Rides the sync link and the same one-call-per-tick budget as
+/// the pull; an older leader refuses the unknown command and the caller falls
+/// back to the frame/record probes.
+fn sync_survivor(
+  pump : () -> Unit,
+  link : SyncLink,
+  topic : String,
+  partition : Int32,
+  offset : Int64,
+) -> Result[@client.SyncSurvivorResponse, String] {
+  let payload = match
+    link.call(
+      pump,
+      @client.CMD_SYNC_SURVIVOR,
+      @client.encode_sync_survivor_request(
+        @client.PartitionRef::{ topic, partition, },
+        offset,
+      ),
+      PEER_CALL_TIMEOUT_MS,
+    ) {
+    Ok(payload) => payload
+    Err(e) => return Err(e)
+  }
+  @client.decode_sync_survivor_response(payload)
+}
+
+///|
 /// Reports this node's log end to its leader and returns the leader's
 /// watermarks.
 fn sync_ack(
@@ -3002,6 +3295,8 @@ fn sync_ack(
   chain_first_offset : Int64,
   chain_digest : UInt32,
   committed_divergence : Bool,
+  has_survivor : Bool,
+  survivor : @client.SurvivorProof,
 ) -> Result[(Int64, Int64), String] {
   let ack = @client.SyncAck::{
     partition: @client.PartitionRef::{ topic, partition, },
@@ -3015,6 +3310,8 @@ fn sync_ack(
     chain_first_offset,
     chain_digest,
     committed_divergence,
+    has_survivor,
+    survivor,
   }
   let payload = match
     link.call(
@@ -3072,6 +3369,8 @@ fn PartitionHost::observe_follower(
   chain_first_offset : Int64,
   chain_digest : UInt32,
   committed_divergence : Bool,
+  has_survivor : Bool,
+  survivor : @client.SurvivorProof,
 ) -> Result[(Int64, Int64), String] {
   if self.topic != ref.topic || self.partition != ref.partition {
     return Err(
@@ -3157,6 +3456,32 @@ fn PartitionHost::observe_follower(
           }
         None => ()
       }
+    }
+  }
+  // Wave 2: a compaction-aware record-level proof from the follower. When the
+  // two sides kept the same surviving record set (first offset, count, offset
+  // digest equal), the content digest decides: equal proves the whole readable
+  // prefix, different is a real divergence and this LEO must not count.
+  // Different survivor sets are legitimate compaction lag: fall through to the
+  // anchor/chain result the previous sections already established.
+  if has_survivor {
+    let current = ledger.offset_info()
+    match self.open_log() {
+      Some(log) =>
+        match self.survivor_proof_at(log, leo) {
+          Some(own) =>
+            match @client.compare_survivor_proofs(survivor, own) {
+              Diverged => {
+                note(
+                  "survivor proof mismatch for \{self.label()} replica \{address}: comparable surviving sets at leo \{leo} differ in content; not counted toward the high watermark",
+                )
+                return Ok((current.high_watermark, current.log_end_offset))
+              }
+              _ => ()
+            }
+          None => ()
+        }
+      None => ()
     }
   }
   if self.diverged_replicas.contains(address) {
@@ -4113,6 +4438,54 @@ fn dispatch_data_frame(
       }
       (@client.CMD_OK, @client.encode_sync_digest_response(response))
     }
+    @client.CMD_SYNC_SURVIVOR => {
+      // Wave 2: answer with this leader's compaction-aware record-level prefix
+      // proof at the requested offset, or say it cannot be built (offset past
+      // this log's end / unreadable). "Cannot answer" is not "we differ".
+      let parsed = match @client.decode_sync_survivor_request(frame.payload) {
+        Ok(parsed) => parsed
+        Err(e) =>
+          return (
+            @client.CMD_ERR,
+            @client.encode_error(@client.ERR_BAD_PAYLOAD, e),
+          )
+      }
+      let (ref, offset) = parsed
+      let host = match host_or_error(hosts, sc_addr, ref.topic, ref.partition) {
+        Ok(host) => host
+        Err(reply) => return reply
+      }
+      if !host.is_leader() {
+        return (
+          @client.CMD_ERR,
+          @client.encode_error(
+            @client.ERR_WRONG_ROLE,
+            "this node does not lead \{host.label()}; ask \{host.leader_addr}",
+          ),
+        )
+      }
+      let log = match host.open_log() {
+        Some(log) => log
+        None =>
+          return (
+            @client.CMD_ERR,
+            @client.encode_error(
+              @client.ERR_STORAGE,
+              "no log for \{host.label()}",
+            ),
+          )
+      }
+      host.sync_leader_leo()
+      let response = match host.survivor_proof_at(log, offset) {
+        Some(proof) => @client.SyncSurvivorResponse::{ available: true, proof, }
+        None =>
+          @client.SyncSurvivorResponse::{
+            available: false,
+            proof: @client.survivor_proof_empty(),
+          }
+      }
+      (@client.CMD_OK, @client.encode_sync_survivor_response(response))
+    }
     @client.CMD_SYNC_ACK => {
       let ack = match @client.decode_sync_ack(frame.payload) {
         Ok(ack) => ack
@@ -4145,6 +4518,8 @@ fn dispatch_data_frame(
           ack.chain_first_offset,
           ack.chain_digest,
           ack.committed_divergence,
+          ack.has_survivor,
+          ack.survivor,
         ) {
         Ok((hw, leo)) => (@client.CMD_OK, @client.encode_offset_info(hw, leo))
         Err(e) =>

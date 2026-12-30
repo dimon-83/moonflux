@@ -78,6 +78,13 @@ pub const CMD_SYNC_ACK = 12
 pub const CMD_SYNC_DIGEST = 43
 
 ///|
+/// A follower asking its leader for the leader's compaction-aware,
+/// record-level prefix proof at one offset (wave 2). An older leader refuses
+/// the unknown command by name and the follower falls back to the frame-level
+/// content probes. A node command in the closed permission table.
+pub const CMD_SYNC_SURVIVOR = 45
+
+///|
 /// Reads a partition's watermark pair (HW/LEO) from its leader.
 pub const CMD_OFFSET_INFO = 13
 
@@ -1429,6 +1436,185 @@ pub fn decode_sync_digest_response(
 }
 
 ///|
+/// A compaction-aware record-level prefix proof at one offset: the readable
+/// first offset, how many records survive below the offset, a digest of those
+/// offsets, and a digest of their offsets plus canonical record bodies. Two
+/// sides compare all four: different survivor sets are a legitimate compaction
+/// difference (`NotComparable`); equal sets with different content are
+/// `Diverged`.
+#derive(Debug, Eq, Show)
+pub(all) struct SurvivorProof {
+  first_offset : Int64
+  count : Int64
+  offsets_digest : UInt32
+  content_digest : UInt32
+}
+
+///|
+/// The result of comparing two survivor proofs. `NotComparable` is not
+/// evidence of anything: the two logs simply kept different record sets after
+/// compaction, so the caller must fall back instead of claiming a divergence.
+#derive(Debug, Eq, Show)
+pub(all) enum SurvivorVerdict {
+  NotComparable
+  Proven
+  Diverged
+}
+
+///|
+pub fn survivor_proof_empty() -> SurvivorProof {
+  SurvivorProof::{
+    first_offset: 0L,
+    count: 0L,
+    offsets_digest: 0U,
+    content_digest: 0U,
+  }
+}
+
+///|
+pub fn compare_survivor_proofs(
+  mine : SurvivorProof,
+  theirs : SurvivorProof,
+) -> SurvivorVerdict {
+  if mine.first_offset != theirs.first_offset ||
+    mine.count != theirs.count ||
+    mine.offsets_digest != theirs.offsets_digest {
+    NotComparable
+  } else if mine.content_digest == theirs.content_digest {
+    Proven
+  } else {
+    Diverged
+  }
+}
+
+///|
+fn write_survivor_proof(buf : @buffer.Buffer, proof : SurvivorProof) -> Unit {
+  buf.write_int64_be(proof.first_offset)
+  buf.write_leb128(proof.count)
+  buf.write_uint_be(proof.offsets_digest)
+  buf.write_uint_be(proof.content_digest)
+}
+
+///|
+fn read_survivor_proof(reader : @codec.Reader) -> Result[SurvivorProof, String] {
+  let first_offset = match reader.read_i64_be() {
+    Ok(value) => value
+    Err(_) => return Err("truncated survivor first offset")
+  }
+  let count = match reader.read_uleb128_len() {
+    Ok(value) => value.to_int64()
+    Err(_) => return Err("truncated survivor record count")
+  }
+  let offsets_digest = match reader.read_u32_be() {
+    Ok(value) => value
+    Err(_) => return Err("truncated survivor offsets digest")
+  }
+  let content_digest = match reader.read_u32_be() {
+    Ok(value) => value
+    Err(_) => return Err("truncated survivor content digest")
+  }
+  if first_offset < 0L || count < 0L {
+    return Err("malformed survivor proof")
+  }
+  Ok(SurvivorProof::{ first_offset, count, offsets_digest, content_digest, })
+}
+
+///|
+pub fn encode_sync_survivor_request(
+  partition : PartitionRef,
+  offset : Int64,
+) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  write_field(buf, partition.topic)
+  buf.write_leb128(partition.partition)
+  buf.write_int64_be(offset)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_sync_survivor_request(
+  payload : Bytes,
+) -> Result[(PartitionRef, Int64), String] {
+  let reader = @codec.Reader::new(payload)
+  let topic = match read_field(reader) {
+    Ok(topic) => topic
+    Err(e) => return Err(e)
+  }
+  if !@spec.valid_topic_name(topic) {
+    return Err("invalid topic name '\{topic}'")
+  }
+  let partition = match reader.read_uleb128_len() {
+    Ok(partition) => partition
+    Err(_) => return Err("truncated partition index")
+  }
+  let offset = match reader.read_i64_be() {
+    Ok(offset) => offset
+    Err(_) => return Err("truncated survivor offset")
+  }
+  if offset < 0L {
+    return Err("survivor offset must be non-negative")
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after sync survivor request")
+  }
+  Ok((PartitionRef::{ topic, partition, }, offset))
+}
+
+///|
+/// One leader's answer to a survivor probe: whether it could build a proof at
+/// the requested offset, and its proof. `available:false` means "I cannot
+/// answer this" (the offset is past this leader's end, or the log has no frame
+/// at/below it), never "we differ".
+#derive(Debug, Eq, Show)
+pub(all) struct SyncSurvivorResponse {
+  available : Bool
+  proof : SurvivorProof
+}
+
+///|
+pub fn encode_sync_survivor_response(response : SyncSurvivorResponse) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  if response.available {
+    buf.write_byte((1).to_byte())
+    write_survivor_proof(buf, response.proof)
+  } else {
+    buf.write_byte((0).to_byte())
+  }
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_sync_survivor_response(
+  payload : Bytes,
+) -> Result[SyncSurvivorResponse, String] {
+  let reader = @codec.Reader::new(payload)
+  let flag = match reader.read_byte() {
+    Ok(byte) => byte.to_int()
+    Err(_) => return Err("truncated survivor response flag")
+  }
+  if flag == 0 {
+    if !reader.is_empty() {
+      return Err("trailing bytes after an unavailable survivor response")
+    }
+    return Ok(SyncSurvivorResponse::{
+      available: false,
+      proof: survivor_proof_empty(),
+    })
+  }
+  if flag != 1 {
+    return Err("malformed survivor response flag")
+  }
+  let proof = match read_survivor_proof(reader) {
+    Ok(proof) => proof
+    Err(e) => return Err(e)
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after sync survivor response")
+  }
+  Ok(SyncSurvivorResponse::{ available: true, proof, })
+}
+
+///|
 /// A SYNC_ACK: how far the follower has durably stored. The sender
 /// identifies itself by address because that is how the leader keys
 /// its progress ledger — the node's own view of who its replicas are
@@ -1457,6 +1643,14 @@ pub(all) struct SyncAck {
   /// Optional byte after the chain tail: this replica detected a divergence
   /// at or below the committed prefix and has stopped automatic repair.
   committed_divergence : Bool
+  /// Optional third additive section (after the chain/divergence, or right
+  /// after the anchor when no chain was built): the follower's compaction-aware
+  /// record-level prefix proof at `leo`, introduced by the 8-byte magic
+  /// `MSURVIV1`. Only a follower that learned its leader answers
+  /// CMD_SYNC_SURVIVOR sends it, so an older leader never receives this
+  /// magic (its frame-byte chain tail stays length-compatible).
+  has_survivor : Bool
+  survivor : SurvivorProof
 }
 
 ///|
@@ -1474,6 +1668,10 @@ pub fn encode_sync_ack(ack : SyncAck) -> Bytes {
       buf.write_int64_be(ack.chain_first_offset)
       buf.write_uint_be(ack.chain_digest)
       buf.write_byte((if ack.committed_divergence { 1 } else { 0 }).to_byte())
+    }
+    if ack.has_survivor {
+      buf.write_bytes(b"MSURVIV1"[0:8])
+      write_survivor_proof(buf, ack.survivor)
     }
   }
   buf.to_bytes()
@@ -1518,6 +1716,8 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
       chain_first_offset: 0L,
       chain_digest: 0U,
       committed_divergence: false,
+      has_survivor: false,
+      survivor: survivor_proof_empty(),
     })
   }
   let anchor_base = match reader.read_i64_be() {
@@ -1548,29 +1748,73 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
       chain_first_offset: 0L,
       chain_digest: 0U,
       committed_divergence: false,
+      has_survivor: false,
+      survivor: survivor_proof_empty(),
     })
   }
-  let chain_first_offset = match reader.read_i64_be() {
-    Ok(v) => v
+  let mut chain_first_offset = 0L
+  let mut chain_digest = 0U
+  let mut committed_divergence = false
+  let mut has_chain = false
+  let mut has_survivor = false
+  let mut survivor = survivor_proof_empty()
+  // The next 8 bytes are either a content chain's `chain_first_offset`
+  // (non-negative, so it does not start with the magic) or the survivor
+  // magic when the follower built a record-level proof but no frame chain.
+  let head = match reader.read_bytes(8) {
+    Ok(head) => head
     Err(_) => return Err("truncated content chain first offset")
   }
-  let chain_digest = match reader.read_u32_be() {
-    Ok(v) => v
-    Err(_) => return Err("truncated content chain digest")
-  }
-  if chain_first_offset < 0L {
-    return Err("malformed content chain")
-  }
-  let mut committed_divergence = false
-  if !reader.is_empty() {
-    let flag = match reader.read_byte() {
-      Ok(byte) => byte.to_int()
-      Err(_) => return Err("truncated committed divergence flag")
+  if head == b"MSURVIV1" {
+    survivor = match read_survivor_proof(reader) {
+      Ok(proof) => proof
+      Err(e) => return Err(e)
     }
-    if (flag != 0 && flag != 1) || !reader.is_empty() {
-      return Err("malformed committed divergence flag")
+    has_survivor = true
+    if !reader.is_empty() {
+      return Err("trailing bytes after survivor proof")
     }
-    committed_divergence = flag == 1
+  } else {
+    let word_reader = @codec.Reader::new(head)
+    chain_first_offset = match word_reader.read_i64_be() {
+      Ok(v) => v
+      Err(_) => return Err("truncated content chain first offset")
+    }
+    if chain_first_offset < 0L {
+      return Err("malformed content chain")
+    }
+    chain_digest = match reader.read_u32_be() {
+      Ok(v) => v
+      Err(_) => return Err("truncated content chain digest")
+    }
+    has_chain = true
+    if !reader.is_empty() {
+      let flag = match reader.read_byte() {
+        Ok(byte) => byte.to_int()
+        Err(_) => return Err("truncated committed divergence flag")
+      }
+      if flag != 0 && flag != 1 {
+        return Err("malformed committed divergence flag")
+      }
+      committed_divergence = flag == 1
+      if !reader.is_empty() {
+        let magic = match reader.read_bytes(8) {
+          Ok(bytes) => bytes
+          Err(_) => return Err("truncated survivor proof magic")
+        }
+        if magic != b"MSURVIV1" {
+          return Err("malformed content chain tail")
+        }
+        survivor = match read_survivor_proof(reader) {
+          Ok(proof) => proof
+          Err(e) => return Err(e)
+        }
+        has_survivor = true
+        if !reader.is_empty() {
+          return Err("trailing bytes after survivor proof")
+        }
+      }
+    }
   }
   Ok(SyncAck::{
     partition: PartitionRef::{ topic, partition, },
@@ -1580,10 +1824,12 @@ pub fn decode_sync_ack(payload : Bytes) -> Result[SyncAck, String] {
     anchor_base,
     anchor_records,
     anchor_crc,
-    has_chain: true,
+    has_chain,
     chain_first_offset,
     chain_digest,
     committed_divergence,
+    has_survivor,
+    survivor,
   })
 }
 

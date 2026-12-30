@@ -373,6 +373,8 @@ test "replication payloads round trip and reject malformed input" {
     chain_first_offset: 0L,
     chain_digest: 0xCAFEBABEU,
     committed_divergence: true,
+    has_survivor: false,
+    survivor: survivor_proof_empty(),
   }
   match decode_sync_ack(encode_sync_ack(ack)) {
     Ok(decoded) => assert_eq(decoded, ack)
@@ -391,6 +393,8 @@ test "replication payloads round trip and reject malformed input" {
     chain_first_offset: 0L,
     chain_digest: 0U,
     committed_divergence: false,
+    has_survivor: false,
+    survivor: survivor_proof_empty(),
   }
   match decode_sync_ack(encode_sync_ack(plain)) {
     Ok(decoded) => assert_eq(decoded, plain)
@@ -411,6 +415,8 @@ test "replication payloads round trip and reject malformed input" {
         chain_first_offset: 0L,
         chain_digest: 0U,
         committed_divergence: false,
+        has_survivor: false,
+        survivor: survivor_proof_empty(),
       }),
     )
     is Err(_),
@@ -718,4 +724,143 @@ test "fetch reply carries an optional high-watermark tail" {
   }
   assert_eq(legacy.scan_end, 5L)
   assert_eq(legacy.high_watermark, 0L)
+}
+
+///|
+test "record-level survivor proof compares sets before content" {
+  let base = SurvivorProof::{
+    first_offset: 0L,
+    count: 3L,
+    offsets_digest: 7U,
+    content_digest: 11U,
+  }
+  assert_eq(compare_survivor_proofs(base, base), Proven)
+  let other_content = SurvivorProof::{
+    first_offset: 0L,
+    count: 3L,
+    offsets_digest: 7U,
+    content_digest: 12U,
+  }
+  assert_eq(compare_survivor_proofs(base, other_content), Diverged)
+  // a different surviving set is never a divergence
+  let fewer = SurvivorProof::{
+    first_offset: 0L,
+    count: 2L,
+    offsets_digest: 7U,
+    content_digest: 11U,
+  }
+  assert_eq(compare_survivor_proofs(base, fewer), NotComparable)
+  let later = SurvivorProof::{
+    first_offset: 4L,
+    count: 3L,
+    offsets_digest: 7U,
+    content_digest: 11U,
+  }
+  assert_eq(compare_survivor_proofs(base, later), NotComparable)
+  let other_offsets = SurvivorProof::{
+    first_offset: 0L,
+    count: 3L,
+    offsets_digest: 8U,
+    content_digest: 11U,
+  }
+  assert_eq(compare_survivor_proofs(base, other_offsets), NotComparable)
+}
+
+///|
+test "survivor probe and ACK sections round-trip" {
+  let ref_ = PartitionRef::{ topic: "t", partition: 0, }
+  let proof = SurvivorProof::{
+    first_offset: 3L,
+    count: 9L,
+    offsets_digest: 0xAABBCCDDU,
+    content_digest: 0x11223344U,
+  }
+  let request = encode_sync_survivor_request(ref_, 12L)
+  match decode_sync_survivor_request(request) {
+    Ok((decoded_ref, offset)) => {
+      assert_eq(decoded_ref, ref_)
+      assert_eq(offset, 12L)
+    }
+    Err(e) => abort("survivor request: \{e}")
+  }
+  let answer = SyncSurvivorResponse::{ available: true, proof, }
+  match decode_sync_survivor_response(encode_sync_survivor_response(answer)) {
+    Ok(decoded) => assert_eq(decoded, answer)
+    Err(e) => abort("survivor response: \{e}")
+  }
+  let unavailable = SyncSurvivorResponse::{
+    available: false,
+    proof: survivor_proof_empty(),
+  }
+  match
+    decode_sync_survivor_response(encode_sync_survivor_response(unavailable)) {
+    Ok(decoded) => assert_eq(decoded, unavailable)
+    Err(e) => abort("unavailable survivor response: \{e}")
+  }
+
+  // ACK: anchor + chain + divergence + survivor
+  let full = SyncAck::{
+    partition: ref_,
+    from: "127.0.0.1:1",
+    leo: 12L,
+    has_anchor: true,
+    anchor_base: 10L,
+    anchor_records: 2L,
+    anchor_crc: 0xCAFEU,
+    has_chain: true,
+    chain_first_offset: 0L,
+    chain_digest: 0xBEEFU,
+    committed_divergence: false,
+    has_survivor: true,
+    survivor: proof,
+  }
+  match decode_sync_ack(encode_sync_ack(full)) {
+    Ok(decoded) => assert_eq(decoded, full)
+    Err(e) => abort("ack with survivor: \{e}")
+  }
+  // ACK: anchor + survivor, no chain (the compaction-hole case)
+  let hole = SyncAck::{
+    partition: ref_,
+    from: "127.0.0.1:1",
+    leo: 12L,
+    has_anchor: true,
+    anchor_base: 10L,
+    anchor_records: 2L,
+    anchor_crc: 0xCAFEU,
+    has_chain: false,
+    chain_first_offset: 0L,
+    chain_digest: 0U,
+    committed_divergence: false,
+    has_survivor: true,
+    survivor: proof,
+  }
+  match decode_sync_ack(encode_sync_ack(hole)) {
+    Ok(decoded) => assert_eq(decoded, hole)
+    Err(e) => abort("ack with survivor and no chain: \{e}")
+  }
+  // chain + divergence and no survivor still decodes; trailing garbage after
+  // the survivor section is refused
+  let chain_only = SyncAck::{
+    partition: ref_,
+    from: "127.0.0.1:1",
+    leo: 12L,
+    has_anchor: true,
+    anchor_base: 10L,
+    anchor_records: 2L,
+    anchor_crc: 0xCAFEU,
+    has_chain: true,
+    chain_first_offset: 0L,
+    chain_digest: 0xBEEFU,
+    committed_divergence: true,
+    has_survivor: false,
+    survivor: survivor_proof_empty(),
+  }
+  match decode_sync_ack(encode_sync_ack(chain_only)) {
+    Ok(decoded) => assert_eq(decoded, chain_only)
+    Err(e) => abort("chain-only ack: \{e}")
+  }
+  let bad = @buffer.Buffer::Buffer()
+  bad.write_bytes(encode_sync_ack(full))
+  bad.write_byte(b'\x00')
+  assert_true(decode_sync_ack(bad.to_bytes()) is Err(_))
 }

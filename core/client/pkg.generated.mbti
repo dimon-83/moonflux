@@ -84,6 +84,8 @@ pub const CMD_SYNC_DIGEST : Int32 = 43
 
 pub const CMD_SYNC_FETCH : Int32 = 11
 
+pub const CMD_SYNC_SURVIVOR : Int32 = 45
+
 pub const CMD_TASK_ENABLED : Int32 = 42
 
 pub const CMD_TOPIC_CREATE : Int32 = 15
@@ -133,6 +135,8 @@ pub const NODE_DRAIN_STATUS : Int32 = 0
 pub const PRODUCE_CHUNK_BYTES : Int32 = 4194304
 
 pub const PROTOCOL_VERSION : Int32 = 2
+
+pub fn compare_survivor_proofs(SurvivorProof, SurvivorProof) -> SurvivorVerdict
 
 pub fn decode_assignments(Bytes) -> Result[Array[AssignmentView], String]
 
@@ -195,6 +199,10 @@ pub fn decode_sync_digest_response(Bytes) -> Result[SyncDigestResponse, String]
 pub fn decode_sync_request(Bytes) -> Result[SyncRequest, String]
 
 pub fn decode_sync_response(Bytes) -> Result[SyncResponse, String]
+
+pub fn decode_sync_survivor_request(Bytes) -> Result[(PartitionRef, Int64), String]
+
+pub fn decode_sync_survivor_response(Bytes) -> Result[SyncSurvivorResponse, String]
 
 pub fn decode_task_enabled(Bytes) -> Result[(String, Bool), String]
 
@@ -276,6 +284,10 @@ pub fn encode_sync_request(SyncRequest) -> Bytes
 
 pub fn encode_sync_response(SyncResponse) -> Bytes
 
+pub fn encode_sync_survivor_request(PartitionRef, Int64) -> Bytes
+
+pub fn encode_sync_survivor_response(SyncSurvivorResponse) -> Bytes
+
 pub fn encode_task_enabled(String, Bool) -> Bytes
 
 pub fn encode_wire_compactions(Array[WireCompaction]) -> Bytes
@@ -295,6 +307,8 @@ pub fn handshake_with(Conn, String?) -> Result[(Int32, Int32), ClientError]
 pub fn parse_node_role(String) -> Result[NodeRole, String]
 
 pub fn role_name(NodeRole) -> String
+
+pub fn survivor_proof_empty() -> SurvivorProof
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -495,6 +509,21 @@ pub(all) struct ScheduleRow {
 }
 
 #derive(Eq, Show, @debug.Debug)
+pub(all) struct SurvivorProof {
+  first_offset : Int64
+  count : Int64
+  offsets_digest : UInt32
+  content_digest : UInt32
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) enum SurvivorVerdict {
+  NotComparable
+  Proven
+  Diverged
+}
+
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct SyncAck {
   partition : PartitionRef
   from : String
@@ -507,6 +536,8 @@ pub(all) struct SyncAck {
   chain_first_offset : Int64
   chain_digest : UInt32
   committed_divergence : Bool
+  has_survivor : Bool
+  survivor : SurvivorProof
 }
 
 #derive(Eq, Show, @debug.Debug)
@@ -531,6 +562,12 @@ pub(all) struct SyncResponse {
   log_end_offset : Int64
   frames : Bytes
   supports_chain : Bool
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct SyncSurvivorResponse {
+  available : Bool
+  proof : SurvivorProof
 }
 
 #derive(Eq, Show, @debug.Debug)

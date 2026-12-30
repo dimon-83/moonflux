@@ -44,3 +44,33 @@ test "golden vectors: decoder recovers records from pinned bytes" {
     }
   }
 }
+
+///|
+test "survivor digest folds surviving records by offset, not by frame layout" {
+  let a = @protocol.Record::{
+    timestamp: 1L,
+    key: b"k",
+    value: b"v",
+    headers: [],
+  }
+  let (c1, o1) = @protocol.survivor_digest_step(0U, 0U, 0L, a)
+  let (c2, o2) = @protocol.survivor_digest_step(c1, o1, 5L, a)
+  // the same records fed in the same offset order give the same pair
+  let (c3, o3) = @protocol.survivor_digest_step(0U, 0U, 0L, a)
+  assert_eq(c3, c1)
+  assert_eq(o3, o1)
+  assert_true(c2 != c1 && o2 != o1)
+  // a different record body changes content but not the offsets digest
+  let b = @protocol.Record::{
+    timestamp: 2L,
+    key: b"k",
+    value: b"v",
+    headers: [],
+  }
+  let (c4, o4) = @protocol.survivor_digest_step(c1, o1, 5L, b)
+  assert_eq(o4, o2)
+  assert_true(c4 != c2)
+  // a different offset changes both digests
+  let (c5, o5) = @protocol.survivor_digest_step(c1, o1, 6L, a)
+  assert_true(c5 != c2 && o5 != o2)
+}

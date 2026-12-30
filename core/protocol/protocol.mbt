@@ -174,6 +174,34 @@ fn encode_record_into(r : Record, buf : @buffer.Buffer) -> Unit {
 }
 
 ///|
+/// Folds one *surviving* record into the compaction-aware prefix proof pair:
+/// `content` covers the surviving record offsets and their canonical record
+/// bodies, `offsets` covers only the offsets. Two logs that survived
+/// compaction differently have different offset sets (NotComparable); two logs
+/// with the same surviving set compare `content`. Compaction for a keyed log
+/// deletes whole records and keeps the surviving record bytes, so this pair is
+/// stable across framing changes in a way a frame-byte chain is not (wave 2).
+pub fn survivor_digest_step(
+  content : UInt32,
+  offsets : UInt32,
+  offset : Int64,
+  record : Record,
+) -> (UInt32, UInt32) {
+  let head = @buffer.Buffer::Buffer()
+  head.write_int64_be(offset)
+  let offset_bytes = head.to_bytes()
+  let body = @buffer.Buffer::Buffer()
+  encode_record_into(record, body)
+  let body_bytes = body.to_bytes()
+  let next_offsets = @codec.crc32c_extend(offsets, offset_bytes)
+  let next_content = @codec.crc32c_extend(
+    @codec.crc32c_extend(content, offset_bytes),
+    body_bytes,
+  )
+  (next_content, next_offsets)
+}
+
+///|
 /// Encodes one frame carrying `records` with the given base offset.
 /// `records` may be empty. Deterministic: same input, same bytes.
 pub fn encode_frame(base_offset : Int64, records : Array[Record]) -> Bytes {
