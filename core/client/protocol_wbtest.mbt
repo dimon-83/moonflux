@@ -407,3 +407,31 @@ test "leader move requests and statuses round-trip with strict shapes" {
   assert_true(decode_leader_move_status(b"\x00\x00\x00\xFF") is Err(_))
   assert_true(decode_leader_move_status(b"") is Err(_))
 }
+
+///|
+test "leader balance operations use the balance request shape with separate op codes" {
+  for op in [BALANCE_LEADER_PLAN, BALANCE_LEADER_START] {
+    let request = BalanceRequest::{ op, topic: "events", max_moves: 3, }
+    match decode_balance_request(encode_balance_request(request)) {
+      Ok(back) => {
+        assert_eq(back.op, op)
+        assert_eq(back.topic, "events")
+        assert_eq(back.max_moves, 3)
+      }
+      Err(e) => abort("leader balance request did not decode: \{e}")
+    }
+  }
+  for op in [BALANCE_LEADER_STATUS, BALANCE_LEADER_CANCEL] {
+    let request = BalanceRequest::{ op, topic: "", max_moves: 0, }
+    match decode_balance_request(encode_balance_request(request)) {
+      Ok(back) => assert_eq(back.op, op)
+      Err(e) => abort("leader balance control request did not decode: \{e}")
+    }
+  }
+  let zero = BalanceRequest::{
+    op: BALANCE_LEADER_START,
+    topic: "",
+    max_moves: 0,
+  }
+  assert_true(decode_balance_request(encode_balance_request(zero)) is Err(_))
+}

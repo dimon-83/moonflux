@@ -337,7 +337,17 @@ fn cluster_rebalance(argv : Array[String]) -> Unit {
       "cluster rebalance: --status, --cancel and --wait are mutually exclusive",
     )
   }
-  if flags.get("auto") is Some(_) {
+  let auto = flags.get("auto") is Some(_)
+  let leaders = flags.get("leaders") is Some(_)
+  if leaders {
+    if auto {
+      fail("cluster rebalance: --leaders and --auto are mutually exclusive")
+    }
+    if flags.get("to") is Some(_) {
+      fail("cluster rebalance: --leaders and --to are mutually exclusive")
+    }
+    cluster_leader_balance(flags, remote, topic, status_only, wait, cancel)
+  } else if auto {
     if flags.get("to") is Some(_) {
       fail("cluster rebalance: --auto and --to are mutually exclusive")
     }
@@ -345,7 +355,7 @@ fn cluster_rebalance(argv : Array[String]) -> Unit {
   } else {
     if flags.get("dry-run") is Some(_) || flags.get("max-moves") is Some(_) {
       fail(
-        "cluster rebalance: --dry-run and --max-moves are only valid with --auto",
+        "cluster rebalance: --dry-run and --max-moves are only valid with --auto or --leaders",
       )
     }
     cluster_rebalance_to(flags, remote, topic, status_only, wait, cancel)
@@ -546,6 +556,123 @@ fn cluster_rebalance_auto(
   } else {
     println(
       "rebalance --auto: started \{reply.started} learner migration(s), pending=\{reply.pending} (the leader stays)",
+    )
+  }
+  cli_exit(0)
+}
+
+///|
+/// `cluster rebalance --leaders`: automatic leader distribution across online
+/// replicas. Plans moves by leader count (high to low), uses the same
+/// controlled leader-move primitive, and supports --dry-run, --max-moves,
+/// --wait/--status/--cancel and an optional topic filter. Only moves owned by
+/// leader balance are counted/cancelled here; explicit move-leader moves stay.
+fn cluster_leader_balance(
+  flags : Flags,
+  remote : String,
+  topic : String,
+  status_only : Bool,
+  wait : Bool,
+  cancel : Bool,
+) -> Unit {
+  let dry_run = flags.get("dry-run") is Some(_)
+  if dry_run && (status_only || wait || cancel) {
+    fail(
+      "cluster rebalance --leaders: --dry-run cannot be combined with --wait, --status or --cancel",
+    )
+  }
+  let max_moves = match flags.get("max-moves") {
+    Some(text) => {
+      let value = parse_positive(text, "max-moves")
+      if value > 1024 {
+        fail("cluster rebalance --leaders: --max-moves must be at most 1024")
+      }
+      value
+    }
+    None => 8
+  }
+  let op = if status_only {
+    @client.BALANCE_LEADER_STATUS
+  } else if cancel {
+    @client.BALANCE_LEADER_CANCEL
+  } else if dry_run {
+    @client.BALANCE_LEADER_PLAN
+  } else {
+    @client.BALANCE_LEADER_START
+  }
+  let moves = if op == @client.BALANCE_LEADER_STATUS ||
+    op == @client.BALANCE_LEADER_CANCEL {
+    0
+  } else {
+    max_moves
+  }
+  let mut reply = match node_balance_call(remote, flags, op, topic, moves) {
+    Ok(reply) => reply
+    Err(e) => fail("cluster rebalance --leaders: \{e}")
+  }
+  if status_only {
+    println(
+      "rebalance --leaders: pending=\{reply.pending} automatic leader move(s)",
+    )
+    cli_exit(0)
+  }
+  if cancel {
+    println(
+      "rebalance --leaders cancelled: withdrew \{reply.started} automatic leader move(s), pending=\{reply.pending}",
+    )
+    cli_exit(0)
+  }
+  let started = reply.started
+  if dry_run {
+    if reply.plan.length() > 0 {
+      for line in reply.plan.split("\n") {
+        if line.length() > 0 {
+          println(line)
+        }
+      }
+    } else {
+      println("rebalance --leaders: no moves needed")
+    }
+    println(
+      "rebalance --leaders plan: \{reply.started} move(s), dry run (nothing started)",
+    )
+    cli_exit(0)
+  }
+  if reply.plan.length() > 0 {
+    for line in reply.plan.split("\n") {
+      if line.length() > 0 {
+        println(line)
+      }
+    }
+  }
+  if wait {
+    let mut waited = 0
+    while reply.pending > 0 {
+      if waited >= 200 {
+        fail(
+          "cluster rebalance --leaders: \{reply.pending} automatic leader move(s) are still pending after 20s; check the control-plane log",
+        )
+      }
+      cli_sleep_ms(100)
+      waited += 1
+      reply = match
+        node_balance_call(
+          remote,
+          flags,
+          @client.BALANCE_LEADER_STATUS,
+          topic,
+          0,
+        ) {
+        Ok(reply) => reply
+        Err(e) => fail("cluster rebalance --leaders: \{e}")
+      }
+    }
+    println(
+      "rebalance --leaders: no pending automatic leader moves remain (started \{started} move(s))",
+    )
+  } else {
+    println(
+      "rebalance --leaders: started \{reply.started} leader move(s), pending=\{reply.pending}",
     )
   }
   cli_exit(0)

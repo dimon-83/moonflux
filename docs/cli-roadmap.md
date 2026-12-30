@@ -262,7 +262,13 @@
 
 - `cluster move-leader --topic T [--partition P] --to ADDR [--wait|--status|--cancel] --remote SC`（Root-only `CMD_MOVE_LEADER=51`）：只把一个分区的 leader 换到指定且按 LRS 已追平的副本，副本集合不变。旧 leader 先在视图中隐藏，两次心跳证明后退位，再提名 target；确认后完成。预检拒绝当前 leader、未注册/非副本、draining/retiring/retired、已有迁移/待提名/进行中的 leader move；与 replica migration、自动平衡、退役和 drain 的互斥/跳过规则见决策 232。
 - `--status` 显示 active/leader/target；`--wait` 轮询到 inactive 且要求最终 leader=target（20 秒上限）；`--cancel` 只在提名前可用；`leader_moves` 持久化但心跳证明重启后重置。
-- 门禁 `scripts/e2e-p144-move-leader.sh`（3 腿）；README 决策 232。边界：手动单分区；**无自动 leader 分布均衡**；target 必须为副本且已追平；旧 leader 先退位再提名 target，存在短暂无 leader 视图窗；无 leader epoch/quorum ack；提名后不可取消；`--wait` 20 秒。
+- 门禁 `scripts/e2e-p144-move-leader.sh`（3 腿）；README 决策 232。边界：手动单分区；自动 leader 分布均衡由下方 3.3.22 提供；target 必须为副本且已追平；旧 leader 先退位再提名 target，存在短暂无 leader 视图窗；无 leader epoch/quorum ack；提名后不可取消；`--wait` 20 秒。
+
+#### 3.3.22 落地回填（2026-12-30，自动 leader 分布均衡）
+
+- `cluster rebalance --leaders [--topic T] [--max-moves N] [--dry-run] [--wait|--status|--cancel] --remote SC`（复用 Root-only `CMD_CLUSTER_BALANCE` 的 op 4..7）：按每节点 leader 数（含在途 leader move 承诺）规划差额 ≥2 的 leader 迁移，source 是分区当前 leader、target 是该分区按 LRS 已追平且 leader 数最低的在线副本；只挪 leader、不动副本/数据，确定性排序，max_moves 1..1024（缺省 8）。
+- `LeaderMove.auto` 持久化：dry-run 不启动、start 标记 auto、status 统计 auto、cancel 全有/全无（任一 auto move 提名在途则拒绝；只撤 auto，保留手动 move-leader）；wait 轮询 auto pending=0（20 秒上限）。与 `--auto`/`--to` 互斥；--leaders 与 --auto follower 平衡是两个独立命令。
+- 门禁 `scripts/e2e-p145-leader-balance.sh`（4 腿）；README 决策 233。边界：手动触发；只在现有副本间移动 leader；不搬数据/副本；不自动扩缩容/节点替换；旧 leader 先退位→target 当选的视图空窗；无 leader epoch/quorum ack/零停机；status/cancel 只涉及 leader-balance 的 auto move；提名在途不可取消；离线 leader 槽计数静态；无按机架/权重/字节加权。
 
 ### 3.4 P4（全平台体验）
 

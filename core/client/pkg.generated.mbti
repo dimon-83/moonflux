@@ -10,6 +10,14 @@ import {
 // Values
 pub const BALANCE_CANCEL : Int32 = 3
 
+pub const BALANCE_LEADER_CANCEL : Int32 = 7
+
+pub const BALANCE_LEADER_PLAN : Int32 = 4
+
+pub const BALANCE_LEADER_START : Int32 = 5
+
+pub const BALANCE_LEADER_STATUS : Int32 = 6
+
 pub const BALANCE_PLAN : Int32 = 0
 
 pub const BALANCE_START : Int32 = 1

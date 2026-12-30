@@ -3371,6 +3371,21 @@ pub const BALANCE_STATUS : Int32 = 2
 pub const BALANCE_CANCEL : Int32 = 3
 
 ///|
+/// Automatic leader balance uses the same CMD_CLUSTER_BALANCE and request
+/// shape, with separate operations so follower migrations and leader moves
+/// keep separate pending sets/cancel semantics.
+pub const BALANCE_LEADER_PLAN : Int32 = 4
+
+///|
+pub const BALANCE_LEADER_START : Int32 = 5
+
+///|
+pub const BALANCE_LEADER_STATUS : Int32 = 6
+
+///|
+pub const BALANCE_LEADER_CANCEL : Int32 = 7
+
+///|
 /// One automatic-balance control request. `topic` optionally narrows which
 /// partitions may move (load is still counted across the whole cluster).
 /// `max_moves` bounds how many migrations this request may add; plan/start
@@ -3400,9 +3415,9 @@ pub fn decode_balance_request(
     Ok(b) => b.to_int()
     Err(_) => return Err("truncated balance operation")
   }
-  if op < BALANCE_PLAN || op > BALANCE_CANCEL {
+  if op < BALANCE_PLAN || op > BALANCE_LEADER_CANCEL {
     return Err(
-      "balance operation must be 0 (plan), 1 (start), 2 (status) or 3 (cancel)",
+      "balance operation must be 0..3 (follower balance plan/start/status/cancel) or 4..7 (leader balance plan/start/status/cancel)",
     )
   }
   let topic = match read_field(reader) {
@@ -3419,7 +3434,13 @@ pub fn decode_balance_request(
   if max_moves < 0 || max_moves > 1024 {
     return Err("balance max_moves must be 0..1024")
   }
-  if (op == BALANCE_PLAN || op == BALANCE_START) && max_moves == 0 {
+  if (
+      op == BALANCE_PLAN ||
+      op == BALANCE_START ||
+      op == BALANCE_LEADER_PLAN ||
+      op == BALANCE_LEADER_START
+    ) &&
+    max_moves == 0 {
     return Err("a balance plan or start needs max_moves in 1..1024")
   }
   if !reader.is_empty() {

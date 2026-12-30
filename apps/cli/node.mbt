@@ -1926,14 +1926,50 @@ fn dispatch_control_frame(
               )
               Ok((removed, ""))
             }
+            @client.BALANCE_LEADER_PLAN => {
+              let plan = placement.plan_leader_balance(
+                table,
+                request.topic,
+                request.max_moves,
+              )
+              note(
+                "leader balance plan (dry run): \{plan.length()} move(s) with max_moves=\{request.max_moves}",
+              )
+              Ok((plan.length(), balance_plan_text(plan)))
+            }
+            @client.BALANCE_LEADER_START => {
+              let (started, plan) = placement.start_leader_balance(
+                table,
+                request.topic,
+                request.max_moves,
+              )
+              note("leader balance: started \{started} leader move(s)")
+              Ok((started, balance_plan_text(plan)))
+            }
+            @client.BALANCE_LEADER_STATUS => Ok((0, ""))
+            @client.BALANCE_LEADER_CANCEL =>
+              match placement.cancel_leader_balance() {
+                Ok(removed) => {
+                  note(
+                    "leader balance cancelled: withdrew \{removed} automatic leader move(s)",
+                  )
+                  Ok((removed, ""))
+                }
+                Err(e) => Err(e)
+              }
             _ => Err("unknown balance operation \{request.op}")
+          }
+          let pending = if request.op >= @client.BALANCE_LEADER_PLAN {
+            placement.leader_balance_pending()
+          } else {
+            placement.balance_pending()
           }
           match outcome {
             Ok((count, plan_text)) =>
               Ok(
                 @client.encode_balance_reply(@client.BalanceReply::{
                   started: count,
-                  pending: placement.balance_pending(),
+                  pending,
                   plan: plan_text,
                 }),
               )
@@ -5047,6 +5083,9 @@ struct LeaderMove {
   from : String
   to : String
   beats : Int32
+  /// true when automatic leader balance planned this move; --leaders --cancel
+  /// withdraws only these, leaving explicit move-leader moves alone
+  auto : Bool
 }
 
 ///|
@@ -5237,12 +5276,14 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
               partition >= 0 &&
               from.length() > 0 &&
               to.length() > 0 {
+              let auto = m.get("auto") is Some(True)
               leader_moves.push(LeaderMove::{
                 topic,
                 partition,
                 from,
                 to,
                 beats: 0,
+                auto,
               })
             }
           }
@@ -5420,6 +5461,9 @@ fn PlacementState::save(self : PlacementState) -> Unit {
     doc["partition"] = Json::number(lm.partition.to_double())
     doc["from"] = Json::string(lm.from)
     doc["to"] = Json::string(lm.to)
+    if lm.auto {
+      doc["auto"] = Json::boolean(true)
+    }
     leader_moves.push(Json::object(doc))
   }
   root_map["leader_moves"] = Json::array(leader_moves)
@@ -6212,6 +6256,7 @@ fn PlacementState::observe_heartbeat(
           from: lm.from,
           to: lm.to,
           beats: lm.beats + 1,
+          auto: lm.auto,
         })
       } else {
         moves.push(lm)
@@ -6453,6 +6498,20 @@ fn PlacementState::start_leader_move(
   target : String,
   table : NodeTable,
 ) -> Result[Unit, String] {
+  self.start_leader_move_inner(topic, partition, target, table, false)
+}
+
+///|
+/// The body of `start_leader_move`, with the origin flag set by automatic
+/// leader balance.
+fn PlacementState::start_leader_move_inner(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+  target : String,
+  table : NodeTable,
+  auto : Bool,
+) -> Result[Unit, String] {
   let rs = match self.replica_set_of(topic, partition) {
     Some(rs) => rs
     None => return Err("no such partition \{topic}[\{partition}]")
@@ -6528,6 +6587,7 @@ fn PlacementState::start_leader_move(
     from: rs.leader,
     to: target,
     beats: 0,
+    auto,
   })
   self.save()
   note(
@@ -6587,6 +6647,244 @@ fn PlacementState::cancel_leader_move(
     note("leader move cancelled for \{label}")
   }
   Ok(())
+}
+
+///|
+/// Plans automatic leader moves by leader count: each node's load is how many
+/// leader slots it holds (including the current leaders of partitions whose
+/// leader is offline, because those slots exist), with active leader moves
+/// already credited at their targets. Repeatedly picks the partition with the
+/// largest gain: its leader is the most loaded node, and its target is the
+/// least loaded online eligible replica that is caught up under the LRS rule.
+/// Only a difference of at least two is worth a move. A partition with a
+/// pending election, follower migration or leader move is skipped, as is an
+/// rf=1 partition (no other replica can lead). Deterministic order: partitions
+/// by topic/index, target tie by address; the leader never changes nodes
+/// except through the planned move.
+fn PlacementState::plan_leader_balance(
+  self : PlacementState,
+  table : NodeTable,
+  topic_filter : String,
+  max_moves : Int32,
+) -> Array[(String, Int32, String, String)] {
+  let out : Array[(String, Int32, String, String)] = []
+  if max_moves <= 0 {
+    return out
+  }
+  let load : Map[String, Int32] = {}
+  for rs in self.state.partitions {
+    if rs.leader.length() > 0 {
+      let current = match load.get(rs.leader) {
+        Some(v) => v
+        None => 0
+      }
+      load[rs.leader] = current + 1
+    }
+  }
+  for lm in self.leader_moves {
+    let from_load = match load.get(lm.from) {
+      Some(v) => v
+      None => 0
+    }
+    if from_load > 0 {
+      load[lm.from] = from_load - 1
+    }
+    let to_load = match load.get(lm.to) {
+      Some(v) => v
+      None => 0
+    }
+    load[lm.to] = to_load + 1
+  }
+  let sets = self.state.partitions.copy()
+  sets.sort_by(fn(a, b) {
+    let t = a.partition.topic.compare(b.partition.topic)
+    if t != 0 {
+      t
+    } else {
+      a.partition.index.compare(b.partition.index)
+    }
+  })
+  let mut step = 0
+  while step < max_moves {
+    let mut best_diff = 1
+    let mut best_topic = ""
+    let mut best_partition = -1
+    let mut best_from = ""
+    let mut best_to = ""
+    for rs in sets {
+      let topic = rs.partition.topic
+      let partition = rs.partition.index
+      if topic_filter.length() > 0 && topic != topic_filter {
+        continue
+      }
+      if rs.replicas.length() <= 1 || rs.leader.length() == 0 {
+        continue
+      }
+      let leader = rs.leader
+      if self.migration_busy(topic, partition) ||
+        self.leader_move_busy(topic, partition) ||
+        self.is_draining(leader) ||
+        self.is_retiring(leader) ||
+        self.is_retired(leader) {
+        continue
+      }
+      let mut pending_election = false
+      let label = "\{topic}[\{partition}]"
+      match self.nomination_of(label) {
+        Some(_) => pending_election = true
+        None => ()
+      }
+      if pending_election {
+        continue
+      }
+      let leader_online = match table.find_address(leader) {
+        Some(entry) => entry.online && entry.record.role is Spu
+        None => false
+      }
+      if !leader_online {
+        continue
+      }
+      let mut planned = false
+      for p in out {
+        if p.0 == topic && p.1 == partition {
+          planned = true
+        }
+      }
+      if planned {
+        continue
+      }
+      let mut target = ""
+      let mut target_load = 0
+      for replica in rs.replicas {
+        if replica == leader {
+          continue
+        }
+        let eligible = match table.find_address(replica) {
+          Some(entry) =>
+            entry.online &&
+            entry.record.role is Spu &&
+            !self.is_draining(replica) &&
+            !self.is_retiring(replica) &&
+            !self.is_retired(replica)
+          None => false
+        }
+        if !eligible {
+          continue
+        }
+        if !self.leader_move_target_eligible(rs, replica, table) {
+          continue
+        }
+        let l = match load.get(replica) {
+          Some(v) => v
+          None => 0
+        }
+        if target.length() == 0 ||
+          l < target_load ||
+          (l == target_load && replica.compare(target) < 0) {
+          target = replica
+          target_load = l
+        }
+      }
+      if target.length() == 0 {
+        continue
+      }
+      let from_load = match load.get(leader) {
+        Some(v) => v
+        None => 0
+      }
+      let diff = from_load - target_load
+      if diff >= 2 && diff > best_diff {
+        best_diff = diff
+        best_topic = topic
+        best_partition = partition
+        best_from = leader
+        best_to = target
+      }
+    }
+    if best_partition < 0 {
+      break
+    }
+    out.push((best_topic, best_partition, best_from, best_to))
+    let fl = match load.get(best_from) {
+      Some(v) => v
+      None => 0
+    }
+    let tl = match load.get(best_to) {
+      Some(v) => v
+      None => 0
+    }
+    load[best_from] = fl - 1
+    load[best_to] = tl + 1
+    step += 1
+  }
+  out
+}
+
+///|
+/// Starts the planned automatic leader moves, marking them as owned by leader
+/// balance. Returns how many actually started and the plan applied.
+fn PlacementState::start_leader_balance(
+  self : PlacementState,
+  table : NodeTable,
+  topic_filter : String,
+  max_moves : Int32,
+) -> (Int32, Array[(String, Int32, String, String)]) {
+  let plan = self.plan_leader_balance(table, topic_filter, max_moves)
+  let applied : Array[(String, Int32, String, String)] = []
+  for p in plan {
+    match self.start_leader_move_inner(p.0, p.1, p.3, table, true) {
+      Ok(_) => applied.push(p)
+      Err(_) => ()
+    }
+  }
+  (applied.length(), applied)
+}
+
+///|
+/// How many pending automatic leader-balance moves remain.
+fn PlacementState::leader_balance_pending(self : PlacementState) -> Int32 {
+  let mut n = 0
+  for lm in self.leader_moves {
+    if lm.auto {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+/// Withdraws every pending automatic leader move. Explicit move-leader moves
+/// stay. All-or-nothing: if any automatic move already has a nomination in
+/// flight, nothing is withdrawn and the refusal names the partition.
+fn PlacementState::cancel_leader_balance(
+  self : PlacementState,
+) -> Result[Int32, String] {
+  for lm in self.leader_moves {
+    if lm.auto {
+      let label = "\{lm.topic}[\{lm.partition}]"
+      match self.nomination_of(label) {
+        Some(candidate) =>
+          return Err(
+            "cannot cancel leader balance: handoff of \{label} to \{candidate} is already in progress",
+          )
+        None => ()
+      }
+    }
+  }
+  let kept : Array[LeaderMove] = []
+  let mut removed = 0
+  for lm in self.leader_moves {
+    if lm.auto {
+      removed += 1
+    } else {
+      kept.push(lm)
+    }
+  }
+  if removed > 0 {
+    self.leader_moves = kept
+    self.save()
+  }
+  Ok(removed)
 }
 
 ///|

@@ -429,6 +429,7 @@ test "a leader move hides the old leader until the move is withdrawn or confirme
     from: a,
     to: b,
     beats: 0,
+    auto: false,
   })
   assert_true(state.leader_move_busy("events", 0))
   assert_true(state.leader_evicting("events", 0, a))
@@ -468,6 +469,7 @@ test "leader moves persist their targets and reset their heartbeat proof on load
     from: a,
     to: b,
     beats: 2,
+    auto: false,
   })
   state.save()
   let loaded = PlacementState::new(dir)
@@ -509,4 +511,49 @@ test "leader move refuses a target that is not a replica or is the current leade
 ///|
 test "leader move is classified as a tenant-scoped cluster infrastructure command" {
   assert_eq(cluster_infra_action(@client.CMD_MOVE_LEADER), Some("move-leader"))
+}
+
+///|
+test "automatic leader balance plans moves from a node with too many leaders to a replica with fewer" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let table = balance_table([a, b])
+  let dir = "/tmp/moonflux-leader-balance-test"
+  let _ = @fs.remove_dir_all(dir)
+  let _ = @fs.mkdirs(dir)
+  let state = balance_state(
+    [
+      balance_rs("events", 0, a, [a, b]),
+      balance_rs("events", 1, a, [a, b]),
+      balance_rs("events", 2, a, [a, b]),
+      balance_rs("events", 3, a, [a, b]),
+    ],
+    dir,
+  )
+  let plan = state.plan_leader_balance(table, "", 8)
+  assert_eq(plan.length(), 2)
+  assert_eq(plan[0], ("events", 0, a, b))
+  assert_eq(plan[1], ("events", 1, a, b))
+  let (started, applied) = state.start_leader_balance(table, "", 1)
+  assert_eq(started, 1)
+  assert_eq(applied.length(), 1)
+  assert_eq(state.leader_balance_pending(), 1)
+  assert_true(state.leader_moves[0].auto)
+  // an explicit manual move (auto=false) is not withdrawn by leader balance
+  state.leader_moves.push(LeaderMove::{
+    topic: "manual",
+    partition: 0,
+    from: a,
+    to: b,
+    beats: 0,
+    auto: false,
+  })
+  match state.cancel_leader_balance() {
+    Ok(removed) => assert_eq(removed, 1)
+    Err(e) => abort("cancelling an un-nominated leader balance failed: \{e}")
+  }
+  assert_eq(state.leader_balance_pending(), 0)
+  assert_eq(state.leader_moves.length(), 1)
+  assert_true(!state.leader_moves[0].auto)
+  let _ = @fs.remove_dir_all(dir)
 }
