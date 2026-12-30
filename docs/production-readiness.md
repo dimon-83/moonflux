@@ -15,7 +15,7 @@
 | 维度 | 事实 | 证据入口 |
 | :--- | :--- | :--- |
 | 耐久性 | 每批 append **fsync 后**才回应答（ack 即落盘）；每帧 CRC；撕裂尾/坏帧截断到确认前缀**且报告丢弃量**；索引可疑一律回退全扫、两路径逐字节一致 | `core/log`（`append` → `file.flush`）；`e2e-p8-storage.sh` |
-| 复制正确性 | follower-pull；HW 单调（迟到低报忽略）；分歧截断报告丢弃量；副本逐字节一致（含 TLS 之下） | `e2e-p3/p7/p8`；`e2e-p12-security.sh` 腿 7 |
+| 复制正确性 | follower-pull；HW 单调（迟到低报忽略）；分歧截断报告丢弃量；副本逐字节一致（含 TLS 之下）；leader 变更或 learner 升为投票副本时强制重发 ACK（决策 231，退役交权+迁移同窗的 HW 停滞修复） | `e2e-p3/p7/p8`；`e2e-p12-security.sh` 腿 7；`e2e-p142-node-retire.sh` |
 | 故障注入 | 杀 leader / 换主 / 控制面重启 / 撕裂尾 / 分区隔离 / 慢客户端——门禁全部可复现，含反例腿 | `scripts/gates.sh`；本轮 26 条 E2E 回归（p36–p91 相关脚本）通过 |
 | 持续集成 | `fast`（当前 19 项：fmt/生成物/接口/四后端编译/双测试套件/算子构建）随推送在 **Linux** 运行；`full`（macOS）与 **`full-linux`（ubuntu，手动 `workflow_dispatch`）** 都运行完整 `scripts/gates.sh`（后者含 E2E）。**注意**：本文旧口径里“Linux 未跑过 E2E”已过时，`full-linux` job 已配置为跑完整套件；本轮未取得该 job 的新一次绿色运行证据 | `.github/workflows/ci.yml` |
 | 连接器与流式源 | HTTP/文件/stdin 一次性源 + **MQTT 订阅源**（P19：手写 3.1.1、QoS 0、会话复用）+ **Kafka 消费源**（P20：手写锁定版本协议与 RecordBatch v2、CRC-32C 外部锚点、连接期版本探针）；汇：stdout / HTTP / MQTT / Kafka；门禁对端是独立 Python 实现（线上字节断言 + 批 CRC 校验） | `e2e-p1-connectors.sh`；`e2e-p19-mqtt.sh`；`e2e-p20-kafka.sh` |

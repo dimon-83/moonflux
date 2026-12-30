@@ -2671,6 +2671,18 @@ fn PartitionHost::adopt_view(
   let was_leader = self.is_leader()
   let old_leader = self.leader_addr
   let old_replicas = self.replicas.copy()
+  let leader_changed = old_leader != view.leader
+  // A new leader has no progress from this node yet, and a learner that is
+  // promoted into the voting set becomes a new replica for a leader that was
+  // ignoring its ACKs. Re-ack even when the LEO did not move, or the new
+  // leader keeps this node at 0 and the high watermark stalls until the next
+  // write (observed when a retiring leader handed ev to c while c's follower
+  // slot moved from b to the learner d in the same window).
+  let became_replica = !old_replicas.contains(self.address) &&
+    view.replicas.contains(self.address)
+  if leader_changed || became_replica {
+    self.last_acked = -1L
+  }
   self.leader_addr = view.leader
   if old_leader != view.leader {
     // A different peer may be a different generation: retry the digest
