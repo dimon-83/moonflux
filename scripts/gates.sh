@@ -569,6 +569,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p150-auto-follower-balance.sh" scripts/e2e-p150-auto-follower-balance.sh
   # automatic leader balance: SC --auto-leader-balance-ms moves leadership by leader count
   step "e2e-p151-auto-leader-balance.sh" scripts/e2e-p151-auto-leader-balance.sh
+  # SC-HA majority witness locks (opt-in quorum)
+  step "e2e-p152-ha-quorum-witness.sh" scripts/e2e-p152-ha-quorum-witness.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

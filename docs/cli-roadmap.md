@@ -303,6 +303,11 @@
 - `sc --auto-leader-balance-ms N`（正整数，缺省关闭）与 `--auto-leader-balance-max-moves M`（1..1024，缺省 8）：活跃 SC 的 housekeeping 每 N ms 调用同手动 `--leaders` 的 `start_leader_balance(table,"",M)`；只移 leader、不改副本集/数据、每轮最多 M 个，日志 `auto-leader-balance: started N leader move(s) (max M)`；复用 `LeaderMove.auto` 持久化、重启 beats 重置、standby 不跑；无新协议。
 - 门禁 `scripts/e2e-p151-auto-leader-balance.sh`（2 腿）；README 决策 239。边界：opt-in、仅活跃 SC、间隔与证明不持久化、每轮最多 M；只现有副本间移 leader；旧 leader 退位→target 当选空窗、无 epoch/quorum/零停机；手动 cancel 后节拍仍开可能重新规划；与 follower 均衡/repair 独立；不自动扩缩容/节点替换；无按机架/权重/字节加权。
 
+#### 3.3.29 落地回填（2026-12-30，SC-HA 多数派见证锁）
+
+- `sc --ha --ha-witness DIR1,DIR2,...`（opt-in；目录互异/非空，必须配 `--ha`）：每个见证目录持有 `sc-quorum.lock` 的排他 flock，取得 `len/2+1` 个锁才能续约/接管共享目录租约；失败释放部分锁、不改租约并 standby（返回 holder 或 no quorum）；未过期他人 holder 时释放自己的锁。暂停的 active 保留多数派锁，standby 等其进程退出才可接管；默认无 witness HA 行为不变。
+- 门禁 `scripts/e2e-p152-ha-quorum-witness.sh`（3 腿）；README 决策 240。边界：opt-in 多数派文件锁，不是共识/复制日志；无 VIP、元数据仍共享单目录；暂停 holder 阻塞接管；所有 SC 需相同见证列表且目录存在可写；无跨地区；不改 epoch 围栏/数据面 quorum ack。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

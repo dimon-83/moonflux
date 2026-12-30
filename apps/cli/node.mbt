@@ -800,8 +800,38 @@ fn cmd_sc(argv : Array[String]) -> Unit {
       }
     None => DEFAULT_LEASE_MS
   }
-  let keeper = LeaseKeeper::new(data_dir, addr, lease_ms)
-  if ha {
+  // optional majority witness locks: the operator names independent shared
+  // directories; a process needs len/2+1 exclusive locks there to be active.
+  let witness_dirs : Array[String] = match flags.get("ha-witness") {
+    None => []
+    Some(list) => {
+      let out : Array[String] = []
+      for piece in list.split(",") {
+        let dir = piece.to_owned()
+        if dir.length() == 0 {
+          fail("--ha-witness entries must not be empty")
+        }
+        if out.contains(dir) {
+          fail("--ha-witness directories must be distinct")
+        }
+        out.push(dir)
+      }
+      out
+    }
+  }
+  if witness_dirs.length() > 0 && !ha {
+    fail("--ha-witness requires --ha")
+  }
+  let keeper = if witness_dirs.length() > 0 {
+    LeaseKeeper::with_witnesses(data_dir, addr, lease_ms, witness_dirs)
+  } else {
+    LeaseKeeper::new(data_dir, addr, lease_ms)
+  }
+  if ha && witness_dirs.length() > 0 {
+    note(
+      "control-plane HA ENABLED with a majority witness lock: \{witness_dirs.length()} witness director(ies), majority \{witness_dirs.length() / 2 + 1}, lease \{lease_ms}ms (a paused holder keeps its locks until it exits)",
+    )
+  } else if ha {
     note(
       "control-plane HA ENABLED: active/standby over the shared data dir \{data_dir}, lease \{lease_ms}ms, no quorum (a shared directory is assumed)",
     )

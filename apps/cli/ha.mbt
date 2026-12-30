@@ -158,6 +158,11 @@ pub(all) struct LeaseKeeper {
   /// True once we have reported a step-down for the current rival, so the
   /// log gets one line per event instead of one per round.
   reported_stepdown : Ref[Bool]
+  /// Optional witness directories for an opt-in majority lock. Empty keeps
+  /// the original shared-directory lease with no quorum.
+  witness_dirs : Array[String]
+  /// Exclusive lock handles held in witness directories (one per directory).
+  witness_locks : Map[String, @fs.File]
 }
 
 ///|
@@ -166,6 +171,25 @@ pub fn LeaseKeeper::new(
   addr : String,
   lease_ms : Int64,
 ) -> LeaseKeeper {
+  LeaseKeeper::with_witnesses(data_dir, addr, lease_ms, [])
+}
+
+///|
+/// A lease keeper optionally protected by a majority of witness-directory
+/// locks. The lock files are advisory exclusive locks held for the lifetime
+/// of the process (or until a standby/step-down path releases them): to take
+/// or renew the active lease a process must hold `len / 2 + 1` of them. This
+/// is a majority lock, not a replicated log: the metadata directory is still
+/// shared, there is no leader election protocol and no VIP. A paused holder
+/// keeps its locks, so quorum-mode failover waits for the process to exit
+/// rather than for the lease clock; default HA (no witnesses) keeps its lease
+/// expiry behaviour.
+pub fn LeaseKeeper::with_witnesses(
+  data_dir : String,
+  addr : String,
+  lease_ms : Int64,
+  witness_dirs : Array[String],
+) -> LeaseKeeper {
   LeaseKeeper::{
     data_dir,
     addr,
@@ -173,7 +197,77 @@ pub fn LeaseKeeper::new(
     active: Ref::new(false),
     epoch: Ref::new(-1L),
     reported_stepdown: Ref::new(false),
+    witness_dirs,
+    witness_locks: {},
   }
+}
+
+///|
+/// The number of witness locks needed for a majority. No witnesses means no
+/// quorum requirement (the original HA mode).
+fn LeaseKeeper::quorum_size(self : LeaseKeeper) -> Int32 {
+  if self.witness_dirs.length() == 0 {
+    0
+  } else {
+    self.witness_dirs.length() / 2 + 1
+  }
+}
+
+///|
+fn LeaseKeeper::holds_quorum(self : LeaseKeeper) -> Bool {
+  if self.witness_dirs.length() == 0 {
+    return true
+  }
+  let mut held = 0
+  for dir in self.witness_dirs {
+    if self.witness_locks.contains(dir) {
+      held += 1
+    }
+  }
+  held >= self.quorum_size()
+}
+
+///|
+fn LeaseKeeper::release_witness_locks(self : LeaseKeeper) -> Unit {
+  for dir in self.witness_dirs {
+    match self.witness_locks.get(dir) {
+      Some(file) => {
+        let _ = file.close()
+        self.witness_locks.remove(dir)
+      }
+      None => ()
+    }
+  }
+}
+
+///|
+/// Tries to acquire the missing witness locks in directory order. Once a
+/// majority is held it keeps the handles; if this attempt fails it releases
+/// every lock it holds so it cannot deadlock a rival active. Directories must
+/// already exist and be writable: a missing directory simply contributes no
+/// lock and the process stays standby (never guesses ownership).
+fn LeaseKeeper::acquire_quorum(self : LeaseKeeper) -> Bool {
+  if self.witness_dirs.length() == 0 {
+    return true
+  }
+  if self.holds_quorum() {
+    return true
+  }
+  for dir in self.witness_dirs {
+    if self.witness_locks.contains(dir) {
+      continue
+    }
+    let path = "\{dir}/sc-quorum.lock"
+    match @fs.lock_exclusive(path) {
+      Ok(file) => self.witness_locks[dir] = file
+      Err(_) => ()
+    }
+    if self.holds_quorum() {
+      return true
+    }
+  }
+  self.release_witness_locks()
+  false
 }
 
 ///|
@@ -206,6 +300,17 @@ pub fn LeaseKeeper::step(
   }
   let mine = holder == self.addr
   if mine || expired {
+    // quorum mode: a process may renew or take the active lease only while it
+    // holds a majority of the witness locks. A failed attempt releases its
+    // partial locks and leaves the lease file untouched.
+    if !self.acquire_quorum() {
+      self.active.val = false
+      self.epoch.val = -1L
+      if holder.length() > 0 {
+        return Ok(Standby(holder))
+      }
+      return Ok(Standby("no quorum"))
+    }
     // renew (mine) or take over (expired or absent). A takeover from someone
     // else bumps the epoch; a renewal keeps it. Bumping on takeover is what
     // makes a writer from before the takeover refuse itself.
@@ -224,7 +329,9 @@ pub fn LeaseKeeper::step(
     self.reported_stepdown.val = false
     return Ok(Active)
   }
-  // someone else holds it
+  // someone else holds it; a standby must not keep witness locks that would
+  // block the active from reaching a majority
+  self.release_witness_locks()
   self.active.val = false
   if self.epoch.val >= 0L {
     self.epoch.val = -1L
