@@ -275,6 +275,7 @@ test "pending migrations count at their destination and block their partition" {
     to: c,
     auto: false,
     retire: false,
+    repair: false,
   })
   let plan = state.plan_balance(table, "", 8)
   assert_eq(plan.length(), 3)
@@ -324,6 +325,7 @@ test "automatic balance migrations persist their auto flag and cancel leaves exp
     to: "127.0.0.1:9",
     auto: false,
     retire: false,
+    repair: false,
   })
   let removed = loaded.cancel_balance()
   assert_eq(removed, 2)
@@ -376,6 +378,7 @@ test "retire state persists and cancel withdraws only retire-owned moves" {
     to: c,
     auto: false,
     retire: true,
+    repair: false,
   })
   state.migrations.push(ReplicaMigration::{
     topic: "events",
@@ -384,6 +387,7 @@ test "retire state persists and cancel withdraws only retire-owned moves" {
     to: c,
     auto: true,
     retire: false,
+    repair: false,
   })
   state.save()
   let loaded = PlacementState::new(dir)
@@ -555,5 +559,47 @@ test "automatic leader balance plans moves from a node with too many leaders to 
   assert_eq(state.leader_balance_pending(), 0)
   assert_eq(state.leader_moves.length(), 1)
   assert_true(!state.leader_moves[0].auto)
+  let _ = @fs.remove_dir_all(dir)
+}
+
+///|
+test "offline-replica repair plans a learner on a healthy node and cancels only repair moves" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let c = "127.0.0.1:3"
+  // a is not in the online table any more: its replicas are offline
+  let table = balance_table([b, c])
+  let dir = "/tmp/moonflux-repair-test"
+  let _ = @fs.remove_dir_all(dir)
+  let _ = @fs.mkdirs(dir)
+  let state = balance_state(
+    [balance_rs("events", 0, b, [a, b]), balance_rs("events", 1, b, [a, b])],
+    dir,
+  )
+  let plan = state.plan_repair(table, "", 8)
+  assert_eq(plan.length(), 2)
+  assert_eq(plan[0], ("events", 0, a, c))
+  assert_eq(plan[1], ("events", 1, a, c))
+  let (started, applied) = state.start_repair(table, "", 1)
+  assert_eq(started, 1)
+  assert_eq(applied.length(), 1)
+  assert_eq(state.repair_pending(), 1)
+  assert_true(state.migrations[0].repair)
+  // an automatic balance migration is not withdrawn by repair cancel
+  state.migrations.push(ReplicaMigration::{
+    topic: "other",
+    partition: 0,
+    from: b,
+    to: c,
+    auto: true,
+    retire: false,
+    repair: false,
+  })
+  let removed = state.cancel_repair()
+  assert_eq(removed, 1)
+  assert_eq(state.repair_pending(), 0)
+  assert_eq(state.migrations.length(), 1)
+  assert_true(state.migrations[0].auto)
+  assert_true(!state.migrations[0].repair)
   let _ = @fs.remove_dir_all(dir)
 }

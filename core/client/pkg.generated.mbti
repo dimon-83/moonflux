@@ -20,6 +20,14 @@ pub const BALANCE_LEADER_STATUS : Int32 = 6
 
 pub const BALANCE_PLAN : Int32 = 0
 
+pub const BALANCE_REPAIR_CANCEL : Int32 = 11
+
+pub const BALANCE_REPAIR_PLAN : Int32 = 8
+
+pub const BALANCE_REPAIR_START : Int32 = 9
+
+pub const BALANCE_REPAIR_STATUS : Int32 = 10
+
 pub const BALANCE_START : Int32 = 1
 
 pub const BALANCE_STATUS : Int32 = 2

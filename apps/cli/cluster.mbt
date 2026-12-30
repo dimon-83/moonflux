@@ -339,7 +339,19 @@ fn cluster_rebalance(argv : Array[String]) -> Unit {
   }
   let auto = flags.get("auto") is Some(_)
   let leaders = flags.get("leaders") is Some(_)
-  if leaders {
+  let repair = flags.get("repair") is Some(_)
+  if repair {
+    if auto {
+      fail("cluster rebalance: --repair and --auto are mutually exclusive")
+    }
+    if leaders {
+      fail("cluster rebalance: --repair and --leaders are mutually exclusive")
+    }
+    if flags.get("to") is Some(_) {
+      fail("cluster rebalance: --repair and --to are mutually exclusive")
+    }
+    cluster_repair(flags, remote, topic, status_only, wait, cancel)
+  } else if leaders {
     if auto {
       fail("cluster rebalance: --leaders and --auto are mutually exclusive")
     }
@@ -355,7 +367,7 @@ fn cluster_rebalance(argv : Array[String]) -> Unit {
   } else {
     if flags.get("dry-run") is Some(_) || flags.get("max-moves") is Some(_) {
       fail(
-        "cluster rebalance: --dry-run and --max-moves are only valid with --auto or --leaders",
+        "cluster rebalance: --dry-run and --max-moves are only valid with --auto, --leaders or --repair",
       )
     }
     cluster_rebalance_to(flags, remote, topic, status_only, wait, cancel)
@@ -556,6 +568,120 @@ fn cluster_rebalance_auto(
   } else {
     println(
       "rebalance --auto: started \{reply.started} learner migration(s), pending=\{reply.pending} (the leader stays)",
+    )
+  }
+  cli_exit(0)
+}
+
+///|
+/// `cluster rebalance --repair`: replace replicas on offline data nodes with
+/// learners on healthy online spus. Plans by topic/index, keeps the leader,
+/// and supports --dry-run, --max-moves, --wait/--status/--cancel and an
+/// optional topic filter. Only repair-owned migrations are counted/cancelled.
+fn cluster_repair(
+  flags : Flags,
+  remote : String,
+  topic : String,
+  status_only : Bool,
+  wait : Bool,
+  cancel : Bool,
+) -> Unit {
+  let dry_run = flags.get("dry-run") is Some(_)
+  if dry_run && (status_only || wait || cancel) {
+    fail(
+      "cluster rebalance --repair: --dry-run cannot be combined with --wait, --status or --cancel",
+    )
+  }
+  let max_moves = match flags.get("max-moves") {
+    Some(text) => {
+      let value = parse_positive(text, "max-moves")
+      if value > 1024 {
+        fail("cluster rebalance --repair: --max-moves must be at most 1024")
+      }
+      value
+    }
+    None => 8
+  }
+  let op = if status_only {
+    @client.BALANCE_REPAIR_STATUS
+  } else if cancel {
+    @client.BALANCE_REPAIR_CANCEL
+  } else if dry_run {
+    @client.BALANCE_REPAIR_PLAN
+  } else {
+    @client.BALANCE_REPAIR_START
+  }
+  let moves = if op == @client.BALANCE_REPAIR_STATUS ||
+    op == @client.BALANCE_REPAIR_CANCEL {
+    0
+  } else {
+    max_moves
+  }
+  let mut reply = match node_balance_call(remote, flags, op, topic, moves) {
+    Ok(reply) => reply
+    Err(e) => fail("cluster rebalance --repair: \{e}")
+  }
+  if status_only {
+    println("rebalance --repair: pending=\{reply.pending} repair migration(s)")
+    cli_exit(0)
+  }
+  if cancel {
+    println(
+      "rebalance --repair cancelled: withdrew \{reply.started} repair migration(s), pending=\{reply.pending}",
+    )
+    cli_exit(0)
+  }
+  let started = reply.started
+  if dry_run {
+    if reply.plan.length() > 0 {
+      for line in reply.plan.split("\n") {
+        if line.length() > 0 {
+          println(line)
+        }
+      }
+    } else {
+      println("rebalance --repair: no moves needed")
+    }
+    println(
+      "rebalance --repair plan: \{reply.started} move(s), dry run (nothing started)",
+    )
+    cli_exit(0)
+  }
+  if reply.plan.length() > 0 {
+    for line in reply.plan.split("\n") {
+      if line.length() > 0 {
+        println(line)
+      }
+    }
+  }
+  if wait {
+    let mut waited = 0
+    while reply.pending > 0 {
+      if waited >= 200 {
+        fail(
+          "cluster rebalance --repair: \{reply.pending} repair migration(s) are still pending after 20s; check the control-plane log",
+        )
+      }
+      cli_sleep_ms(100)
+      waited += 1
+      reply = match
+        node_balance_call(
+          remote,
+          flags,
+          @client.BALANCE_REPAIR_STATUS,
+          topic,
+          0,
+        ) {
+        Ok(reply) => reply
+        Err(e) => fail("cluster rebalance --repair: \{e}")
+      }
+    }
+    println(
+      "rebalance --repair: no pending repair migrations remain (started \{started} move(s))",
+    )
+  } else {
+    println(
+      "rebalance --repair: started \{reply.started} repair migration(s), pending=\{reply.pending}",
     )
   }
   cli_exit(0)

@@ -252,7 +252,7 @@ test "automatic balance requests and replies round-trip with strict bounds" {
     decode_balance_request(encode_balance_request(too_many)) is Err(_),
   )
   // unknown op and trailing bytes are refused
-  let unknown = b"\x09\x00\x01"
+  let unknown = b"\x0C\x00\x01"
   assert_true(decode_balance_request(unknown) is Err(_))
   assert_true(decode_balance_request(b"\x01\x00\x01\xFF") is Err(_))
   assert_true(decode_balance_request(b"") is Err(_))
@@ -430,6 +430,34 @@ test "leader balance operations use the balance request shape with separate op c
   }
   let zero = BalanceRequest::{
     op: BALANCE_LEADER_START,
+    topic: "",
+    max_moves: 0,
+  }
+  assert_true(decode_balance_request(encode_balance_request(zero)) is Err(_))
+}
+
+///|
+test "repair balance operations use the balance request shape with separate op codes" {
+  for op in [BALANCE_REPAIR_PLAN, BALANCE_REPAIR_START] {
+    let request = BalanceRequest::{ op, topic: "events", max_moves: 2, }
+    match decode_balance_request(encode_balance_request(request)) {
+      Ok(back) => {
+        assert_eq(back.op, op)
+        assert_eq(back.topic, "events")
+        assert_eq(back.max_moves, 2)
+      }
+      Err(e) => abort("repair balance request did not decode: \{e}")
+    }
+  }
+  for op in [BALANCE_REPAIR_STATUS, BALANCE_REPAIR_CANCEL] {
+    let request = BalanceRequest::{ op, topic: "", max_moves: 0, }
+    match decode_balance_request(encode_balance_request(request)) {
+      Ok(back) => assert_eq(back.op, op)
+      Err(e) => abort("repair balance control request did not decode: \{e}")
+    }
+  }
+  let zero = BalanceRequest::{
+    op: BALANCE_REPAIR_START,
     topic: "",
     max_moves: 0,
   }

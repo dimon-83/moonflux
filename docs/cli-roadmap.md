@@ -276,6 +276,12 @@
 - SC 控制分发与 spu 数据分发在角色表后、解析前调用 `authorize_cluster_node_identity`（code 10，审计）；worker heartbeat/run report 与全局资产 fetch 仍走各自既有规则。
 - 门禁 `scripts/e2e-p146-tenant-node-infra.sh`（3 腿）；README 决策 234。边界：不做按租户节点分配；数据节点必须使用未绑定 tenant 的 Node 凭据；tenant-bound Node 仍可 worker/run report（受 run_prefix 约束）；升级前用 tenant-bound Node 注册的节点需改用未绑定凭据。
 
+#### 3.3.24 落地回填（2026-12-30，离线副本自动修复）
+
+- `cluster rebalance --repair [--topic T] [--max-moves N] [--dry-run] [--wait|--status|--cancel] --remote SC`（复用 `CMD_CLUSTER_BALANCE` op 8..11）：按 topic/index 扫描，把 node table 报告离线的非 leader 副本槽换成副本集外负载最低的在线 spu learner；leader 不动、数据不动、HW 不回退；`--max-moves` 1..1024（缺省 8）。
+- `ReplicaMigration.repair` 持久化：dry-run 不写、start 再校验后启动、status 统计 repair、cancel 只撤 repair、wait 轮询 repair pending=0（20 秒）；与 `--auto`/`--leaders`/`--to` 互斥。
+- 门禁 `scripts/e2e-p147-repair-offline-replica.sh`（4 腿）；README 决策 235。边界：手动触发；只修 node table 报告离线的副本；需在线 leader 与副本集外健康目标；leader 离线/RF=1/无目标先选举再重跑；目标为 learner 不需 LRS 资格；源恢复后仍替换；不自动扩缩容/退役/周期自愈；一次最多 max_moves；不修键空间/状态；无 quorum/leader epoch。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

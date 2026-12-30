@@ -1964,9 +1964,37 @@ fn dispatch_control_frame(
                 }
                 Err(e) => Err(e)
               }
+            @client.BALANCE_REPAIR_PLAN => {
+              let plan = placement.plan_repair(
+                table,
+                request.topic,
+                request.max_moves,
+              )
+              note(
+                "repair plan (dry run): \{plan.length()} move(s) with max_moves=\{request.max_moves}",
+              )
+              Ok((plan.length(), balance_plan_text(plan)))
+            }
+            @client.BALANCE_REPAIR_START => {
+              let (started, plan) = placement.start_repair(
+                table,
+                request.topic,
+                request.max_moves,
+              )
+              note("repair: started \{started} offline-replica migration(s)")
+              Ok((started, balance_plan_text(plan)))
+            }
+            @client.BALANCE_REPAIR_STATUS => Ok((0, ""))
+            @client.BALANCE_REPAIR_CANCEL => {
+              let removed = placement.cancel_repair()
+              note("repair cancelled: withdrew \{removed} repair migration(s)")
+              Ok((removed, ""))
+            }
             _ => Err("unknown balance operation \{request.op}")
           }
-          let pending = if request.op >= @client.BALANCE_LEADER_PLAN {
+          let pending = if request.op >= @client.BALANCE_REPAIR_PLAN {
+            placement.repair_pending()
+          } else if request.op >= @client.BALANCE_LEADER_PLAN {
             placement.leader_balance_pending()
           } else {
             placement.balance_pending()
@@ -5082,6 +5110,9 @@ struct ReplicaMigration {
   /// true when node retirement started this migration; retire --cancel
   /// withdraws only these, leaving explicit and balance moves alone
   retire : Bool
+  /// true when offline-replica repair started this migration; repair --cancel
+  /// withdraws only these
+  repair : Bool
 }
 
 ///|
@@ -5339,6 +5370,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
             }
             let auto = m.get("auto") is Some(True)
             let retire = m.get("retire") is Some(True)
+            let repair = m.get("repair") is Some(True)
             if topic.length() > 0 &&
               partition >= 0 &&
               from.length() > 0 &&
@@ -5350,6 +5382,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
                 to,
                 auto,
                 retire,
+                repair,
               })
             }
           }
@@ -5452,6 +5485,9 @@ fn PlacementState::save(self : PlacementState) -> Unit {
     }
     if m.retire {
       doc["retire"] = Json::boolean(true)
+    }
+    if m.repair {
+      doc["repair"] = Json::boolean(true)
     }
     migs.push(Json::object(doc))
   }
@@ -5606,6 +5642,7 @@ fn PlacementState::start_replica_migration(
     to,
     auto: false,
     retire: false,
+    repair: false,
   })
   self.save()
   Ok(())
@@ -5844,6 +5881,7 @@ fn PlacementState::start_balance(
       to: p.3,
       auto: true,
       retire: false,
+      repair: false,
     })
   }
   if plan.length() > 0 {
@@ -5961,6 +5999,7 @@ fn PlacementState::start_rebalance(
       to: target,
       auto: false,
       retire: false,
+      repair: false,
     })
     started += 1
   }
@@ -6900,6 +6939,231 @@ fn PlacementState::cancel_leader_balance(
 }
 
 ///|
+/// Plans offline-replica repair. A partition is eligible when it has an online
+/// leader, at least two replicas, no pending election, follower migration or
+/// leader move, and at least one non-leader replica whose node is not an
+/// online spu in the node table (and is not being retired, which the retirement
+/// state machine already evacuates). The offline replica becomes `from`; the
+/// replacement is the least loaded online, non-draining, non-retiring spu
+/// outside the replica set (tie by address), regardless of LRS membership: a
+/// learner catches up from the leader. One repair per partition per plan,
+/// earliest partition first, capped by max_moves.
+fn PlacementState::plan_repair(
+  self : PlacementState,
+  table : NodeTable,
+  topic_filter : String,
+  max_moves : Int32,
+) -> Array[(String, Int32, String, String)] {
+  let out : Array[(String, Int32, String, String)] = []
+  if max_moves <= 0 {
+    return out
+  }
+  let load = self.replica_load()
+  let sets = self.state.partitions.copy()
+  sets.sort_by(fn(a, b) {
+    let t = a.partition.topic.compare(b.partition.topic)
+    if t != 0 {
+      t
+    } else {
+      a.partition.index.compare(b.partition.index)
+    }
+  })
+  let mut step = 0
+  while step < max_moves {
+    let mut picked = false
+    for rs in sets {
+      if picked {
+        continue
+      }
+      let topic = rs.partition.topic
+      let partition = rs.partition.index
+      if topic_filter.length() > 0 && topic != topic_filter {
+        continue
+      }
+      if rs.replicas.length() <= 1 || rs.leader.length() == 0 {
+        continue
+      }
+      let leader = rs.leader
+      let leader_online = match table.find_address(leader) {
+        Some(entry) => entry.online && entry.record.role is Spu
+        None => false
+      }
+      if !leader_online ||
+        self.migration_busy(topic, partition) ||
+        self.leader_move_busy(topic, partition) {
+        continue
+      }
+      let mut pending_election = false
+      match self.nomination_of("\{topic}[\{partition}]") {
+        Some(_) => pending_election = true
+        None => ()
+      }
+      if pending_election {
+        continue
+      }
+      let mut planned = false
+      for p in out {
+        if p.0 == topic && p.1 == partition {
+          planned = true
+        }
+      }
+      if planned {
+        continue
+      }
+      let mut from = ""
+      for replica in rs.replicas {
+        if replica == leader ||
+          self.is_retiring(replica) ||
+          self.is_retired(replica) {
+          continue
+        }
+        let online = match table.find_address(replica) {
+          Some(entry) => entry.online && entry.record.role is Spu
+          None => false
+        }
+        if !online && from.length() == 0 {
+          from = replica
+        }
+      }
+      if from.length() == 0 {
+        continue
+      }
+      let mut target = ""
+      let mut target_load = 0
+      for rec in table.snapshot() {
+        if !(rec.role is Spu) {
+          continue
+        }
+        let addr = rec.address
+        if rs.replicas.contains(addr) ||
+          self.is_draining(addr) ||
+          self.is_retiring(addr) ||
+          self.is_retired(addr) {
+          continue
+        }
+        let l = match load.get(addr) {
+          Some(v) => v
+          None => 0
+        }
+        if target.length() == 0 ||
+          l < target_load ||
+          (l == target_load && addr.compare(target) < 0) {
+          target = addr
+          target_load = l
+        }
+      }
+      if target.length() == 0 {
+        continue
+      }
+      out.push((topic, partition, from, target))
+      let fl = match load.get(from) {
+        Some(v) => v
+        None => 0
+      }
+      let tl = match load.get(target) {
+        Some(v) => v
+        None => 0
+      }
+      load[from] = fl - 1
+      load[target] = tl + 1
+      picked = true
+    }
+    if !picked {
+      break
+    }
+    step += 1
+  }
+  out
+}
+
+///|
+/// Starts the planned offline-replica repairs, marking the migrations as owned
+/// by repair. Each entry is re-checked before it is pushed, so a node that
+/// came back or a partition that gained migration/election state in the
+/// meantime is skipped. Returns how many started and the plan applied.
+fn PlacementState::start_repair(
+  self : PlacementState,
+  table : NodeTable,
+  topic_filter : String,
+  max_moves : Int32,
+) -> (Int32, Array[(String, Int32, String, String)]) {
+  let plan = self.plan_repair(table, topic_filter, max_moves)
+  let applied : Array[(String, Int32, String, String)] = []
+  for p in plan {
+    let rs = match self.replica_set_of(p.0, p.1) {
+      Some(rs) => rs
+      None => continue
+    }
+    if rs.leader == p.2 ||
+      rs.replicas.contains(p.3) ||
+      self.migration_busy(p.0, p.1) ||
+      self.leader_move_busy(p.0, p.1) {
+      continue
+    }
+    let source_offline = match table.find_address(p.2) {
+      Some(entry) => !entry.online
+      None => true
+    }
+    let target_ok = match table.find_address(p.3) {
+      Some(entry) =>
+        entry.online &&
+        entry.record.role is Spu &&
+        !self.is_draining(p.3) &&
+        !self.is_retiring(p.3) &&
+        !self.is_retired(p.3)
+      None => false
+    }
+    if !source_offline || !target_ok {
+      continue
+    }
+    self.migrations.push(ReplicaMigration::{
+      topic: p.0,
+      partition: p.1,
+      from: p.2,
+      to: p.3,
+      auto: false,
+      retire: false,
+      repair: true,
+    })
+    self.save()
+    applied.push(p)
+  }
+  (applied.length(), applied)
+}
+
+///|
+/// How many pending offline-replica repair migrations remain.
+fn PlacementState::repair_pending(self : PlacementState) -> Int32 {
+  let mut n = 0
+  for m in self.migrations {
+    if m.repair {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+/// Withdraws every pending repair migration. Balance, retirement and explicit
+/// moves are left alone.
+fn PlacementState::cancel_repair(self : PlacementState) -> Int32 {
+  let kept : Array[ReplicaMigration] = []
+  let mut removed = 0
+  for m in self.migrations {
+    if m.repair {
+      removed += 1
+    } else {
+      kept.push(m)
+    }
+  }
+  if removed > 0 {
+    self.migrations = kept
+    self.save()
+  }
+  removed
+}
+
+///|
 /// Advances leader moves. A move whose leader changed (the target confirmed,
 /// or an ordinary election took over) is finished; a move whose old leader or
 /// target vanished is aborted so the normal leader view/election applies.
@@ -7314,6 +7578,7 @@ fn PlacementState::retire_tick(
         to: target,
         auto: false,
         retire: true,
+        repair: false,
       })
       let from_load = match load.get(address) {
         Some(v) => v

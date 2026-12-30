@@ -3386,6 +3386,21 @@ pub const BALANCE_LEADER_STATUS : Int32 = 6
 pub const BALANCE_LEADER_CANCEL : Int32 = 7
 
 ///|
+/// Offline-replica repair uses the same balance request with ops 8..11: plan
+/// and start replace an offline replica with a learner on a healthy node; the
+/// repair-owned migrations are separate from automatic follower balance.
+pub const BALANCE_REPAIR_PLAN : Int32 = 8
+
+///|
+pub const BALANCE_REPAIR_START : Int32 = 9
+
+///|
+pub const BALANCE_REPAIR_STATUS : Int32 = 10
+
+///|
+pub const BALANCE_REPAIR_CANCEL : Int32 = 11
+
+///|
 /// One automatic-balance control request. `topic` optionally narrows which
 /// partitions may move (load is still counted across the whole cluster).
 /// `max_moves` bounds how many migrations this request may add; plan/start
@@ -3415,9 +3430,9 @@ pub fn decode_balance_request(
     Ok(b) => b.to_int()
     Err(_) => return Err("truncated balance operation")
   }
-  if op < BALANCE_PLAN || op > BALANCE_LEADER_CANCEL {
+  if op < BALANCE_PLAN || op > BALANCE_REPAIR_CANCEL {
     return Err(
-      "balance operation must be 0..3 (follower balance plan/start/status/cancel) or 4..7 (leader balance plan/start/status/cancel)",
+      "balance operation must be 0..3 (follower balance), 4..7 (leader balance) or 8..11 (offline-replica repair), each plan/start/status/cancel",
     )
   }
   let topic = match read_field(reader) {
@@ -3438,7 +3453,9 @@ pub fn decode_balance_request(
       op == BALANCE_PLAN ||
       op == BALANCE_START ||
       op == BALANCE_LEADER_PLAN ||
-      op == BALANCE_LEADER_START
+      op == BALANCE_LEADER_START ||
+      op == BALANCE_REPAIR_PLAN ||
+      op == BALANCE_REPAIR_START
     ) &&
     max_moves == 0 {
     return Err("a balance plan or start needs max_moves in 1..1024")

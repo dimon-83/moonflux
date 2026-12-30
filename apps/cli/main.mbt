@@ -188,6 +188,7 @@ fn flag_is_boolean(name : String) -> Bool {
   // automatic balance: --auto selects the planner, --dry-run prints its plan
   name == "auto" ||
   name == "leaders" ||
+  name == "repair" ||
   name == "dry-run" ||
   // scheduled cron tasks: group sources drain the current HW and exit
   name == "drain" ||
