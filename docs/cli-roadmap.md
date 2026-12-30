@@ -227,6 +227,11 @@
 - `runner --worker <id> --control <sc> [--max-tasks N]`：scheduled worker 心跳新增可选 `max_tasks` 尾字段（0=不限；编码时仅 >0 才写，旧 SC 忽略、新 SC 读旧心跳得 0）。SC `WorkerRegistry` 记录容量，`Scheduler::tick` 只在信用内放置；超额任务 pending 并写 reason（`every live worker is at capacity` / `target worker X is at capacity`）；任务停止/禁用后释放信用。
 - 门禁 `scripts/e2e-p136-worker-capacity.sh`（2 腿）；README 决策 223。边界：按任务数的调度放置限制，非 CPU/内存/cgroup；不限制本地模式或 runner 内并发；无优先级/公平份额/自动扩缩容。
 
+#### 3.3.15 落地回填（2026-12-30，受控 follower 副本迁移）
+
+- `cluster move-replica --topic T [--partition N] --from A --to B [--wait|--status|--cancel] --remote SC`：Root-only `CMD_REPLICA_MIGRATE=47`。SC 记 learner 迁移（持久化 cluster-state.json），给 learner 发 follower 分配而不进投票集合；leader 忽略非 replica ACK，并在副本集合变化时重建 ProgressLedger（新副本按旧高水位播种，HW 不回退）；learner 的 LEO ≥ leader 的 LEO 后 SC 一次替换 from→to（leader/RF 不变，from 成 leader 则中止）。拒绝移动 leader、非副本 from、已在副本集的 to、from==to、未知分区、并发迁移与离线 to。
+- 门禁 `scripts/e2e-p137-controlled-replica-migration.sh`（4 腿）；README 决策 224。边界：手动、单个 follower、不迁移 leader；无历史快照/learner 限速/进度持久化（普通复制追平）；`--wait` 20 秒仅 CLI 等待；无节点退役/自动再均衡。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

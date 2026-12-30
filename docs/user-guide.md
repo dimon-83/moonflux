@@ -153,7 +153,7 @@ cli.exe cluster leader  --topic events --partition 0 --remote 127.0.0.1:19451
 cli.exe cluster offsets --topic events --partition 0 --remote 127.0.0.1:19452   # 问 leader
 ```
 
-- **放置与选主都是控制面的决定**：节点只上报、只采纳；写入只认 leader，打错节点会得到带 leader 地址的结构化拒绝。**扩容**：新增数据节点只承接**新声明的分区**（新主题，或 `topic alter` 新增加的分区）；已存在分区的副本集合与 leader 不会因为节点加入而被重排（决策 222——否则哈希重算可能把 RF=1 的存量分区交给空的新节点当 leader，旧数据就不再被服务）。当前没有节点退役/移除命令，也没有存量副本迁移/再均衡命令。
+- **放置与选主都是控制面的决定**：节点只上报、只采纳；写入只认 leader，打错节点会得到带 leader 地址的结构化拒绝。**扩容**：新增数据节点只承接**新声明的分区**（新主题，或 `topic alter` 新增加的分区）；已存在分区的副本集合与 leader 不会因为节点加入而被重排（决策 222——否则哈希重算可能把 RF=1 的存量分区交给空的新节点当 leader，旧数据就不再被服务）。当前没有节点退役/移除命令。要把某个分区的 **follower** 换到新节点，用受控迁移（决策 224）：`cluster move-replica --topic T --partition P --from A --to B [--wait|--status|--cancel] --remote SC`。B 先作为 learner 从 leader 追平（不在投票副本集里，不计入 HW），SC 在 B 的 LEO 追上 leader 后才把 replicas 中的 A 换成 B；leader 与复制因子不变；若 `--from` 是 leader 会被拒绝（先用 `cluster drain` 把 leader 移走再迁移 follower）。`--wait` 轮询到完成（20 秒上限），`--status` 查看 pending/leader/replicas，`--cancel` 在切换前撤回。没有自动或批量的再均衡。
 
 ### 3.1 观测平表与连接档案（P23）
 

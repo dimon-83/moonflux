@@ -120,6 +120,23 @@ pub const CMD_TOPIC_DELETE = 17
 pub const CMD_TOPIC_ALTER = 46
 
 ///|
+/// Controlled follower replica migration (wave 3): a learner node catches up
+/// to a partition's leader before the control plane swaps it into the voting
+/// replica set in place of another follower. The high watermark is never
+/// allowed to move back: the learner is only promoted after reporting the
+/// leader's LEO, and the leader seeds the new member at its old watermark.
+pub const CMD_REPLICA_MIGRATE = 47
+
+///|
+pub const REPLICA_MIGRATE_START : Int32 = 0
+
+///|
+pub const REPLICA_MIGRATE_STATUS : Int32 = 1
+
+///|
+pub const REPLICA_MIGRATE_CANCEL : Int32 = 2
+
+///|
 /// A read that stops at the high watermark: the same request shape as
 /// FETCH, but the reply also carries the watermarks that bounded it.
 /// Additive on purpose — `FETCH` keeps its exact reply shape, so this
@@ -2889,4 +2906,134 @@ pub fn decode_node_drain_status(
     return Err("trailing bytes after drain status")
   }
   Ok(NodeDrainStatus::{ active, led, pending, })
+}
+
+///|
+/// One replica-migration control request. `from` is a current follower of the
+/// partition (never its leader) and `to` is the learner that will replace it
+/// after catching up. Status/cancel only need the topic and partition.
+#derive(Debug, Eq, Show)
+pub(all) struct ReplicaMigrateRequest {
+  op : Int32
+  topic : String
+  partition : Int32
+  from : String
+  to : String
+}
+
+///|
+pub fn encode_replica_migrate_request(request : ReplicaMigrateRequest) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_byte(request.op.to_byte())
+  write_field(buf, request.topic)
+  buf.write_leb128(request.partition)
+  write_field(buf, request.from)
+  write_field(buf, request.to)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_replica_migrate_request(
+  payload : Bytes,
+) -> Result[ReplicaMigrateRequest, String] {
+  let reader = @codec.Reader::new(payload)
+  let op = match reader.read_byte() {
+    Ok(b) => b.to_int()
+    Err(_) => return Err("truncated replica migration operation")
+  }
+  if op < REPLICA_MIGRATE_START || op > REPLICA_MIGRATE_CANCEL {
+    return Err(
+      "replica migration operation must be 0 (start), 1 (status) or 2 (cancel)",
+    )
+  }
+  let topic = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if !@spec.valid_topic_name(topic) {
+    return Err("invalid topic name '\{topic}'")
+  }
+  let partition = match reader.read_uleb128_len() {
+    Ok(v) => v
+    Err(_) => return Err("truncated replica migration partition")
+  }
+  let from = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let to = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if op == REPLICA_MIGRATE_START {
+    if from.length() == 0 || to.length() == 0 {
+      return Err("a replica migration needs both --from and --to addresses")
+    }
+    if from == to {
+      return Err("replica migration --from and --to must differ")
+    }
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after replica migration request")
+  }
+  Ok(ReplicaMigrateRequest::{ op, topic, partition, from, to, })
+}
+
+///|
+/// The current view of one partition around a migration: whether a migration
+/// is still catching up, who leads it and which nodes currently form the
+/// voting replica set. A migrating learner is not in `replicas` until the
+/// switch completes.
+#derive(Debug, Eq, Show)
+pub(all) struct ReplicaMigrateStatus {
+  pending : Bool
+  leader : String
+  replicas : Array[String]
+}
+
+///|
+pub fn encode_replica_migrate_status(status : ReplicaMigrateStatus) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_byte(if status.pending { b'\x01' } else { b'\x00' })
+  write_field(buf, status.leader)
+  buf.write_leb128(status.replicas.length())
+  for replica in status.replicas {
+    write_field(buf, replica)
+  }
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_replica_migrate_status(
+  payload : Bytes,
+) -> Result[ReplicaMigrateStatus, String] {
+  let reader = @codec.Reader::new(payload)
+  let flag = match reader.read_byte() {
+    Ok(b) => b
+    Err(_) => return Err("truncated replica migration pending flag")
+  }
+  let pending = match flag {
+    0 => false
+    1 => true
+    _ => return Err("replica migration pending flag must be 0 or 1")
+  }
+  let leader = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let count = match reader.read_uleb128_len() {
+    Ok(v) => v
+    Err(_) => return Err("truncated replica count")
+  }
+  let replicas : Array[String] = []
+  for _ in 0..<count {
+    match read_field(reader) {
+      Ok(v) => replicas.push(v)
+      Err(e) => return Err(e)
+    }
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after replica migration status")
+  }
+  Ok(ReplicaMigrateStatus::{ pending, leader, replicas, })
 }

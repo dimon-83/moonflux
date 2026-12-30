@@ -1732,6 +1732,70 @@ fn dispatch_control_frame(
           }
         }
       }
+    @client.CMD_REPLICA_MIGRATE =>
+      match @client.decode_replica_migrate_request(frame.payload) {
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+        Ok(request) => {
+          let outcome = match request.op {
+            @client.REPLICA_MIGRATE_START =>
+              match
+                placement.start_replica_migration(
+                  table,
+                  request.topic,
+                  request.partition,
+                  request.from,
+                  request.to,
+                ) {
+                Ok(_) => {
+                  note(
+                    "replica migration started: \{request.topic}[\{request.partition}] \{request.from} -> \{request.to} (the learner catches up before the switch)",
+                  )
+                  audit_topic(
+                    data_dir,
+                    match identity {
+                      Some(identity) => Some(identity.name)
+                      None => None
+                    },
+                    request.topic,
+                    "replica-migrate",
+                  )
+                  Ok(())
+                }
+                Err(e) => Err(e)
+              }
+            @client.REPLICA_MIGRATE_STATUS => Ok(())
+            @client.REPLICA_MIGRATE_CANCEL =>
+              match
+                placement.cancel_replica_migration(
+                  request.topic,
+                  request.partition,
+                ) {
+                Ok(_) => Ok(())
+                Err(e) => Err(e)
+              }
+            _ => Err("unknown replica migration operation \{request.op}")
+          }
+          match outcome {
+            Ok(_) =>
+              match
+                placement.replica_migrate_status(
+                  request.topic,
+                  request.partition,
+                ) {
+                Some(status) =>
+                  Ok(@client.encode_replica_migrate_status(status))
+                None =>
+                  Err(
+                    (
+                      @client.ERR_BAD_PAYLOAD,
+                      "no such partition \{request.topic}[\{request.partition}]",
+                    ),
+                  )
+              }
+            Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+          }
+        }
+      }
     @client.CMD_CLUSTER_PIPELINE_FETCH =>
       // the empty payload asks "which revision?"; anything else asks
       // for the document. The revision rides every heartbeat; the
@@ -2459,6 +2523,25 @@ fn PartitionHost::ensure_tail_anchor(
 }
 
 ///|
+/// Whether two replica address lists hold the same members (order-insensitive).
+fn same_addresses(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for x in a {
+    if !b.contains(x) {
+      return false
+    }
+  }
+  for y in b {
+    if !a.contains(y) {
+      return false
+    }
+  }
+  true
+}
+
+///|
 /// Adopts the control plane's view of the partition. Becoming leader
 /// seeds the progress ledger with every replica at its last known
 /// progress (zero for a replica that has never reported) — which is
@@ -2470,6 +2553,7 @@ fn PartitionHost::adopt_view(
 ) -> Unit {
   let was_leader = self.is_leader()
   let old_leader = self.leader_addr
+  let old_replicas = self.replicas.copy()
   self.leader_addr = view.leader
   if old_leader != view.leader {
     // A different peer may be a different generation: retry the digest
@@ -2516,6 +2600,36 @@ fn PartitionHost::adopt_view(
             )
           }
         }
+        Err(e) => note("warning: cannot track replica progress: \{e}")
+      }
+    } else if !same_addresses(old_replicas, view.replicas) {
+      // The replica set changed while this node stays leader (controlled
+      // follower migration). Survivors keep their known LEOs; a newly added
+      // replica was a learner the control plane promoted only after it
+      // reported the leader's LEO, so seeding it at the old high watermark is
+      // truthful and keeps the high watermark from moving back.
+      let old_hw = match self.ledger {
+        Some(ledger) => ledger.high_watermark()
+        None => 0L
+      }
+      let progress : Array[@replica.ReplicaProgress] = []
+      for address in view.replicas {
+        let leo = if address == self.address {
+          self.leo()
+        } else {
+          match self.ledger {
+            Some(ledger) =>
+              match ledger.leo_of(address) {
+                Some(leo) => leo
+                None => old_hw
+              }
+            None => old_hw
+          }
+        }
+        progress.push(@replica.ReplicaProgress::{ spu: address, leo, })
+      }
+      match @replica.ProgressLedger::new(self.address, progress) {
+        Ok(ledger) => self.ledger = Some(ledger)
         Err(e) => note("warning: cannot track replica progress: \{e}")
       }
     }
@@ -3537,6 +3651,12 @@ fn PartitionHost::observe_follower(
       }
     }
     self.diverged_replicas = kept
+  }
+  if !self.replicas.contains(address) {
+    // A learner catching up (or a replica the control plane just removed)
+    // may report progress, but only the voting set moves the high watermark.
+    let info = ledger.offset_info()
+    return Ok((info.high_watermark, info.log_end_offset))
   }
   match ledger.observe(address, leo) {
     Ok(_) => ()
@@ -4740,6 +4860,20 @@ fn dispatch_data_frame(
 // remembering the resulting state, and answering leader queries.
 
 ///|
+/// One controlled follower migration: while the learner has not caught up,
+/// `to` is a non-voting replica (it receives a follower assignment even though
+/// it is not in `replicas`); once its reported LEO reaches the leader's, the
+/// control plane swaps `from` for `to` in the replica set. `from` is never
+/// the leader. Persisted with placement so a control-plane restart resumes
+/// waiting instead of forgetting the learner.
+struct ReplicaMigration {
+  topic : String
+  partition : Int32
+  from : String
+  to : String
+}
+
+///|
 /// The control plane's placement memory: the topic declarations it
 /// last saw, and the cluster state core/cluster's reconcile produced
 /// from them. Re-reading the declarations every tick is what makes
@@ -4780,6 +4914,8 @@ struct PlacementState {
   /// when this control plane last became ACTIVE. Fallback elections are
   /// deferred for a short grace so live nodes can re-report after takeover.
   mut active_since_ms : Int64
+  /// follower replacements waiting for their learner to catch up (wave 3).
+  mut migrations : Array[ReplicaMigration]
 }
 
 ///|
@@ -4799,6 +4935,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     online: [],
     draining: [],
     active_since_ms: now_ms(),
+    migrations: [],
   }
   // assignments outlive the process: a control-plane restart must not
   // forget where partitions live, or a restart would look like a
@@ -4860,6 +4997,40 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
       }
     _ => ()
   }
+  let migrations : Array[ReplicaMigration] = []
+  match obj.get("migrations") {
+    Some(Array(items)) =>
+      for item in items {
+        match item {
+          Object(m) => {
+            let topic = match m.get("topic") {
+              Some(String(t)) => t
+              _ => ""
+            }
+            let partition = match m.get("partition") {
+              Some(Number(n)) => n.to_int()
+              _ => -1
+            }
+            let from = match m.get("from") {
+              Some(String(f)) => f
+              _ => ""
+            }
+            let to = match m.get("to") {
+              Some(String(t)) => t
+              _ => ""
+            }
+            if topic.length() > 0 &&
+              partition >= 0 &&
+              from.length() > 0 &&
+              to.length() > 0 {
+              migrations.push(ReplicaMigration::{ topic, partition, from, to, })
+            }
+          }
+          _ => ()
+        }
+      }
+    _ => ()
+  }
   PlacementState::{
     data_dir,
     state,
@@ -4870,6 +5041,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     online: [],
     draining,
     active_since_ms: now_ms(),
+    migrations,
   }
 }
 
@@ -4937,6 +5109,16 @@ fn PlacementState::save(self : PlacementState) -> Unit {
     drains.push(Json::string(pair.0))
   }
   root_map["draining"] = Json::array(drains)
+  let migs : Array[Json] = []
+  for m in self.migrations {
+    let doc : Map[String, Json] = {}
+    doc["topic"] = Json::string(m.topic)
+    doc["partition"] = Json::number(m.partition.to_double())
+    doc["from"] = Json::string(m.from)
+    doc["to"] = Json::string(m.to)
+    migs.push(Json::object(doc))
+  }
+  root_map["migrations"] = Json::array(migs)
   let text = Json::object(root_map).stringify(indent=2)
   let path = cluster_state_path(self.data_dir)
   match @fs.mkdirs(self.data_dir) {
@@ -4949,6 +5131,228 @@ fn PlacementState::save(self : PlacementState) -> Unit {
   match @fs.write_file(path, @utf8.encode(text[0:text.length()])) {
     Ok(_) => ()
     Err(e) => note("warning: cannot persist placement to \{path}: \{e}")
+  }
+}
+
+///|
+/// The current replica set and leader of one partition, or None.
+fn PlacementState::replica_set_of(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+) -> @cluster.ReplicaSet? {
+  for rs in self.state.partitions {
+    if rs.partition.topic == topic && rs.partition.index == partition {
+      return Some(rs)
+    }
+  }
+  None
+}
+
+///|
+/// The view a replica-migration request sees: whether one is catching up,
+/// who leads, and which nodes are currently the voting replica set. A learner
+/// is not in `replicas` until the switch completes.
+fn PlacementState::replica_migrate_status(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+) -> @client.ReplicaMigrateStatus? {
+  match self.replica_set_of(topic, partition) {
+    Some(rs) => {
+      let mut pending = false
+      for m in self.migrations {
+        if m.topic == topic && m.partition == partition {
+          pending = true
+        }
+      }
+      Some(@client.ReplicaMigrateStatus::{
+        pending,
+        leader: rs.leader,
+        replicas: rs.replicas,
+      })
+    }
+    None => None
+  }
+}
+
+///|
+/// Starts a controlled follower replacement: `to` (an online, registered data
+/// node not in the set) becomes a learner; once it reports the leader's LEO
+/// the control plane swaps `from` out for it. `from` must be a current
+/// non-leader replica: moving a leader would require a drain first, and a
+/// learner is never allowed to become the leader while catching up.
+fn PlacementState::start_replica_migration(
+  self : PlacementState,
+  table : NodeTable,
+  topic : String,
+  partition : Int32,
+  from : String,
+  to : String,
+) -> Result[Unit, String] {
+  let rs = match self.replica_set_of(topic, partition) {
+    Some(rs) => rs
+    None => return Err("no such partition \{topic}[\{partition}]")
+  }
+  let label = "\{topic}[\{partition}]"
+  if rs.leader.length() == 0 {
+    return Err("\{label} has no leader right now")
+  }
+  if from == to {
+    return Err("replica migration --from and --to must differ")
+  }
+  if rs.leader == from {
+    return Err(
+      "\{from} is the leader of \{label}; move a follower instead (or drain the leader first)",
+    )
+  }
+  if !rs.replicas.contains(from) {
+    return Err("\{from} is not a replica of \{label}")
+  }
+  if rs.replicas.contains(to) {
+    return Err("\{to} is already a replica of \{label}")
+  }
+  for m in self.migrations {
+    if m.topic == topic && m.partition == partition {
+      return Err("a replica migration is already in progress for \{label}")
+    }
+  }
+  match table.find_address(to) {
+    None => return Err("\{to} is not a registered node")
+    Some(entry) =>
+      if !entry.online {
+        return Err("\{to} is not online")
+      } else if !(entry.record.role is Spu) {
+        return Err("\{to} is not a data node (spu)")
+      }
+  }
+  self.migrations.push(ReplicaMigration::{ topic, partition, from, to, })
+  self.save()
+  Ok(())
+}
+
+///|
+/// Withdraws a pending migration before its switch: the learner simply stops
+/// receiving a follower assignment on the next heartbeat; the voting set was
+/// never changed.
+fn PlacementState::cancel_replica_migration(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+) -> Result[Unit, String] {
+  let kept : Array[ReplicaMigration] = []
+  let mut found = false
+  for m in self.migrations {
+    if m.topic == topic && m.partition == partition {
+      found = true
+    } else {
+      kept.push(m)
+    }
+  }
+  if !found {
+    return Err("no replica migration is in progress for \{topic}[\{partition}]")
+  }
+  self.migrations = kept
+  self.save()
+  Ok(())
+}
+
+///|
+/// Advances every pending migration. It switches only when the learner's
+/// reported LEO has reached the leader's (the leader must be online), and it
+/// aborts a migration that became unsafe (the `from` follower was elected
+/// leader meanwhile, or the partition disappeared). The switch itself is one
+/// in-place replacement, keeping the leader and the replication factor; the
+/// leader rebuilds its progress ledger from the old watermark, so the high
+/// watermark cannot move back.
+fn PlacementState::tick_replica_migrations(
+  self : PlacementState,
+  table : NodeTable,
+) -> Unit {
+  if self.migrations.length() == 0 {
+    return
+  }
+  let kept : Array[ReplicaMigration] = []
+  let mut changed = false
+  for m in self.migrations {
+    let label = "\{m.topic}[\{m.partition}]"
+    match self.replica_set_of(m.topic, m.partition) {
+      None => {
+        note(
+          "replica migration aborted: \{label} no longer exists (was \{m.from} -> \{m.to})",
+        )
+        changed = true
+      }
+      Some(rs) => {
+        if rs.leader.length() == 0 {
+          kept.push(m)
+          continue
+        }
+        if rs.leader == m.from {
+          note(
+            "replica migration aborted: \{label} elected \{m.from} leader meanwhile (learner \{m.to} withdrawn)",
+          )
+          changed = true
+          continue
+        }
+        if !rs.replicas.contains(m.from) || rs.replicas.contains(m.to) {
+          note(
+            "replica migration dropped: \{label} replica set changed underneath it (was \{m.from} -> \{m.to})",
+          )
+          changed = true
+          continue
+        }
+        // Wait for the leader to be visible in the node table: a missing
+        // report would read as LEO 0 and let an empty learner switch in too
+        // early.
+        let leader_online = match table.find_address(rs.leader) {
+          Some(entry) => entry.online
+          None => false
+        }
+        if !leader_online {
+          kept.push(m)
+          continue
+        }
+        let leader_leo = table.leo_of(rs.leader, m.topic, m.partition)
+        let learner_leo = table.leo_of(m.to, m.topic, m.partition)
+        if learner_leo < leader_leo {
+          kept.push(m)
+          continue
+        }
+        let new_replicas : Array[String] = []
+        for replica in rs.replicas {
+          if replica == m.from {
+            new_replicas.push(m.to)
+          } else {
+            new_replicas.push(replica)
+          }
+        }
+        let partitions : Array[@cluster.ReplicaSet] = []
+        for p in self.state.partitions {
+          if p.partition.topic == m.topic && p.partition.index == m.partition {
+            partitions.push(@cluster.ReplicaSet::{
+              partition: p.partition,
+              leader: rs.leader,
+              replicas: new_replicas,
+            })
+          } else {
+            partitions.push(p)
+          }
+        }
+        self.state = @cluster.ClusterState::{ partitions, }
+        // `m.to` reached the leader's end before the switch, so the learner
+        // has everything the old replica set had; note records the operator
+        // action's completion.
+        note(
+          "replica migration complete: \{label} replaced follower \{m.from} with \{m.to} (leader \{rs.leader})",
+        )
+        changed = true
+      }
+    }
+  }
+  self.migrations = kept
+  if changed {
+    self.save()
   }
 }
 
@@ -5032,6 +5436,8 @@ fn PlacementState::tick(self : PlacementState, table : NodeTable) -> Unit {
   // placement is settled; now the availability question: does every
   // partition still have a living leader?
   self.elect_fallen_leaders(table)
+  // controlled follower replacements wait for their learner, then switch.
+  self.tick_replica_migrations(table)
 }
 
 ///|
@@ -5492,13 +5898,27 @@ fn PlacementState::assignments_for(
 ) -> Array[@client.AssignmentView] {
   let out : Array[@client.AssignmentView] = []
   for rs in self.state.partitions {
-    if !rs.replicas.contains(address) {
+    let mut is_learner = false
+    for m in self.migrations {
+      if m.topic == rs.partition.topic &&
+        m.partition == rs.partition.index &&
+        m.to == address {
+        is_learner = true
+      }
+    }
+    if !rs.replicas.contains(address) && !is_learner {
       continue
     }
     let label = "\{rs.partition.topic}[\{rs.partition.index}]"
-    let nominated = match self.nomination_of(label) {
-      Some(candidate) => candidate
-      None => ""
+    // A learner follows the leader but is not part of the voting set, so it
+    // is never offered a nomination.
+    let nominated = if is_learner {
+      ""
+    } else {
+      match self.nomination_of(label) {
+        Some(candidate) => candidate
+        None => ""
+      }
     }
     // A draining leader, or one whose takeover is already in progress, must
     // stop looking like a leader. Hiding it on every pending nomination is

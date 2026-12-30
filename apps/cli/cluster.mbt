@@ -25,11 +25,12 @@ fn cmd_cluster(argv : Array[String]) -> Unit {
     "segments" => cluster_segments(rest)
     "compact" => cluster_compact(rest)
     "drain" => cluster_drain(rest)
+    "move-replica" => cluster_move_replica(rest)
     "spu" => cluster_spu_list(rest)
     "metadata" => cluster_metadata(rest)
     _ =>
       fail(
-        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, drain, spu, metadata)",
+        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, drain, move-replica, spu, metadata)",
       )
   }
 }
@@ -108,6 +109,130 @@ fn cluster_drain(argv : Array[String]) -> Unit {
   println(
     "drain \{address}: active=\{status.active} led=\{status.led} pending=\{status.pending}",
   )
+  cli_exit(0)
+}
+
+///|
+/// One replica-migration control call.
+fn node_replica_migrate_call(
+  remote : String,
+  flags : Flags,
+  op : Int32,
+  topic : String,
+  partition : Int32,
+  from : String,
+  to : String,
+) -> Result[@client.ReplicaMigrateStatus, String] {
+  let request = @client.ReplicaMigrateRequest::{
+    op,
+    topic,
+    partition,
+    from,
+    to,
+  }
+  let payload = match
+    control_call_secure(
+      remote,
+      @client.CMD_REPLICA_MIGRATE,
+      @client.encode_replica_migrate_request(request),
+      peer_link(flags),
+    ) {
+    Ok(payload) => payload
+    Err(e) => return Err(e)
+  }
+  @client.decode_replica_migrate_status(payload)
+}
+
+///|
+/// `moonflux cluster move-replica --topic T [--partition N] --from A --to B
+/// [--wait | --status | --cancel] --remote <sc>`: replace one follower of a
+/// partition with a learner only after the learner has caught up to the
+/// leader's log end. The leader is never moved (drain it first); the voting
+/// set changes in one in-place swap, keeping the replication factor, and the
+/// high watermark does not move backwards.
+fn cluster_move_replica(argv : Array[String]) -> Unit {
+  let flags = parse_flags(argv)
+  let remote = resolve_remote(flags)
+  let topic = flags.require("topic")
+  let partition = match flags.get("partition") {
+    Some(text) => parse_partition_flag(text)
+    None => 0
+  }
+  let status_only = flags.get("status") is Some(_)
+  let wait = flags.get("wait") is Some(_)
+  let cancel = flags.get("cancel") is Some(_)
+  if (status_only && (wait || cancel)) || (cancel && wait) {
+    fail(
+      "cluster move-replica: --status, --cancel and --wait are mutually exclusive",
+    )
+  }
+  let from = flags.get("from") |> unwrap_or("")
+  let to = flags.get("to") |> unwrap_or("")
+  if !status_only && !cancel {
+    if from.length() == 0 || to.length() == 0 {
+      fail(
+        "cluster move-replica: --from <follower> and --to <new replica> are required",
+      )
+    }
+  }
+  let op = if status_only {
+    @client.REPLICA_MIGRATE_STATUS
+  } else if cancel {
+    @client.REPLICA_MIGRATE_CANCEL
+  } else {
+    @client.REPLICA_MIGRATE_START
+  }
+  let mut reply = match
+    node_replica_migrate_call(remote, flags, op, topic, partition, from, to) {
+    Ok(status) => status
+    Err(e) => fail("cluster move-replica: \{e}")
+  }
+  if status_only {
+    println(
+      "replica migration \{topic}[\{partition}]: pending=\{reply.pending} leader=\{reply.leader} replicas=\{reply.replicas.join(",")}",
+    )
+    cli_exit(0)
+  }
+  if cancel {
+    println(
+      "replica migration cancelled for \{topic}[\{partition}]; replicas=\{reply.replicas.join(",")}",
+    )
+    cli_exit(0)
+  }
+  if wait {
+    let mut waited = 0
+    while reply.pending ||
+          !reply.replicas.contains(to) ||
+          reply.replicas.contains(from) {
+      if waited >= 200 {
+        fail(
+          "cluster move-replica: \{topic}[\{partition}] was not switched within 20s (pending=\{reply.pending}, replicas=\{reply.replicas.join(",")}); check the learner's catch-up and the control-plane log",
+        )
+      }
+      cli_sleep_ms(100)
+      waited += 1
+      reply = match
+        node_replica_migrate_call(
+          remote,
+          flags,
+          @client.REPLICA_MIGRATE_STATUS,
+          topic,
+          partition,
+          from,
+          to,
+        ) {
+        Ok(s) => s
+        Err(e) => fail("cluster move-replica: \{e}")
+      }
+    }
+    println(
+      "replica migration complete: \{topic}[\{partition}] replaced \{from} with \{to} (leader \{reply.leader}, replicas=\{reply.replicas.join(",")})",
+    )
+  } else {
+    println(
+      "replica migration started: \{topic}[\{partition}] \{from} -> \{to} (waiting for \{to} to catch up; the leader stays \{reply.leader})",
+    )
+  }
   cli_exit(0)
 }
 
