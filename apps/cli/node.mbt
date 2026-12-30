@@ -974,6 +974,7 @@ fn cmd_sc(argv : Array[String]) -> Unit {
         CRASH_LOOP_MAX_LIFESPAN_MS,
         CRASH_LOOP_MIN_RUNS,
       ),
+      tenant_task_caps(data_dir),
     )
   }
 }
@@ -1651,6 +1652,7 @@ fn dispatch_control_frame(
               CRASH_LOOP_MAX_LIFESPAN_MS,
               CRASH_LOOP_MIN_RUNS,
             ),
+            tenant_task_caps(data_dir),
           )
           Ok(
             @client.encode_worker_placement(

@@ -31,7 +31,7 @@ fn sched_tick(
   workers : WorkerRegistry,
   running : Array[String],
 ) -> Unit {
-  scheduler.tick(doc, 7L, workers, running, [])
+  scheduler.tick(doc, 7L, workers, running, [], [])
 }
 
 ///|
@@ -43,7 +43,7 @@ fn sched_tick_loops(
   running : Array[String],
   crash_loops : Array[(String, Int64)],
 ) -> Unit {
-  scheduler.tick(doc, 7L, workers, running, crash_loops)
+  scheduler.tick(doc, 7L, workers, running, crash_loops, [])
 }
 
 ///|
@@ -291,4 +291,54 @@ test "a pinned task waits at its worker's capacity instead of overrunning it" {
   assert_eq(second.owner, "")
   assert_eq(second.state, "pending")
   assert_true(second.reason.contains("is at capacity"))
+}
+
+///|
+test "tenant task quota bounds assigned tasks and names the tenant" {
+  let scheduler = Scheduler::new()
+  let workers = WorkerRegistry::new(3000L)
+  let _ = workers.observe("worker-a", 0L)
+  let caps = [("acme", "acme-", 1), ("beta", "beta-", 1)]
+  let doc = sched_doc([
+    ("acme-t1", "", true),
+    ("acme-t2", "", true),
+    ("beta-t1", "", true),
+    ("plain-t1", "", true),
+  ])
+  scheduler.tick(doc, 7L, workers, [], [], caps)
+  assert_true(sched_row(scheduler.rows, "acme-t1").owner.length() > 0)
+  let over = sched_row(scheduler.rows, "acme-t2")
+  assert_eq(over.owner, "")
+  assert_eq(over.state, "pending")
+  assert_true(over.reason.contains("tenant acme task quota reached"))
+  assert_true(sched_row(scheduler.rows, "beta-t1").owner.length() > 0)
+  assert_true(sched_row(scheduler.rows, "plain-t1").owner.length() > 0)
+  // disabling the tenant's assigned task frees its quota next tick
+  let reduced = sched_doc([
+    ("acme-t1", "", false),
+    ("acme-t2", "", true),
+    ("beta-t1", "", true),
+    ("plain-t1", "", true),
+  ])
+  scheduler.tick(reduced, 8L, workers, [], [], caps)
+  assert_true(sched_row(scheduler.rows, "acme-t2").owner.length() > 0)
+}
+
+///|
+test "the longest matching tenant prefix wins over a shorter quota prefix" {
+  let scheduler = Scheduler::new()
+  let workers = WorkerRegistry::new(3000L)
+  let _ = workers.observe("worker-a", 0L)
+  // acme-* has a one-task quota, but the more specific acme-prod-* tenant is
+  // unlimited, so both prod tasks run while a plain acme task takes the quota.
+  let caps = [("acme", "acme-", 1), ("acme-prod", "acme-prod-", 0)]
+  let doc = sched_doc([
+    ("acme-t1", "", true),
+    ("acme-prod-1", "", true),
+    ("acme-prod-2", "", true),
+  ])
+  scheduler.tick(doc, 7L, workers, [], [], caps)
+  assert_true(sched_row(scheduler.rows, "acme-t1").owner.length() > 0)
+  assert_true(sched_row(scheduler.rows, "acme-prod-1").owner.length() > 0)
+  assert_true(sched_row(scheduler.rows, "acme-prod-2").owner.length() > 0)
 }

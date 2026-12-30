@@ -114,3 +114,53 @@ test "tenant topic_prefix parses, inherits to its credentials, and rejects bad v
       )
   }
 }
+
+///|
+test "tenant max_tasks parses into the task-cap table and requires run_prefix" {
+  let dir = auth_priority_dir("max-tasks")
+  let body = "{\"tenants\":{\"acme\":{\"run_prefix\":\"acme-\",\"max_tasks\":2},\"plain\":{\"run_prefix\":\"plain-\"}},\"credentials\":[]}"
+  let _ = @fs.write_file(
+    "\{dir}/auth.json",
+    @utf8.encode(body[0:body.length()]),
+  )
+  match AuthConfig::load_result(dir) {
+    Ok(config) => {
+      assert_eq(config.tenant_task_caps.length(), 2)
+      let mut acme_max = -1
+      let mut plain_max = -1
+      for cap in config.tenant_task_caps {
+        if cap.0 == "acme" {
+          acme_max = cap.2
+          assert_eq(cap.1, "acme-")
+        }
+        if cap.0 == "plain" {
+          plain_max = cap.2
+        }
+      }
+      assert_eq(acme_max, 2)
+      assert_eq(plain_max, 0)
+    }
+    Err(e) => abort("valid tenant max_tasks was rejected: \{e}")
+  }
+  let no_prefix = auth_priority_dir("max-tasks-no-prefix")
+  let no_prefix_body = "{\"tenants\":{\"acme\":{\"max_tasks\":1}},\"credentials\":[]}"
+  let _ = @fs.write_file(
+    "\{no_prefix}/auth.json",
+    @utf8.encode(no_prefix_body[0:no_prefix_body.length()]),
+  )
+  match AuthConfig::load_result(no_prefix) {
+    Ok(_) => abort("max_tasks without a run_prefix was accepted")
+    Err(e) =>
+      assert_true("\{e}".contains("max_tasks requires a non-empty run_prefix"))
+  }
+  let negative = auth_priority_dir("max-tasks-negative")
+  let negative_body = "{\"tenants\":{\"acme\":{\"run_prefix\":\"acme-\",\"max_tasks\":-1}},\"credentials\":[]}"
+  let _ = @fs.write_file(
+    "\{negative}/auth.json",
+    @utf8.encode(negative_body[0:negative_body.length()]),
+  )
+  match AuthConfig::load_result(negative) {
+    Ok(_) => abort("a negative max_tasks was accepted")
+    Err(e) => assert_true("\{e}".contains("non-negative integer"))
+  }
+}

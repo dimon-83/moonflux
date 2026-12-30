@@ -541,6 +541,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p136-worker-capacity.sh" scripts/e2e-p136-worker-capacity.sh
   # controlled follower replica migration: learner catches up, then swap
   step "e2e-p137-controlled-replica-migration.sh" scripts/e2e-p137-controlled-replica-migration.sh
+  # tenant task quota: auth.json tenant max_tasks caps assigned task count
+  step "e2e-p138-tenant-task-quota.sh" scripts/e2e-p138-tenant-task-quota.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

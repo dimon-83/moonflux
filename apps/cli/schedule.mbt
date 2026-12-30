@@ -187,6 +187,7 @@ fn Scheduler::tick(
   workers : WorkerRegistry,
   running : Array[String],
   crash_loops : Array[(String, Int64)],
+  tenant_caps : Array[(String, String, Int32)],
 ) -> Unit {
   self.has_set = document.length() > 0
   self.revision = revision
@@ -217,6 +218,7 @@ fn Scheduler::tick(
   for id in live {
     capacities[id] = workers.capacity_of(id)
   }
+  let used_quota : Map[String, Int32] = {}
   let rows : Array[@client.ScheduleRow] = []
   // Pinned tasks are placed FIRST: a pin is a declaration, and it must not
   // lose its worker to a floating task that happened to be sorted earlier.
@@ -224,17 +226,106 @@ fn Scheduler::tick(
     match task.target {
       None | Some("any") => ()
       Some(_) =>
-        rows.push(place(task, live, load, capacities, running, crash_loops))
+        rows.push(
+          place_with_quota(
+            task, live, load, capacities, running, crash_loops, tenant_caps, used_quota,
+          ),
+        )
     }
   }
   for task in tasks {
     match task.target {
       Some(t) if t != "any" => ()
-      _ => rows.push(place(task, live, load, capacities, running, crash_loops))
+      _ =>
+        rows.push(
+          place_with_quota(
+            task, live, load, capacities, running, crash_loops, tenant_caps, used_quota,
+          ),
+        )
     }
   }
   self.rows = rows
   self.report_changes(rows)
+}
+
+///|
+/// The tenant a task name belongs to by the LONGEST matching non-empty
+/// run_prefix, with that tenant's max_tasks (0 = unlimited). None means the
+/// task matched no tenant prefix and is unscoped/global. A more specific
+/// unlimited tenant wins over a less specific quota tenant, mirroring the
+/// run_prefix boundary used when a tenant-bound root names its tasks.
+fn tenant_quota_for_task(
+  name : String,
+  caps : Array[(String, String, Int32)],
+) -> (String, Int32)? {
+  let mut best : (String, Int32)? = None
+  let mut best_len = 0
+  for cap in caps {
+    if cap.1.length() > 0 &&
+      name.starts_with(cap.1) &&
+      cap.1.length() > best_len {
+      best = Some((cap.0, cap.2))
+      best_len = cap.1.length()
+    }
+  }
+  best
+}
+
+///|
+/// Places one task under both the worker capacity and the tenant task quota.
+/// A disabled task is classified by `place` (it consumes no quota). A task
+/// whose tenant already has max_tasks tasks assigned this tick stays pending
+/// with a named reason instead of being handed to a worker.
+fn place_with_quota(
+  task : TaskDoc,
+  live : Array[String],
+  load : Map[String, Int32],
+  capacities : Map[String, Int32],
+  running : Array[String],
+  crash_loops : Array[(String, Int64)],
+  caps : Array[(String, String, Int32)],
+  used : Map[String, Int32],
+) -> @client.ScheduleRow {
+  if !task.enabled {
+    return place(task, live, load, capacities, running, crash_loops)
+  }
+  match tenant_quota_for_task(task.name, caps) {
+    Some((tenant, max_tasks)) =>
+      if max_tasks > 0 {
+        let n = match used.get(tenant) {
+          Some(n) => n
+          None => 0
+        }
+        if n >= max_tasks {
+          let target = match task.target {
+            Some(t) => t
+            None => "any"
+          }
+          return @client.ScheduleRow::{
+            task: task.name,
+            target,
+            owner: "",
+            state: "pending",
+            reason: "tenant \{tenant} task quota reached (max_tasks=\{max_tasks})",
+          }
+        }
+      }
+    None => ()
+  }
+  let row = place(task, live, load, capacities, running, crash_loops)
+  if row.owner.length() > 0 {
+    match tenant_quota_for_task(task.name, caps) {
+      Some((tenant, _)) => {
+        let n = match used.get(tenant) {
+          Some(n) => n
+          None => 0
+        }
+        used[tenant] = n + 1
+      }
+      None => ()
+    }
+  }
+  row
 }
 
 ///|

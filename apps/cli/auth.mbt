@@ -19,6 +19,10 @@
 /// "token", "role" } ] }`.
 struct AuthConfig {
   credentials : Array[@auth.Credential]
+  /// (tenant, run_prefix, max_tasks) for every tenant that declared a
+  /// run_prefix, in declaration order. The scheduler attributes a task by
+  /// the longest matching run_prefix and enforces max_tasks (0 = unlimited).
+  tenant_task_caps : Array[(String, String, Int32)]
 }
 
 ///|
@@ -47,7 +51,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
   let path = auth_path(data_dir)
   match @fs.exists(path) {
     Ok(true) => ()
-    _ => return Ok(AuthConfig::{ credentials: [], })
+    _ => return Ok(AuthConfig::{ credentials: [], tenant_task_caps: [], })
   }
   let bytes = match @fs.read_file(path) {
     Ok(bytes) => bytes
@@ -66,6 +70,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
   // A credential with `tenant` uses these shared values; credentials in the
   // same tenant share one rate-limit/connection bucket in the hub.
   let tenants : Map[String, TenantPolicy] = {}
+  let tenant_task_caps : Array[(String, String, Int32)] = []
   match json.value("tenants") {
     None => ()
     Some(Object(obj)) =>
@@ -82,6 +87,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
         let mut tenant_prefix = ""
         let mut tenant_group_prefix = ""
         let mut tenant_run_prefix = ""
+        let mut tenant_max_tasks = 0
         for field, value in tenant_obj {
           if field == "topic_prefix" {
             let prefix = match value {
@@ -131,9 +137,11 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
             tenant_run_prefix = prefix
             continue
           }
-          if field != "max_rps" && field != "max_connections" {
+          if field != "max_rps" &&
+            field != "max_connections" &&
+            field != "max_tasks" {
             return Err(
-              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections, topic_prefix, group_prefix, run_prefix)",
+              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections, max_tasks, topic_prefix, group_prefix, run_prefix)",
             )
           }
           let quota = match value {
@@ -153,9 +161,21 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
           }
           if field == "max_rps" {
             tenant_rps = quota
-          } else {
+          } else if field == "max_connections" {
             tenant_connections = quota
+          } else {
+            tenant_max_tasks = quota
           }
+        }
+        if tenant_max_tasks > 0 && tenant_run_prefix.length() == 0 {
+          return Err(
+            "\{path}: tenant \{tenant_name} max_tasks requires a non-empty run_prefix (task names are matched by it)",
+          )
+        }
+        if tenant_run_prefix.length() > 0 {
+          tenant_task_caps.push(
+            (tenant_name, tenant_run_prefix, tenant_max_tasks),
+          )
         }
         tenants[tenant_name] = TenantPolicy::{
           max_rps: tenant_rps,
@@ -347,7 +367,19 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
       high_priority,
     })
   }
-  Ok(AuthConfig::{ credentials, })
+  Ok(AuthConfig::{ credentials, tenant_task_caps, })
+}
+
+///|
+/// The tenant task-cap table for a data dir, read from auth.json at call time.
+/// A missing file means no quotas; an unreadable/corrupt one is treated as no
+/// caps here (auth itself reports it at startup/reload) so a scheduler tick
+/// never dies on it.
+fn tenant_task_caps(data_dir : String) -> Array[(String, String, Int32)] {
+  match AuthConfig::load_result(data_dir) {
+    Ok(config) => config.tenant_task_caps
+    Err(_) => []
+  }
 }
 
 ///|
