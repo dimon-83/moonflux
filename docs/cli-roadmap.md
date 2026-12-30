@@ -235,12 +235,17 @@
 #### 3.3.16 落地回填（2026-12-30，cluster rebalance 批量再均衡）
 
 - `cluster rebalance --to ADDR [--topic T] [--wait|--status|--cancel] --remote SC`（Root-only `CMD_CLUSTER_REBALANCE=48`）：对一个目标节点在所有/指定 topic 的可替换分区批量启动 learner follower 迁移（target 不在副本集合、有 leader、RF≥2、无进行中迁移；from 取首个非 leader 副本，leader 不动；RF=1 与已含 target 的分区跳过）；复用决策 224 的持久化 migrations 与 tick（HW 不回退）；`--wait` 轮询 pending=0，`--status`/`--cancel` 按 target 操作；受集群基础设施租户边界。
-- 门禁 `scripts/e2e-p139-cluster-rebalance.sh`（4 腿）；README 决策 226。边界：手动、单目标；不自动选点/多目标规划；不迁移 leader；pending=0 不保证全成功；无限速/节点退役/自动扩缩容。
+- 门禁 `scripts/e2e-p139-cluster-rebalance.sh`（4 腿）；README 决策 226。边界：`--to` 形式手动、单目标；自动选点/多目标规划由下方 3.3.18 提供；不迁移 leader；pending=0 不保证全成功；无限速/节点退役/自动扩缩容。
 
 #### 3.3.17 落地回填（2026-12-30，任务优先级）
 
 - task-set 任务可选 `priority`（整数 0..100，缺省 0）：`Scheduler::tick` 放置前按 priority 降序、同优先级按任务名排序（pinned 仍先于 floating；表仍按任务名输出），高优先级先占用稀缺的 worker 容量信用与租户配额，低优先级保持 pending 及原有原因；无抢占；`task start/stop` 重写保留优先级；非整数/越界按名拒绝。
 - 门禁 `scripts/e2e-p140-task-priority.sh`（2 腿）；README 决策 227。边界：只在调度放置时排序；非 CPU/内存/cgroup 配额；不改 task target；无抢占/份额/老化/优先级队列；`task schedule` 不显示 priority。
+
+#### 3.3.18 落地回填（2026-12-30，自动多目标再均衡）
+
+- `cluster rebalance --auto [--topic T] [--max-moves N] [--dry-run] [--wait|--status|--cancel] --remote SC`（Root-only `CMD_CLUSTER_BALANCE=49`）：按节点副本数（含 leader、计入在途迁移）挑收益 ≥2 的 follower 迁移，from 为分区非 leader 副本中负载最高者、to 为不在副本集合的在线 spu 中负载最低者；可多目标，leader 不动，RF=1 跳过，确定性排序/平手。`--dry-run` 只返回计划；start 持久化 `auto` 标记迁移、重启可续；status 统计 auto pending，cancel 只撤回 auto 迁移；`--wait` 轮询 pending=0（20 秒上限）。
+- 门禁 `scripts/e2e-p141-auto-balance.sh`（4 腿）；README 决策 228。边界：手动触发、按副本数量平衡在线 spu；不动 leader、不平衡 leader 分布；无带宽限速、周期触发、自动扩缩容、节点退役、单次计划身份或按字节/CPU/机架加权。
 
 ### 3.4 P4（全平台体验）
 

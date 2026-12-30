@@ -495,6 +495,7 @@ fn cluster_infra_action(cmd : Int32) -> String? {
     // credentials are refused like the node view and drain.
     @client.CMD_REPLICA_MIGRATE => Some("replica-migrate")
     @client.CMD_CLUSTER_REBALANCE => Some("rebalance")
+    @client.CMD_CLUSTER_BALANCE => Some("balance")
     _ => None
   }
 }

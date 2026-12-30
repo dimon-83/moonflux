@@ -137,15 +137,16 @@ fn node_rebalance_call(
 }
 
 ///|
-/// `moonflux cluster rebalance --to ADDR [--topic T] [--wait | --status |
-/// --cancel] --remote <sc>`: start learner migrations that bring the target
-/// node into the replica set of every eligible partition (a follower is
-/// replaced; the leader never moves and rf=1 partitions are skipped). With
-/// --wait, poll until the target has no pending learner migrations.
+/// `moonflux cluster rebalance`: with `--to ADDR`, move every eligible
+/// follower slot onto one named target (decision 226); with `--auto`, let the
+/// control plane plan and start follower moves across online data nodes
+/// (decision 228). Both keep the leader, skip rf=1 partitions, and support
+/// `--topic`, `--wait | --status | --cancel` and `--remote <sc>`. `--auto`
+/// also takes `--max-moves N` (default 8) and `--dry-run` to print the plan
+/// without starting anything.
 fn cluster_rebalance(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   let remote = resolve_remote(flags)
-  let target = flags.require("to")
   let topic = flags.get("topic") |> unwrap_or("")
   let status_only = flags.get("status") is Some(_)
   let wait = flags.get("wait") is Some(_)
@@ -155,6 +156,33 @@ fn cluster_rebalance(argv : Array[String]) -> Unit {
       "cluster rebalance: --status, --cancel and --wait are mutually exclusive",
     )
   }
+  if flags.get("auto") is Some(_) {
+    if flags.get("to") is Some(_) {
+      fail("cluster rebalance: --auto and --to are mutually exclusive")
+    }
+    cluster_rebalance_auto(flags, remote, topic, status_only, wait, cancel)
+  } else {
+    if flags.get("dry-run") is Some(_) || flags.get("max-moves") is Some(_) {
+      fail(
+        "cluster rebalance: --dry-run and --max-moves are only valid with --auto",
+      )
+    }
+    cluster_rebalance_to(flags, remote, topic, status_only, wait, cancel)
+  }
+}
+
+///|
+/// The explicit-target half of `cluster rebalance`: every eligible follower
+/// slot on the named node, reusing the controlled learner migration.
+fn cluster_rebalance_to(
+  flags : Flags,
+  remote : String,
+  topic : String,
+  status_only : Bool,
+  wait : Bool,
+  cancel : Bool,
+) -> Unit {
+  let target = flags.require("to")
   let op = if status_only {
     @client.REBALANCE_STATUS
   } else if cancel {
@@ -204,6 +232,139 @@ fn cluster_rebalance(argv : Array[String]) -> Unit {
   } else {
     println(
       "rebalance to \{target}: \{reply.pending} learner migration(s) pending (the leader stays)",
+    )
+  }
+  cli_exit(0)
+}
+
+///|
+/// One automatic-balance control call.
+fn node_balance_call(
+  remote : String,
+  flags : Flags,
+  op : Int32,
+  topic : String,
+  max_moves : Int32,
+) -> Result[@client.BalanceReply, String] {
+  let request = @client.BalanceRequest::{ op, topic, max_moves, }
+  let payload = match
+    control_call_secure(
+      remote,
+      @client.CMD_CLUSTER_BALANCE,
+      @client.encode_balance_request(request),
+      peer_link(flags),
+    ) {
+    Ok(payload) => payload
+    Err(e) => return Err(e)
+  }
+  @client.decode_balance_reply(payload)
+}
+
+///|
+/// The automatic half of `cluster rebalance --auto`: ask the control plane to
+/// plan follower moves from overloaded to underloaded online data nodes (or
+/// print that plan with --dry-run), then optionally wait for the automatic
+/// migrations to drain. Explicit move-replica/rebalance migrations are neither
+/// waited on nor withdrawn here.
+fn cluster_rebalance_auto(
+  flags : Flags,
+  remote : String,
+  topic : String,
+  status_only : Bool,
+  wait : Bool,
+  cancel : Bool,
+) -> Unit {
+  let dry_run = flags.get("dry-run") is Some(_)
+  if dry_run && (status_only || wait || cancel) {
+    fail(
+      "cluster rebalance --auto: --dry-run cannot be combined with --wait, --status or --cancel",
+    )
+  }
+  let max_moves = match flags.get("max-moves") {
+    Some(text) => {
+      let value = parse_positive(text, "max-moves")
+      if value > 1024 {
+        fail("cluster rebalance --auto: --max-moves must be at most 1024")
+      }
+      value
+    }
+    None => 8
+  }
+  let op = if status_only {
+    @client.BALANCE_STATUS
+  } else if cancel {
+    @client.BALANCE_CANCEL
+  } else if dry_run {
+    @client.BALANCE_PLAN
+  } else {
+    @client.BALANCE_START
+  }
+  let moves = if op == @client.BALANCE_STATUS || op == @client.BALANCE_CANCEL {
+    0
+  } else {
+    max_moves
+  }
+  let mut reply = match node_balance_call(remote, flags, op, topic, moves) {
+    Ok(reply) => reply
+    Err(e) => fail("cluster rebalance --auto: \{e}")
+  }
+  if status_only {
+    println(
+      "rebalance --auto: pending=\{reply.pending} automatic learner migration(s)",
+    )
+    cli_exit(0)
+  }
+  if cancel {
+    println(
+      "rebalance --auto cancelled: withdrew \{reply.started} automatic learner migration(s), pending=\{reply.pending}",
+    )
+    cli_exit(0)
+  }
+  if dry_run {
+    if reply.plan.length() > 0 {
+      for line in reply.plan.split("\n") {
+        if line.length() > 0 {
+          println(line)
+        }
+      }
+    } else {
+      println("rebalance --auto: no moves needed")
+    }
+    println(
+      "rebalance --auto plan: \{reply.started} move(s), dry run (nothing started)",
+    )
+    cli_exit(0)
+  }
+  let started = reply.started
+  if reply.plan.length() > 0 {
+    for line in reply.plan.split("\n") {
+      if line.length() > 0 {
+        println(line)
+      }
+    }
+  }
+  if wait {
+    let mut waited = 0
+    while reply.pending > 0 {
+      if waited >= 200 {
+        fail(
+          "cluster rebalance --auto: \{reply.pending} automatic learner migration(s) are still pending after 20s; check the learners and the control-plane log",
+        )
+      }
+      cli_sleep_ms(100)
+      waited += 1
+      reply = match
+        node_balance_call(remote, flags, @client.BALANCE_STATUS, topic, 0) {
+        Ok(reply) => reply
+        Err(e) => fail("cluster rebalance --auto: \{e}")
+      }
+    }
+    println(
+      "rebalance --auto: no pending automatic learner migrations remain (started \{started} move(s))",
+    )
+  } else {
+    println(
+      "rebalance --auto: started \{reply.started} learner migration(s), pending=\{reply.pending} (the leader stays)",
     )
   }
   cli_exit(0)

@@ -1836,6 +1836,56 @@ fn dispatch_control_frame(
           }
         }
       }
+    @client.CMD_CLUSTER_BALANCE =>
+      match @client.decode_balance_request(frame.payload) {
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+        Ok(request) => {
+          let outcome = match request.op {
+            @client.BALANCE_PLAN => {
+              let plan = placement.plan_balance(
+                table,
+                request.topic,
+                request.max_moves,
+              )
+              note(
+                "balance plan (dry run): \{plan.length()} move(s) with max_moves=\{request.max_moves}",
+              )
+              Ok((plan.length(), balance_plan_text(plan)))
+            }
+            @client.BALANCE_START => {
+              let (started, plan) = placement.start_balance(
+                table,
+                request.topic,
+                request.max_moves,
+              )
+              note(
+                "balance: started \{started} learner migration(s) (follower slots only; the leader stays)",
+              )
+              Ok((started, balance_plan_text(plan)))
+            }
+            @client.BALANCE_STATUS => Ok((0, ""))
+            @client.BALANCE_CANCEL => {
+              let removed = placement.cancel_balance()
+              note(
+                "balance cancelled: withdrew \{removed} automatic learner migration(s)",
+              )
+              Ok((removed, ""))
+            }
+            _ => Err("unknown balance operation \{request.op}")
+          }
+          match outcome {
+            Ok((count, plan_text)) =>
+              Ok(
+                @client.encode_balance_reply(@client.BalanceReply::{
+                  started: count,
+                  pending: placement.balance_pending(),
+                  plan: plan_text,
+                }),
+              )
+            Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+          }
+        }
+      }
     @client.CMD_CLUSTER_PIPELINE_FETCH =>
       // the empty payload asks "which revision?"; anything else asks
       // for the document. The revision rides every heartbeat; the
@@ -4911,6 +4961,9 @@ struct ReplicaMigration {
   partition : Int32
   from : String
   to : String
+  /// true when automatic balance planned this migration; --cancel on balance
+  /// withdraws only these, leaving explicit move-replica/rebalance moves alone
+  auto : Bool
 }
 
 ///|
@@ -5059,11 +5112,18 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
               Some(String(t)) => t
               _ => ""
             }
+            let auto = m.get("auto") is Some(True)
             if topic.length() > 0 &&
               partition >= 0 &&
               from.length() > 0 &&
               to.length() > 0 {
-              migrations.push(ReplicaMigration::{ topic, partition, from, to, })
+              migrations.push(ReplicaMigration::{
+                topic,
+                partition,
+                from,
+                to,
+                auto,
+              })
             }
           }
           _ => ()
@@ -5156,6 +5216,9 @@ fn PlacementState::save(self : PlacementState) -> Unit {
     doc["partition"] = Json::number(m.partition.to_double())
     doc["from"] = Json::string(m.from)
     doc["to"] = Json::string(m.to)
+    if m.auto {
+      doc["auto"] = Json::boolean(true)
+    }
     migs.push(Json::object(doc))
   }
   root_map["migrations"] = Json::array(migs)
@@ -5266,7 +5329,13 @@ fn PlacementState::start_replica_migration(
         return Err("\{to} is not a data node (spu)")
       }
   }
-  self.migrations.push(ReplicaMigration::{ topic, partition, from, to, })
+  self.migrations.push(ReplicaMigration::{
+    topic,
+    partition,
+    from,
+    to,
+    auto: false,
+  })
   self.save()
   Ok(())
 }
@@ -5295,6 +5364,250 @@ fn PlacementState::cancel_replica_migration(
   self.migrations = kept
   self.save()
   Ok(())
+}
+
+///|
+/// Whether a partition already has a pending migration (started by any
+/// command). Balance planning never stacks a second move on one partition.
+fn PlacementState::migration_busy(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+) -> Bool {
+  for m in self.migrations {
+    if m.topic == topic && m.partition == partition {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Plans automatic follower moves. Load is the number of replicas each node
+/// holds across every partition (leaders included, since they are replicas
+/// too); pending migrations are already counted at their destination so an
+/// in-flight plan does not get re-planned. Repeatedly picks the partition
+/// whose gain is largest: a non-leader replica on the most loaded node, an
+/// online spu outside the replica set on the least loaded one, and only when
+/// that lowers the difference by at least two. The leader is never a source
+/// or target, rf=1 partitions have no source, and the result is deterministic
+/// (partitions sorted by topic/index, addresses sorted, earliest wins ties).
+fn PlacementState::plan_balance(
+  self : PlacementState,
+  table : NodeTable,
+  topic_filter : String,
+  max_moves : Int32,
+) -> Array[(String, Int32, String, String)] {
+  let out : Array[(String, Int32, String, String)] = []
+  if max_moves <= 0 {
+    return out
+  }
+  let online : Array[String] = []
+  for rec in table.snapshot() {
+    if rec.role is Spu {
+      online.push(rec.address)
+    }
+  }
+  if online.length() == 0 {
+    return out
+  }
+  online.sort_by(fn(a, b) { a.compare(b) })
+  let load : Map[String, Int32] = {}
+  let sets = self.state.partitions.copy()
+  for rs in sets {
+    for replica in rs.replicas {
+      let current = match load.get(replica) {
+        Some(v) => v
+        None => 0
+      }
+      load[replica] = current + 1
+    }
+  }
+  // pending migrations are commitments: their destination will hold one
+  // more and their source one less, so include that when judging balance
+  for m in self.migrations {
+    let from_load = match load.get(m.from) {
+      Some(v) => v
+      None => 0
+    }
+    if from_load > 0 {
+      load[m.from] = from_load - 1
+    }
+    let to_load = match load.get(m.to) {
+      Some(v) => v
+      None => 0
+    }
+    load[m.to] = to_load + 1
+  }
+  sets.sort_by(fn(a, b) {
+    let t = a.partition.topic.compare(b.partition.topic)
+    if t != 0 {
+      t
+    } else {
+      a.partition.index.compare(b.partition.index)
+    }
+  })
+  let mut step = 0
+  while step < max_moves {
+    let mut best_diff = 1
+    let mut best_topic = ""
+    let mut best_partition = -1
+    let mut best_from = ""
+    let mut best_to = ""
+    for rs in sets {
+      let topic = rs.partition.topic
+      let partition = rs.partition.index
+      if topic_filter.length() > 0 && topic != topic_filter {
+        continue
+      }
+      if rs.replicas.length() <= 1 || rs.leader.length() == 0 {
+        continue
+      }
+      let leader_online = match table.find_address(rs.leader) {
+        Some(entry) => entry.online && entry.record.role is Spu
+        None => false
+      }
+      if !leader_online || self.migration_busy(topic, partition) {
+        continue
+      }
+      let mut planned = false
+      for p in out {
+        if p.0 == topic && p.1 == partition {
+          planned = true
+        }
+      }
+      if planned {
+        continue
+      }
+      let mut from = ""
+      let mut from_load = -1
+      for replica in rs.replicas {
+        if replica == rs.leader {
+          continue
+        }
+        let l = match load.get(replica) {
+          Some(v) => v
+          None => 0
+        }
+        if l > from_load {
+          from = replica
+          from_load = l
+        }
+      }
+      if from.length() == 0 {
+        continue
+      }
+      let mut to = ""
+      let mut to_load = 0
+      for addr in online {
+        if rs.replicas.contains(addr) {
+          continue
+        }
+        let l = match load.get(addr) {
+          Some(v) => v
+          None => 0
+        }
+        if to.length() == 0 || l < to_load {
+          to = addr
+          to_load = l
+        }
+      }
+      if to.length() == 0 {
+        continue
+      }
+      let diff = from_load - to_load
+      if diff >= 2 && diff > best_diff {
+        best_diff = diff
+        best_topic = topic
+        best_partition = partition
+        best_from = from
+        best_to = to
+      }
+    }
+    if best_partition < 0 {
+      break
+    }
+    out.push((best_topic, best_partition, best_from, best_to))
+    let fl = match load.get(best_from) {
+      Some(v) => v
+      None => 0
+    }
+    let tl = match load.get(best_to) {
+      Some(v) => v
+      None => 0
+    }
+    load[best_from] = fl - 1
+    load[best_to] = tl + 1
+    step += 1
+  }
+  out
+}
+
+///|
+/// Starts the planned automatic migrations, marking them as owned by balance.
+/// Returns the count started and the plan that was applied.
+fn PlacementState::start_balance(
+  self : PlacementState,
+  table : NodeTable,
+  topic_filter : String,
+  max_moves : Int32,
+) -> (Int32, Array[(String, Int32, String, String)]) {
+  let plan = self.plan_balance(table, topic_filter, max_moves)
+  for p in plan {
+    self.migrations.push(ReplicaMigration::{
+      topic: p.0,
+      partition: p.1,
+      from: p.2,
+      to: p.3,
+      auto: true,
+    })
+  }
+  if plan.length() > 0 {
+    self.save()
+  }
+  (plan.length(), plan)
+}
+
+///|
+/// How many pending automatic-balance migrations remain.
+fn PlacementState::balance_pending(self : PlacementState) -> Int32 {
+  let mut n = 0
+  for m in self.migrations {
+    if m.auto {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+/// Withdraws every pending automatic-balance migration. Explicit move-replica
+/// and rebalance moves are left alone. The voting sets were never changed.
+fn PlacementState::cancel_balance(self : PlacementState) -> Int32 {
+  let kept : Array[ReplicaMigration] = []
+  let mut removed = 0
+  for m in self.migrations {
+    if m.auto {
+      removed += 1
+    } else {
+      kept.push(m)
+    }
+  }
+  self.migrations = kept
+  if removed > 0 {
+    self.save()
+  }
+  removed
+}
+
+///|
+/// The plan as operator-facing lines: one move per line, empty when balanced.
+fn balance_plan_text(plan : Array[(String, Int32, String, String)]) -> String {
+  let sb = StringBuilder::new()
+  for p in plan {
+    sb.write_string("\{p.0}[\{p.1}] \{p.2} -> \{p.3}\n")
+  }
+  sb.to_string()
 }
 
 ///|
@@ -5355,6 +5668,7 @@ fn PlacementState::start_rebalance(
       partition: rs.partition.index,
       from,
       to: target,
+      auto: false,
     })
     started += 1
   }

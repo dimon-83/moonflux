@@ -215,3 +215,61 @@ test "worker capacity is an optional beat tail" {
     Err(e) => abort("decode old worker beat: \{e}")
   }
 }
+
+///|
+test "automatic balance requests and replies round-trip with strict bounds" {
+  let start = BalanceRequest::{
+    op: BALANCE_START,
+    topic: "events",
+    max_moves: 8,
+  }
+  match decode_balance_request(encode_balance_request(start)) {
+    Ok(back) => {
+      assert_eq(back.op, BALANCE_START)
+      assert_eq(back.topic, "events")
+      assert_eq(back.max_moves, 8)
+    }
+    Err(e) => abort("balance request did not decode: \{e}")
+  }
+  // status/cancel carry max_moves 0; an empty topic means every topic
+  let status = BalanceRequest::{ op: BALANCE_STATUS, topic: "", max_moves: 0, }
+  match decode_balance_request(encode_balance_request(status)) {
+    Ok(back) => {
+      assert_eq(back.op, BALANCE_STATUS)
+      assert_eq(back.max_moves, 0)
+    }
+    Err(e) => abort("balance status did not decode: \{e}")
+  }
+  // plan/start need at least one move to consider
+  let zero = BalanceRequest::{ op: BALANCE_PLAN, topic: "", max_moves: 0, }
+  assert_true(decode_balance_request(encode_balance_request(zero)) is Err(_))
+  let too_many = BalanceRequest::{
+    op: BALANCE_START,
+    topic: "",
+    max_moves: 1025,
+  }
+  assert_true(
+    decode_balance_request(encode_balance_request(too_many)) is Err(_),
+  )
+  // unknown op and trailing bytes are refused
+  let unknown = b"\x09\x00\x01"
+  assert_true(decode_balance_request(unknown) is Err(_))
+  assert_true(decode_balance_request(b"\x01\x00\x01\xFF") is Err(_))
+  assert_true(decode_balance_request(b"") is Err(_))
+
+  let reply = BalanceReply::{
+    started: 2,
+    pending: 5,
+    plan: "events[0] 127.0.0.1:2 -> 127.0.0.1:3\nevents[1] 127.0.0.1:1 -> 127.0.0.1:4",
+  }
+  match decode_balance_reply(encode_balance_reply(reply)) {
+    Ok(back) => {
+      assert_eq(back.started, 2)
+      assert_eq(back.pending, 5)
+      assert_eq(back.plan, reply.plan)
+    }
+    Err(e) => abort("balance reply did not decode: \{e}")
+  }
+  assert_true(decode_balance_reply(b"") is Err(_))
+  assert_true(decode_balance_reply(b"\x01\x02\x00\xFF") is Err(_))
+}

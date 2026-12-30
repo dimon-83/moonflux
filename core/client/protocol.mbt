@@ -3110,6 +3110,126 @@ pub fn decode_rebalance_request(
 }
 
 ///|
+/// Root-only automatic balance: choose follower migrations by replica load
+/// across all online spus. Distinct from CMD_CLUSTER_REBALANCE, which moves
+/// eligible slots onto one explicitly named target; this command plans and
+/// starts at most `max_moves` moves across nodes and marks the migrations it
+/// owns so status/cancel only see those.
+pub const CMD_CLUSTER_BALANCE = 49
+
+///|
+pub const BALANCE_PLAN : Int32 = 0
+
+///|
+pub const BALANCE_START : Int32 = 1
+
+///|
+pub const BALANCE_STATUS : Int32 = 2
+
+///|
+pub const BALANCE_CANCEL : Int32 = 3
+
+///|
+/// One automatic-balance control request. `topic` optionally narrows which
+/// partitions may move (load is still counted across the whole cluster).
+/// `max_moves` bounds how many migrations this request may add; plan/start
+/// require 1..1024, status/cancel carry 0.
+#derive(Debug, Eq, Show)
+pub(all) struct BalanceRequest {
+  op : Int32
+  topic : String
+  max_moves : Int32
+}
+
+///|
+pub fn encode_balance_request(request : BalanceRequest) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_byte(request.op.to_byte())
+  write_field(buf, request.topic)
+  buf.write_leb128(request.max_moves)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_balance_request(
+  payload : Bytes,
+) -> Result[BalanceRequest, String] {
+  let reader = @codec.Reader::new(payload)
+  let op = match reader.read_byte() {
+    Ok(b) => b.to_int()
+    Err(_) => return Err("truncated balance operation")
+  }
+  if op < BALANCE_PLAN || op > BALANCE_CANCEL {
+    return Err(
+      "balance operation must be 0 (plan), 1 (start), 2 (status) or 3 (cancel)",
+    )
+  }
+  let topic = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if topic.length() > 0 && !@spec.valid_topic_name(topic) {
+    return Err("invalid topic name '\{topic}'")
+  }
+  let max_moves = match reader.read_uleb128_len() {
+    Ok(v) => v
+    Err(_) => return Err("truncated balance max_moves")
+  }
+  if max_moves < 0 || max_moves > 1024 {
+    return Err("balance max_moves must be 0..1024")
+  }
+  if (op == BALANCE_PLAN || op == BALANCE_START) && max_moves == 0 {
+    return Err("a balance plan or start needs max_moves in 1..1024")
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after balance request")
+  }
+  Ok(BalanceRequest::{ op, topic, max_moves, })
+}
+
+///|
+/// Result of a balance call. `started` is the number of planned/started/
+/// withdrawn moves for plan/start/cancel (0 for status); `pending` counts
+/// pending migrations owned by automatic balance; `plan` is the move list
+/// ("topic[partition] from -> to", one per line) for plan and start.
+#derive(Debug, Eq, Show)
+pub(all) struct BalanceReply {
+  started : Int32
+  pending : Int32
+  plan : String
+}
+
+///|
+pub fn encode_balance_reply(reply : BalanceReply) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_leb128(reply.started)
+  buf.write_leb128(reply.pending)
+  write_field(buf, reply.plan)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_balance_reply(payload : Bytes) -> Result[BalanceReply, String] {
+  let reader = @codec.Reader::new(payload)
+  let started = match reader.read_uleb128_len() {
+    Ok(v) => v
+    Err(_) => return Err("truncated balance started count")
+  }
+  let pending = match reader.read_uleb128_len() {
+    Ok(v) => v
+    Err(_) => return Err("truncated balance pending count")
+  }
+  let plan = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after balance reply")
+  }
+  Ok(BalanceReply::{ started, pending, plan, })
+}
+
+///|
 /// A rebalance target's current state: how many learner migrations towards it
 /// are still pending (the CLI --wait poll and --status read this).
 #derive(Debug, Eq, Show)

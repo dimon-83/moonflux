@@ -8,9 +8,19 @@ import {
 }
 
 // Values
+pub const BALANCE_CANCEL : Int32 = 3
+
+pub const BALANCE_PLAN : Int32 = 0
+
+pub const BALANCE_START : Int32 = 1
+
+pub const BALANCE_STATUS : Int32 = 2
+
 pub const CMD_APPLY_PIPELINE : Int32 = 19
 
 pub const CMD_AUTH : Int32 = 35
+
+pub const CMD_CLUSTER_BALANCE : Int32 = 49
 
 pub const CMD_CLUSTER_PIPELINE_APPLY : Int32 = 32
 
@@ -160,6 +170,10 @@ pub fn decode_assignments(Bytes) -> Result[Array[AssignmentView], String]
 
 pub fn decode_assignments_full(Bytes) -> Result[(Array[AssignmentView], Array[GroupFloor], Int64), String]
 
+pub fn decode_balance_reply(Bytes) -> Result[BalanceReply, String]
+
+pub fn decode_balance_request(Bytes) -> Result[BalanceRequest, String]
+
 pub fn decode_cluster_pipeline(Bytes) -> Result[ClusterPipeline, String]
 
 pub fn decode_confirmation(Bytes) -> Result[Confirmation, String]
@@ -247,6 +261,10 @@ pub fn decode_worker_placement(Bytes) -> Result[WorkerPlacement, String]
 pub fn encode_assignments(Array[AssignmentView]) -> Bytes
 
 pub fn encode_assignments_full(Array[AssignmentView], Array[GroupFloor], Int64) -> Bytes
+
+pub fn encode_balance_reply(BalanceReply) -> Bytes
+
+pub fn encode_balance_request(BalanceRequest) -> Bytes
 
 pub fn encode_cluster_pipeline(ClusterPipeline) -> Bytes
 
@@ -361,6 +379,20 @@ pub(all) struct AssignmentView {
   leader : String
   replicas : Array[String]
   nominated : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct BalanceReply {
+  started : Int32
+  pending : Int32
+  plan : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct BalanceRequest {
+  op : Int32
+  topic : String
+  max_moves : Int32
 }
 
 #derive(Eq, Show, @debug.Debug)

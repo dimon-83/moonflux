@@ -177,3 +177,163 @@ test "an offline nominee is cleared so a live old leader is visible again" {
   assert_eq(state.nomination_of("events[0]"), None)
   assert_eq(state.view("events", 0).leader, "127.0.0.1:1")
 }
+
+///|
+/// One online data node at a known address, for balance planning tests.
+fn balance_table(addresses : Array[String]) -> NodeTable {
+  let table = NodeTable::new(3000)
+  for addr in addresses {
+    let _ = table.observe(
+      @client.NodeRecord::{ id: addr, role: Spu, address: addr, leo: 0L, },
+      [],
+      100L,
+    )
+  }
+  table
+}
+
+///|
+fn balance_rs(
+  topic : String,
+  index : Int32,
+  leader : String,
+  replicas : Array[String],
+) -> @cluster.ReplicaSet {
+  @cluster.ReplicaSet::{
+    partition: @cluster.PartitionId::{ topic, index, },
+    leader,
+    replicas,
+  }
+}
+
+///|
+fn balance_state(
+  sets : Array[@cluster.ReplicaSet],
+  dir : String,
+) -> PlacementState {
+  let state = PlacementState::new(dir)
+  state.state = @cluster.ClusterState::{ partitions: sets, }
+  state
+}
+
+///|
+test "automatic balance plans multi-target follower moves, never the leader, and skips rf=1" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let c = "127.0.0.1:3"
+  let d = "127.0.0.1:4"
+  let table = balance_table([a, b, c, d])
+  let state = balance_state(
+    [
+      balance_rs("events", 0, a, [a, b]),
+      balance_rs("events", 1, a, [a, b]),
+      balance_rs("events", 2, b, [b, a]),
+      balance_rs("events", 3, b, [b, a]),
+      balance_rs("solo", 0, a, [a]),
+    ],
+    "/tmp/moonflux-placement-test-nonexistent",
+  )
+  let two = state.plan_balance(table, "", 2)
+  assert_eq(two.length(), 2)
+  // the solo leader adds one to A's load, so the largest gain is A->C first
+  assert_eq(two[0], ("events", 2, a, c))
+  assert_eq(two[1], ("events", 0, b, d))
+  let four = state.plan_balance(table, "", 8)
+  assert_eq(four.length(), 4)
+  assert_eq(four[0], ("events", 2, a, c))
+  assert_eq(four[1], ("events", 0, b, d))
+  assert_eq(four[2], ("events", 3, a, c))
+  assert_eq(four[3], ("events", 1, b, d))
+  for m in four {
+    assert_true(m.0 != "solo")
+  }
+  // a topic filter narrows the partitions that may move
+  let only_two = state.plan_balance(table, "events", 8)
+  assert_eq(only_two.length(), 4)
+}
+
+///|
+test "pending migrations count at their destination and block their partition" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let c = "127.0.0.1:3"
+  let d = "127.0.0.1:4"
+  let table = balance_table([a, b, c, d])
+  let state = balance_state(
+    [
+      balance_rs("events", 0, a, [a, b]),
+      balance_rs("events", 1, a, [a, b]),
+      balance_rs("events", 2, b, [b, a]),
+      balance_rs("events", 3, b, [b, a]),
+    ],
+    "/tmp/moonflux-placement-test-nonexistent",
+  )
+  state.migrations.push(ReplicaMigration::{
+    topic: "events",
+    partition: 0,
+    from: b,
+    to: c,
+    auto: false,
+  })
+  let plan = state.plan_balance(table, "", 8)
+  assert_eq(plan.length(), 3)
+  assert_eq(plan[0], ("events", 2, a, d))
+  assert_eq(plan[1], ("events", 1, b, c))
+  assert_eq(plan[2], ("events", 3, a, d))
+  for m in plan {
+    assert_true(m.1 != 0)
+  }
+}
+
+///|
+test "automatic balance migrations persist their auto flag and cancel leaves explicit moves alone" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let c = "127.0.0.1:3"
+  let d = "127.0.0.1:4"
+  let dir = "/tmp/moonflux-balance-state-test"
+  let _ = @fs.remove_dir_all(dir)
+  let _ = @fs.mkdirs(dir)
+  let table = balance_table([a, b, c, d])
+  let state = balance_state(
+    [
+      balance_rs("events", 0, a, [a, b]),
+      balance_rs("events", 1, a, [a, b]),
+      balance_rs("events", 2, b, [b, a]),
+      balance_rs("events", 3, b, [b, a]),
+    ],
+    dir,
+  )
+  let (started, plan) = state.start_balance(table, "", 2)
+  assert_eq(started, 2)
+  assert_eq(plan.length(), 2)
+  assert_eq(state.balance_pending(), 2)
+  assert_eq(state.migrations.length(), 2)
+  assert_true(state.migrations[0].auto)
+  // a control-plane restart reads the flag back from cluster-state.json
+  let loaded = PlacementState::new(dir)
+  assert_eq(loaded.balance_pending(), 2)
+  assert_true(loaded.migrations[0].auto)
+  assert_eq(loaded.migrations[0].topic, "events")
+  // an explicit migration in the same state is not withdrawn by auto cancel
+  loaded.migrations.push(ReplicaMigration::{
+    topic: "manual",
+    partition: 0,
+    from: "127.0.0.1:8",
+    to: "127.0.0.1:9",
+    auto: false,
+  })
+  let removed = loaded.cancel_balance()
+  assert_eq(removed, 2)
+  assert_eq(loaded.balance_pending(), 0)
+  assert_eq(loaded.migrations.length(), 1)
+  let again = PlacementState::new(dir)
+  assert_eq(again.migrations.length(), 1)
+  assert_true(!again.migrations[0].auto)
+  let _ = @fs.remove_dir_all(dir)
+}
+
+///|
+test "automatic balance is classified as a tenant-scoped cluster infrastructure command" {
+  assert_eq(cluster_infra_action(@client.CMD_CLUSTER_BALANCE), Some("balance"))
+}
