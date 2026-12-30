@@ -760,6 +760,24 @@ fn cmd_sc(argv : Array[String]) -> Unit {
     Some(text) => parse_positive(text, "auto-retire-target-spus")
     None => 0
   }
+  // opt-in scale-out hook: when active spus fall below min, call an external
+  // executable that provisions/registers a node; SC itself never creates one
+  let auto_scale_min_spus = match flags.get("auto-scale-min-spus") {
+    Some(text) => parse_positive(text, "auto-scale-min-spus")
+    None => 0
+  }
+  let scale_hook = match flags.get("scale-hook") {
+    Some(path) => path
+    None => ""
+  }
+  if auto_scale_min_spus > 0 && scale_hook.length() == 0 {
+    fail(
+      "--auto-scale-min-spus requires --scale-hook PATH (an external provisioner)",
+    )
+  }
+  if scale_hook.length() > 0 && auto_scale_min_spus == 0 {
+    fail("--scale-hook requires --auto-scale-min-spus N")
+  }
   let (host, port) = parse_listen_addr(addr)
   let listener = match @net.TcpListener::bind_listen(host, port) {
     Ok(l) => l
@@ -981,6 +999,7 @@ fn cmd_sc(argv : Array[String]) -> Unit {
   let mut last_auto_balance : Int64 = -1L
   let mut last_auto_leader_balance : Int64 = -1L
   let mut last_auto_retire_attempt : Int64 = -1L
+  let mut last_scale_hook_attempt : Int64 = -1L
   let mut last_role : LeaseRole? = None
   while true {
     // the lease is stepped BEFORE anything is served: a command must never
@@ -1154,6 +1173,45 @@ fn cmd_sc(argv : Array[String]) -> Unit {
                 )
               Err(_) => ()
             }
+          }
+        }
+      }
+    }
+    // opt-in scale-out hook: when fewer active spus than the minimum are
+    // online, ask an external provisioner (at most once per second) to add
+    // one. SC never spawns a data node itself; the hook must start a node that
+    // registers with this control plane. The count excludes retiring/retired/
+    // draining nodes, so a pending scale-in does not trigger scale-out.
+    if auto_scale_min_spus > 0 {
+      let now_scale = now_ms()
+      if last_scale_hook_attempt < 0L ||
+        now_scale - last_scale_hook_attempt >= 1000L {
+        let active_spus : Array[String] = []
+        for node in table.snapshot() {
+          if node.role is Spu &&
+            !placement.is_retiring(node.address) &&
+            !placement.is_retired(node.address) &&
+            !placement.is_draining(node.address) {
+            active_spus.push(node.address)
+          }
+        }
+        if active_spus.length() < auto_scale_min_spus {
+          last_scale_hook_attempt = now_scale
+          let args = flat_argv([
+            scale_hook,
+            "scale-out",
+            active_spus.length().to_string(),
+            auto_scale_min_spus.to_string(),
+          ])
+          let pid = cli_spawn_to(
+            @utf8.encode(scale_hook),
+            args,
+            @utf8.encode("\{data_dir}/scale-hook.log"),
+          )
+          if pid >= 0 {
+            note(
+              "auto-scale-out: asked \{scale_hook} to scale from \{active_spus.length()} to \{auto_scale_min_spus} active spu(s) (pid \{pid})",
+            )
           }
         }
       }

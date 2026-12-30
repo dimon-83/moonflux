@@ -318,6 +318,11 @@
 - `sc --auto-retire-target-spus N`（正整数，缺省关闭；0/非法启动按名拒绝）：活跃 SC 最多每秒检查在线 spu（排除 retiring/retired/draining），数量超过 N 时按副本数最少→leader 数最少→地址挑候选，调用 `retire_start` 安全预检后退役；日志 `auto-scale-in: retiring X to keep N active spu(s)`；预检失败静默重试。只缩容、不创建节点，复用退役状态机（leader drain + learner 迁移）。
 - 门禁 `scripts/e2e-p154-auto-scale-in.sh`（3 腿）；README 决策 242。边界：仅 scale-in、固定目标非负载驱动；不扩容/不创建或删除节点；目标需通过 `retire_start` 预检（RF 不满足时反复失败）；仅活跃 SC、计时不持久化、最多每秒一次；候选按副本/leader 数非租户/机架；不改 RF/键空间；无 epoch/quorum ack。
 
+#### 3.3.32 落地回填（2026-12-30，自动 scale-out 钩子）
+
+- `sc --auto-scale-min-spus N --scale-hook PATH`（正整数；两者必须成对，0/缺一启动拒绝）：活跃 SC 最多每秒统计在线 spu（排除 retiring/retired/draining），活跃数 < N 时用 `cli_spawn_to` 调用 `PATH scale-out <current> <N>`（stderr 到 `<data_dir>/scale-hook.log`，不等待/不读取退出码），日志 `auto-scale-out: asked ...`；SC 不创建节点，钩子负责启动并注册 spu；达到 N 后不再调用；默认关闭无新协议。
+- 门禁 `scripts/e2e-p155-auto-scale-out-hook.sh`（2 腿）；README 决策 243。边界：仅外部 provisioner 触发钩子；不等待/不跟踪钩子退出；钩子必须幂等/自限速/以相同 auth/地址启动并注册节点；最多每秒一次、低于 N 重复调用；固定 minimum 非负载驱动；不含 scale-in（决策 242）；计时不持久化、standby 不运行；无 quorum/epoch。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

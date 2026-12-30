@@ -575,6 +575,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p153-tenant-topic-quota.sh" scripts/e2e-p153-tenant-topic-quota.sh
   # automatic scale-in: SC --auto-retire-target-spus retires surplus data nodes
   step "e2e-p154-auto-scale-in.sh" scripts/e2e-p154-auto-scale-in.sh
+  # automatic scale-out hook: SC --auto-scale-min-spus calls an external provisioner
+  step "e2e-p155-auto-scale-out-hook.sh" scripts/e2e-p155-auto-scale-out-hook.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
