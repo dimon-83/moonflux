@@ -205,12 +205,17 @@
 
 - `pipeline run --otlp-endpoint URL [--trace-sample 0..100] [--otlp-timeout-ms N]`（opt-in）：每个已交付批次按入站记录的 traceparent 分组生成 `pipeline.batch` span；无 traceparent 时生成确定性根 trace。span 属性含 pipeline/batch/records/dead_letters/apply_ms；OTLP JSON 以 `service.name=moonflux` 与 scope `moonflux.pipeline` 导出。
 - 采样先尊重 W3C sampled 位，再按 traceId CRC-32C 做确定性百分比；0/100 精确。导出在 sink 与状态提交之后；collector 非 2xx/传输错误只警告一次，不使批次失败。非法参数（单独采样 flag、越界、timeout≤0、https/非法 URL）启动即拒。
-- 门禁 `scripts/e2e-p128-otlp-export.sh`（4 腿）；README 决策 214。边界：仅 pipeline run、OTLP/HTTP JSON + 明文 http、非逐记录/逐算子 span、失败不重试、无 gRPC/TLS/Jaeger 原生端点或集中日志。
+- 门禁 `scripts/e2e-p128-otlp-export.sh`（4 腿）；README 决策 214。边界：仅 pipeline run、OTLP/HTTP JSON + 明文 http、非逐记录/逐算子 span、失败不重试、无 gRPC/TLS/Jaeger 原生端点；集中日志导出见 3.3.12。
 
 #### 3.3.11 落地回填（2026-12-30，run 列表 --wide 与宿主字段脱敏）
 
 - `run list --remote host:port [--wide]`：普通输出不变；`--wide` 在每行末尾追加 `address=…` 与 `data_dir=…`。tenant-bound 读者从服务端收到的这两个字段为空，因此 `--wide` 只对 global root/未绑定 tenant 的凭据显示真实宿主信息。
 - run 的 `run-start` 事件不再写 `data_dir`（保留 `revision`/`source`）；`mfs_probe.py --decode runs` 可独立解码 CMD_RUN_LIST。门禁 `scripts/e2e-p129-run-fields-isolation.sh`（3 腿）；README 决策 215。边界：读面脱敏而非报告值前缀校验；pid 与组内 member id 仍未按租户隔离。
+
+#### 3.3.12 落地回填（2026-12-30，集中日志 OTLP 导出）
+
+- `serve`/`sc`/`spu`/`runner`/`pipeline run` 支持 opt-in `--log-otlp-endpoint URL [--log-otlp-timeout-ms N]`：`warn()`/`note()` 诊断额外进入上限 512 的进程内队列，约每秒由各自循环 flush 为 OTLP/HTTP JSON LogRecords（service.name=moonflux、scope=moonflux.logs、severityText/body/moonflux.component）；队列空不发请求，collector 失败只警告一次且不影响服务。
+- 门禁 `scripts/e2e-p133-otlp-log-export.sh`（4 腿）；README 决策 220。边界：仅 warn/note（不截 println 数据）、明文 http、约 1 秒同步批量（最坏阻塞 timeout，默认 200ms）、退出可能丢尾批、无重试/采样/脱敏/持久化。
 
 ### 3.4 P4（全平台体验）
 

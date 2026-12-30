@@ -6,6 +6,7 @@
 ///|
 fn cmd_serve(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  log_otlp_init(flags, "serve")
   let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
   let addr = flags.require("listen")
   let (host, port) = parse_listen_addr(addr)
@@ -17,9 +18,7 @@ fn cmd_serve(argv : Array[String]) -> Unit {
     Ok(port) => port
     Err(_) => port
   }
-  println(
-    "moonflux serve listening on \{host}:\{actual} (data dir \{data_dir})",
-  )
+  note("moonflux serve listening on \{host}:\{actual} (data dir \{data_dir})")
   note(
     "  ack semantics: leader-local fsync (acks=1); use `produce --wait-committed` to wait for the committed high watermark",
   )

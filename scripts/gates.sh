@@ -531,6 +531,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p131-pipeline-topic-backlog.sh" scripts/e2e-p131-pipeline-topic-backlog.sh
   # compaction-aware record-level content proof (survivor digest, new node command)
   step "e2e-p132-survivor-proof.sh" scripts/e2e-p132-survivor-proof.sh
+  # centralized diagnostics: opt-in OTLP/HTTP JSON log export
+  step "e2e-p133-otlp-log-export.sh" scripts/e2e-p133-otlp-log-export.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -440,6 +440,8 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 
 **失败语义**：导出在 sink 成功、状态提交之后进行。collector 返回非 2xx 或传输失败时只在 stderr 警告一次（含 HTTP 状态），**不使批次失败**，数据仍交付；该批 span 丢弃，没有重试队列。未给 `--otlp-endpoint` 时无额外时钟/ID/HTTP；`--trace-sample`/`--otlp-timeout-ms` 单独出现、采样越界、timeout≤0、非 `http://` endpoint 或非法 URL 都在启动时按名拒绝。**边界**：仅 `pipeline run`；不是逐记录/逐算子 span；只支持 OTLP/HTTP **JSON** + 明文 HTTP（无 OTLP/gRPC、TLS 或 Jaeger 原生端点）；不修改记录/不回写下游采样头；无尾采样或跨进程聚合。
 
+**集中日志：OTLP/HTTP JSON 诊断导出（决策 220）**：长驻命令 `serve` / `sc` / `spu` / `runner` / `pipeline run` 支持 opt-in 的 `--log-otlp-endpoint URL`（如 `http://collector:4318/v1/logs`）与 `--log-otlp-timeout-ms N`（默认 200，正整数）。启用后，经 `warn()`（stderr）与 `note()`（信息）写出的诊断行在原有输出之外还会进入进程内队列（上限 512，满则丢最旧并只警告一次），约每秒由各自循环批量 POST 为 OTLP LogRecords：`resource.service.name=moonflux`、`scope.name=moonflux.logs`，每条有 `timeUnixNano`、`severityText`（INFO/WARN）、`body` 与 `attributes.moonflux.component`（进程名）。队列为空不发请求；collector 非 2xx 或传输错误只丢该批并只在 stderr 警告一次（`OTLP log export failed`），不影响健康、数据路径与复制；默认关闭时不排队、不读时钟、不发 HTTP。**边界**：仅 warn/note 诊断（直接 `println` 的数据行不入）；OTLP/HTTP JSON + 明文 `http://`；导出是约 1 秒批量的 best-effort，短命命令或退出前可能丢最后一批；队列满与失败不重试；flush 同步、最坏阻塞 `--log-otlp-timeout-ms`（默认 200ms）；无日志采样、脱敏或持久化；外部日志 Agent 仍可照常采集原 stdout/stderr。
+
 ### 7.2 控制面备份、恢复与运维边界
 
 ```bash

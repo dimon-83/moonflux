@@ -393,6 +393,7 @@ fn runner_health_checks(data_dir : String) -> Array[(String, Bool)] {
 ///|
 fn cmd_runner(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  log_otlp_init(flags, "runner")
   // Resource limits apply to every spawned task child (in the forked child,
   // before exec), never to the runner process itself. 0 = unlimited.
   let child_cpu_seconds = runner_limit_flag(flags, "max-child-cpu-seconds")
@@ -605,6 +606,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
 
   let mut last_sync_ms = 0L
   while true {
+    log_otlp_maybe_flush()
     if cli_term_requested() != 0 {
       warn("runner: signal received, stopping \{children.length()} task(s)\n")
       for c in children {

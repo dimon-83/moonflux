@@ -73,6 +73,7 @@ extern "C" fn cli_set_child_limits(
 fn warn(msg : String) -> Unit {
   let bytes = @utf8.encode(msg[0:msg.length()])
   cli_eprint(bytes, bytes.length())
+  log_otlp_capture("WARN", msg)
 }
 
 ///|
@@ -82,6 +83,7 @@ fn warn(msg : String) -> Unit {
 fn note(msg : String) -> Unit {
   println(msg)
   flush_streams()
+  log_otlp_capture("INFO", msg)
 }
 
 ///|
@@ -111,6 +113,9 @@ fn usage() -> Unit {
   println("  operator verify|describe|list ...")
   println(
     "  pipeline apply|plan|run|list|delete -f spec.json ... (run: --metrics-listen host:port, --alert-rules FILE, --otlp-endpoint URL [--trace-sample 0..100] [--otlp-timeout-ms N])",
+  )
+  println(
+    "  observe  serve|sc|spu|runner|pipeline run accept --log-otlp-endpoint URL [--log-otlp-timeout-ms N] (OTLP/HTTP JSON diagnostics)",
   )
   println("  flow     plan|apply|list|run -f flow.json ...")
   println("  run      list --remote host:port [--wide]")

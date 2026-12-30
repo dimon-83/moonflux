@@ -244,6 +244,9 @@ fn pipeline_health_checks() -> Array[(String, Bool)] {
 /// listener's accept timeout. The same helper the hub and runner use then
 /// reads/writes the HTTP exchange.
 fn pipeline_metrics_poll() -> Unit {
+  // Also the periodic point for the opt-in log exporter: every pipeline loop
+  // already calls this, with or without a metrics listener.
+  log_otlp_maybe_flush()
   match
     (
       pipeline_metrics_surface.listener,
@@ -3068,6 +3071,7 @@ fn BatchDelivery::maybe_idle_watermark(
 ///|
 fn pipeline_run(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  log_otlp_init(flags, "pipeline")
   pipeline_metrics_reset()
   pipeline_alerts_init(flags)
   pipeline_trace_init(flags)

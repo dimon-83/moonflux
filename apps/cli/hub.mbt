@@ -697,6 +697,10 @@ pub fn ConnectionHub::poll_once(
   handler : HubHandler,
   on_new_connection : (String) -> Unit,
 ) -> Int32 {
+  // Periodic point for the opt-in OTLP log exporter: every server loop calls
+  // poll_once once per tick, so queued diagnostics reach the collector within
+  // about a second. A no-op when log export is not configured.
+  log_otlp_maybe_flush()
   // 1. one wait for everything: the listener and every live connection
   //    share one poll set, so a request is read in the round it
   //    arrives. The listener used to be waited on *first and alone* —

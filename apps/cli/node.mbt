@@ -371,6 +371,7 @@ fn floor_for(
 /// nobody is watching, which is a legitimate way to run one.
 fn cmd_spu(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  log_otlp_init(flags, "spu")
   let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
   let addr = flags.require("listen")
   let id = flags.require("id")
@@ -703,6 +704,7 @@ fn cmd_spu(argv : Array[String]) -> Unit {
 /// node run without it.
 fn cmd_sc(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  log_otlp_init(flags, "sc")
   let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
   let addr = flags.require("listen")
   let (host, port) = parse_listen_addr(addr)

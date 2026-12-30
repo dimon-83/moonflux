@@ -84,6 +84,10 @@ class Handler(BaseHTTPRequestHandler):
             # recorded body; the peer only has to acknowledge the export.
             self._send(200, {})
             return
+        if self.path.startswith("/v1/logs"):
+            # OTLP/HTTP JSON log collector endpoint (--log-otlp-endpoint).
+            self._send(200, {})
+            return
         if self.path.startswith("/v1/chat"):
             try:
                 request = json.loads(body.decode("utf-8", "replace"))
