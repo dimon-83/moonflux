@@ -571,6 +571,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p151-auto-leader-balance.sh" scripts/e2e-p151-auto-leader-balance.sh
   # SC-HA majority witness locks (opt-in quorum)
   step "e2e-p152-ha-quorum-witness.sh" scripts/e2e-p152-ha-quorum-witness.sh
+  # tenant topic quota: auth.json tenant max_topics caps declared topics by prefix
+  step "e2e-p153-tenant-topic-quota.sh" scripts/e2e-p153-tenant-topic-quota.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

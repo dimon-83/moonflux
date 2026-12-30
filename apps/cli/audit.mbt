@@ -236,6 +236,63 @@ fn tenant_group_allowed(identity : @auth.Identity?, group : String) -> Bool {
 /// tenant prefix is the one tenant boundary that must also cover metadata.
 
 ///|
+/// The tenant topic-count quota. A tenant that declared max_topics may create
+/// a topic only while fewer than max_topics declared topics match its
+/// topic_prefix. The quota is read from auth.json at call time like the other
+/// tenant caps, and a missing/unreadable auth file means no cap here (auth
+/// itself reports startup errors). Topic deletion releases the slot because
+/// the count is over the declared store, not a persistent counter.
+fn authorize_tenant_topic_quota(
+  identity : @auth.Identity?,
+  data_dir : String,
+  topic : String,
+  store : MetadataStore,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  match identity {
+    None => Ok(())
+    Some(identity) =>
+      if identity.tenant_prefix.length() == 0 {
+        Ok(())
+      } else {
+        let cap = tenant_topic_cap(
+          data_dir,
+          identity.tenant,
+          identity.tenant_prefix,
+        )
+        if cap <= 0 {
+          Ok(())
+        } else {
+          let declared = match list_topics(store) {
+            Ok(topics) => topics
+            Err(_) => []
+          }
+          let mut count = 0
+          for entry in declared {
+            if entry.name.starts_with(identity.tenant_prefix) {
+              count += 1
+            }
+          }
+          if count >= cap {
+            let message = "tenant \{identity.tenant} topic quota reached (max_topics=\{cap}); delete a topic in prefix \{identity.tenant_prefix} first"
+            audit_deny(
+              data_dir,
+              identity.name,
+              @auth.role_name(identity.role),
+              cmd,
+              Some(topic),
+              message,
+            )
+            Err((@client.ERR_FORBIDDEN, message))
+          } else {
+            Ok(())
+          }
+        }
+      }
+  }
+}
+
+///|
 /// The tenant boundary for group member ids. Runs after the group-name check
 /// and before the group registry is touched. Empty member_prefix keeps the old
 /// shared namespace; non-empty requires every member id — join, heartbeat,

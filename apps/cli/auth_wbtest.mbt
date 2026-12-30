@@ -202,3 +202,34 @@ test "tenant member_prefix parses, inherits to credentials, and rejects invalid 
     Err(e) => assert_true(e.contains("member_prefix must be a string"))
   }
 }
+
+///|
+test "tenant max_topics parses with topic_prefix and requires one" {
+  let dir = auth_priority_dir("max-topics")
+  let body = "{\"tenants\":{\"acme\":{\"topic_prefix\":\"acme-\",\"max_topics\":2}},\"credentials\":[]}"
+  let _ = @fs.write_file(
+    "\{dir}/auth.json",
+    @utf8.encode(body[0:body.length()]),
+  )
+  match AuthConfig::load_result(dir) {
+    Ok(config) => {
+      assert_eq(config.tenant_topic_caps.length(), 1)
+      let (tenant, prefix, cap) = config.tenant_topic_caps[0]
+      assert_eq(tenant, "acme")
+      assert_eq(prefix, "acme-")
+      assert_eq(cap, 2)
+    }
+    Err(e) => abort("valid tenant max_topics was rejected: \{e}")
+  }
+  let no_prefix = auth_priority_dir("max-topics-no-prefix")
+  let no_prefix_body = "{\"tenants\":{\"acme\":{\"max_topics\":1}},\"credentials\":[]}"
+  let _ = @fs.write_file(
+    "\{no_prefix}/auth.json",
+    @utf8.encode(no_prefix_body[0:no_prefix_body.length()]),
+  )
+  match AuthConfig::load_result(no_prefix) {
+    Ok(_) => abort("max_topics without a topic_prefix was accepted")
+    Err(e) =>
+      assert_true(e.contains("max_topics requires a non-empty topic_prefix"))
+  }
+}

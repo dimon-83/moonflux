@@ -1369,6 +1369,11 @@ fn dispatch_topic_command(
       Ok(_) => ()
       Err(e) => return Err(e)
     }
+    match
+      authorize_tenant_topic_quota(identity, data_dir, wire.name, store, cmd) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     if wire.replication_factor > 1 {
       return Err(
         (

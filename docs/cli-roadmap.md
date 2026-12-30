@@ -308,6 +308,11 @@
 - `sc --ha --ha-witness DIR1,DIR2,...`（opt-in；目录互异/非空，必须配 `--ha`）：每个见证目录持有 `sc-quorum.lock` 的排他 flock，取得 `len/2+1` 个锁才能续约/接管共享目录租约；失败释放部分锁、不改租约并 standby（返回 holder 或 no quorum）；未过期他人 holder 时释放自己的锁。暂停的 active 保留多数派锁，standby 等其进程退出才可接管；默认无 witness HA 行为不变。
 - 门禁 `scripts/e2e-p152-ha-quorum-witness.sh`（3 腿）；README 决策 240。边界：opt-in 多数派文件锁，不是共识/复制日志；无 VIP、元数据仍共享单目录；暂停 holder 阻塞接管；所有 SC 需相同见证列表且目录存在可写；无跨地区；不改 epoch 围栏/数据面 quorum ack。
 
+#### 3.3.30 落地回填（2026-12-30，租户主题数量配额）
+
+- auth.json tenant 可选 `max_topics`（非负整数，0=不限；必须带 `topic_prefix`，否则启动按名拒绝）；`tenant_topic_caps` + `tenant_topic_cap` 读取。SC 与 serve 的 `CMD_TOPIC_CREATE` 在 `authorize_tenant_topic` 后经 `authorize_tenant_topic_quota` 统计已声明前缀内主题数，达到上限 code 10 `tenant <name> topic quota reached (max_topics=N); delete a topic in prefix <prefix> first` 并审计；删除释放、其他前缀/global root 不受影响；tenant-bound root 受限。
+- 门禁 `scripts/e2e-p153-tenant-topic-quota.sh`（3 腿）；README 决策 241。边界：仅显式 topic create，produce 自动建题不计入/不受限；删除才释放、alter 不改计数；重叠前缀按 starts_with 统计全部；不限制分区/复制因子/存储字节/cgroup；无存储隔离。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

@@ -1547,29 +1547,40 @@ fn dispatch_control_frame(
             Err(e) => Err(e)
             Ok(_) =>
               match
-                create_topic(store, ClusterMetadataTopic::{
-                  name: wire.name,
-                  partitions: wire.partitions,
-                  replication_factor: wire.replication_factor,
-                }) {
-                Ok(_) => {
-                  note(
-                    "topic \{wire.name} declared (\{wire.partitions} partition(s), \{wire.replication_factor} replica(s))",
-                  )
-                  audit_topic(
-                    data_dir,
-                    match identity {
-                      Some(identity) => Some(identity.name)
-                      None => None
-                    },
-                    wire.name,
-                    "declare",
-                  )
-                  // the next reconcile tick turns the declaration into
-                  // placement — no further instruction is needed
-                  Ok(@client.encode_wire_topic(wire))
-                }
-                Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+                authorize_tenant_topic_quota(
+                  identity,
+                  data_dir,
+                  wire.name,
+                  store,
+                  frame.cmd,
+                ) {
+                Err(e) => Err(e)
+                Ok(_) =>
+                  match
+                    create_topic(store, ClusterMetadataTopic::{
+                      name: wire.name,
+                      partitions: wire.partitions,
+                      replication_factor: wire.replication_factor,
+                    }) {
+                    Ok(_) => {
+                      note(
+                        "topic \{wire.name} declared (\{wire.partitions} partition(s), \{wire.replication_factor} replica(s))",
+                      )
+                      audit_topic(
+                        data_dir,
+                        match identity {
+                          Some(identity) => Some(identity.name)
+                          None => None
+                        },
+                        wire.name,
+                        "declare",
+                      )
+                      // the next reconcile tick turns the declaration into
+                      // placement — no further instruction is needed
+                      Ok(@client.encode_wire_topic(wire))
+                    }
+                    Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+                  }
               }
           }
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))

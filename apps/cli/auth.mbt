@@ -23,6 +23,9 @@ struct AuthConfig {
   /// run_prefix, in declaration order. The scheduler attributes a task by
   /// the longest matching run_prefix and enforces max_tasks (0 = unlimited).
   tenant_task_caps : Array[(String, String, Int32)]
+  /// (tenant, topic_prefix, max_topics) for every tenant that declared a
+  /// max_topics quota on its topic_prefix.
+  tenant_topic_caps : Array[(String, String, Int32)]
 }
 
 ///|
@@ -36,6 +39,7 @@ priv struct TenantPolicy {
   group_prefix : String
   run_prefix : String
   member_prefix : String
+  max_topics : Int32
 }
 
 ///|
@@ -52,7 +56,12 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
   let path = auth_path(data_dir)
   match @fs.exists(path) {
     Ok(true) => ()
-    _ => return Ok(AuthConfig::{ credentials: [], tenant_task_caps: [], })
+    _ =>
+      return Ok(AuthConfig::{
+        credentials: [],
+        tenant_task_caps: [],
+        tenant_topic_caps: [],
+      })
   }
   let bytes = match @fs.read_file(path) {
     Ok(bytes) => bytes
@@ -72,6 +81,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
   // same tenant share one rate-limit/connection bucket in the hub.
   let tenants : Map[String, TenantPolicy] = {}
   let tenant_task_caps : Array[(String, String, Int32)] = []
+  let tenant_topic_caps : Array[(String, String, Int32)] = []
   match json.value("tenants") {
     None => ()
     Some(Object(obj)) =>
@@ -90,6 +100,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
         let mut tenant_run_prefix = ""
         let mut tenant_member_prefix = ""
         let mut tenant_max_tasks = 0
+        let mut tenant_max_topics = 0
         for field, value in tenant_obj {
           if field == "topic_prefix" {
             let prefix = match value {
@@ -157,9 +168,10 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
           }
           if field != "max_rps" &&
             field != "max_connections" &&
-            field != "max_tasks" {
+            field != "max_tasks" &&
+            field != "max_topics" {
             return Err(
-              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections, max_tasks, topic_prefix, group_prefix, run_prefix, member_prefix)",
+              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections, max_tasks, max_topics, topic_prefix, group_prefix, run_prefix, member_prefix)",
             )
           }
           let quota = match value {
@@ -181,13 +193,25 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
             tenant_rps = quota
           } else if field == "max_connections" {
             tenant_connections = quota
-          } else {
+          } else if field == "max_tasks" {
             tenant_max_tasks = quota
+          } else {
+            tenant_max_topics = quota
           }
         }
         if tenant_max_tasks > 0 && tenant_run_prefix.length() == 0 {
           return Err(
             "\{path}: tenant \{tenant_name} max_tasks requires a non-empty run_prefix (task names are matched by it)",
+          )
+        }
+        if tenant_max_topics > 0 && tenant_prefix.length() == 0 {
+          return Err(
+            "\{path}: tenant \{tenant_name} max_topics requires a non-empty topic_prefix (topics are matched by it)",
+          )
+        }
+        if tenant_max_topics > 0 {
+          tenant_topic_caps.push(
+            (tenant_name, tenant_prefix, tenant_max_topics),
           )
         }
         if tenant_run_prefix.length() > 0 {
@@ -202,6 +226,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
           group_prefix: tenant_group_prefix,
           run_prefix: tenant_run_prefix,
           member_prefix: tenant_member_prefix,
+          max_topics: tenant_max_topics,
         }
       }
     Some(_) => return Err("corrupt \{path}: tenants must be an object")
@@ -389,7 +414,30 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
       high_priority,
     })
   }
-  Ok(AuthConfig::{ credentials, tenant_task_caps, })
+  Ok(AuthConfig::{ credentials, tenant_task_caps, tenant_topic_caps, })
+}
+
+///|
+/// The tenant topic-count quota for this (tenant, topic_prefix), or 0 when
+/// the tenant declared none. Called at topic-create time with the identity's
+/// own tenant and prefix; the count is over declared topics matching prefix.
+fn tenant_topic_cap(
+  data_dir : String,
+  tenant : String,
+  topic_prefix : String,
+) -> Int32 {
+  match AuthConfig::load_result(data_dir) {
+    Ok(config) => {
+      let mut cap = 0
+      for entry in config.tenant_topic_caps {
+        if entry.0 == tenant && entry.1 == topic_prefix {
+          cap = entry.2
+        }
+      }
+      cap
+    }
+    Err(_) => 0
+  }
 }
 
 ///|
