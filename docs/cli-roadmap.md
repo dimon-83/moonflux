@@ -338,6 +338,11 @@
 - `produce --acks leader|quorum|all [--wait-ms N]`：默认仍 leader-local acks=1；`all` 等同 `--wait-committed`（等水位覆盖全部副本）；`quorum` 等声明副本集合的严格多数（`replicas/2+1`，离线副本仍计入分母）。新增数据只读命令 `CMD_ACK_INFO=52`，请求 `AckQuery{topic,partition,target}`、应答 `AckInfo{leader_leo,acked,quorum,replicas}`；leader 用 `ProgressLedger.ack_count(target)`，serve 单副本为 1/1。`core/client`/`core/replica` `.mbti` 已同步；非法模式与冲突 flag 按名拒绝。
 - 门禁 `scripts/e2e-p158-acks-quorum.sh`（3 腿：RF3 杀 follower 后 2/3 quorum 成功而 all 超时、serve 1/1、参数拒绝）；`protocol_wbtest` 1 条、`core/replica_test` 1 条；README 决策 246。**边界**：只改 CLI produce 的等待条件，不改复制/HW/选举；仍无 leader epoch；等待不跟随新 leader；库级 Producer::send、Kafka sink、pipeline/state 写入不变。
 
+#### 3.3.36 落地回填（2026-12-30，离线状态主题迁移）
+
+- `state migrate --from-topic A --to-topic B --remote SC [--dry-run]`：经 `StateContext::open_remote` 取源主题最新活键视图；按目标已声明分区数用 `state_record_shard` 重哈希普通键，宿主元数据（进度/附加源游标/join/outbox）统一到最后追加的元数据分片；目标必须已放置且每分区 log end 0，源/目标须不同；真实运行逐 shard `append_to_cluster_partition`，只写目标，源/声明不变；`--dry-run` 只打印计数与布局。无协议/ABI 变化。
+- 门禁 `scripts/e2e-p159-state-migrate.sh`（4 腿：3 分区源计数 1 + 进度标记；dry-run 不写；3→5 迁移后恰一个进度标记且重启计数全到 2；非空目标与同源目标按名拒绝）；README 决策 247。**边界**：必须离线（工具不强制锁）、仅最新活键视图、目标必须新建/为空、失败后换新目标、不原地/不自动/不删除源、记录时间戳重写；无协议/ABI 变化。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

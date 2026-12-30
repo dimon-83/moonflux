@@ -583,6 +583,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p157-state-keyspace-sharding.sh" scripts/e2e-p157-state-keyspace-sharding.sh
   # quorum acknowledgement: produce --acks quorum waits for a majority
   step "e2e-p158-acks-quorum.sh" scripts/e2e-p158-acks-quorum.sh
+  # offline state migration: copy the live view to a new partition layout
+  step "e2e-p159-state-migrate.sh" scripts/e2e-p159-state-migrate.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

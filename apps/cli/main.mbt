@@ -108,6 +108,9 @@ fn usage() -> Unit {
     "  sc       --listen host:port [--data-dir D] [--max-connections N] [--max-rps N] [--max-rps-reserve N]",
   )
   println("  topic    create|alter|list|delete --name T ...")
+  println(
+    "  state    migrate --from-topic A --to-topic B --remote SC [--dry-run]",
+  )
   println("  group    list|describe|commit --remote host:port ...")
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
@@ -266,6 +269,7 @@ fn main {
     text == "sc" ||
     text == "cluster" ||
     text == "topic" ||
+    text == "state" ||
     text == "function-set" ||
     text == "group" ||
     text == "operator" ||
@@ -307,6 +311,7 @@ fn main {
     "sc" => cmd_sc(rest)
     "cluster" => cmd_cluster(rest)
     "topic" => cmd_topic(rest)
+    "state" => cmd_state(rest)
     "function-set" => cmd_function_set(rest)
     "group" => cmd_group(rest)
     "operator" => cmd_operator(rest)
