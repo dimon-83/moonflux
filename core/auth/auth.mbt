@@ -55,6 +55,11 @@ pub(all) struct Identity {
   /// Run reports must carry a run id and task name starting with it, and
   /// run lists hide rows outside it; empty keeps the old behaviour.
   run_prefix : String
+  /// optional tenant group-member prefix (auth.json tenant `member_prefix`).
+  /// When non-empty, group join/heartbeat/leave/commit member ids must start
+  /// with it; empty keeps the old shared member namespace. Tenant-bound group
+  /// prefixes can overlap, so this is the member-level boundary.
+  member_prefix : String
   /// true when this credential may use the reserved part of the process-wide
   /// request bucket (auth.json `priority: "high"`). It does not bypass its
   /// own or its tenant's quotas.
@@ -260,6 +265,9 @@ pub(all) struct Credential {
   /// optional tenant run-name prefix; empty means the tenant is quota-only
   /// for run names
   run_prefix : String
+  /// optional tenant group-member prefix; empty means member ids are not
+  /// tenant-scoped
+  member_prefix : String
   /// high-priority marker for the process-wide overload reserve
   high_priority : Bool
 }
@@ -289,6 +297,7 @@ pub fn authenticate(
         tenant_prefix: credential.tenant_prefix,
         group_prefix: credential.group_prefix,
         run_prefix: credential.run_prefix,
+        member_prefix: credential.member_prefix,
         high_priority: credential.high_priority,
       })
     }
@@ -354,6 +363,17 @@ pub fn tenant_allows_group(identity : Identity, group : String) -> Bool {
 /// outside the same prefix as the task it claims to run.
 pub fn tenant_allows_run(identity : Identity, name : String) -> Bool {
   identity.run_prefix.length() == 0 || name.starts_with(identity.run_prefix)
+}
+
+///|
+/// Whether this identity's tenant permits a group member id. Empty
+/// member_prefix keeps the old global member namespace; non-empty requires the
+/// id to start with it. This is separate from group_prefix because two tenants
+/// may have overlapping group prefixes and intentionally share a group while
+/// still needing distinct member namespaces.
+pub fn tenant_allows_member(identity : Identity, member : String) -> Bool {
+  identity.member_prefix.length() == 0 ||
+  member.starts_with(identity.member_prefix)
 }
 
 ///|

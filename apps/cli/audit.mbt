@@ -104,6 +104,24 @@ fn audit_deny_group(
 }
 
 ///|
+/// The same denial record for a group-member boundary: `member` is the id the
+/// credential tried to act as, `group` the group whose namespace it fell in.
+fn audit_deny_member(
+  data_dir : String,
+  user : String,
+  role : String,
+  cmd : Int32,
+  group : String,
+  member : String,
+  reason : String,
+) -> Unit {
+  audit_line(
+    data_dir,
+    "\"event\":\"deny\",\"user\":\"\{user}\",\"role\":\"\{role}\",\"cmd\":\{cmd},\"group\":\"\{group}\",\"member\":\"\{member}\",\"decision\":\"deny\",\"reason\":\"\{reason}\"",
+  )
+}
+
+///|
 /// The same denial record for a run boundary. `run` is the run id the
 /// credential claimed; the reason names both the id and its task.
 fn audit_deny_run(
@@ -216,6 +234,41 @@ fn tenant_group_allowed(identity : @auth.Identity?, group : String) -> Bool {
 /// separate from `authorize_data_command` on purpose: those commands are
 /// governed by the role table, and grants are data-plane narrowing — the
 /// tenant prefix is the one tenant boundary that must also cover metadata.
+
+///|
+/// The tenant boundary for group member ids. Runs after the group-name check
+/// and before the group registry is touched. Empty member_prefix keeps the old
+/// shared namespace; non-empty requires every member id — join, heartbeat,
+/// leave and commit — to start with it.
+fn authorize_tenant_member(
+  identity : @auth.Identity?,
+  data_dir : String,
+  group : String,
+  member : String,
+  cmd : Int32,
+) -> Result[Unit, (Int32, String)] {
+  match identity {
+    None => Ok(())
+    Some(identity) =>
+      if @auth.tenant_allows_member(identity, member) {
+        Ok(())
+      } else {
+        let message = "\{identity.name} (\{@auth.role_name(identity.role)}) may not act as group member \{member} of \{group}: it is outside tenant \{identity.tenant} (member prefix \{identity.member_prefix})"
+        audit_deny_member(
+          data_dir,
+          identity.name,
+          @auth.role_name(identity.role),
+          cmd,
+          group,
+          member,
+          message,
+        )
+        Err((@client.ERR_FORBIDDEN, message))
+      }
+  }
+}
+
+///|
 fn authorize_tenant_topic(
   identity : @auth.Identity?,
   data_dir : String,

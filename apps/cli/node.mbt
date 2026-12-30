@@ -2056,9 +2056,20 @@ fn dispatch_control_frame(
             authorize_tenant_group(identity, data_dir, join.group, frame.cmd) {
             Err(e) => Err(e)
             Ok(_) =>
-              match groups.join(join, store, now_ms()) {
-                Ok(view) => Ok(@client.encode_group_view(view))
-                Err(e) => Err((@client.ERR_GROUP, e))
+              match
+                authorize_tenant_member(
+                  identity,
+                  data_dir,
+                  join.group,
+                  join.member.id,
+                  frame.cmd,
+                ) {
+                Err(e) => Err(e)
+                Ok(_) =>
+                  match groups.join(join, store, now_ms()) {
+                    Ok(view) => Ok(@client.encode_group_view(view))
+                    Err(e) => Err((@client.ERR_GROUP, e))
+                  }
               }
           }
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
@@ -2070,9 +2081,20 @@ fn dispatch_control_frame(
             authorize_tenant_group(identity, data_dir, beat.group, frame.cmd) {
             Err(e) => Err(e)
             Ok(_) =>
-              match groups.heartbeat(beat, store, now_ms()) {
-                Ok(view) => Ok(@client.encode_group_view(view))
-                Err(e) => Err((@client.ERR_GROUP, e))
+              match
+                authorize_tenant_member(
+                  identity,
+                  data_dir,
+                  beat.group,
+                  beat.member.id,
+                  frame.cmd,
+                ) {
+                Err(e) => Err(e)
+                Ok(_) =>
+                  match groups.heartbeat(beat, store, now_ms()) {
+                    Ok(view) => Ok(@client.encode_group_view(view))
+                    Err(e) => Err((@client.ERR_GROUP, e))
+                  }
               }
           }
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
@@ -2086,9 +2108,20 @@ fn dispatch_control_frame(
             authorize_tenant_group(identity, data_dir, beat.group, frame.cmd) {
             Err(e) => Err(e)
             Ok(_) =>
-              match groups.leave(beat.group, beat.member.id) {
-                Ok(_) => Ok(b"")
-                Err(e) => Err((@client.ERR_GROUP, e))
+              match
+                authorize_tenant_member(
+                  identity,
+                  data_dir,
+                  beat.group,
+                  beat.member.id,
+                  frame.cmd,
+                ) {
+                Err(e) => Err(e)
+                Ok(_) =>
+                  match groups.leave(beat.group, beat.member.id) {
+                    Ok(_) => Ok(b"")
+                    Err(e) => Err((@client.ERR_GROUP, e))
+                  }
               }
           }
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
@@ -2100,9 +2133,20 @@ fn dispatch_control_frame(
             authorize_tenant_group(identity, data_dir, commit.group, frame.cmd) {
             Err(e) => Err(e)
             Ok(_) =>
-              match groups.commit(commit, store) {
-                Ok(_) => Ok(b"")
-                Err(e) => Err((@client.ERR_GROUP, e))
+              match
+                authorize_tenant_member(
+                  identity,
+                  data_dir,
+                  commit.group,
+                  commit.member,
+                  frame.cmd,
+                ) {
+                Err(e) => Err(e)
+                Ok(_) =>
+                  match groups.commit(commit, store) {
+                    Ok(_) => Ok(b"")
+                    Err(e) => Err((@client.ERR_GROUP, e))
+                  }
               }
           }
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))

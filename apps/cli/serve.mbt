@@ -565,14 +565,26 @@ fn dispatch_session_frame(
             authorize_tenant_group(identity, data_dir, join.group, frame.cmd) {
             Err((code, message)) => err_frame(frame.rid, code, message)
             Ok(_) =>
-              match groups.join(join, file_metadata_store(data_dir), now_ms()) {
-                Ok(view) =>
-                  reply_frame(
-                    frame.rid,
-                    @client.CMD_OK,
-                    @client.encode_group_view(view),
-                  )
-                Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+              match
+                authorize_tenant_member(
+                  identity,
+                  data_dir,
+                  join.group,
+                  join.member.id,
+                  frame.cmd,
+                ) {
+                Err((code, message)) => err_frame(frame.rid, code, message)
+                Ok(_) =>
+                  match
+                    groups.join(join, file_metadata_store(data_dir), now_ms()) {
+                    Ok(view) =>
+                      reply_frame(
+                        frame.rid,
+                        @client.CMD_OK,
+                        @client.encode_group_view(view),
+                      )
+                    Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+                  }
               }
           }
         Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
@@ -585,14 +597,29 @@ fn dispatch_session_frame(
             Err((code, message)) => err_frame(frame.rid, code, message)
             Ok(_) =>
               match
-                groups.heartbeat(beat, file_metadata_store(data_dir), now_ms()) {
-                Ok(view) =>
-                  reply_frame(
-                    frame.rid,
-                    @client.CMD_OK,
-                    @client.encode_group_view(view),
-                  )
-                Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+                authorize_tenant_member(
+                  identity,
+                  data_dir,
+                  beat.group,
+                  beat.member.id,
+                  frame.cmd,
+                ) {
+                Err((code, message)) => err_frame(frame.rid, code, message)
+                Ok(_) =>
+                  match
+                    groups.heartbeat(
+                      beat,
+                      file_metadata_store(data_dir),
+                      now_ms(),
+                    ) {
+                    Ok(view) =>
+                      reply_frame(
+                        frame.rid,
+                        @client.CMD_OK,
+                        @client.encode_group_view(view),
+                      )
+                    Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+                  }
               }
           }
         Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
@@ -606,9 +633,20 @@ fn dispatch_session_frame(
             authorize_tenant_group(identity, data_dir, beat.group, frame.cmd) {
             Err((code, message)) => err_frame(frame.rid, code, message)
             Ok(_) =>
-              match groups.leave(beat.group, beat.member.id) {
-                Ok(_) => reply_frame(frame.rid, @client.CMD_OK, b"")
-                Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+              match
+                authorize_tenant_member(
+                  identity,
+                  data_dir,
+                  beat.group,
+                  beat.member.id,
+                  frame.cmd,
+                ) {
+                Err((code, message)) => err_frame(frame.rid, code, message)
+                Ok(_) =>
+                  match groups.leave(beat.group, beat.member.id) {
+                    Ok(_) => reply_frame(frame.rid, @client.CMD_OK, b"")
+                    Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+                  }
               }
           }
         Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
@@ -620,9 +658,20 @@ fn dispatch_session_frame(
             authorize_tenant_group(identity, data_dir, commit.group, frame.cmd) {
             Err((code, message)) => err_frame(frame.rid, code, message)
             Ok(_) =>
-              match groups.commit(commit, file_metadata_store(data_dir)) {
-                Ok(_) => reply_frame(frame.rid, @client.CMD_OK, b"")
-                Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+              match
+                authorize_tenant_member(
+                  identity,
+                  data_dir,
+                  commit.group,
+                  commit.member,
+                  frame.cmd,
+                ) {
+                Err((code, message)) => err_frame(frame.rid, code, message)
+                Ok(_) =>
+                  match groups.commit(commit, file_metadata_store(data_dir)) {
+                    Ok(_) => reply_frame(frame.rid, @client.CMD_OK, b"")
+                    Err(e) => err_frame(frame.rid, @client.ERR_GROUP, e)
+                  }
               }
           }
         Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)

@@ -164,3 +164,41 @@ test "tenant max_tasks parses into the task-cap table and requires run_prefix" {
     Err(e) => assert_true("\{e}".contains("non-negative integer"))
   }
 }
+
+///|
+test "tenant member_prefix parses, inherits to credentials, and rejects invalid values" {
+  let dir = auth_priority_dir("member-prefix")
+  let body = "{\"tenants\":{\"acme\":{\"group_prefix\":\"g-\",\"member_prefix\":\"acme-m-\"}},\"credentials\":[{\"name\":\"alice\",\"token\":\"alice-secret-1234\",\"role\":\"read-write\",\"tenant\":\"acme\"}]}"
+  let _ = @fs.write_file(
+    "\{dir}/auth.json",
+    @utf8.encode(body[0:body.length()]),
+  )
+  match AuthConfig::load_result(dir) {
+    Ok(config) => {
+      assert_eq(config.credentials.length(), 1)
+      assert_eq(config.credentials[0].member_prefix, "acme-m-")
+      assert_eq(config.credentials[0].group_prefix, "g-")
+    }
+    Err(e) => abort("a valid tenant member_prefix was rejected: \{e}")
+  }
+  let empty = auth_priority_dir("member-prefix-empty")
+  let empty_body = "{\"tenants\":{\"acme\":{\"member_prefix\":\"\"}},\"credentials\":[]}"
+  let _ = @fs.write_file(
+    "\{empty}/auth.json",
+    @utf8.encode(empty_body[0:empty_body.length()]),
+  )
+  match AuthConfig::load_result(empty) {
+    Ok(_) => abort("an empty member_prefix was accepted")
+    Err(e) => assert_true(e.contains("member_prefix must not be empty"))
+  }
+  let not_string = auth_priority_dir("member-prefix-type")
+  let not_string_body = "{\"tenants\":{\"acme\":{\"member_prefix\":1}},\"credentials\":[]}"
+  let _ = @fs.write_file(
+    "\{not_string}/auth.json",
+    @utf8.encode(not_string_body[0:not_string_body.length()]),
+  )
+  match AuthConfig::load_result(not_string) {
+    Ok(_) => abort("a non-string member_prefix was accepted")
+    Err(e) => assert_true(e.contains("member_prefix must be a string"))
+  }
+}

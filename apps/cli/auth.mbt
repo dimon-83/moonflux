@@ -35,6 +35,7 @@ priv struct TenantPolicy {
   topic_prefix : String
   group_prefix : String
   run_prefix : String
+  member_prefix : String
 }
 
 ///|
@@ -87,6 +88,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
         let mut tenant_prefix = ""
         let mut tenant_group_prefix = ""
         let mut tenant_run_prefix = ""
+        let mut tenant_member_prefix = ""
         let mut tenant_max_tasks = 0
         for field, value in tenant_obj {
           if field == "topic_prefix" {
@@ -137,11 +139,27 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
             tenant_run_prefix = prefix
             continue
           }
+          if field == "member_prefix" {
+            let prefix = match value {
+              String(text) => text
+              _ =>
+                return Err(
+                  "\{path}: tenant \{tenant_name} member_prefix must be a string",
+                )
+            }
+            if prefix.length() == 0 {
+              return Err(
+                "\{path}: tenant \{tenant_name} member_prefix must not be empty",
+              )
+            }
+            tenant_member_prefix = prefix
+            continue
+          }
           if field != "max_rps" &&
             field != "max_connections" &&
             field != "max_tasks" {
             return Err(
-              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections, max_tasks, topic_prefix, group_prefix, run_prefix)",
+              "\{path}: tenant \{tenant_name}: unknown field \"\{field}\" (max_rps, max_connections, max_tasks, topic_prefix, group_prefix, run_prefix, member_prefix)",
             )
           }
           let quota = match value {
@@ -183,6 +201,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
           topic_prefix: tenant_prefix,
           group_prefix: tenant_group_prefix,
           run_prefix: tenant_run_prefix,
+          member_prefix: tenant_member_prefix,
         }
       }
     Some(_) => return Err("corrupt \{path}: tenants must be an object")
@@ -308,6 +327,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
     let mut tenant_prefix = ""
     let mut group_prefix = ""
     let mut run_prefix = ""
+    let mut member_prefix = ""
     if tenant.length() > 0 {
       match tenants.get(tenant) {
         Some(policy) => {
@@ -316,6 +336,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
           tenant_prefix = policy.topic_prefix
           group_prefix = policy.group_prefix
           run_prefix = policy.run_prefix
+          member_prefix = policy.member_prefix
         }
         None => ()
       }
@@ -364,6 +385,7 @@ fn AuthConfig::load_result(data_dir : String) -> Result[AuthConfig, String] {
       tenant_prefix,
       group_prefix,
       run_prefix,
+      member_prefix,
       high_priority,
     })
   }
