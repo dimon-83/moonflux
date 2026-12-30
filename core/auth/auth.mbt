@@ -146,6 +146,7 @@ fn is_data_read(cmd : Int32) -> Bool {
   cmd == @client.CMD_FETCH_COMMITTED ||
   cmd == @client.CMD_FETCH_PARTITION ||
   cmd == @client.CMD_OFFSET_INFO ||
+  cmd == @client.CMD_ACK_INFO ||
   cmd == @client.CMD_SEGMENTS ||
   cmd == @client.CMD_LEADER ||
   // the run table is observability, not control: watching what runs is a read

@@ -89,6 +89,13 @@ pub const CMD_SYNC_SURVIVOR = 45
 pub const CMD_OFFSET_INFO = 13
 
 ///|
+/// Asks a partition leader how many replicas have durably reached a target
+/// offset. Used by `produce --acks quorum`; a majority is enough even when a
+/// minority replica is offline. Older servers reject the unknown command, so
+/// the default leader-local ack and `--wait-committed` remain unchanged.
+pub const CMD_ACK_INFO = 52
+
+///|
 /// A candidate telling the control plane it has taken a partition.
 /// Authority still arrives only by nomination — the control plane
 /// advertises the nomination in its leader reply (see `PartitionView`)
@@ -2386,6 +2393,90 @@ pub fn decode_offset_info(payload : Bytes) -> Result[(Int64, Int64), String] {
     Err(_) => return Err("truncated log end offset")
   }
   Ok((hw, leo))
+}
+
+///|
+/// A quorum-ack query: which partition and the exclusive end offset the batch
+/// must be durable through.
+#derive(Debug, Eq, Show)
+pub(all) struct AckQuery {
+  topic : String
+  partition : Int32
+  target : Int64
+}
+
+///|
+pub fn encode_ack_query(query : AckQuery) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  write_field(buf, query.topic)
+  buf.write_leb128(query.partition)
+  buf.write_int64_be(query.target)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_ack_query(payload : Bytes) -> Result[AckQuery, String] {
+  let reader = @codec.Reader::new(payload)
+  let topic = match read_field(reader) {
+    Ok(topic) => topic
+    Err(e) => return Err(e)
+  }
+  let partition = match reader.read_uleb128_len() {
+    Ok(partition) => partition
+    Err(_) => return Err("truncated ack query partition")
+  }
+  let target = match reader.read_i64_be() {
+    Ok(target) => target
+    Err(_) => return Err("truncated ack target")
+  }
+  if target < 0L {
+    return Err("ack target must not be negative")
+  }
+  Ok(AckQuery::{ topic, partition, target, })
+}
+
+///|
+/// A leader's answer to a quorum-ack query. `acked` counts replica-set members
+/// whose known durable LEO is at least the queried target; the leader itself
+/// is one of them. The caller compares it with `quorum = replicas / 2 + 1`.
+#derive(Debug, Eq, Show)
+pub(all) struct AckInfo {
+  leader_leo : Int64
+  acked : Int64
+  quorum : Int64
+  replicas : Int64
+}
+
+///|
+pub fn encode_ack_info(info : AckInfo) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_int64_be(info.leader_leo)
+  buf.write_int64_be(info.acked)
+  buf.write_int64_be(info.quorum)
+  buf.write_int64_be(info.replicas)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_ack_info(payload : Bytes) -> Result[AckInfo, String] {
+  let reader = @codec.Reader::new(payload)
+  let leader_leo = match reader.read_i64_be() {
+    Ok(v) => v
+    Err(_) => return Err("truncated ack leader leo")
+  }
+  let acked = match reader.read_i64_be() {
+    Ok(v) => v
+    Err(_) => return Err("truncated ack count")
+  }
+  let quorum = match reader.read_i64_be() {
+    Ok(v) => v
+    Err(_) => return Err("truncated ack quorum")
+  }
+  let replicas = match reader.read_i64_be() {
+    Ok(v) => v
+    Err(_) => return Err("truncated ack replica count")
+  }
+  Ok(AckInfo::{ leader_leo, acked, quorum, replicas, })
 }
 
 ///|

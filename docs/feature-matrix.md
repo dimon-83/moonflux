@@ -9,7 +9,7 @@
 | 能力 | 状态 | 说明与证据 |
 | :--- | :--- | :--- |
 | 分区提交日志（追加 / 偏移分配 / 窗口读） | ✅ | `core/log`；端到端 `scripts/e2e-p0.sh` |
-| 生产应答的持久性等级（默认 leader 本地；`--wait-committed` 等到水位覆盖） | ✅ | 默认 ack = leader 本地 fsync（等同 acks=1）；`produce --wait-committed [--wait-ms N]` 轮询 `CMD_OFFSET_INFO` 直到 `hw >= base+count`，超时按名失败。门禁 `scripts/e2e-p3-replication.sh` 第 5 段（副本存活时等到覆盖、副本停机时按名失败）、`scripts/e2e-p93-ack-contract.sh`（3 腿：serve/spu 启动宣告默认 ack、用法行标注）；历史与残余见 `docs/production-readiness.md` §3.11 |
+| 生产应答的持久性等级（默认 leader 本地；`--acks quorum` 等多数派；`--wait-committed`/`--acks all` 等水位覆盖） | ✅ | 默认 ack = leader 本地 fsync（等同 acks=1）；`produce --wait-committed [--wait-ms N]`（或 `--acks all`）轮询 `CMD_OFFSET_INFO` 直到 `hw >= base+count`，超时按名失败；**`--acks quorum [--wait-ms N]`（决策 246）** 经新数据只读命令 `CMD_ACK_INFO=52` 查询 leader 的 `ProgressLedger.ack_count(target)`，在声明副本集合的严格多数（`replicas/2+1`，leader 计入、离线副本仍计入分母）持久后成功，不等待离线少数副本；单机 serve 为 1/1；冲突/非法模式按名拒绝。门禁 `scripts/e2e-p3-replication.sh` 第 5 段（副本存活时等到覆盖、副本停机时按名失败）、`scripts/e2e-p93-ack-contract.sh`（3 腿：serve/spu 启动宣告默认 ack、用法行标注）、`scripts/e2e-p158-acks-quorum.sh`（3 腿：RF3 杀 follower 后 2/3 quorum 成功而 all 超时、serve 1/1、参数拒绝）；`protocol_wbtest` 1 条、`core/replica_test` 1 条。**边界**：只覆盖 CLI `produce` 的等待条件；不改复制/HW/选举，仍无 leader epoch；默认仍 leader-local；等待期间不跟随新 leader，超时后调用方重试；库级 `Producer::send` 与 Kafka sink 不变 |
 | 崩溃恢复（撕裂尾/损坏帧截断到确认前缀，报告丢弃） | ✅ | `core/log_test`；恢复语义见架构 §5 |
 | 多分区（每分区独立日志/水位/选主） | ✅ | `produce/consume/cluster offsets --partition N`；`scripts/e2e-p7-partitions.sh` |
 | 段滚动（字节/时长阈值，段边界=帧边界） | ✅ | `MOONFLUX_ROLL_BYTES/_MS`；`scripts/e2e-p8-storage.sh` |

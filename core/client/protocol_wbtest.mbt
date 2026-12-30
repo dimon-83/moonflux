@@ -463,3 +463,30 @@ test "repair balance operations use the balance request shape with separate op c
   }
   assert_true(decode_balance_request(encode_balance_request(zero)) is Err(_))
 }
+
+///|
+test "quorum ack query and reply round-trip with strict shapes" {
+  let query = AckQuery::{ topic: "events", partition: 2, target: 314L, }
+  match decode_ack_query(encode_ack_query(query)) {
+    Ok(back) => {
+      assert_eq(back.topic, query.topic)
+      assert_eq(back.partition, query.partition)
+      assert_eq(back.target, query.target)
+    }
+    Err(e) => abort("ack query decode failed: \{e}")
+  }
+  let info = AckInfo::{ leader_leo: 320L, acked: 2L, quorum: 2L, replicas: 3L, }
+  match decode_ack_info(encode_ack_info(info)) {
+    Ok(back) => {
+      assert_eq(back.leader_leo, info.leader_leo)
+      assert_eq(back.acked, info.acked)
+      assert_eq(back.quorum, info.quorum)
+      assert_eq(back.replicas, info.replicas)
+    }
+    Err(e) => abort("ack info decode failed: \{e}")
+  }
+  // truncated and negative-target queries are refused rather than guessed
+  assert_true(decode_ack_info(b"") is Err(_))
+  let negative = AckQuery::{ topic: "t", partition: 0, target: -1L, }
+  assert_true(decode_ack_query(encode_ack_query(negative)) is Err(_))
+}

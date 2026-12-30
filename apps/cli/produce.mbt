@@ -94,9 +94,29 @@ fn cmd_produce(argv : Array[String]) -> Unit {
   }
   // The ack means "on the leader's disk", not "on every replica": a
   // failover to a lagging replica truncates an acked-but-unreplicated
-  // tail (docs/production-readiness.md §3.11). `--wait-committed` turns
-  // the ack into the stronger statement by waiting for the watermark.
-  let wait_committed = flags.get("wait-committed") is Some(_)
+  // tail (docs/production-readiness.md §3.11). `--acks quorum` waits for a
+  // majority of the replica set; `--wait-committed` / `--acks all` waits for
+  // the watermark, which requires every replica.
+  let wait_committed_flag = flags.get("wait-committed") is Some(_)
+  let (wait_committed, wait_quorum) = match flags.get("acks") {
+    Some("leader") =>
+      if wait_committed_flag {
+        fail("--acks leader conflicts with --wait-committed")
+      } else {
+        (false, false)
+      }
+    Some("quorum") =>
+      if wait_committed_flag {
+        fail(
+          "--acks quorum conflicts with --wait-committed (use --acks all to wait for every replica)",
+        )
+      } else {
+        (false, true)
+      }
+    Some("all") => (true, false)
+    Some(other) => fail("--acks expects leader, quorum or all, got \{other}")
+    None => (wait_committed_flag, false)
+  }
   let wait_ms = match flags.get("wait-ms") {
     Some(text) =>
       match
@@ -117,13 +137,14 @@ fn cmd_produce(argv : Array[String]) -> Unit {
         client_token(flags),
         tls_options(flags),
         wait_committed,
+        wait_quorum,
         wait_ms,
         trace_headers,
       )
     None => {
       let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
       produce_local(
-        topic, file, key_mode, data_dir, wait_committed, trace_headers,
+        topic, file, key_mode, data_dir, wait_committed, wait_quorum, trace_headers,
       )
     }
   }
@@ -190,6 +211,7 @@ fn produce_local(
   key_mode : @connectors.KeyMode,
   data_dir : String,
   wait_committed : Bool,
+  wait_quorum : Bool,
   trace_headers : Array[(Bytes, Bytes)],
 ) -> Unit {
   let records = match file_records(file, key_mode, trace_headers) {
@@ -228,6 +250,11 @@ fn produce_local(
   if wait_committed {
     println(
       "committed: watermark \{log.high_watermark()} covers offsets \{first}..\{first + total.to_int64()} (single replica)",
+    )
+  }
+  if wait_quorum {
+    println(
+      "quorum-acked: 1 of 1 replicas (quorum 1) are durable through offsets \{first}..\{first + total.to_int64()} (single replica)",
     )
   }
   cli_exit(0)
@@ -288,6 +315,64 @@ fn wait_for_committed(
 }
 
 ///|
+/// Turns the leader-local ack into a majority-durable ack: asks the leader how
+/// many replica-set members have reached the batch end. The denominator is the
+/// whole voting set, so a minority can be offline without blocking the write.
+fn wait_for_quorum(
+  addr : String,
+  topic : String,
+  partition : Int32,
+  target : Int64,
+  wait_ms : Int32,
+  token : String?,
+  tls : TlsOptions?,
+) -> Result[(Int64, Int64, Int64, Int64), String] {
+  let link = PeerLink::{ token, tls, }
+  let ask = @client.encode_ack_query(@client.AckQuery::{
+    topic,
+    partition,
+    target,
+  })
+  let deadline = cli_now_us() + wait_ms.to_int64() * 1000L
+  let mut acked : Int64 = -1L
+  let mut quorum : Int64 = -1L
+  let mut replicas : Int64 = -1L
+  let mut leader_leo : Int64 = -1L
+  let mut last = ""
+  while true {
+    match control_call_secure(addr, @client.CMD_ACK_INFO, ask, link) {
+      Ok(payload) =>
+        match @client.decode_ack_info(payload) {
+          Ok(info) => {
+            acked = info.acked
+            quorum = info.quorum
+            replicas = info.replicas
+            leader_leo = info.leader_leo
+            if info.replicas > 0L && info.acked >= info.quorum {
+              return Ok(
+                (info.leader_leo, info.acked, info.quorum, info.replicas),
+              )
+            }
+          }
+          Err(e) => last = "ack info: \{e}"
+        }
+      Err(e) => last = e
+    }
+    if cli_now_us() >= deadline {
+      let detail = if last == "" { "" } else { " (\{last})" }
+      return Err(
+        "not quorum-acked after \{wait_ms} ms: acked=\{acked} of replicas=\{replicas} (quorum=\{quorum}), leader leo=\{leader_leo}, the batch ends at \{target}\{detail}",
+      )
+    }
+    cli_sleep_ms(50)
+  } nobreak {
+    Err(
+      "unreachable: the quorum wait loop returns on success or on the deadline",
+    )
+  }
+}
+
+///|
 fn produce_remote(
   topic : String,
   partition : Int32,
@@ -297,6 +382,7 @@ fn produce_remote(
   token : String?,
   tls : TlsOptions?,
   wait_committed : Bool,
+  wait_quorum : Bool,
   wait_ms : Int32,
   trace_headers : Array[(Bytes, Bytes)],
 ) -> Unit {
@@ -330,6 +416,17 @@ fn produce_remote(
               "committed: watermark \{hw} covers offsets \{base}..\{target}",
             )
           Err(e) => fail("produce --wait-committed: \{e}")
+        }
+      }
+      if wait_quorum {
+        let target = base + count.to_int64()
+        match
+          wait_for_quorum(addr, topic, partition, target, wait_ms, token, tls) {
+          Ok((leader_leo, acked, quorum, replicas)) =>
+            println(
+              "quorum-acked: \{acked} of \{replicas} replicas (quorum \{quorum}) are durable through offsets \{base}..\{target}; leader leo \{leader_leo}",
+            )
+          Err(e) => fail("produce --acks quorum: \{e}")
         }
       }
     }

@@ -32,6 +32,8 @@ pub const BALANCE_START : Int32 = 1
 
 pub const BALANCE_STATUS : Int32 = 2
 
+pub const CMD_ACK_INFO : Int32 = 52
+
 pub const CMD_APPLY_PIPELINE : Int32 = 19
 
 pub const CMD_AUTH : Int32 = 35
@@ -198,6 +200,10 @@ pub const REPLICA_MIGRATE_STATUS : Int32 = 1
 
 pub fn compare_survivor_proofs(SurvivorProof, SurvivorProof) -> SurvivorVerdict
 
+pub fn decode_ack_info(Bytes) -> Result[AckInfo, String]
+
+pub fn decode_ack_query(Bytes) -> Result[AckQuery, String]
+
 pub fn decode_assignments(Bytes) -> Result[Array[AssignmentView], String]
 
 pub fn decode_assignments_full(Bytes) -> Result[(Array[AssignmentView], Array[GroupFloor], Int64), String]
@@ -297,6 +303,10 @@ pub fn decode_wire_topics(Bytes) -> Result[Array[WireTopic], String]
 pub fn decode_worker_beat(Bytes) -> Result[WorkerBeat, String]
 
 pub fn decode_worker_placement(Bytes) -> Result[WorkerPlacement, String]
+
+pub fn encode_ack_info(AckInfo) -> Bytes
+
+pub fn encode_ack_query(AckQuery) -> Bytes
 
 pub fn encode_assignments(Array[AssignmentView]) -> Bytes
 
@@ -420,6 +430,21 @@ pub(all) suberror ClientError {
 pub impl Show for ClientError
 
 // Types and methods
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct AckInfo {
+  leader_leo : Int64
+  acked : Int64
+  quorum : Int64
+  replicas : Int64
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct AckQuery {
+  topic : String
+  partition : Int32
+  target : Int64
+}
+
 #derive(Eq, Show, @debug.Debug)
 pub(all) struct AssignmentView {
   topic : String

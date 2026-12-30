@@ -198,3 +198,25 @@ test "the offline leader is never its own candidate" {
   // even though a is furthest along, it is the one that vanished
   assert_eq(@replica.elect_candidate(l, p, "a"), Some("b"))
 }
+
+///|
+test "quorum ack count is a strict majority of the whole replica set" {
+  let three = ledger("a", [
+    progress("a", 10L),
+    progress("b", 7L),
+    progress("c", 9L),
+  ])
+  assert_eq(three.ack_count(9L), 2)
+  assert_eq(three.ack_count(10L), 1)
+  assert_eq(three.ack_count(11L), 0)
+  assert_eq(three.quorum_size(), 2)
+  assert_eq(three.replica_count(), 3)
+  // two replicas need both; an offline minority still leaves a quorum of two
+  let pair = ledger("a", [progress("a", 5L), progress("b", 0L)])
+  assert_eq(pair.quorum_size(), 2)
+  assert_eq(pair.ack_count(5L), 1)
+  // one replica is its own quorum
+  let single = ledger("a", [progress("a", 3L)])
+  assert_eq(single.quorum_size(), 1)
+  assert_eq(single.ack_count(3L), 1)
+}

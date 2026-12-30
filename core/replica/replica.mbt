@@ -430,6 +430,37 @@ pub fn ProgressLedger::leo_of(self : ProgressLedger, spu : String) -> Int64? {
 }
 
 ///|
+/// How many members of the replica set are known to have durably reached
+/// `target`. The leader is one member like any other. This is the durable-ack
+/// count behind the opt-in quorum acknowledgement; it deliberately does not
+/// exclude offline or lagging replicas from the denominator.
+pub fn ProgressLedger::ack_count(
+  self : ProgressLedger,
+  target : Int64,
+) -> Int32 {
+  let mut count = 0
+  for r in self.replicas {
+    if r.leo >= target {
+      count = count + 1
+    }
+  }
+  count
+}
+
+///|
+/// The number of replica-set members whose durable acknowledgement a write
+/// needs: a strict majority of the whole set.
+pub fn ProgressLedger::quorum_size(self : ProgressLedger) -> Int32 {
+  self.replicas.length() / 2 + 1
+}
+
+///|
+/// The size of the voting replica set (leader included).
+pub fn ProgressLedger::replica_count(self : ProgressLedger) -> Int32 {
+  self.replicas.length()
+}
+
+///|
 /// The number of records a replica is missing relative to the leader.
 pub fn lag_of(ledger : ProgressLedger, spu : String) -> Int64? {
   let leo = ledger.leader_leo()

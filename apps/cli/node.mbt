@@ -5380,6 +5380,75 @@ fn dispatch_data_frame(
       }
       (@client.CMD_OK, @client.encode_offset_info(hw, leo))
     }
+    @client.CMD_ACK_INFO => {
+      let query = match @client.decode_ack_query(frame.payload) {
+        Ok(query) => query
+        Err(e) =>
+          return (
+            @client.CMD_ERR,
+            @client.encode_error(@client.ERR_BAD_PAYLOAD, e),
+          )
+      }
+      if query.topic.length() == 0 {
+        return (
+          @client.CMD_ERR,
+          @client.encode_error(
+            @client.ERR_BAD_PAYLOAD,
+            "ack info must name a topic",
+          ),
+        )
+      }
+      match
+        authorize_data_command(
+          identity,
+          data_dir,
+          query.topic,
+          false,
+          @client.CMD_ACK_INFO,
+        ) {
+        Ok(_) => ()
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+      }
+      let host = match
+        host_or_error(hosts, sc_addr, query.topic, query.partition) {
+        Ok(host) => host
+        Err(reply) => return reply
+      }
+      if !host.is_leader() {
+        return (
+          @client.CMD_ERR,
+          @client.encode_error(
+            @client.ERR_WRONG_ROLE,
+            "ack info is tracked by the leader of \{query.topic}[\{query.partition}], not this node",
+          ),
+        )
+      }
+      host.sync_leader_leo()
+      let (leader_leo, acked, quorum, replicas) = match host.ledger {
+        Some(ledger) =>
+          (
+            ledger.leader_leo(),
+            ledger.ack_count(query.target),
+            ledger.quorum_size(),
+            ledger.replica_count(),
+          )
+        None => {
+          let local = host.leo()
+          let acked = if local >= query.target { 1 } else { 0 }
+          (local, acked, 1, 1)
+        }
+      }
+      (
+        @client.CMD_OK,
+        @client.encode_ack_info(@client.AckInfo::{
+          leader_leo,
+          acked: acked.to_int64(),
+          quorum: quorum.to_int64(),
+          replicas: replicas.to_int64(),
+        }),
+      )
+    }
     @client.CMD_LEADER =>
       (
         @client.CMD_ERR,

@@ -754,6 +754,49 @@ fn dispatch_session_frame(
           }
         Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
       }
+    // a standalone broker has one replica, so its own durable append is
+    // already a majority; the reply keeps the same shape as a data node's
+    @client.CMD_ACK_INFO =>
+      match @client.decode_ack_query(frame.payload) {
+        Ok(query) =>
+          if query.topic.length() == 0 {
+            err_frame(
+              frame.rid,
+              @client.ERR_BAD_PAYLOAD,
+              "ack info must name a topic",
+            )
+          } else {
+            match
+              authorize_data_command(
+                identity,
+                data_dir,
+                query.topic,
+                false,
+                @client.CMD_ACK_INFO,
+              ) {
+              Ok(_) => ()
+              Err((code, message)) => return err_frame(frame.rid, code, message)
+            }
+            match open_partition_log(data_dir, query.topic, query.partition) {
+              Ok(log) => {
+                let end = log.high_watermark()
+                let acked = if end >= query.target { 1L } else { 0L }
+                reply_frame(
+                  frame.rid,
+                  @client.CMD_OK,
+                  @client.encode_ack_info(@client.AckInfo::{
+                    leader_leo: end,
+                    acked,
+                    quorum: 1L,
+                    replicas: 1L,
+                  }),
+                )
+              }
+              Err(e) => err_frame(frame.rid, @client.ERR_STORAGE, e)
+            }
+          }
+        Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
+      }
     // who leads a partition (P22): on a standalone broker the answer
     // is always "this one" — it hosts everything it has, and a group
     // member (or any consumer) asking where to read needs this to
