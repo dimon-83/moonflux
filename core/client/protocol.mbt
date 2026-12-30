@@ -128,6 +128,23 @@ pub const CMD_TOPIC_ALTER = 46
 pub const CMD_REPLICA_MIGRATE = 47
 
 ///|
+/// Batch form of the controlled migration: bring one target node into the
+/// replica set of every eligible partition by replacing a follower with it as
+/// a learner (leader never moves; rf=1 partitions have no follower and are
+/// skipped). Root-only; tenant-bound credentials are refused with the other
+/// cluster infrastructure verbs.
+pub const CMD_CLUSTER_REBALANCE = 48
+
+///|
+pub const REBALANCE_START : Int32 = 0
+
+///|
+pub const REBALANCE_STATUS : Int32 = 1
+
+///|
+pub const REBALANCE_CANCEL : Int32 = 2
+
+///|
 pub const REPLICA_MIGRATE_START : Int32 = 0
 
 ///|
@@ -3036,4 +3053,94 @@ pub fn decode_replica_migrate_status(
     return Err("trailing bytes after replica migration status")
   }
   Ok(ReplicaMigrateStatus::{ pending, leader, replicas, })
+}
+
+///|
+/// One rebalance control request: start learner migrations towards `target`
+/// for every eligible partition (optionally only for one topic), or report /
+/// cancel the target's pending migrations.
+#derive(Debug, Eq, Show)
+pub(all) struct RebalanceRequest {
+  op : Int32
+  target : String
+  topic : String
+}
+
+///|
+pub fn encode_rebalance_request(request : RebalanceRequest) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_byte(request.op.to_byte())
+  write_field(buf, request.target)
+  write_field(buf, request.topic)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_rebalance_request(
+  payload : Bytes,
+) -> Result[RebalanceRequest, String] {
+  let reader = @codec.Reader::new(payload)
+  let op = match reader.read_byte() {
+    Ok(b) => b.to_int()
+    Err(_) => return Err("truncated rebalance operation")
+  }
+  if op < REBALANCE_START || op > REBALANCE_CANCEL {
+    return Err(
+      "rebalance operation must be 0 (start), 1 (status) or 2 (cancel)",
+    )
+  }
+  let target = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if target.length() == 0 {
+    return Err("a rebalance needs a target node address")
+  }
+  let topic = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if topic.length() > 0 && !@spec.valid_topic_name(topic) {
+    return Err("invalid topic name '\{topic}'")
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after rebalance request")
+  }
+  Ok(RebalanceRequest::{ op, target, topic, })
+}
+
+///|
+/// A rebalance target's current state: how many learner migrations towards it
+/// are still pending (the CLI --wait poll and --status read this).
+#derive(Debug, Eq, Show)
+pub(all) struct RebalanceStatus {
+  pending : Int32
+  target : String
+}
+
+///|
+pub fn encode_rebalance_status(status : RebalanceStatus) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_leb128(status.pending)
+  write_field(buf, status.target)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_rebalance_status(
+  payload : Bytes,
+) -> Result[RebalanceStatus, String] {
+  let reader = @codec.Reader::new(payload)
+  let pending = match reader.read_uleb128_len() {
+    Ok(v) => v
+    Err(_) => return Err("truncated rebalance pending count")
+  }
+  let target = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after rebalance status")
+  }
+  Ok(RebalanceStatus::{ pending, target, })
 }

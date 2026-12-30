@@ -232,6 +232,11 @@
 - `cluster move-replica --topic T [--partition N] --from A --to B [--wait|--status|--cancel] --remote SC`：Root-only `CMD_REPLICA_MIGRATE=47`。SC 记 learner 迁移（持久化 cluster-state.json），给 learner 发 follower 分配而不进投票集合；leader 忽略非 replica ACK，并在副本集合变化时重建 ProgressLedger（新副本按旧高水位播种，HW 不回退）；learner 的 LEO ≥ leader 的 LEO 后 SC 一次替换 from→to（leader/RF 不变，from 成 leader 则中止）。拒绝移动 leader、非副本 from、已在副本集的 to、from==to、未知分区、并发迁移与离线 to。
 - 门禁 `scripts/e2e-p137-controlled-replica-migration.sh`（4 腿）；README 决策 224。边界：手动、单个 follower、不迁移 leader；无历史快照/learner 限速/进度持久化（普通复制追平）；`--wait` 20 秒仅 CLI 等待；无节点退役/自动再均衡。
 
+#### 3.3.16 落地回填（2026-12-30，cluster rebalance 批量再均衡）
+
+- `cluster rebalance --to ADDR [--topic T] [--wait|--status|--cancel] --remote SC`（Root-only `CMD_CLUSTER_REBALANCE=48`）：对一个目标节点在所有/指定 topic 的可替换分区批量启动 learner follower 迁移（target 不在副本集合、有 leader、RF≥2、无进行中迁移；from 取首个非 leader 副本，leader 不动；RF=1 与已含 target 的分区跳过）；复用决策 224 的持久化 migrations 与 tick（HW 不回退）；`--wait` 轮询 pending=0，`--status`/`--cancel` 按 target 操作；受集群基础设施租户边界。
+- 门禁 `scripts/e2e-p139-cluster-rebalance.sh`（4 腿）；README 决策 226。边界：手动、单目标；不自动选点/多目标规划；不迁移 leader；pending=0 不保证全成功；无限速/节点退役/自动扩缩容。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

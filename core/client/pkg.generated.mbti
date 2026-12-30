@@ -18,6 +18,8 @@ pub const CMD_CLUSTER_PIPELINE_DELETE : Int32 = 37
 
 pub const CMD_CLUSTER_PIPELINE_FETCH : Int32 = 33
 
+pub const CMD_CLUSTER_REBALANCE : Int32 = 48
+
 pub const CMD_COMPACT : Int32 = 36
 
 pub const CMD_CONFIRM : Int32 = 14
@@ -140,6 +142,12 @@ pub const PRODUCE_CHUNK_BYTES : Int32 = 4194304
 
 pub const PROTOCOL_VERSION : Int32 = 2
 
+pub const REBALANCE_CANCEL : Int32 = 2
+
+pub const REBALANCE_START : Int32 = 0
+
+pub const REBALANCE_STATUS : Int32 = 1
+
 pub const REPLICA_MIGRATE_CANCEL : Int32 = 2
 
 pub const REPLICA_MIGRATE_START : Int32 = 0
@@ -193,6 +201,10 @@ pub fn decode_partition_view(Bytes) -> Result[PartitionView, String]
 pub fn decode_partitioned_fetch(Bytes) -> Result[(String, Int32, Int64, Int32), String]
 
 pub fn decode_partitioned_produce(Bytes) -> Result[(String, Int32, Bytes), String]
+
+pub fn decode_rebalance_request(Bytes) -> Result[RebalanceRequest, String]
+
+pub fn decode_rebalance_status(Bytes) -> Result[RebalanceStatus, String]
 
 pub fn decode_replica_migrate_request(Bytes) -> Result[ReplicaMigrateRequest, String]
 
@@ -281,6 +293,10 @@ pub fn encode_partition_view(PartitionView) -> Bytes
 pub fn encode_partitioned_fetch(String, Int32, Int64, Int32) -> Bytes
 
 pub fn encode_partitioned_produce(String, Int32, Bytes) -> Bytes
+
+pub fn encode_rebalance_request(RebalanceRequest) -> Bytes
+
+pub fn encode_rebalance_status(RebalanceStatus) -> Bytes
 
 pub fn encode_replica_migrate_request(ReplicaMigrateRequest) -> Bytes
 
@@ -503,6 +519,19 @@ pub fn Producer::from_conn_with(Conn, String?) -> Result[Self, ClientError]
 pub fn Producer::send(Self, String, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
 pub fn Producer::send_partition(Self, String, Int32, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
 pub fn Producer::session_version(Self) -> (Int32, Int32)
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct RebalanceRequest {
+  op : Int32
+  target : String
+  topic : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct RebalanceStatus {
+  pending : Int32
+  target : String
+}
 
 #derive(Eq, Show, @debug.Debug)
 pub(all) struct ReplicaMigrateRequest {

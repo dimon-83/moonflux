@@ -543,6 +543,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p137-controlled-replica-migration.sh" scripts/e2e-p137-controlled-replica-migration.sh
   # tenant task quota: auth.json tenant max_tasks caps assigned task count
   step "e2e-p138-tenant-task-quota.sh" scripts/e2e-p138-tenant-task-quota.sh
+  # cluster rebalance: bring a target node in through learner follower migrations
+  step "e2e-p139-cluster-rebalance.sh" scripts/e2e-p139-cluster-rebalance.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -1798,6 +1798,44 @@ fn dispatch_control_frame(
           }
         }
       }
+    @client.CMD_CLUSTER_REBALANCE =>
+      match @client.decode_rebalance_request(frame.payload) {
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+        Ok(request) => {
+          let outcome = match request.op {
+            @client.REBALANCE_START =>
+              match
+                placement.start_rebalance(table, request.target, request.topic) {
+                Ok(started) => {
+                  note(
+                    "rebalance to \{request.target}: started \{started} learner migration(s) (the leader stays; rf=1 partitions and partitions already holding it are skipped)",
+                  )
+                  Ok(())
+                }
+                Err(e) => Err(e)
+              }
+            @client.REBALANCE_STATUS => Ok(())
+            @client.REBALANCE_CANCEL => {
+              let removed = placement.cancel_rebalance(request.target)
+              note(
+                "rebalance cancelled: withdrew \{removed} learner migration(s) towards \{request.target}",
+              )
+              Ok(())
+            }
+            _ => Err("unknown rebalance operation \{request.op}")
+          }
+          match outcome {
+            Ok(_) =>
+              Ok(
+                @client.encode_rebalance_status(@client.RebalanceStatus::{
+                  pending: placement.rebalance_pending(request.target),
+                  target: request.target,
+                }),
+              )
+            Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+          }
+        }
+      }
     @client.CMD_CLUSTER_PIPELINE_FETCH =>
       // the empty payload asks "which revision?"; anything else asks
       // for the document. The revision rides every heartbeat; the
@@ -5257,6 +5295,110 @@ fn PlacementState::cancel_replica_migration(
   self.migrations = kept
   self.save()
   Ok(())
+}
+
+///|
+/// Starts one learner migration towards `target` for every eligible
+/// partition: target is an online spu not already in the replica set, the
+/// partition has a leader and at least one follower to replace (rf>=2), and no
+/// migration is already in progress for it. The leader is never the outgoing
+/// replica. Returns how many migrations started; the caller polls the
+/// target's pending count for completion.
+fn PlacementState::start_rebalance(
+  self : PlacementState,
+  table : NodeTable,
+  target : String,
+  topic_filter : String,
+) -> Result[Int32, String] {
+  if target.length() == 0 {
+    return Err("a rebalance needs a target node address")
+  }
+  match table.find_address(target) {
+    None => return Err("\{target} is not a registered node")
+    Some(entry) =>
+      if !entry.online {
+        return Err("\{target} is not online")
+      } else if !(entry.record.role is Spu) {
+        return Err("\{target} is not a data node (spu)")
+      }
+  }
+  let mut started = 0
+  for rs in self.state.partitions {
+    if topic_filter.length() > 0 && rs.partition.topic != topic_filter {
+      continue
+    }
+    if rs.replicas.contains(target) ||
+      rs.leader.length() == 0 ||
+      rs.replicas.length() <= 1 {
+      continue
+    }
+    let mut busy = false
+    for m in self.migrations {
+      if m.topic == rs.partition.topic && m.partition == rs.partition.index {
+        busy = true
+      }
+    }
+    if busy {
+      continue
+    }
+    let mut from = ""
+    for replica in rs.replicas {
+      if replica != rs.leader && from.length() == 0 {
+        from = replica
+      }
+    }
+    if from.length() == 0 {
+      continue
+    }
+    self.migrations.push(ReplicaMigration::{
+      topic: rs.partition.topic,
+      partition: rs.partition.index,
+      from,
+      to: target,
+    })
+    started += 1
+  }
+  if started > 0 {
+    self.save()
+  }
+  Ok(started)
+}
+
+///|
+/// How many pending learner migrations still target this node.
+fn PlacementState::rebalance_pending(
+  self : PlacementState,
+  target : String,
+) -> Int32 {
+  let mut n = 0
+  for m in self.migrations {
+    if m.to == target {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+/// Withdraws every pending learner migration towards `target` (including one
+/// started by a single move-replica). The voting sets were never changed, so
+/// there is nothing to roll back. Returns how many were removed.
+fn PlacementState::cancel_rebalance(
+  self : PlacementState,
+  target : String,
+) -> Int32 {
+  let kept : Array[ReplicaMigration] = []
+  let mut removed = 0
+  for m in self.migrations {
+    if m.to == target {
+      removed += 1
+    } else {
+      kept.push(m)
+    }
+  }
+  self.migrations = kept
+  self.save()
+  removed
 }
 
 ///|

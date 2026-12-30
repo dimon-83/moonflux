@@ -26,11 +26,12 @@ fn cmd_cluster(argv : Array[String]) -> Unit {
     "compact" => cluster_compact(rest)
     "drain" => cluster_drain(rest)
     "move-replica" => cluster_move_replica(rest)
+    "rebalance" => cluster_rebalance(rest)
     "spu" => cluster_spu_list(rest)
     "metadata" => cluster_metadata(rest)
     _ =>
       fail(
-        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, drain, move-replica, spu, metadata)",
+        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, drain, move-replica, rebalance, spu, metadata)",
       )
   }
 }
@@ -109,6 +110,102 @@ fn cluster_drain(argv : Array[String]) -> Unit {
   println(
     "drain \{address}: active=\{status.active} led=\{status.led} pending=\{status.pending}",
   )
+  cli_exit(0)
+}
+
+///|
+/// One rebalance control call.
+fn node_rebalance_call(
+  remote : String,
+  flags : Flags,
+  op : Int32,
+  target : String,
+  topic : String,
+) -> Result[@client.RebalanceStatus, String] {
+  let request = @client.RebalanceRequest::{ op, target, topic, }
+  let payload = match
+    control_call_secure(
+      remote,
+      @client.CMD_CLUSTER_REBALANCE,
+      @client.encode_rebalance_request(request),
+      peer_link(flags),
+    ) {
+    Ok(payload) => payload
+    Err(e) => return Err(e)
+  }
+  @client.decode_rebalance_status(payload)
+}
+
+///|
+/// `moonflux cluster rebalance --to ADDR [--topic T] [--wait | --status |
+/// --cancel] --remote <sc>`: start learner migrations that bring the target
+/// node into the replica set of every eligible partition (a follower is
+/// replaced; the leader never moves and rf=1 partitions are skipped). With
+/// --wait, poll until the target has no pending learner migrations.
+fn cluster_rebalance(argv : Array[String]) -> Unit {
+  let flags = parse_flags(argv)
+  let remote = resolve_remote(flags)
+  let target = flags.require("to")
+  let topic = flags.get("topic") |> unwrap_or("")
+  let status_only = flags.get("status") is Some(_)
+  let wait = flags.get("wait") is Some(_)
+  let cancel = flags.get("cancel") is Some(_)
+  if (status_only && (wait || cancel)) || (cancel && wait) {
+    fail(
+      "cluster rebalance: --status, --cancel and --wait are mutually exclusive",
+    )
+  }
+  let op = if status_only {
+    @client.REBALANCE_STATUS
+  } else if cancel {
+    @client.REBALANCE_CANCEL
+  } else {
+    @client.REBALANCE_START
+  }
+  let mut reply = match node_rebalance_call(remote, flags, op, target, topic) {
+    Ok(status) => status
+    Err(e) => fail("cluster rebalance: \{e}")
+  }
+  if status_only {
+    println(
+      "rebalance to \{target}: pending=\{reply.pending} learner migration(s)",
+    )
+    cli_exit(0)
+  }
+  if cancel {
+    println(
+      "rebalance cancelled for \{target}: pending=\{reply.pending} learner migration(s)",
+    )
+    cli_exit(0)
+  }
+  if wait {
+    let mut waited = 0
+    while reply.pending > 0 {
+      if waited >= 200 {
+        fail(
+          "cluster rebalance: \{reply.pending} learner migration(s) towards \{target} are still pending after 20s; check the learner and the control-plane log",
+        )
+      }
+      cli_sleep_ms(100)
+      waited += 1
+      reply = match
+        node_rebalance_call(
+          remote,
+          flags,
+          @client.REBALANCE_STATUS,
+          target,
+          topic,
+        ) {
+        Ok(s) => s
+        Err(e) => fail("cluster rebalance: \{e}")
+      }
+    }
+    println("rebalance to \{target}: no pending learner migrations remain")
+  } else {
+    println(
+      "rebalance to \{target}: \{reply.pending} learner migration(s) pending (the leader stays)",
+    )
+  }
   cli_exit(0)
 }
 
