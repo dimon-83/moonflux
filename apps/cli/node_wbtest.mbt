@@ -274,6 +274,7 @@ test "pending migrations count at their destination and block their partition" {
     from: b,
     to: c,
     auto: false,
+    retire: false,
   })
   let plan = state.plan_balance(table, "", 8)
   assert_eq(plan.length(), 3)
@@ -322,6 +323,7 @@ test "automatic balance migrations persist their auto flag and cancel leaves exp
     from: "127.0.0.1:8",
     to: "127.0.0.1:9",
     auto: false,
+    retire: false,
   })
   let removed = loaded.cancel_balance()
   assert_eq(removed, 2)
@@ -336,4 +338,77 @@ test "automatic balance migrations persist their auto flag and cancel leaves exp
 ///|
 test "automatic balance is classified as a tenant-scoped cluster infrastructure command" {
   assert_eq(cluster_infra_action(@client.CMD_CLUSTER_BALANCE), Some("balance"))
+}
+
+///|
+test "retire_start refuses an rf=1 partition and marks nothing" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let table = balance_table([a, b])
+  let state = balance_state(
+    [balance_rs("solo", 0, a, [a])],
+    "/tmp/moonflux-placement-test-nonexistent",
+  )
+  match state.retire_start(a, table) {
+    Err(e) => assert_true(e.contains("has only this replica"))
+    Ok(_) => abort("retiring a sole replica must be refused")
+  }
+  assert_eq(state.retiring.length(), 0)
+  assert_eq(state.retired.length(), 0)
+  assert_eq(state.migrations.length(), 0)
+}
+
+///|
+test "retire state persists and cancel withdraws only retire-owned moves" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let c = "127.0.0.1:3"
+  let dir = "/tmp/moonflux-retire-state-test"
+  let _ = @fs.remove_dir_all(dir)
+  let _ = @fs.mkdirs(dir)
+  let state = balance_state([balance_rs("events", 0, b, [b, a])], dir)
+  state.retiring.push(a)
+  state.retired.push("127.0.0.1:9")
+  state.migrations.push(ReplicaMigration::{
+    topic: "events",
+    partition: 0,
+    from: a,
+    to: c,
+    auto: false,
+    retire: true,
+  })
+  state.migrations.push(ReplicaMigration::{
+    topic: "events",
+    partition: 1,
+    from: b,
+    to: c,
+    auto: true,
+    retire: false,
+  })
+  state.save()
+  let loaded = PlacementState::new(dir)
+  assert_true(loaded.is_retiring(a))
+  assert_true(loaded.is_retired("127.0.0.1:9"))
+  assert_eq(loaded.migrations.length(), 2)
+  assert_true(loaded.migrations[0].retire)
+  assert_true(loaded.migrations[1].auto)
+  match loaded.retire_cancel(a) {
+    Ok(_) => ()
+    Err(e) => abort("cancelling an active retirement failed: \{e}")
+  }
+  assert_true(!loaded.is_retiring(a))
+  assert_true(loaded.is_retired("127.0.0.1:9"))
+  assert_eq(loaded.migrations.length(), 1)
+  assert_true(loaded.migrations[0].auto)
+  assert_true(!loaded.migrations[0].retire)
+  let again = PlacementState::new(dir)
+  assert_eq(again.migrations.length(), 1)
+  assert_eq(again.retiring.length(), 0)
+  assert_true(again.is_retired("127.0.0.1:9"))
+  let _ = @fs.remove_dir_all(dir)
+}
+
+///|
+test "node retirement is classified as a tenant-scoped cluster infrastructure command" {
+  assert_eq(cluster_infra_action(@client.CMD_NODE_RETIRE), Some("retire"))
 }

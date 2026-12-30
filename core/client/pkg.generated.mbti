@@ -72,6 +72,8 @@ pub const CMD_NODES : Int32 = 9
 
 pub const CMD_NODE_DRAIN : Int32 = 44
 
+pub const CMD_NODE_RETIRE : Int32 = 50
+
 pub const CMD_OFFSET_INFO : Int32 = 13
 
 pub const CMD_OK : Int32 = 5
@@ -148,6 +150,12 @@ pub const NODE_DRAIN_START : Int32 = 1
 
 pub const NODE_DRAIN_STATUS : Int32 = 0
 
+pub const NODE_RETIRE_CANCEL : Int32 = 2
+
+pub const NODE_RETIRE_START : Int32 = 1
+
+pub const NODE_RETIRE_STATUS : Int32 = 0
+
 pub const PRODUCE_CHUNK_BYTES : Int32 = 4194304
 
 pub const PROTOCOL_VERSION : Int32 = 2
@@ -201,6 +209,10 @@ pub fn decode_node_drain_request(Bytes) -> Result[(String, Int32), String]
 pub fn decode_node_drain_status(Bytes) -> Result[NodeDrainStatus, String]
 
 pub fn decode_node_full(Bytes) -> Result[(NodeRecord, Array[PartitionReport]), String]
+
+pub fn decode_node_retire_request(Bytes) -> Result[(String, Int32), String]
+
+pub fn decode_node_retire_status(Bytes) -> Result[NodeRetireStatus, String]
 
 pub fn decode_nodes(Bytes) -> Result[Array[NodeRecord], String]
 
@@ -299,6 +311,10 @@ pub fn encode_node_drain_request(String, Int32) -> Bytes
 pub fn encode_node_drain_status(NodeDrainStatus) -> Bytes
 
 pub fn encode_node_full(NodeRecord, Array[PartitionReport]) -> Bytes
+
+pub fn encode_node_retire_request(String, Int32) -> Bytes
+
+pub fn encode_node_retire_status(NodeRetireStatus) -> Bytes
 
 pub fn encode_nodes(Array[NodeRecord]) -> Bytes
 
@@ -512,6 +528,15 @@ pub(all) struct NodeRecord {
   role : NodeRole
   address : String
   leo : Int64
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct NodeRetireStatus {
+  active : Bool
+  retired : Bool
+  replicas : Int32
+  led : Int32
+  pending : Int32
 }
 
 #derive(Eq, Show, @debug.Debug)

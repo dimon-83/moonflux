@@ -1734,6 +1734,27 @@ fn dispatch_control_frame(
           }
         }
       }
+    @client.CMD_NODE_RETIRE =>
+      match @client.decode_node_retire_request(frame.payload) {
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+        Ok((address, op)) => {
+          let outcome = match op {
+            @client.NODE_RETIRE_STATUS => Ok(())
+            @client.NODE_RETIRE_START => placement.retire_start(address, table)
+            @client.NODE_RETIRE_CANCEL => placement.retire_cancel(address)
+            _ => Err("unknown retire operation \{op}")
+          }
+          match outcome {
+            Ok(_) =>
+              Ok(
+                @client.encode_node_retire_status(
+                  placement.retire_status(address),
+                ),
+              )
+            Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+          }
+        }
+      }
     @client.CMD_REPLICA_MIGRATE =>
       match @client.decode_replica_migrate_request(frame.payload) {
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
@@ -4964,6 +4985,9 @@ struct ReplicaMigration {
   /// true when automatic balance planned this migration; --cancel on balance
   /// withdraws only these, leaving explicit move-replica/rebalance moves alone
   auto : Bool
+  /// true when node retirement started this migration; retire --cancel
+  /// withdraws only these, leaving explicit and balance moves alone
+  retire : Bool
 }
 
 ///|
@@ -5009,6 +5033,15 @@ struct PlacementState {
   mut active_since_ms : Int64
   /// follower replacements waiting for their learner to catch up (wave 3).
   mut migrations : Array[ReplicaMigration]
+  /// data nodes an operator asked to retire: their leaders and follower
+  /// slots are being evacuated. Distinct from draining (leaders only).
+  mut retiring : Array[String]
+  /// nodes whose retirement completed: no partition references them, and they
+  /// are excluded from new placement and balance targets.
+  retired : Array[String]
+  /// retiring nodes whose drain this command started (so --cancel can undo
+  /// only that drain and leave a pre-existing manual drain alone)
+  mut retire_drained : Array[String]
 }
 
 ///|
@@ -5029,6 +5062,9 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     draining: [],
     active_since_ms: now_ms(),
     migrations: [],
+    retiring: [],
+    retired: [],
+    retire_drained: [],
   }
   // assignments outlive the process: a control-plane restart must not
   // forget where partitions live, or a restart would look like a
@@ -5090,6 +5126,39 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
       }
     _ => ()
   }
+  let retiring : Array[String] = []
+  match obj.get("retiring") {
+    Some(Array(items)) =>
+      for item in items {
+        match item {
+          String(address) => retiring.push(address)
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+  let retired : Array[String] = []
+  match obj.get("retired") {
+    Some(Array(items)) =>
+      for item in items {
+        match item {
+          String(address) => retired.push(address)
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+  let retire_drained : Array[String] = []
+  match obj.get("retire_drained") {
+    Some(Array(items)) =>
+      for item in items {
+        match item {
+          String(address) => retire_drained.push(address)
+          _ => ()
+        }
+      }
+    _ => ()
+  }
   let migrations : Array[ReplicaMigration] = []
   match obj.get("migrations") {
     Some(Array(items)) =>
@@ -5113,6 +5182,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
               _ => ""
             }
             let auto = m.get("auto") is Some(True)
+            let retire = m.get("retire") is Some(True)
             if topic.length() > 0 &&
               partition >= 0 &&
               from.length() > 0 &&
@@ -5123,6 +5193,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
                 from,
                 to,
                 auto,
+                retire,
               })
             }
           }
@@ -5142,6 +5213,9 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     draining,
     active_since_ms: now_ms(),
     migrations,
+    retiring,
+    retired,
+    retire_drained,
   }
 }
 
@@ -5219,9 +5293,27 @@ fn PlacementState::save(self : PlacementState) -> Unit {
     if m.auto {
       doc["auto"] = Json::boolean(true)
     }
+    if m.retire {
+      doc["retire"] = Json::boolean(true)
+    }
     migs.push(Json::object(doc))
   }
   root_map["migrations"] = Json::array(migs)
+  let retiring : Array[Json] = []
+  for address in self.retiring {
+    retiring.push(Json::string(address))
+  }
+  root_map["retiring"] = Json::array(retiring)
+  let retired : Array[Json] = []
+  for address in self.retired {
+    retired.push(Json::string(address))
+  }
+  root_map["retired"] = Json::array(retired)
+  let retire_drained : Array[Json] = []
+  for address in self.retire_drained {
+    retire_drained.push(Json::string(address))
+  }
+  root_map["retire_drained"] = Json::array(retire_drained)
   let text = Json::object(root_map).stringify(indent=2)
   let path = cluster_state_path(self.data_dir)
   match @fs.mkdirs(self.data_dir) {
@@ -5329,12 +5421,18 @@ fn PlacementState::start_replica_migration(
         return Err("\{to} is not a data node (spu)")
       }
   }
+  if self.is_draining(to) || self.is_retiring(to) || self.is_retired(to) {
+    return Err(
+      "\{to} is draining, retiring or retired and cannot take a replica",
+    )
+  }
   self.migrations.push(ReplicaMigration::{
     topic,
     partition,
     from,
     to,
     auto: false,
+    retire: false,
   })
   self.save()
   Ok(())
@@ -5383,6 +5481,38 @@ fn PlacementState::migration_busy(
 }
 
 ///|
+/// Current replica load per node, with pending migrations already credited at
+/// their destinations (source -1, destination +1). Balance planning and
+/// retirement target choice read the same commitments.
+fn PlacementState::replica_load(self : PlacementState) -> Map[String, Int32] {
+  let load : Map[String, Int32] = {}
+  for rs in self.state.partitions {
+    for replica in rs.replicas {
+      let current = match load.get(replica) {
+        Some(v) => v
+        None => 0
+      }
+      load[replica] = current + 1
+    }
+  }
+  for m in self.migrations {
+    let from_load = match load.get(m.from) {
+      Some(v) => v
+      None => 0
+    }
+    if from_load > 0 {
+      load[m.from] = from_load - 1
+    }
+    let to_load = match load.get(m.to) {
+      Some(v) => v
+      None => 0
+    }
+    load[m.to] = to_load + 1
+  }
+  load
+}
+
+///|
 /// Plans automatic follower moves. Load is the number of replicas each node
 /// holds across every partition (leaders included, since they are replicas
 /// too); pending migrations are already counted at their destination so an
@@ -5404,7 +5534,10 @@ fn PlacementState::plan_balance(
   }
   let online : Array[String] = []
   for rec in table.snapshot() {
-    if rec.role is Spu {
+    if rec.role is Spu &&
+      !self.is_retiring(rec.address) &&
+      !self.is_retired(rec.address) &&
+      !self.is_draining(rec.address) {
       online.push(rec.address)
     }
   }
@@ -5412,33 +5545,8 @@ fn PlacementState::plan_balance(
     return out
   }
   online.sort_by(fn(a, b) { a.compare(b) })
-  let load : Map[String, Int32] = {}
   let sets = self.state.partitions.copy()
-  for rs in sets {
-    for replica in rs.replicas {
-      let current = match load.get(replica) {
-        Some(v) => v
-        None => 0
-      }
-      load[replica] = current + 1
-    }
-  }
-  // pending migrations are commitments: their destination will hold one
-  // more and their source one less, so include that when judging balance
-  for m in self.migrations {
-    let from_load = match load.get(m.from) {
-      Some(v) => v
-      None => 0
-    }
-    if from_load > 0 {
-      load[m.from] = from_load - 1
-    }
-    let to_load = match load.get(m.to) {
-      Some(v) => v
-      None => 0
-    }
-    load[m.to] = to_load + 1
-  }
+  let load = self.replica_load()
   sets.sort_by(fn(a, b) {
     let t = a.partition.topic.compare(b.partition.topic)
     if t != 0 {
@@ -5560,6 +5668,7 @@ fn PlacementState::start_balance(
       from: p.2,
       to: p.3,
       auto: true,
+      retire: false,
     })
   }
   if plan.length() > 0 {
@@ -5635,6 +5744,13 @@ fn PlacementState::start_rebalance(
         return Err("\{target} is not a data node (spu)")
       }
   }
+  if self.is_draining(target) ||
+    self.is_retiring(target) ||
+    self.is_retired(target) {
+    return Err(
+      "\{target} is draining, retiring or retired and cannot take replicas",
+    )
+  }
   let mut started = 0
   for rs in self.state.partitions {
     if topic_filter.length() > 0 && rs.partition.topic != topic_filter {
@@ -5669,6 +5785,7 @@ fn PlacementState::start_rebalance(
       from,
       to: target,
       auto: false,
+      retire: false,
     })
     started += 1
   }
@@ -5837,10 +5954,15 @@ fn PlacementState::tick(self : PlacementState, table : NodeTable) -> Unit {
   // eligible to receive one
   let pool : Array[String] = []
   for address in self.assigned {
-    pool.push(address)
+    if !self.is_retiring(address) && !self.is_retired(address) {
+      pool.push(address)
+    }
   }
   for node in table.snapshot() {
-    if node.role is Spu && !pool.contains(node.address) {
+    if node.role is Spu &&
+      !self.is_retiring(node.address) &&
+      !self.is_retired(node.address) &&
+      !pool.contains(node.address) {
       pool.push(node.address)
     }
   }
@@ -5896,6 +6018,9 @@ fn PlacementState::tick(self : PlacementState, table : NodeTable) -> Unit {
   self.elect_fallen_leaders(table)
   // controlled follower replacements wait for their learner, then switch.
   self.tick_replica_migrations(table)
+  // retirements advance after the switch step: evacuate leaders through the
+  // drain, then move the node's remaining follower slots, then mark retired.
+  self.retire_tick(table)
 }
 
 ///|
@@ -6099,6 +6224,364 @@ fn PlacementState::drain_status(
     }
   }
   @client.NodeDrainStatus::{ active: self.is_draining(address), led, pending, }
+}
+
+///|
+/// Whether a node is currently retiring (its leaders and replicas are being
+/// evacuated).
+fn PlacementState::is_retiring(self : PlacementState, address : String) -> Bool {
+  self.retiring.contains(address)
+}
+
+///|
+/// Whether a node's retirement completed. Retired nodes hold no replicas and
+/// are excluded from new placement and balance targets.
+fn PlacementState::is_retired(self : PlacementState, address : String) -> Bool {
+  self.retired.contains(address)
+}
+
+///|
+/// The least loaded online spu that can take a replica of `rs`: not already
+/// in its replica set, not retiring/retired, and not manually draining. Ties
+/// follow the id-sorted node snapshot, so the choice is deterministic. Load
+/// comes from the caller's snapshot, already including pending migrations.
+fn PlacementState::retire_target_for(
+  self : PlacementState,
+  rs : @cluster.ReplicaSet,
+  table : NodeTable,
+  load : Map[String, Int32],
+) -> String? {
+  let mut best = ""
+  let mut best_load = 0
+  for rec in table.snapshot() {
+    if !(rec.role is Spu) {
+      continue
+    }
+    let addr = rec.address
+    if rs.replicas.contains(addr) ||
+      self.is_retiring(addr) ||
+      self.is_retired(addr) ||
+      self.is_draining(addr) {
+      continue
+    }
+    let current = match load.get(addr) {
+      Some(v) => v
+      None => 0
+    }
+    if best.length() == 0 || current < best_load {
+      best = addr
+      best_load = current
+    }
+  }
+  if best.length() > 0 {
+    Some(best)
+  } else {
+    None
+  }
+}
+
+///|
+/// Starts retiring a data node. All-or-nothing preflight: every partition
+/// holding the node must have an online leader, at most one replica (a sole
+/// replica cannot be evacuated), no migration in progress, a replacement
+/// leader candidate when the node leads it, and an online spu outside the
+/// replica set for its follower slot. Nothing is marked if any check fails.
+/// Leaders are handed off through the existing drain; follower slots are
+/// migrated by `retire_tick`.
+fn PlacementState::retire_start(
+  self : PlacementState,
+  address : String,
+  table : NodeTable,
+) -> Result[Unit, String] {
+  if self.is_retired(address) {
+    return Err("node \{address} is already retired")
+  }
+  if self.is_retiring(address) {
+    return Ok(())
+  }
+  let known = self.assigned.contains(address) ||
+    table.find_address(address) is Some(_)
+  if !known {
+    return Err("node \{address} is not known to this control plane")
+  }
+  match table.find_address(address) {
+    Some(entry) =>
+      if !(entry.record.role is Spu) {
+        return Err("\{address} is not a data node (spu)")
+      }
+    None => ()
+  }
+  let blocked : Array[String] = []
+  for m in self.migrations {
+    if m.to == address {
+      blocked.push(
+        "\{m.topic}[\{m.partition}] has a learner arriving at this node",
+      )
+    }
+  }
+  let mut replicas = 0
+  let mut led = 0
+  for rs in self.state.partitions {
+    if !rs.replicas.contains(address) {
+      continue
+    }
+    replicas += 1
+    let label = "\{rs.partition.topic}[\{rs.partition.index}]"
+    let leader_online = match table.find_address(rs.leader) {
+      Some(entry) => entry.online
+      None => false
+    }
+    if !leader_online {
+      blocked.push("\{label} has no online leader")
+      continue
+    }
+    if self.migration_busy(rs.partition.topic, rs.partition.index) {
+      blocked.push("\{label} already has a replica migration in progress")
+      continue
+    }
+    if rs.replicas.length() <= 1 {
+      blocked.push("\{label} has only this replica")
+      continue
+    }
+    if rs.leader == address {
+      led += 1
+      match self.handoff_candidate(rs, table) {
+        Some(_) => ()
+        None =>
+          blocked.push(
+            "\{label} has no eligible online replacement for its leader",
+          )
+      }
+    }
+    let mut has_target = false
+    for rec in table.snapshot() {
+      if rec.role is Spu &&
+        rec.address != address &&
+        !rs.replicas.contains(rec.address) &&
+        !self.is_retiring(rec.address) &&
+        !self.is_retired(rec.address) &&
+        !self.is_draining(rec.address) {
+        has_target = true
+      }
+    }
+    if !has_target {
+      blocked.push("\{label} has no online spu to take its replica")
+    }
+  }
+  if blocked.length() > 0 {
+    let sb = StringBuilder::new()
+    for i, reason in blocked {
+      if i > 0 {
+        sb.write_string("; ")
+      }
+      sb.write_string(reason)
+    }
+    return Err("cannot retire \{address}: \{sb.to_string()}")
+  }
+  let was_draining = self.is_draining(address)
+  if led > 0 && !was_draining {
+    match self.drain_start(address, table) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    if !self.retire_drained.contains(address) {
+      self.retire_drained.push(address)
+    }
+  }
+  self.retiring.push(address)
+  self.save()
+  note(
+    "retiring \{address}: \{replicas} replica(s), \{led} leader(s) to evacuate (leader handoff then learner follower moves)",
+  )
+  Ok(())
+}
+
+///|
+fn PlacementState::retire_status(
+  self : PlacementState,
+  address : String,
+) -> @client.NodeRetireStatus {
+  let mut replicas = 0
+  let mut led = 0
+  for rs in self.state.partitions {
+    if rs.replicas.contains(address) {
+      replicas += 1
+      if rs.leader == address {
+        led += 1
+      }
+    }
+  }
+  let mut pending = 0
+  for m in self.migrations {
+    if m.retire && m.from == address {
+      pending += 1
+    }
+  }
+  @client.NodeRetireStatus::{
+    active: self.is_retiring(address),
+    retired: self.is_retired(address),
+    replicas,
+    led,
+    pending,
+  }
+}
+
+///|
+/// Withdraws a retirement before it completes. Only retire-owned learner
+/// migrations (from this node) are removed, and only a drain that retirement
+/// itself started is cancelled; explicit moves, balance moves and a manual
+/// drain stay. A completed retirement cannot be undone here.
+fn PlacementState::retire_cancel(
+  self : PlacementState,
+  address : String,
+) -> Result[Unit, String] {
+  if self.is_retired(address) {
+    return Err("node \{address} is already retired and cannot be un-retired")
+  }
+  let owns_drain = self.retire_drained.contains(address)
+  if owns_drain {
+    // drain_cancel refuses while a handoff nomination is pending; doing this
+    // first means a refusal leaves the retirement state untouched
+    match self.drain_cancel(address) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  let kept : Array[ReplicaMigration] = []
+  let mut removed = 0
+  for m in self.migrations {
+    if m.retire && m.from == address {
+      removed += 1
+    } else {
+      kept.push(m)
+    }
+  }
+  self.migrations = kept
+  let remaining : Array[String] = []
+  for active in self.retiring {
+    if active != address {
+      remaining.push(active)
+    }
+  }
+  self.retiring = remaining
+  let kept_drained : Array[String] = []
+  for active in self.retire_drained {
+    if active != address {
+      kept_drained.push(active)
+    }
+  }
+  self.retire_drained = kept_drained
+  self.save()
+  note(
+    "retirement cancelled for \{address}: withdrew \{removed} retire-owned learner migration(s)",
+  )
+  Ok(())
+}
+
+///|
+/// Advances every active retirement. A node with no replica left is marked
+/// retired and dropped from drain/ownership state. A node that still leads
+/// partitions gets (or keeps) a drain; every follower slot it still holds
+/// gets one learner migration towards the least loaded eligible online spu.
+/// Each tick retries what is missing, so a control-plane restart resumes and
+/// a cancelled migration is restarted while the retirement stays active.
+fn PlacementState::retire_tick(
+  self : PlacementState,
+  table : NodeTable,
+) -> Unit {
+  if self.retiring.length() == 0 {
+    return
+  }
+  let load = self.replica_load()
+  let mut changed = false
+  let remaining : Array[String] = []
+  for address in self.retiring {
+    let mut replicas = 0
+    let mut led = 0
+    for rs in self.state.partitions {
+      if rs.replicas.contains(address) {
+        replicas += 1
+        if rs.leader == address {
+          led += 1
+        }
+      }
+    }
+    if replicas == 0 {
+      let kept_drains : Array[(String, Int32)] = []
+      for pair in self.draining {
+        if pair.0 != address {
+          kept_drains.push(pair)
+        }
+      }
+      self.draining = kept_drains
+      let kept_drained : Array[String] = []
+      for active in self.retire_drained {
+        if active != address {
+          kept_drained.push(active)
+        }
+      }
+      self.retire_drained = kept_drained
+      if !self.retired.contains(address) {
+        self.retired.push(address)
+      }
+      changed = true
+      note(
+        "node \{address} retired: no replicas remain; excluded from new placement and balance targets",
+      )
+      continue
+    }
+    remaining.push(address)
+    if led > 0 && !self.is_draining(address) {
+      match self.drain_start(address, table) {
+        Ok(_) => {
+          if !self.retire_drained.contains(address) {
+            self.retire_drained.push(address)
+          }
+          changed = true
+        }
+        Err(_) => ()
+      }
+    }
+    for rs in self.state.partitions {
+      if rs.leader == address || !rs.replicas.contains(address) {
+        continue
+      }
+      if rs.replicas.length() <= 1 ||
+        self.migration_busy(rs.partition.topic, rs.partition.index) {
+        continue
+      }
+      let target = match self.retire_target_for(rs, table, load) {
+        Some(target) => target
+        None => continue
+      }
+      self.migrations.push(ReplicaMigration::{
+        topic: rs.partition.topic,
+        partition: rs.partition.index,
+        from: address,
+        to: target,
+        auto: false,
+        retire: true,
+      })
+      let from_load = match load.get(address) {
+        Some(v) => v
+        None => 0
+      }
+      let to_load = match load.get(target) {
+        Some(v) => v
+        None => 0
+      }
+      load[address] = from_load - 1
+      load[target] = to_load + 1
+      changed = true
+    }
+  }
+  if remaining.length() != self.retiring.length() {
+    self.retiring = remaining
+    changed = true
+  }
+  if changed {
+    self.save()
+  }
 }
 
 ///|

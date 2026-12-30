@@ -2926,6 +2926,122 @@ pub fn decode_node_drain_status(
 }
 
 ///|
+/// Root-only node retirement: evacuate every leader (through the existing
+/// drain) and every follower slot (through learner migrations) from one data
+/// node, then mark it retired so it receives no new partitions. Distinct from
+/// a drain, which only moves leadership and keeps the node's copies.
+pub const CMD_NODE_RETIRE = 50
+
+///|
+pub const NODE_RETIRE_STATUS : Int32 = 0
+
+///|
+pub const NODE_RETIRE_START : Int32 = 1
+
+///|
+pub const NODE_RETIRE_CANCEL : Int32 = 2
+
+///|
+pub fn encode_node_retire_request(address : String, op : Int32) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  write_field(buf, address)
+  buf.write_byte(op.to_byte())
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_node_retire_request(
+  payload : Bytes,
+) -> Result[(String, Int32), String] {
+  let reader = @codec.Reader::new(payload)
+  let address = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if address.length() == 0 {
+    return Err("retire node address must not be empty")
+  }
+  let op = match reader.read_byte() {
+    Ok(b) => b.to_int()
+    Err(_) => return Err("truncated retire operation")
+  }
+  if op < NODE_RETIRE_STATUS || op > NODE_RETIRE_CANCEL {
+    return Err("retire operation must be 0 (status), 1 (start) or 2 (cancel)")
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after retire request")
+  }
+  Ok((address, op))
+}
+
+///|
+/// A node's retirement state. `active` means evacuation is in progress;
+/// `retired` means no partition references the node any more and it is
+/// excluded from placement. `replicas` is how many replica slots it still
+/// holds, `led` how many of those it leads, and `pending` how many
+/// retirement-owned learner migrations are still running.
+#derive(Debug, Eq, Show)
+pub(all) struct NodeRetireStatus {
+  active : Bool
+  retired : Bool
+  replicas : Int32
+  led : Int32
+  pending : Int32
+}
+
+///|
+pub fn encode_node_retire_status(status : NodeRetireStatus) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_byte(if status.active { b'\x01' } else { b'\x00' })
+  buf.write_byte(if status.retired { b'\x01' } else { b'\x00' })
+  buf.write_leb128(status.replicas)
+  buf.write_leb128(status.led)
+  buf.write_leb128(status.pending)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_node_retire_status(
+  payload : Bytes,
+) -> Result[NodeRetireStatus, String] {
+  let reader = @codec.Reader::new(payload)
+  let active_flag = match reader.read_byte() {
+    Ok(b) => b
+    Err(_) => return Err("truncated retire active flag")
+  }
+  let active = match active_flag {
+    0 => false
+    1 => true
+    _ => return Err("retire active flag must be 0 or 1")
+  }
+  let retired_flag = match reader.read_byte() {
+    Ok(b) => b
+    Err(_) => return Err("truncated retire retired flag")
+  }
+  let retired = match retired_flag {
+    0 => false
+    1 => true
+    _ => return Err("retire retired flag must be 0 or 1")
+  }
+  let replicas = match reader.read_uleb128_len() {
+    Ok(n) => n
+    Err(_) => return Err("truncated retire replica count")
+  }
+  let led = match reader.read_uleb128_len() {
+    Ok(n) => n
+    Err(_) => return Err("truncated retire led count")
+  }
+  let pending = match reader.read_uleb128_len() {
+    Ok(n) => n
+    Err(_) => return Err("truncated retire pending count")
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after retire status")
+  }
+  Ok(NodeRetireStatus::{ active, retired, replicas, led, pending, })
+}
+
+///|
 /// One replica-migration control request. `from` is a current follower of the
 /// partition (never its leader) and `to` is the learner that will replace it
 /// after catching up. Status/cancel only need the topic and partition.

@@ -273,3 +273,64 @@ test "automatic balance requests and replies round-trip with strict bounds" {
   assert_true(decode_balance_reply(b"") is Err(_))
   assert_true(decode_balance_reply(b"\x01\x02\x00\xFF") is Err(_))
 }
+
+///|
+test "node retire requests and statuses round-trip with strict shapes" {
+  let start = encode_node_retire_request("127.0.0.1:9002", NODE_RETIRE_START)
+  match decode_node_retire_request(start) {
+    Ok((address, op)) => {
+      assert_eq(address, "127.0.0.1:9002")
+      assert_eq(op, NODE_RETIRE_START)
+    }
+    Err(e) => abort("retire start request did not decode: \{e}")
+  }
+  let cancel = encode_node_retire_request("127.0.0.1:9002", NODE_RETIRE_CANCEL)
+  match decode_node_retire_request(cancel) {
+    Ok((_, op)) => assert_eq(op, NODE_RETIRE_CANCEL)
+    Err(e) => abort("retire cancel request did not decode: \{e}")
+  }
+  let empty = encode_node_retire_request("", NODE_RETIRE_START)
+  assert_true(decode_node_retire_request(empty) is Err(_))
+  let bad_op = b"\x03host\x09"
+  assert_true(decode_node_retire_request(bad_op) is Err(_))
+  let trailing = b"\x01host\x01\xFF"
+  assert_true(decode_node_retire_request(trailing) is Err(_))
+  assert_true(decode_node_retire_request(b"") is Err(_))
+
+  let status = NodeRetireStatus::{
+    active: true,
+    retired: false,
+    replicas: 4,
+    led: 2,
+    pending: 3,
+  }
+  match decode_node_retire_status(encode_node_retire_status(status)) {
+    Ok(back) => {
+      assert_true(back.active)
+      assert_true(!back.retired)
+      assert_eq(back.replicas, 4)
+      assert_eq(back.led, 2)
+      assert_eq(back.pending, 3)
+    }
+    Err(e) => abort("retire status did not decode: \{e}")
+  }
+  let done = NodeRetireStatus::{
+    active: false,
+    retired: true,
+    replicas: 0,
+    led: 0,
+    pending: 0,
+  }
+  match decode_node_retire_status(encode_node_retire_status(done)) {
+    Ok(back) => {
+      assert_true(!back.active)
+      assert_true(back.retired)
+    }
+    Err(e) => abort("completed retire status did not decode: \{e}")
+  }
+  // flags must be 0 or 1, and no trailing bytes
+  assert_true(decode_node_retire_status(b"\x02\x00\x00\x00\x00") is Err(_))
+  assert_true(decode_node_retire_status(b"\x00\x02\x00\x00\x00") is Err(_))
+  assert_true(decode_node_retire_status(b"\x00\x00\x00\x00\x00\xFF") is Err(_))
+  assert_true(decode_node_retire_status(b"") is Err(_))
+}

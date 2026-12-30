@@ -491,6 +491,7 @@ fn cluster_infra_action(cmd : Int32) -> String? {
   match cmd {
     @client.CMD_NODES => Some("nodes")
     @client.CMD_NODE_DRAIN => Some("drain")
+    @client.CMD_NODE_RETIRE => Some("retire")
     // replica migration reshapes the cluster-wide placement: tenant-bound
     // credentials are refused like the node view and drain.
     @client.CMD_REPLICA_MIGRATE => Some("replica-migrate")

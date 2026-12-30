@@ -25,13 +25,14 @@ fn cmd_cluster(argv : Array[String]) -> Unit {
     "segments" => cluster_segments(rest)
     "compact" => cluster_compact(rest)
     "drain" => cluster_drain(rest)
+    "retire" => cluster_retire(rest)
     "move-replica" => cluster_move_replica(rest)
     "rebalance" => cluster_rebalance(rest)
     "spu" => cluster_spu_list(rest)
     "metadata" => cluster_metadata(rest)
     _ =>
       fail(
-        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, drain, move-replica, rebalance, spu, metadata)",
+        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, drain, retire, move-replica, rebalance, spu, metadata)",
       )
   }
 }
@@ -109,6 +110,86 @@ fn cluster_drain(argv : Array[String]) -> Unit {
   }
   println(
     "drain \{address}: active=\{status.active} led=\{status.led} pending=\{status.pending}",
+  )
+  cli_exit(0)
+}
+
+///|
+/// One retirement control call.
+fn node_retire_call(
+  remote : String,
+  address : String,
+  op : Int32,
+  flags : Flags,
+) -> @client.NodeRetireStatus {
+  let payload = match
+    control_call_secure(
+      remote,
+      @client.CMD_NODE_RETIRE,
+      @client.encode_node_retire_request(address, op),
+      peer_link(flags),
+    ) {
+    Ok(payload) => payload
+    Err(e) => fail("cluster retire: \{e}")
+  }
+  match @client.decode_node_retire_status(payload) {
+    Ok(status) => status
+    Err(e) => fail("cluster retire: \{e}")
+  }
+}
+
+///|
+/// `moonflux cluster retire --node ADDR [--wait|--cancel] --remote <sc>`:
+/// evacuate every leader and follower slot from one data node. Leaders move
+/// through the drain, follower slots through learner migrations to the least
+/// loaded eligible spu, and once no replica references the node it is marked
+/// retired and excluded from new placement and balance targets. `--wait`
+/// returns when the node holds nothing, with a 20 second bound; `--cancel`
+/// withdraws only retire-owned migrations and the drain retirement started.
+fn cluster_retire(argv : Array[String]) -> Unit {
+  let flags = parse_flags(argv)
+  let remote = resolve_remote(flags)
+  let address = flags.require("node")
+  let cancel = flags.get("cancel") is Some(_)
+  let wait = flags.get("wait") is Some(_)
+  let status_only = flags.get("status") is Some(_)
+  if cancel && wait {
+    fail("cluster retire: --cancel and --wait are mutually exclusive")
+  }
+  if status_only && (cancel || wait) {
+    fail("cluster retire: --status cannot be combined with --cancel or --wait")
+  }
+  let op = if status_only {
+    @client.NODE_RETIRE_STATUS
+  } else if cancel {
+    @client.NODE_RETIRE_CANCEL
+  } else {
+    @client.NODE_RETIRE_START
+  }
+  let mut status = node_retire_call(remote, address, op, flags)
+  if wait {
+    let mut waited = 0
+    while status.active && !status.retired {
+      if waited >= 200 {
+        fail(
+          "cluster retire: \{address} still has \{status.replicas} replica(s) (led \{status.led}, pending \{status.pending}) after 20s",
+        )
+      }
+      cli_sleep_ms(100)
+      waited += 1
+      status = node_retire_call(
+        remote,
+        address,
+        @client.NODE_RETIRE_STATUS,
+        flags,
+      )
+    }
+  }
+  if cancel {
+    println("retirement cancelled for \{address}")
+  }
+  println(
+    "retire \{address}: active=\{status.active} retired=\{status.retired} replicas=\{status.replicas} led=\{status.led} pending=\{status.pending}",
   )
   cli_exit(0)
 }

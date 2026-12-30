@@ -230,12 +230,12 @@
 #### 3.3.15 落地回填（2026-12-30，受控 follower 副本迁移）
 
 - `cluster move-replica --topic T [--partition N] --from A --to B [--wait|--status|--cancel] --remote SC`：Root-only `CMD_REPLICA_MIGRATE=47`。SC 记 learner 迁移（持久化 cluster-state.json），给 learner 发 follower 分配而不进投票集合；leader 忽略非 replica ACK，并在副本集合变化时重建 ProgressLedger（新副本按旧高水位播种，HW 不回退）；learner 的 LEO ≥ leader 的 LEO 后 SC 一次替换 from→to（leader/RF 不变，from 成 leader 则中止）。拒绝移动 leader、非副本 from、已在副本集的 to、from==to、未知分区、并发迁移与离线 to。
-- 门禁 `scripts/e2e-p137-controlled-replica-migration.sh`（4 腿）；README 决策 224。边界：手动、单个 follower、不迁移 leader；无历史快照/learner 限速/进度持久化（普通复制追平）；`--wait` 20 秒仅 CLI 等待；无节点退役/自动再均衡。
+- 门禁 `scripts/e2e-p137-controlled-replica-migration.sh`（4 腿）；README 决策 224。边界：手动、单个 follower、不迁移 leader；无历史快照/learner 限速/进度持久化（普通复制追平）；`--wait` 20 秒仅 CLI 等待；节点退役由决策 229、自动再均衡由决策 228 提供。
 
 #### 3.3.16 落地回填（2026-12-30，cluster rebalance 批量再均衡）
 
 - `cluster rebalance --to ADDR [--topic T] [--wait|--status|--cancel] --remote SC`（Root-only `CMD_CLUSTER_REBALANCE=48`）：对一个目标节点在所有/指定 topic 的可替换分区批量启动 learner follower 迁移（target 不在副本集合、有 leader、RF≥2、无进行中迁移；from 取首个非 leader 副本，leader 不动；RF=1 与已含 target 的分区跳过）；复用决策 224 的持久化 migrations 与 tick（HW 不回退）；`--wait` 轮询 pending=0，`--status`/`--cancel` 按 target 操作；受集群基础设施租户边界。
-- 门禁 `scripts/e2e-p139-cluster-rebalance.sh`（4 腿）；README 决策 226。边界：`--to` 形式手动、单目标；自动选点/多目标规划由下方 3.3.18 提供；不迁移 leader；pending=0 不保证全成功；无限速/节点退役/自动扩缩容。
+- 门禁 `scripts/e2e-p139-cluster-rebalance.sh`（4 腿）；README 决策 226。边界：`--to` 形式手动、单目标；自动选点/多目标规划由下方 3.3.18 提供；不迁移 leader；pending=0 不保证全成功；无限速；节点退役由决策 229 提供；无自动扩缩容。
 
 #### 3.3.17 落地回填（2026-12-30，任务优先级）
 
@@ -245,7 +245,12 @@
 #### 3.3.18 落地回填（2026-12-30，自动多目标再均衡）
 
 - `cluster rebalance --auto [--topic T] [--max-moves N] [--dry-run] [--wait|--status|--cancel] --remote SC`（Root-only `CMD_CLUSTER_BALANCE=49`）：按节点副本数（含 leader、计入在途迁移）挑收益 ≥2 的 follower 迁移，from 为分区非 leader 副本中负载最高者、to 为不在副本集合的在线 spu 中负载最低者；可多目标，leader 不动，RF=1 跳过，确定性排序/平手。`--dry-run` 只返回计划；start 持久化 `auto` 标记迁移、重启可续；status 统计 auto pending，cancel 只撤回 auto 迁移；`--wait` 轮询 pending=0（20 秒上限）。
-- 门禁 `scripts/e2e-p141-auto-balance.sh`（4 腿）；README 决策 228。边界：手动触发、按副本数量平衡在线 spu；不动 leader、不平衡 leader 分布；无带宽限速、周期触发、自动扩缩容、节点退役、单次计划身份或按字节/CPU/机架加权。
+- 门禁 `scripts/e2e-p141-auto-balance.sh`（4 腿）；README 决策 228。边界：手动触发、按副本数量平衡在线 spu；不动 leader、不平衡 leader 分布；无带宽限速、周期触发、自动扩缩容、单次计划身份或按字节/CPU/机架加权；节点退役由决策 229 单独提供。
+
+#### 3.3.19 落地回填（2026-12-30，节点退役）
+
+- `cluster retire --node ADDR [--wait|--status|--cancel] --remote SC`（Root-only `CMD_NODE_RETIRE=50`）：`retire_start` 全有/全无预检（已知 spu、无指向它的 learner、每个持有分区 leader 在线/无迁移/副本数>1、leader 有在线 handoff 候选、副本集外有在线非 draining 目标）；通过后持久化 retiring，leader 走既有 drain，follower 槽由 `retire_tick` 用 learner 迁移到负载最低的合格在线 spu（`retire:true`）；搬空后 retired 并在新放置与 auto balance 目标中排除。`--status` 显示 active/retired/replicas/led/pending；`--cancel` 只撤回 retire-owned 迁移与退役启动的 drain，完成后不可撤销。
+- 门禁 `scripts/e2e-p142-node-retire.sh`（4 腿）；README 决策 229。边界：手动、需在线 leader 与替换节点；离线且仍领导分区/RF=1/只剩一个数据节点拒绝；不改 RF、不搬键空间/状态；retired 仍在节点表与 assigned 中但零副本；无 unretire、自动扩缩容或自动节点替换；`--wait` 20 秒。
 
 ### 3.4 P4（全平台体验）
 
