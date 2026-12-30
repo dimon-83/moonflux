@@ -110,6 +110,42 @@ fn run_log_hosted(control : String, name : String, link : PeerLink) -> Bool {
 }
 
 ///|
+/// Gives a scheduled child the same peer credentials its runner uses, so a
+/// run report and run-log write can authenticate to the same control plane.
+/// Without this an authenticated cluster silently lost run registration for
+/// every scheduled task (the child had no token and reported nothing).
+fn append_child_link(argv_parts : Array[String], link : PeerLink) -> Unit {
+  match link.token {
+    Some(token) => {
+      argv_parts.push("--token")
+      argv_parts.push(token)
+    }
+    None => ()
+  }
+  match link.tls {
+    Some(options) => {
+      argv_parts.push("--tls-ca")
+      argv_parts.push(options.ca)
+      match options.cert {
+        Some(cert) => {
+          argv_parts.push("--tls-cert")
+          argv_parts.push(cert)
+        }
+        None => ()
+      }
+      match options.key {
+        Some(key) => {
+          argv_parts.push("--tls-key")
+          argv_parts.push(key)
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+///|
 fn spawn_task(
   cli : String,
   name : String,
@@ -151,6 +187,7 @@ fn spawn_task(
           "runner: \{name}: the cluster does not host \{name}.run-log yet, so this run's log stays local (declare it with: topic create --name \{name}.run-log --partitions 1 --replication-factor 1 --remote \{c})\n",
         )
       }
+      append_child_link(more, link)
       more
     }
   }

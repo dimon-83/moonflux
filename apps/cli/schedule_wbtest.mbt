@@ -390,3 +390,71 @@ test "higher priority takes the last worker capacity credit" {
   assert_eq(low.owner, "")
   assert_true(low.reason.contains("every live worker is at capacity"))
 }
+
+///|
+test "a scheduled run report must match its worker's announced host" {
+  let workers = WorkerRegistry::new(3000L)
+  let _ = workers.observe_beat("worker-a", "host-a", "/data/a", 0L, 0)
+  let scheduler = Scheduler::new()
+  scheduler.tick(sched_doc([("relay-a", "", true)]), 7L, workers, [], [], [])
+  let record = @client.RunRecord::{
+    id: "relay-a@7#1",
+    task: "relay-a",
+    revision: 7L,
+    address: "host-a",
+    pid: 1234,
+    data_dir: "/data/a",
+    progress: 0L,
+    stopped: false,
+    state: "",
+  }
+  assert_true(authorize_run_host(workers, scheduler, record) is Ok(_))
+  let wrong_address = @client.RunRecord::{
+    id: "relay-a@7#2",
+    task: "relay-a",
+    revision: 7L,
+    address: "host-b",
+    pid: 1234,
+    data_dir: "/data/a",
+    progress: 0L,
+    stopped: false,
+    state: "",
+  }
+  match authorize_run_host(workers, scheduler, wrong_address) {
+    Err(e) => assert_true(e.contains("worker worker-a announced 'host-a'"))
+    Ok(_) => abort("a wrong run address was accepted")
+  }
+  let wrong_dir = @client.RunRecord::{
+    id: "relay-a@7#3",
+    task: "relay-a",
+    revision: 7L,
+    address: "host-a",
+    pid: 1234,
+    data_dir: "/data/elsewhere",
+    progress: 0L,
+    stopped: false,
+    state: "",
+  }
+  match authorize_run_host(workers, scheduler, wrong_dir) {
+    Err(e) => assert_true(e.contains("data dir '/data/elsewhere'"))
+    Ok(_) => abort("a wrong run data dir was accepted")
+  }
+  // a task no worker owns (local/unscheduled) has no host to be bound to
+  let local = @client.RunRecord::{
+    id: "local@0#1",
+    task: "local",
+    revision: 0L,
+    address: "somehost",
+    pid: 1,
+    data_dir: "/tmp/local",
+    progress: 0L,
+    stopped: false,
+    state: "",
+  }
+  assert_true(authorize_run_host(workers, scheduler, local) is Ok(_))
+  // a legacy registry entry without a recorded host is not compared
+  let legacy = WorkerRegistry::new(3000L)
+  let _ = legacy.observe("worker-a", 0L)
+  scheduler.tick(sched_doc([("relay-a", "", true)]), 7L, legacy, [], [], [])
+  assert_true(authorize_run_host(legacy, scheduler, wrong_address) is Ok(_))
+}

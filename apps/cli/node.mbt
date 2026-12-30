@@ -1600,18 +1600,22 @@ fn dispatch_control_frame(
               frame.cmd,
             ) {
             Err(e) => Err(e)
-            Ok(_) => {
-              let is_new = runs.observe(record, now_ms())
-              if is_new {
-                note(
-                  "run \{record.id} registered (task \{record.task}, pid \{record.pid}, revision \{record.revision})",
-                )
+            Ok(_) =>
+              match authorize_run_host(workers, scheduler, record) {
+                Err(e) => Err((@client.ERR_FORBIDDEN, e))
+                Ok(_) => {
+                  let is_new = runs.observe(record, now_ms())
+                  if is_new {
+                    note(
+                      "run \{record.id} registered (task \{record.task}, pid \{record.pid}, revision \{record.revision})",
+                    )
+                  }
+                  if record.stopped {
+                    note("run \{record.id} stopped on purpose")
+                  }
+                  Ok(@client.encode_run(record))
+                }
               }
-              if record.stopped {
-                note("run \{record.id} stopped on purpose")
-              }
-              Ok(@client.encode_run(record))
-            }
           }
       }
     @client.CMD_RUN_LIST => {
@@ -1631,8 +1635,10 @@ fn dispatch_control_frame(
       match @client.decode_worker_beat(frame.payload) {
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
         Ok(beat) => {
-          let first = workers.observe_with_capacity(
+          let first = workers.observe_beat(
             beat.worker,
+            beat.address,
+            beat.data_dir,
             now_ms(),
             beat.max_tasks,
           )

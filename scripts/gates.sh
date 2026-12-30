@@ -551,6 +551,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p141-auto-balance.sh" scripts/e2e-p141-auto-balance.sh
   # node retirement: evacuate leaders and follower slots, then exclude the node
   step "e2e-p142-node-retire.sh" scripts/e2e-p142-node-retire.sh
+  # run host binding: a scheduled run report must match its worker's host
+  step "e2e-p143-run-host-binding.sh" scripts/e2e-p143-run-host-binding.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

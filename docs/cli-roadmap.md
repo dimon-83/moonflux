@@ -210,7 +210,7 @@
 #### 3.3.11 落地回填（2026-12-30，run 列表 --wide 与宿主字段脱敏）
 
 - `run list --remote host:port [--wide]`：普通输出不变；`--wide` 在每行末尾追加 `address=…` 与 `data_dir=…`。tenant-bound 读者从服务端收到的这两个字段为空，因此 `--wide` 只对 global root/未绑定 tenant 的凭据显示真实宿主信息。
-- run 的 `run-start` 事件不再写 `data_dir`（保留 `revision`/`source`）；`mfs_probe.py --decode runs` 可独立解码 CMD_RUN_LIST。门禁 `scripts/e2e-p129-run-fields-isolation.sh`（3 腿）；README 决策 215。边界：读面脱敏而非报告值前缀校验；pid 与组内 member id 仍未按租户隔离。
+- run 的 `run-start` 事件不再写 `data_dir`（保留 `revision`/`source`）；`mfs_probe.py --decode runs` 可独立解码 CMD_RUN_LIST。门禁 `scripts/e2e-p129-run-fields-isolation.sh`（3 腿）；README 决策 215。边界：读面脱敏；决策 230 起已调度任务的报告 address/data_dir 由 owner worker 心跳精确绑定（未调度/无主 run 仍未校验）；pid 与组内 member id 仍未按租户隔离。
 
 #### 3.3.12 落地回填（2026-12-30，集中日志 OTLP 导出）
 
@@ -251,6 +251,12 @@
 
 - `cluster retire --node ADDR [--wait|--status|--cancel] --remote SC`（Root-only `CMD_NODE_RETIRE=50`）：`retire_start` 全有/全无预检（已知 spu、无指向它的 learner、每个持有分区 leader 在线/无迁移/副本数>1、leader 有在线 handoff 候选、副本集外有在线非 draining 目标）；通过后持久化 retiring，leader 走既有 drain，follower 槽由 `retire_tick` 用 learner 迁移到负载最低的合格在线 spu（`retire:true`）；搬空后 retired 并在新放置与 auto balance 目标中排除。`--status` 显示 active/retired/replicas/led/pending；`--cancel` 只撤回 retire-owned 迁移与退役启动的 drain，完成后不可撤销。
 - 门禁 `scripts/e2e-p142-node-retire.sh`（4 腿）；README 决策 229。边界：手动、需在线 leader 与替换节点；离线且仍领导分区/RF=1/只剩一个数据节点拒绝；不改 RF、不搬键空间/状态；retired 仍在节点表与 assigned 中但零副本；无 unretire、自动扩缩容或自动节点替换；`--wait` 20 秒。
+
+#### 3.3.20 落地回填（2026-12-30，已调度 run 宿主绑定）
+
+- SC 的 `WorkerRegistry` 由 worker 心跳保存 address/data_dir；`Scheduler::owner_of` 给 owner；`CMD_RUN_REPORT` 在 run_prefix 后调用 `authorize_run_host`：有 owner 且有公告 host 时 address 与 data_dir 必须精确相等，否则 code 10 且不入表；本地/无主 run 与单机 serve 不校验。
+- scheduled runner 的 `spawn_task` 把 PeerLink 的 token 与 TLS 选项传给子进程，修复认证集群里 scheduled 子进程无法写 run-log/注册 run 的缺口。
+- 门禁 `scripts/e2e-p143-run-host-binding.sh`（3 腿）；README 决策 230。边界：只绑定 SC 调度任务，host 是 worker 自述、不是身份认证或租户前缀校验；owner/host 变化后旧子进程报告被拒；凭据经子进程 argv 传递。
 
 ### 3.4 P4（全平台体验）
 

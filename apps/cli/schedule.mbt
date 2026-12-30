@@ -27,11 +27,14 @@
 
 ///|
 /// One worker as the control plane sees it. Only its id and its clock: the
-/// address and data dir a beat carries are said in the registration log line
-/// and never needed again — nothing here dials a worker (decision 20).
+/// address and data dir a beat carries are kept as the worker's announced host
+/// so a scheduled task's run report can be checked against it (decision 230);
+/// nothing here dials a worker (decision 20).
 struct WorkerEntry {
   id : String
   mut last_seen_ms : Int64
+  mut address : String
+  mut data_dir : String
   /// Task slots this worker offers (0 = unlimited). A beat advertises it with
   /// --max-tasks; the scheduler never places more than this many tasks on the
   /// worker. It is a capacity credit, not a quota: the worker can raise or
@@ -67,7 +70,13 @@ fn WorkerRegistry::observe(
       return false
     }
   }
-  self.entries.push(WorkerEntry::{ id, last_seen_ms: now, max_tasks: 0, })
+  self.entries.push(WorkerEntry::{
+    id,
+    last_seen_ms: now,
+    max_tasks: 0,
+    address: "",
+    data_dir: "",
+  })
   true
 }
 
@@ -89,8 +98,59 @@ fn WorkerRegistry::observe_with_capacity(
       return false
     }
   }
-  self.entries.push(WorkerEntry::{ id, last_seen_ms: now, max_tasks, })
+  self.entries.push(WorkerEntry::{
+    id,
+    last_seen_ms: now,
+    max_tasks,
+    address: "",
+    data_dir: "",
+  })
   true
+}
+
+///|
+/// A worker heartbeat with its announced host. Like `observe_with_capacity`,
+/// but the address and data dir are kept for the scheduled-run host check.
+fn WorkerRegistry::observe_beat(
+  self : WorkerRegistry,
+  id : String,
+  address : String,
+  data_dir : String,
+  now : Int64,
+  max_tasks : Int32,
+) -> Bool {
+  for entry in self.entries {
+    if entry.id == id {
+      entry.last_seen_ms = now
+      entry.max_tasks = max_tasks
+      entry.address = address
+      entry.data_dir = data_dir
+      return false
+    }
+  }
+  self.entries.push(WorkerEntry::{
+    id,
+    last_seen_ms: now,
+    max_tasks,
+    address,
+    data_dir,
+  })
+  true
+}
+
+///|
+/// The host a worker last announced: (address, data directory). None when
+/// the worker was never registered through a heartbeat or is unknown.
+fn WorkerRegistry::host_of(
+  self : WorkerRegistry,
+  id : String,
+) -> (String, String)? {
+  for entry in self.entries {
+    if entry.id == id {
+      return Some((entry.address, entry.data_dir))
+    }
+  }
+  None
 }
 
 ///|
@@ -173,6 +233,56 @@ struct Scheduler {
 ///|
 fn Scheduler::new() -> Scheduler {
   Scheduler::{ rows: [], owners: {}, has_set: false, revision: 0L, }
+}
+
+///|
+/// The worker that owns a task in the last reconciliation, or None when the
+/// task is unowned/unknown. Used to bind a scheduled task's run report to the
+/// host its owner announced.
+fn Scheduler::owner_of(self : Scheduler, task : String) -> String? {
+  for row in self.rows {
+    if row.task == task {
+      if row.owner.length() > 0 {
+        return Some(row.owner)
+      }
+      return None
+    }
+  }
+  None
+}
+
+///|
+/// The host check for a run report: a task the scheduler has placed on a live
+/// worker must report the address and data directory that worker announced.
+/// Local/unscheduled runs have no owner and are left as before; an owner with
+/// no host on record (tests, older observations) is also not compared. The
+/// check is equality, not a name prefix: a worker may still announce any host
+/// for itself, so this closes the report binding, not worker trust.
+fn authorize_run_host(
+  workers : WorkerRegistry,
+  scheduler : Scheduler,
+  record : @client.RunRecord,
+) -> Result[Unit, String] {
+  match scheduler.owner_of(record.task) {
+    None => Ok(())
+    Some(owner) =>
+      match workers.host_of(owner) {
+        None => Ok(())
+        Some(pair) => {
+          let (address, data_dir) = pair
+          if address.length() == 0 && data_dir.length() == 0 {
+            return Ok(())
+          }
+          if record.address == address && record.data_dir == data_dir {
+            Ok(())
+          } else {
+            Err(
+              "run \{record.id} (task \{record.task}) reports address '\{record.address}' and data dir '\{record.data_dir}', but its worker \{owner} announced '\{address}' and '\{data_dir}'",
+            )
+          }
+        }
+      }
+  }
 }
 
 ///|
