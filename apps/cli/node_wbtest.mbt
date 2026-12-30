@@ -412,3 +412,101 @@ test "retire state persists and cancel withdraws only retire-owned moves" {
 test "node retirement is classified as a tenant-scoped cluster infrastructure command" {
   assert_eq(cluster_infra_action(@client.CMD_NODE_RETIRE), Some("retire"))
 }
+
+///|
+test "a leader move hides the old leader until the move is withdrawn or confirmed" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let dir = "/tmp/moonflux-leader-move-view-test"
+  let _ = @fs.remove_dir_all(dir)
+  let _ = @fs.mkdirs(dir)
+  let state = balance_state([balance_rs("events", 0, a, [a, b])], dir)
+  state.online = [a, b]
+  assert_eq(state.view("events", 0).leader, a)
+  state.leader_moves.push(LeaderMove::{
+    topic: "events",
+    partition: 0,
+    from: a,
+    to: b,
+    beats: 0,
+  })
+  assert_true(state.leader_move_busy("events", 0))
+  assert_true(state.leader_evicting("events", 0, a))
+  assert_eq(state.view("events", 0).leader, "")
+  let assignments = state.assignments_for(a)
+  assert_eq(assignments.length(), 1)
+  assert_eq(assignments[0].leader, "")
+  let status = state.leader_move_status("events", 0)
+  assert_true(status.active)
+  assert_eq(status.leader, a)
+  assert_eq(status.target, b)
+  match state.cancel_leader_move("events", 0) {
+    Ok(_) => ()
+    Err(e) =>
+      abort("cancelling a leader move without a nomination failed: \{e}")
+  }
+  assert_true(!state.leader_move_busy("events", 0))
+  assert_eq(state.view("events", 0).leader, a)
+  let done = state.leader_move_status("events", 0)
+  assert_true(!done.active)
+  assert_eq(done.leader, a)
+  assert_eq(done.target, "")
+  let _ = @fs.remove_dir_all(dir)
+}
+
+///|
+test "leader moves persist their targets and reset their heartbeat proof on load" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let dir = "/tmp/moonflux-leader-move-state-test"
+  let _ = @fs.remove_dir_all(dir)
+  let _ = @fs.mkdirs(dir)
+  let state = balance_state([balance_rs("events", 0, a, [a, b])], dir)
+  state.leader_moves.push(LeaderMove::{
+    topic: "events",
+    partition: 0,
+    from: a,
+    to: b,
+    beats: 2,
+  })
+  state.save()
+  let loaded = PlacementState::new(dir)
+  assert_eq(loaded.leader_moves.length(), 1)
+  assert_eq(loaded.leader_moves[0].from, a)
+  assert_eq(loaded.leader_moves[0].to, b)
+  // heartbeat proof is session state: after a restart the step-down is re-run
+  assert_eq(loaded.leader_moves[0].beats, 0)
+  match loaded.cancel_leader_move("events", 0) {
+    Ok(_) => ()
+    Err(e) => abort("cancelling a restored leader move failed: \{e}")
+  }
+  let again = PlacementState::new(dir)
+  assert_eq(again.leader_moves.length(), 0)
+  let _ = @fs.remove_dir_all(dir)
+}
+
+///|
+test "leader move refuses a target that is not a replica or is the current leader" {
+  let a = "127.0.0.1:1"
+  let b = "127.0.0.1:2"
+  let c = "127.0.0.1:3"
+  let table = balance_table([a, b, c])
+  let state = balance_state(
+    [balance_rs("events", 0, a, [a, b])],
+    "/tmp/moonflux-placement-test-nonexistent",
+  )
+  match state.start_leader_move("events", 0, a, table) {
+    Err(e) => assert_true(e.contains("already the leader"))
+    Ok(_) => abort("moving leadership to the current leader must be refused")
+  }
+  match state.start_leader_move("events", 0, c, table) {
+    Err(e) => assert_true(e.contains("not a replica"))
+    Ok(_) => abort("moving leadership to a non-replica must be refused")
+  }
+  assert_eq(state.leader_moves.length(), 0)
+}
+
+///|
+test "leader move is classified as a tenant-scoped cluster infrastructure command" {
+  assert_eq(cluster_infra_action(@client.CMD_MOVE_LEADER), Some("move-leader"))
+}

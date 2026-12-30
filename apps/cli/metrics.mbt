@@ -485,6 +485,7 @@ pub fn preregister_server_counters(metrics : Metrics) -> Unit {
       @client.CMD_CLUSTER_REBALANCE,
       @client.CMD_CLUSTER_BALANCE,
       @client.CMD_NODE_RETIRE,
+      @client.CMD_MOVE_LEADER,
       @client.CMD_FETCH_COMMITTED,
       @client.CMD_PRODUCE_PARTITION,
       @client.CMD_FETCH_PARTITION,

@@ -258,6 +258,12 @@
 - scheduled runner 的 `spawn_task` 把 PeerLink 的 token 与 TLS 选项传给子进程，修复认证集群里 scheduled 子进程无法写 run-log/注册 run 的缺口。
 - 门禁 `scripts/e2e-p143-run-host-binding.sh`（3 腿）；README 决策 230。边界：只绑定 SC 调度任务，host 是 worker 自述、不是身份认证或租户前缀校验；owner/host 变化后旧子进程报告被拒；凭据经子进程 argv 传递。
 
+#### 3.3.21 落地回填（2026-12-30，受控 leader 移交）
+
+- `cluster move-leader --topic T [--partition P] --to ADDR [--wait|--status|--cancel] --remote SC`（Root-only `CMD_MOVE_LEADER=51`）：只把一个分区的 leader 换到指定且按 LRS 已追平的副本，副本集合不变。旧 leader 先在视图中隐藏，两次心跳证明后退位，再提名 target；确认后完成。预检拒绝当前 leader、未注册/非副本、draining/retiring/retired、已有迁移/待提名/进行中的 leader move；与 replica migration、自动平衡、退役和 drain 的互斥/跳过规则见决策 232。
+- `--status` 显示 active/leader/target；`--wait` 轮询到 inactive 且要求最终 leader=target（20 秒上限）；`--cancel` 只在提名前可用；`leader_moves` 持久化但心跳证明重启后重置。
+- 门禁 `scripts/e2e-p144-move-leader.sh`（3 腿）；README 决策 232。边界：手动单分区；**无自动 leader 分布均衡**；target 必须为副本且已追平；旧 leader 先退位再提名 target，存在短暂无 leader 视图窗；无 leader epoch/quorum ack；提名后不可取消；`--wait` 20 秒。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

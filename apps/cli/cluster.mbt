@@ -26,13 +26,14 @@ fn cmd_cluster(argv : Array[String]) -> Unit {
     "compact" => cluster_compact(rest)
     "drain" => cluster_drain(rest)
     "retire" => cluster_retire(rest)
+    "move-leader" => cluster_move_leader(rest)
     "move-replica" => cluster_move_replica(rest)
     "rebalance" => cluster_rebalance(rest)
     "spu" => cluster_spu_list(rest)
     "metadata" => cluster_metadata(rest)
     _ =>
       fail(
-        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, drain, retire, move-replica, rebalance, spu, metadata)",
+        "cluster: unknown verb '\{verb}' (known: nodes, status, leader, offsets, segments, compact, drain, retire, move-leader, move-replica, rebalance, spu, metadata)",
       )
   }
 }
@@ -110,6 +111,105 @@ fn cluster_drain(argv : Array[String]) -> Unit {
   }
   println(
     "drain \{address}: active=\{status.active} led=\{status.led} pending=\{status.pending}",
+  )
+  cli_exit(0)
+}
+
+///|
+/// One controlled leader-move control call.
+fn node_move_leader_call(
+  remote : String,
+  flags : Flags,
+  op : Int32,
+  topic : String,
+  partition : Int32,
+  target : String,
+) -> @client.LeaderMoveStatus {
+  let request = @client.MoveLeaderRequest::{ op, topic, partition, target, }
+  let payload = match
+    control_call_secure(
+      remote,
+      @client.CMD_MOVE_LEADER,
+      @client.encode_move_leader_request(request),
+      peer_link(flags),
+    ) {
+    Ok(payload) => payload
+    Err(e) => fail("cluster move-leader: \{e}")
+  }
+  match @client.decode_leader_move_status(payload) {
+    Ok(status) => status
+    Err(e) => fail("cluster move-leader: \{e}")
+  }
+}
+
+///|
+/// `moonflux cluster move-leader --topic T [--partition P] --to ADDR
+/// [--wait|--status|--cancel] --remote <sc>`: move leadership of one partition
+/// to a named caught-up replica. The old leader first steps down (hidden from
+/// views for two heartbeats), then the target is nominated and confirms; the
+/// replica set is unchanged. `--wait` polls until the move is no longer active
+/// (20 second bound) and requires the target to be the leader at the end;
+/// `--cancel` is refused once the nomination is in flight.
+fn cluster_move_leader(argv : Array[String]) -> Unit {
+  let flags = parse_flags(argv)
+  let remote = resolve_remote(flags)
+  let topic = flags.require("topic")
+  let partition = match flags.get("partition") {
+    Some(text) => parse_partition_flag(text)
+    None => 0
+  }
+  let target = match flags.get("to") {
+    Some(target) => target
+    None => ""
+  }
+  let status_only = flags.get("status") is Some(_)
+  let wait = flags.get("wait") is Some(_)
+  let cancel = flags.get("cancel") is Some(_)
+  if (status_only && (wait || cancel)) || (cancel && wait) {
+    fail(
+      "cluster move-leader: --status, --cancel and --wait are mutually exclusive",
+    )
+  }
+  let op = if status_only {
+    @client.LEADER_MOVE_STATUS
+  } else if cancel {
+    @client.LEADER_MOVE_CANCEL
+  } else {
+    @client.LEADER_MOVE_START
+  }
+  if op == @client.LEADER_MOVE_START && target.length() == 0 {
+    fail("cluster move-leader: --to ADDR is required to start a move")
+  }
+  let mut status = node_move_leader_call(
+    remote, flags, op, topic, partition, target,
+  )
+  if wait {
+    let mut waited = 0
+    while status.active {
+      if waited >= 200 {
+        fail(
+          "cluster move-leader: the move of \{topic}[\{partition}] to \{target} is still active after 20s",
+        )
+      }
+      cli_sleep_ms(100)
+      waited += 1
+      status = node_move_leader_call(
+        remote,
+        flags,
+        @client.LEADER_MOVE_STATUS,
+        topic,
+        partition,
+        "",
+      )
+    }
+    if status.leader != target {
+      fail(
+        "cluster move-leader: the move of \{topic}[\{partition}] ended with \{status.leader} leading, not \{target}",
+      )
+    }
+  }
+  println(
+    "move-leader \{topic}[\{partition}]: active=\{status.active} leader=\{status.leader} target=\{status.target}",
   )
   cli_exit(0)
 }

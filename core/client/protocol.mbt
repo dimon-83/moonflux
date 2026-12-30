@@ -3042,6 +3042,131 @@ pub fn decode_node_retire_status(
 }
 
 ///|
+/// Root-only controlled leader move: hand leadership of one partition from its
+/// current leader to a named, caught-up replica. The old leader is first
+/// withdrawn from the view (like a one-partition drain), then the target is
+/// nominated once the old leader has acknowledged the step-down. Distinct from
+/// node drain (all leaders of a node) and from follower migration.
+pub const CMD_MOVE_LEADER = 51
+
+///|
+pub const LEADER_MOVE_START : Int32 = 0
+
+///|
+pub const LEADER_MOVE_STATUS : Int32 = 1
+
+///|
+pub const LEADER_MOVE_CANCEL : Int32 = 2
+
+///|
+/// One leader-move control request. Status/cancel carry an empty target.
+#derive(Debug, Eq, Show)
+pub(all) struct MoveLeaderRequest {
+  op : Int32
+  topic : String
+  partition : Int32
+  target : String
+}
+
+///|
+pub fn encode_move_leader_request(request : MoveLeaderRequest) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_byte(request.op.to_byte())
+  write_field(buf, request.topic)
+  buf.write_leb128(request.partition)
+  write_field(buf, request.target)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_move_leader_request(
+  payload : Bytes,
+) -> Result[MoveLeaderRequest, String] {
+  let reader = @codec.Reader::new(payload)
+  let op = match reader.read_byte() {
+    Ok(b) => b.to_int()
+    Err(_) => return Err("truncated leader move operation")
+  }
+  if op < LEADER_MOVE_START || op > LEADER_MOVE_CANCEL {
+    return Err(
+      "leader move operation must be 0 (start), 1 (status) or 2 (cancel)",
+    )
+  }
+  let topic = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if !@spec.valid_topic_name(topic) {
+    return Err("invalid topic name '\{topic}'")
+  }
+  let partition = match reader.read_uleb128_len() {
+    Ok(v) => v
+    Err(_) => return Err("truncated leader move partition")
+  }
+  if partition < 0 {
+    return Err("leader move partition must not be negative")
+  }
+  let target = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if op == LEADER_MOVE_START && target.length() == 0 {
+    return Err("a leader move needs a target node address")
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after leader move request")
+  }
+  Ok(MoveLeaderRequest::{ op, topic, partition, target, })
+}
+
+///|
+/// A partition's leader-move state: whether a move is active, who leads it
+/// now, and the target of the active move (empty when none).
+#derive(Debug, Eq, Show)
+pub(all) struct LeaderMoveStatus {
+  active : Bool
+  leader : String
+  target : String
+}
+
+///|
+pub fn encode_leader_move_status(status : LeaderMoveStatus) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_byte(if status.active { b'\x01' } else { b'\x00' })
+  write_field(buf, status.leader)
+  write_field(buf, status.target)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_leader_move_status(
+  payload : Bytes,
+) -> Result[LeaderMoveStatus, String] {
+  let reader = @codec.Reader::new(payload)
+  let flag = match reader.read_byte() {
+    Ok(b) => b
+    Err(_) => return Err("truncated leader move active flag")
+  }
+  let active = match flag {
+    0 => false
+    1 => true
+    _ => return Err("leader move active flag must be 0 or 1")
+  }
+  let leader = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let target = match read_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if !reader.is_empty() {
+    return Err("trailing bytes after leader move status")
+  }
+  Ok(LeaderMoveStatus::{ active, leader, target, })
+}
+
+///|
 /// One replica-migration control request. `from` is a current follower of the
 /// partition (never its leader) and `to` is the learner that will replace it
 /// after catching up. Status/cancel only need the topic and partition.

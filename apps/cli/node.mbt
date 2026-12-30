@@ -1761,6 +1761,34 @@ fn dispatch_control_frame(
           }
         }
       }
+    @client.CMD_MOVE_LEADER =>
+      match @client.decode_move_leader_request(frame.payload) {
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+        Ok(request) => {
+          let outcome = match request.op {
+            @client.LEADER_MOVE_START =>
+              placement.start_leader_move(
+                request.topic,
+                request.partition,
+                request.target,
+                table,
+              )
+            @client.LEADER_MOVE_STATUS => Ok(())
+            @client.LEADER_MOVE_CANCEL =>
+              placement.cancel_leader_move(request.topic, request.partition)
+            _ => Err("unknown leader move operation \{request.op}")
+          }
+          match outcome {
+            Ok(_) =>
+              Ok(
+                @client.encode_leader_move_status(
+                  placement.leader_move_status(request.topic, request.partition),
+                ),
+              )
+            Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+          }
+        }
+      }
     @client.CMD_REPLICA_MIGRATE =>
       match @client.decode_replica_migrate_request(frame.payload) {
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
@@ -5009,6 +5037,19 @@ struct ReplicaMigration {
 }
 
 ///|
+/// A controlled leader move for one partition. `from` stays in the state as
+/// leader while its view hides that role; after `beats` heartbeats prove it
+/// saw the withdrawal, `to` is nominated. `beats` is session state and is
+/// deliberately reset on a control-plane restart (the step-down is re-run).
+struct LeaderMove {
+  topic : String
+  partition : Int32
+  from : String
+  to : String
+  beats : Int32
+}
+
+///|
 /// The control plane's placement memory: the topic declarations it
 /// last saw, and the cluster state core/cluster's reconcile produced
 /// from them. Re-reading the declarations every tick is what makes
@@ -5060,6 +5101,9 @@ struct PlacementState {
   /// retiring nodes whose drain this command started (so --cancel can undo
   /// only that drain and leave a pre-existing manual drain alone)
   mut retire_drained : Array[String]
+  /// controlled one-partition leader moves (wave 3): the old leader is hidden
+  /// in views, then the named target is nominated once the leader stepped down
+  mut leader_moves : Array[LeaderMove]
 }
 
 ///|
@@ -5083,6 +5127,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     retiring: [],
     retired: [],
     retire_drained: [],
+    leader_moves: [],
   }
   // assignments outlive the process: a control-plane restart must not
   // forget where partitions live, or a restart would look like a
@@ -5166,6 +5211,46 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
       }
     _ => ()
   }
+  let leader_moves : Array[LeaderMove] = []
+  match obj.get("leader_moves") {
+    Some(Array(items)) =>
+      for item in items {
+        match item {
+          Object(m) => {
+            let topic = match m.get("topic") {
+              Some(String(t)) => t
+              _ => ""
+            }
+            let partition = match m.get("partition") {
+              Some(Number(n)) => n.to_int()
+              _ => -1
+            }
+            let from = match m.get("from") {
+              Some(String(f)) => f
+              _ => ""
+            }
+            let to = match m.get("to") {
+              Some(String(t)) => t
+              _ => ""
+            }
+            if topic.length() > 0 &&
+              partition >= 0 &&
+              from.length() > 0 &&
+              to.length() > 0 {
+              leader_moves.push(LeaderMove::{
+                topic,
+                partition,
+                from,
+                to,
+                beats: 0,
+              })
+            }
+          }
+          _ => ()
+        }
+      }
+    _ => ()
+  }
   let retire_drained : Array[String] = []
   match obj.get("retire_drained") {
     Some(Array(items)) =>
@@ -5234,6 +5319,7 @@ fn PlacementState::new(data_dir : String) -> PlacementState {
     retiring,
     retired,
     retire_drained,
+    leader_moves,
   }
 }
 
@@ -5327,6 +5413,16 @@ fn PlacementState::save(self : PlacementState) -> Unit {
     retired.push(Json::string(address))
   }
   root_map["retired"] = Json::array(retired)
+  let leader_moves : Array[Json] = []
+  for lm in self.leader_moves {
+    let doc : Map[String, Json] = {}
+    doc["topic"] = Json::string(lm.topic)
+    doc["partition"] = Json::number(lm.partition.to_double())
+    doc["from"] = Json::string(lm.from)
+    doc["to"] = Json::string(lm.to)
+    leader_moves.push(Json::object(doc))
+  }
+  root_map["leader_moves"] = Json::array(leader_moves)
   let retire_drained : Array[Json] = []
   for address in self.retire_drained {
     retire_drained.push(Json::string(address))
@@ -5429,6 +5525,9 @@ fn PlacementState::start_replica_migration(
     if m.topic == topic && m.partition == partition {
       return Err("a replica migration is already in progress for \{label}")
     }
+  }
+  if self.leader_move_busy(topic, partition) {
+    return Err("a leader move is in progress for \{label}")
   }
   match table.find_address(to) {
     None => return Err("\{to} is not a registered node")
@@ -5593,7 +5692,9 @@ fn PlacementState::plan_balance(
         Some(entry) => entry.online && entry.record.role is Spu
         None => false
       }
-      if !leader_online || self.migration_busy(topic, partition) {
+      if !leader_online ||
+        self.migration_busy(topic, partition) ||
+        self.leader_move_busy(topic, partition) {
         continue
       }
       let mut planned = false
@@ -5785,7 +5886,7 @@ fn PlacementState::start_rebalance(
         busy = true
       }
     }
-    if busy {
+    if busy || self.leader_move_busy(rs.partition.topic, rs.partition.index) {
       continue
     }
     let mut from = ""
@@ -6034,6 +6135,9 @@ fn PlacementState::tick(self : PlacementState, table : NodeTable) -> Unit {
   // placement is settled; now the availability question: does every
   // partition still have a living leader?
   self.elect_fallen_leaders(table)
+  // controlled leader moves: after the old leader's step-down is proved by
+  // heartbeats, nominate the named target (no follower migration overlaps).
+  self.tick_leader_moves(table)
   // controlled follower replacements wait for their learner, then switch.
   self.tick_replica_migrations(table)
   // retirements advance after the switch step: evacuate leaders through the
@@ -6098,6 +6202,23 @@ fn PlacementState::observe_heartbeat(
     }
   }
   self.draining = updated
+  if self.leader_moves.length() > 0 {
+    let moves : Array[LeaderMove] = []
+    for lm in self.leader_moves {
+      if lm.from == address && lm.beats < 2 {
+        moves.push(LeaderMove::{
+          topic: lm.topic,
+          partition: lm.partition,
+          from: lm.from,
+          to: lm.to,
+          beats: lm.beats + 1,
+        })
+      } else {
+        moves.push(lm)
+      }
+    }
+    self.leader_moves = moves
+  }
 }
 
 ///|
@@ -6157,6 +6278,13 @@ fn PlacementState::drain_start(
   }
   if self.is_draining(address) {
     return Ok(())
+  }
+  for lm in self.leader_moves {
+    if lm.from == address {
+      return Err(
+        "cannot drain \{address}: a leader move is in progress for \{lm.topic}[\{lm.partition}]",
+      )
+    }
   }
   let mut led = 0
   let blocked : Array[String] = []
@@ -6242,6 +6370,298 @@ fn PlacementState::drain_status(
     }
   }
   @client.NodeDrainStatus::{ active: self.is_draining(address), led, pending, }
+}
+
+///|
+/// Whether a leader move is active for this partition.
+fn PlacementState::leader_move_busy(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+) -> Bool {
+  for lm in self.leader_moves {
+    if lm.topic == topic && lm.partition == partition {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether this address is the old leader of an active leader move for the
+/// partition. Views hide it, exactly as a drain hides a draining leader.
+fn PlacementState::leader_evicting(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+  leader : String,
+) -> Bool {
+  for lm in self.leader_moves {
+    if lm.topic == topic && lm.partition == partition && lm.from == leader {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether `target` would be the eligible choice if every other replica were
+/// excluded: the LRS rule with one candidate. Used before a leader move starts
+/// and again before its nomination, so a lagging target is never promoted.
+fn PlacementState::leader_move_target_eligible(
+  self : PlacementState,
+  rs : @cluster.ReplicaSet,
+  target : String,
+  table : NodeTable,
+) -> Bool {
+  let progress : Array[@replica.ReplicaProgress] = []
+  for replica in rs.replicas {
+    progress.push(@replica.ReplicaProgress::{
+      spu: replica,
+      leo: table.leo_of(replica, rs.partition.topic, rs.partition.index),
+    })
+  }
+  let ledger = match @replica.ProgressLedger::new(rs.leader, progress) {
+    Ok(ledger) => ledger
+    Err(_) => return false
+  }
+  let excluded : Array[String] = []
+  for replica in rs.replicas {
+    if replica != target {
+      excluded.push(replica)
+    }
+  }
+  let policy = @replica.LrsPolicy::{
+    max_lag_records: @replica.DEFAULT_MAX_LAG,
+  }
+  match @replica.elect_candidate_excluding(ledger, policy, excluded) {
+    Some(candidate) => candidate == target
+    None => false
+  }
+}
+
+///|
+/// Starts a controlled leader move for one partition. The old leader stays in
+/// the state but is hidden from views; its heartbeat count proves it stepped
+/// down, then `tick_leader_moves` nominates the named target. Refuses a
+/// non-replica, offline/draining target, a leader with a migration or drain in
+/// progress, or a target that is not caught up under the LRS rule.
+fn PlacementState::start_leader_move(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+  target : String,
+  table : NodeTable,
+) -> Result[Unit, String] {
+  let rs = match self.replica_set_of(topic, partition) {
+    Some(rs) => rs
+    None => return Err("no such partition \{topic}[\{partition}]")
+  }
+  let label = "\{topic}[\{partition}]"
+  if rs.leader.length() == 0 {
+    return Err("\{label} has no leader right now")
+  }
+  if target.length() == 0 {
+    return Err("a leader move needs a target node address")
+  }
+  if target == rs.leader {
+    return Err("\{target} is already the leader of \{label}")
+  }
+  if self.leader_move_busy(topic, partition) {
+    return Err("a leader move is already in progress for \{label}")
+  }
+  if self.migration_busy(topic, partition) {
+    return Err(
+      "a replica migration is in progress for \{label}; finish or cancel it before moving the leader",
+    )
+  }
+  if self.is_draining(rs.leader) ||
+    self.is_retiring(rs.leader) ||
+    self.is_retired(rs.leader) {
+    return Err(
+      "leader \{rs.leader} of \{label} is draining, retiring or retired",
+    )
+  }
+  match self.nomination_of(label) {
+    Some(candidate) =>
+      return Err(
+        "an election for \{label} is already pending (candidate \{candidate})",
+      )
+    None => ()
+  }
+  match table.find_address(target) {
+    None => return Err("\{target} is not a registered node")
+    Some(entry) =>
+      if !entry.online {
+        return Err("\{target} is not online")
+      } else if !(entry.record.role is Spu) {
+        return Err("\{target} is not a data node (spu)")
+      }
+  }
+  if !rs.replicas.contains(target) {
+    return Err(
+      "\{target} is not a replica of \{label}; a leader can only move to a replica",
+    )
+  }
+  match table.find_address(rs.leader) {
+    Some(entry) =>
+      if !entry.online {
+        return Err("leader \{rs.leader} of \{label} is not online")
+      }
+    None => return Err("leader \{rs.leader} of \{label} is not registered")
+  }
+  if self.is_draining(target) ||
+    self.is_retiring(target) ||
+    self.is_retired(target) {
+    return Err(
+      "\{target} is draining, retiring or retired and cannot take leadership",
+    )
+  }
+  if !self.leader_move_target_eligible(rs, target, table) {
+    return Err(
+      "\{target} is not a caught-up eligible replica of \{label}; leader move refused",
+    )
+  }
+  self.leader_moves.push(LeaderMove::{
+    topic,
+    partition,
+    from: rs.leader,
+    to: target,
+    beats: 0,
+  })
+  self.save()
+  note(
+    "moving leadership of \{label} from \{rs.leader} to \{target} (old leader steps down, then target is nominated)",
+  )
+  Ok(())
+}
+
+///|
+fn PlacementState::leader_move_status(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+) -> @client.LeaderMoveStatus {
+  let mut active = false
+  let mut target = ""
+  for lm in self.leader_moves {
+    if lm.topic == topic && lm.partition == partition {
+      active = true
+      target = lm.to
+    }
+  }
+  let leader = match self.replica_set_of(topic, partition) {
+    Some(rs) => rs.leader
+    None => ""
+  }
+  @client.LeaderMoveStatus::{ active, leader, target, }
+}
+
+///|
+/// Withdraws a leader move before its nomination. Once the target has been
+/// offered leadership, cancellation is refused until the confirmation (or its
+/// failure) settles, exactly like drain cancel.
+fn PlacementState::cancel_leader_move(
+  self : PlacementState,
+  topic : String,
+  partition : Int32,
+) -> Result[Unit, String] {
+  let label = "\{topic}[\{partition}]"
+  if self.nomination_of(label) is Some(candidate) {
+    return Err(
+      "cannot cancel leader move for \{label}: handoff to \{candidate} is already in progress",
+    )
+  }
+  let kept : Array[LeaderMove] = []
+  let mut removed = false
+  for lm in self.leader_moves {
+    if lm.topic == topic && lm.partition == partition {
+      removed = true
+    } else {
+      kept.push(lm)
+    }
+  }
+  self.leader_moves = kept
+  if removed {
+    self.save()
+    note("leader move cancelled for \{label}")
+  }
+  Ok(())
+}
+
+///|
+/// Advances leader moves. A move whose leader changed (the target confirmed,
+/// or an ordinary election took over) is finished; a move whose old leader or
+/// target vanished is aborted so the normal leader view/election applies.
+/// Once the old leader has shown two heartbeats after its role was withdrawn,
+/// the tracked target is nominated if it is still eligible.
+fn PlacementState::tick_leader_moves(
+  self : PlacementState,
+  table : NodeTable,
+) -> Unit {
+  if self.leader_moves.length() == 0 {
+    return
+  }
+  let kept : Array[LeaderMove] = []
+  let mut changed = false
+  for lm in self.leader_moves {
+    let label = "\{lm.topic}[\{lm.partition}]"
+    match self.replica_set_of(lm.topic, lm.partition) {
+      None => changed = true
+      Some(rs) =>
+        if rs.leader != lm.from {
+          // the target confirmed (or another election replaced the leader)
+          changed = true
+        } else if self.nomination_of(label) is Some(_) {
+          kept.push(lm)
+        } else {
+          let from_online = match table.find_address(lm.from) {
+            Some(entry) => entry.online
+            None => false
+          }
+          let target_ok = match table.find_address(lm.to) {
+            Some(entry) =>
+              entry.online &&
+              entry.record.role is Spu &&
+              rs.replicas.contains(lm.to) &&
+              !self.is_draining(lm.to) &&
+              !self.is_retiring(lm.to) &&
+              !self.is_retired(lm.to)
+            None => false
+          }
+          if !from_online {
+            changed = true
+            note(
+              "leader move for \{label} aborted: old leader \{lm.from} is offline (normal election continues)",
+            )
+          } else if !target_ok {
+            changed = true
+            note(
+              "leader move for \{label} aborted: target \{lm.to} is no longer an eligible online replica",
+            )
+          } else if lm.beats >= 2 {
+            if self.leader_move_target_eligible(rs, lm.to, table) {
+              self.set_nomination(label, lm.to)
+              note(
+                "offering \{label} to \{lm.to} (planned leader move from \{lm.from})",
+              )
+              kept.push(lm)
+            } else {
+              changed = true
+              note(
+                "leader move for \{label} aborted: target \{lm.to} is no longer caught up",
+              )
+            }
+          } else {
+            kept.push(lm)
+          }
+        }
+    }
+  }
+  if changed || kept.length() != self.leader_moves.length() {
+    self.leader_moves = kept
+    self.save()
+  }
 }
 
 ///|
@@ -6355,6 +6775,10 @@ fn PlacementState::retire_start(
     }
     if self.migration_busy(rs.partition.topic, rs.partition.index) {
       blocked.push("\{label} already has a replica migration in progress")
+      continue
+    }
+    if self.leader_move_busy(rs.partition.topic, rs.partition.index) {
+      blocked.push("\{label} already has a leader move in progress")
       continue
     }
     if rs.replicas.length() <= 1 {
@@ -6565,7 +6989,8 @@ fn PlacementState::retire_tick(
         continue
       }
       if rs.replicas.length() <= 1 ||
-        self.migration_busy(rs.partition.topic, rs.partition.index) {
+        self.migration_busy(rs.partition.topic, rs.partition.index) ||
+        self.leader_move_busy(rs.partition.topic, rs.partition.index) {
         continue
       }
       let target = match self.retire_target_for(rs, table, load) {
@@ -6886,7 +7311,8 @@ fn PlacementState::assignments_for(
     // leadership while that follower may be promoting itself.
     let leader = if nominated.length() == 0 &&
       self.online.contains(rs.leader) &&
-      !self.is_draining(rs.leader) {
+      !self.is_draining(rs.leader) &&
+      !self.leader_evicting(rs.partition.topic, rs.partition.index, rs.leader) {
       rs.leader
     } else {
       ""
@@ -6922,7 +7348,8 @@ fn PlacementState::view(
       // leads nothing: report nobody (the nomination still travels)
       let leader = if nominated.length() == 0 &&
         self.online.contains(rs.leader) &&
-        !self.is_draining(rs.leader) {
+        !self.is_draining(rs.leader) &&
+        !self.leader_evicting(rs.partition.topic, rs.partition.index, rs.leader) {
         rs.leader
       } else {
         ""

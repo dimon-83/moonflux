@@ -68,6 +68,8 @@ pub const CMD_HELLO : Int32 = 1
 
 pub const CMD_LEADER : Int32 = 10
 
+pub const CMD_MOVE_LEADER : Int32 = 51
+
 pub const CMD_NODES : Int32 = 9
 
 pub const CMD_NODE_DRAIN : Int32 = 44
@@ -142,6 +144,12 @@ pub const ERR_WRONG_ROLE : Int32 = 7
 
 pub const FETCH_WINDOW_BYTES : Int32 = 16777216
 
+pub const LEADER_MOVE_CANCEL : Int32 = 2
+
+pub const LEADER_MOVE_START : Int32 = 0
+
+pub const LEADER_MOVE_STATUS : Int32 = 1
+
 pub const MAX_FRAME_PAYLOAD : Int32 = 33554432
 
 pub const NODE_DRAIN_CANCEL : Int32 = 2
@@ -201,6 +209,10 @@ pub fn decode_group_view(Bytes) -> Result[GroupView, String]
 pub fn decode_header(Bytes) -> Result[(Int32, Int32, Int32), String]
 
 pub fn decode_hello(Bytes) -> Result[(Int32, Int32), String]
+
+pub fn decode_leader_move_status(Bytes) -> Result[LeaderMoveStatus, String]
+
+pub fn decode_move_leader_request(Bytes) -> Result[MoveLeaderRequest, String]
 
 pub fn decode_node(Bytes) -> Result[NodeRecord, String]
 
@@ -303,6 +315,10 @@ pub fn encode_group_join(GroupJoin) -> Bytes
 pub fn encode_group_view(GroupView) -> Bytes
 
 pub fn encode_hello(Int32, Int32) -> Bytes
+
+pub fn encode_leader_move_status(LeaderMoveStatus) -> Bytes
+
+pub fn encode_move_leader_request(MoveLeaderRequest) -> Bytes
 
 pub fn encode_node(NodeRecord) -> Bytes
 
@@ -513,6 +529,21 @@ pub(all) struct GroupView {
   timeout_ms : Int64
   partitions : Array[WireGroupPartition]
   members : Int32
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct LeaderMoveStatus {
+  active : Bool
+  leader : String
+  target : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct MoveLeaderRequest {
+  op : Int32
+  topic : String
+  partition : Int32
+  target : String
 }
 
 #derive(Eq, Show, @debug.Debug)

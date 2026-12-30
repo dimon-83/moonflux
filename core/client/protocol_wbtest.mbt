@@ -334,3 +334,76 @@ test "node retire requests and statuses round-trip with strict shapes" {
   assert_true(decode_node_retire_status(b"\x00\x00\x00\x00\x00\xFF") is Err(_))
   assert_true(decode_node_retire_status(b"") is Err(_))
 }
+
+///|
+test "leader move requests and statuses round-trip with strict shapes" {
+  let start = MoveLeaderRequest::{
+    op: LEADER_MOVE_START,
+    topic: "events",
+    partition: 2,
+    target: "127.0.0.1:9002",
+  }
+  match decode_move_leader_request(encode_move_leader_request(start)) {
+    Ok(back) => {
+      assert_eq(back.op, LEADER_MOVE_START)
+      assert_eq(back.topic, "events")
+      assert_eq(back.partition, 2)
+      assert_eq(back.target, "127.0.0.1:9002")
+    }
+    Err(e) => abort("leader move start did not decode: \{e}")
+  }
+  let status = MoveLeaderRequest::{
+    op: LEADER_MOVE_STATUS,
+    topic: "events",
+    partition: 2,
+    target: "",
+  }
+  match decode_move_leader_request(encode_move_leader_request(status)) {
+    Ok(back) => {
+      assert_eq(back.op, LEADER_MOVE_STATUS)
+      assert_eq(back.target, "")
+    }
+    Err(e) => abort("leader move status did not decode: \{e}")
+  }
+  let missing = MoveLeaderRequest::{
+    op: LEADER_MOVE_START,
+    topic: "events",
+    partition: 0,
+    target: "",
+  }
+  assert_true(
+    decode_move_leader_request(encode_move_leader_request(missing)) is Err(_),
+  )
+  let unknown = b"\x09\x00\x06events\x00\x00"
+  assert_true(decode_move_leader_request(unknown) is Err(_))
+  assert_true(decode_move_leader_request(b"") is Err(_))
+
+  let reply = LeaderMoveStatus::{
+    active: true,
+    leader: "127.0.0.1:9001",
+    target: "127.0.0.1:9002",
+  }
+  match decode_leader_move_status(encode_leader_move_status(reply)) {
+    Ok(back) => {
+      assert_true(back.active)
+      assert_eq(back.leader, "127.0.0.1:9001")
+      assert_eq(back.target, "127.0.0.1:9002")
+    }
+    Err(e) => abort("leader move status did not decode: \{e}")
+  }
+  let done = LeaderMoveStatus::{
+    active: false,
+    leader: "127.0.0.1:9002",
+    target: "",
+  }
+  match decode_leader_move_status(encode_leader_move_status(done)) {
+    Ok(back) => {
+      assert_true(!back.active)
+      assert_eq(back.leader, "127.0.0.1:9002")
+    }
+    Err(e) => abort("completed leader move status did not decode: \{e}")
+  }
+  assert_true(decode_leader_move_status(b"\x02\x00\x00") is Err(_))
+  assert_true(decode_leader_move_status(b"\x00\x00\x00\xFF") is Err(_))
+  assert_true(decode_leader_move_status(b"") is Err(_))
+}
