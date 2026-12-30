@@ -1630,7 +1630,11 @@ fn dispatch_control_frame(
       match @client.decode_worker_beat(frame.payload) {
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
         Ok(beat) => {
-          let first = workers.observe(beat.worker, now_ms())
+          let first = workers.observe_with_capacity(
+            beat.worker,
+            now_ms(),
+            beat.max_tasks,
+          )
           if first {
             note(
               "worker \{beat.worker} announced (address \{beat.address}, data dir \{beat.data_dir})",

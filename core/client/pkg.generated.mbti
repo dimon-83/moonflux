@@ -614,6 +614,7 @@ pub(all) struct WorkerBeat {
   worker : String
   address : String
   data_dir : String
+  max_tasks : Int32
 }
 
 #derive(Eq, Show, @debug.Debug)

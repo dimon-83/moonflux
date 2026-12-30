@@ -306,12 +306,14 @@ fn send_worker_beat(
   worker : String,
   control : String,
   data_dir : String,
+  max_tasks : Int32,
   link : PeerLink,
 ) -> Result[@client.WorkerPlacement, String] {
   let payload = @client.encode_worker_beat(@client.WorkerBeat::{
     worker,
     address: runner_host(),
     data_dir,
+    max_tasks,
   })
   match
     control_call_secure(control, @client.CMD_WORKER_HEARTBEAT, payload, link) {
@@ -396,6 +398,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
   log_otlp_init(flags, "runner")
   // Resource limits apply to every spawned task child (in the forked child,
   // before exec), never to the runner process itself. 0 = unlimited.
+  let max_tasks = runner_limit_flag(flags, "max-tasks")
   let child_cpu_seconds = runner_limit_flag(flags, "max-child-cpu-seconds")
   let child_open_files = runner_limit_flag(flags, "max-child-open-files")
   let child_memory_mb = runner_limit_flag(flags, "max-child-memory-mb")
@@ -459,7 +462,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
       Some(addr) => addr
       None => "" // unreachable: scheduled means control is Some
     }
-    match send_worker_beat(id, addr, data_dir, link) {
+    match send_worker_beat(id, addr, data_dir, max_tasks, link) {
       Ok(first) => placement = if first.has_set { Some(first) } else { None }
       Err(e) =>
         // startup honesty: a scheduled worker that cannot ask its scheduler
@@ -637,7 +640,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
           Some(addr) => addr
           None => "" // unreachable
         }
-        match send_worker_beat(id, addr, data_dir, link) {
+        match send_worker_beat(id, addr, data_dir, max_tasks, link) {
           Ok(p) => {
             if !beat_healthy {
               warn(

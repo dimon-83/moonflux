@@ -222,6 +222,11 @@
 - `topic alter --name T --partitions N --remote host`：只允许增长（1..1024，拒绝缩小/相同/未知主题），复制因子不变；metadata revision +1；新命令 `CMD_TOPIC_ALTER=46`（Root-only）由 SC 与 serve 的 topic 分发器处理，租户 `topic_prefix` 仍生效；审计记 `alter partitions`。
 - 新分区由下一次 reconcile 放置并指派 leader，旧分区数据/偏移不变；键控状态不自动重分布。门禁 `scripts/e2e-p134-topic-partition-growth.sh`（2 腿）；README 决策 221。边界：手动、只增、不改 RF；无自动扩缩容/键空间 shuffle/自动分区扩展。
 
+#### 3.3.14 落地回填（2026-12-30，worker 容量信用）
+
+- `runner --worker <id> --control <sc> [--max-tasks N]`：scheduled worker 心跳新增可选 `max_tasks` 尾字段（0=不限；编码时仅 >0 才写，旧 SC 忽略、新 SC 读旧心跳得 0）。SC `WorkerRegistry` 记录容量，`Scheduler::tick` 只在信用内放置；超额任务 pending 并写 reason（`every live worker is at capacity` / `target worker X is at capacity`）；任务停止/禁用后释放信用。
+- 门禁 `scripts/e2e-p136-worker-capacity.sh`（2 腿）；README 决策 223。边界：按任务数的调度放置限制，非 CPU/内存/cgroup；不限制本地模式或 runner 内并发；无优先级/公平份额/自动扩缩容。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

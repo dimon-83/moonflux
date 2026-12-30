@@ -2596,6 +2596,10 @@ pub(all) struct WorkerBeat {
   worker : String
   address : String
   data_dir : String
+  /// Optional trailing field: how many tasks this worker is willing to run at
+  /// once (0 = unlimited, the pre-capacity behaviour). Written only when
+  /// non-zero, so a control plane that predates it reads the same bytes.
+  max_tasks : Int32
 }
 
 ///|
@@ -2604,6 +2608,9 @@ pub fn encode_worker_beat(beat : WorkerBeat) -> Bytes {
   write_field(buf, beat.worker)
   write_field(buf, beat.address)
   write_field(buf, beat.data_dir)
+  if beat.max_tasks > 0 {
+    buf.write_leb128(beat.max_tasks)
+  }
   buf.to_bytes()
 }
 
@@ -2625,7 +2632,14 @@ pub fn decode_worker_beat(payload : Bytes) -> Result[WorkerBeat, String] {
     Ok(v) => v
     Err(e) => return Err(e)
   }
-  Ok(WorkerBeat::{ worker, address, data_dir, })
+  let mut max_tasks = 0
+  if !reader.is_empty() {
+    max_tasks = match reader.read_uleb128_len() {
+      Ok(v) => v
+      Err(_) => return Err("truncated worker task capacity")
+    }
+  }
+  Ok(WorkerBeat::{ worker, address, data_dir, max_tasks, })
 }
 
 ///|

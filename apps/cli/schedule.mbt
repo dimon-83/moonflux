@@ -32,6 +32,11 @@
 struct WorkerEntry {
   id : String
   mut last_seen_ms : Int64
+  /// Task slots this worker offers (0 = unlimited). A beat advertises it with
+  /// --max-tasks; the scheduler never places more than this many tasks on the
+  /// worker. It is a capacity credit, not a quota: the worker can raise or
+  /// lower it on its next beat.
+  mut max_tasks : Int32
 }
 
 ///|
@@ -62,8 +67,42 @@ fn WorkerRegistry::observe(
       return false
     }
   }
-  self.entries.push(WorkerEntry::{ id, last_seen_ms: now, })
+  self.entries.push(WorkerEntry::{ id, last_seen_ms: now, max_tasks: 0, })
   true
+}
+
+///|
+/// A beat that carries a capacity (`--max-tasks`). Same registration/liveness
+/// rule as `observe`; a later beat replaces the advertised capacity (an
+/// operator restarting the worker with a different limit is the source of
+/// truth for its own capacity). 0 keeps the old unlimited behaviour.
+fn WorkerRegistry::observe_with_capacity(
+  self : WorkerRegistry,
+  id : String,
+  now : Int64,
+  max_tasks : Int32,
+) -> Bool {
+  for entry in self.entries {
+    if entry.id == id {
+      entry.last_seen_ms = now
+      entry.max_tasks = max_tasks
+      return false
+    }
+  }
+  self.entries.push(WorkerEntry::{ id, last_seen_ms: now, max_tasks, })
+  true
+}
+
+///|
+/// The capacity a live worker advertised, or 0 (unlimited) when it never sent
+/// one or is not in the table.
+fn WorkerRegistry::capacity_of(self : WorkerRegistry, id : String) -> Int32 {
+  for entry in self.entries {
+    if entry.id == id {
+      return entry.max_tasks
+    }
+  }
+  0
 }
 
 ///|
@@ -174,19 +213,24 @@ fn Scheduler::tick(
   for id in live {
     load[id] = 0
   }
+  let capacities : Map[String, Int32] = {}
+  for id in live {
+    capacities[id] = workers.capacity_of(id)
+  }
   let rows : Array[@client.ScheduleRow] = []
   // Pinned tasks are placed FIRST: a pin is a declaration, and it must not
   // lose its worker to a floating task that happened to be sorted earlier.
   for task in tasks {
     match task.target {
       None | Some("any") => ()
-      Some(_) => rows.push(place(task, live, load, running, crash_loops))
+      Some(_) =>
+        rows.push(place(task, live, load, capacities, running, crash_loops))
     }
   }
   for task in tasks {
     match task.target {
       Some(t) if t != "any" => ()
-      _ => rows.push(place(task, live, load, running, crash_loops))
+      _ => rows.push(place(task, live, load, capacities, running, crash_loops))
     }
   }
   self.rows = rows
@@ -202,6 +246,7 @@ fn place(
   task : TaskDoc,
   live : Array[String],
   load : Map[String, Int32],
+  capacities : Map[String, Int32],
   running : Array[String],
   crash_loops : Array[(String, Int64)],
 ) -> @client.ScheduleRow {
@@ -225,13 +270,29 @@ fn place(
     // who wrote the pin, and it would look identical to a correct placement.
     Some(t) if t != "any" =>
       if contains_string(live, t) {
-        Some(t)
+        let cap = match capacities.get(t) {
+          Some(c) => c
+          None => 0
+        }
+        let used = match load.get(t) {
+          Some(n) => n
+          None => 0
+        }
+        // A pin is a declaration, not an instruction to overrun capacity: a
+        // pinned task waits (with the reason) when its worker's credits are
+        // spent. Capacity 0 keeps the old meaning "unlimited".
+        if cap > 0 && used >= cap {
+          None
+        } else {
+          Some(t)
+        }
       } else {
         None
       }
-    // Floating work goes to the least-loaded live worker, ties broken by the
-    // lowest id (live is in id order), so the answer is stable.
-    _ => least_loaded(live, load)
+    // Floating work goes to the least-loaded live worker that still has a
+    // capacity credit, ties broken by the lowest id (live is in id order),
+    // so the answer is stable.
+    _ => least_loaded(live, load, capacities)
   }
   match owner {
     None =>
@@ -242,8 +303,17 @@ fn place(
         state: "pending",
         reason: match task.target {
           Some(t) if t != "any" =>
-            "target worker \{t} has no live runner (a pin is a declaration: not reassigned)"
-          _ => "no live worker to run it"
+            if contains_string(live, t) {
+              "target worker \{t} is at capacity"
+            } else {
+              "target worker \{t} has no live runner (a pin is a declaration: not reassigned)"
+            }
+          _ =>
+            if live.length() == 0 {
+              "no live worker to run it"
+            } else {
+              "every live worker is at capacity"
+            }
         },
       }
     Some(id) => {
@@ -292,13 +362,26 @@ fn place(
 
 ///|
 /// The least-loaded live worker, ties by lowest id (live is already sorted).
-fn least_loaded(live : Array[String], load : Map[String, Int32]) -> String? {
+fn least_loaded(
+  live : Array[String],
+  load : Map[String, Int32],
+  capacities : Map[String, Int32],
+) -> String? {
   let mut best : String? = None
   let mut best_load = 0
   for id in live {
     let current = match load.get(id) {
       Some(n) => n
       None => 0
+    }
+    let cap = match capacities.get(id) {
+      Some(c) => c
+      None => 0
+    }
+    // 0 means "no advertised limit"; a positive capacity is a hard credit
+    // bound for this reconcile pass.
+    if cap > 0 && current >= cap {
+      continue
     }
     match best {
       None => {

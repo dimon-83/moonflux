@@ -537,6 +537,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p134-topic-partition-growth.sh" scripts/e2e-p134-topic-partition-growth.sh
   # node join: existing partitions keep their replica set and leader
   step "e2e-p135-node-join-safe-placement.sh" scripts/e2e-p135-node-join-safe-placement.sh
+  # worker capacity credits: runner --max-tasks bounds scheduler placement
+  step "e2e-p136-worker-capacity.sh" scripts/e2e-p136-worker-capacity.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

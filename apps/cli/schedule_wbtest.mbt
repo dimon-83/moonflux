@@ -232,3 +232,63 @@ test "disabled wins over a crash loop" {
   assert_eq(row.state, "disabled")
   assert_true(row.reason.contains("enabled=false"))
 }
+
+///|
+test "worker capacity bounds floating tasks and says why" {
+  let scheduler = Scheduler::new()
+  let workers = WorkerRegistry::new(3000L)
+  let _ = workers.observe_with_capacity("worker-a", 0L, 1)
+  let _ = workers.observe_with_capacity("worker-b", 0L, 1)
+  sched_tick(
+    scheduler,
+    sched_doc([
+      ("relay-a", "", true),
+      ("relay-b", "", true),
+      ("relay-c", "", true),
+    ]),
+    workers,
+    [],
+  )
+  // two credits: a and b each take one task, the third waits with the reason
+  let a = sched_row(scheduler.rows, "relay-a")
+  let b = sched_row(scheduler.rows, "relay-b")
+  let c = sched_row(scheduler.rows, "relay-c")
+  assert_true(a.owner != b.owner)
+  assert_true(a.owner.length() > 0)
+  assert_true(b.owner.length() > 0)
+  assert_eq(c.owner, "")
+  assert_eq(c.state, "pending")
+  assert_true(c.reason.contains("every live worker is at capacity"))
+  // a later beat that raises the capacity to unlimited lets the third run
+  let _ = workers.observe_with_capacity("worker-a", 1000L, 0)
+  sched_tick(
+    scheduler,
+    sched_doc([
+      ("relay-a", "", true),
+      ("relay-b", "", true),
+      ("relay-c", "", true),
+    ]),
+    workers,
+    [],
+  )
+  assert_true(sched_row(scheduler.rows, "relay-c").owner.length() > 0)
+}
+
+///|
+test "a pinned task waits at its worker's capacity instead of overrunning it" {
+  let scheduler = Scheduler::new()
+  let workers = WorkerRegistry::new(3000L)
+  let _ = workers.observe_with_capacity("worker-a", 0L, 1)
+  sched_tick(
+    scheduler,
+    sched_doc([("pin-1", "worker-a", true), ("pin-2", "worker-a", true)]),
+    workers,
+    [],
+  )
+  let first = sched_row(scheduler.rows, "pin-1")
+  let second = sched_row(scheduler.rows, "pin-2")
+  assert_eq(first.owner, "worker-a")
+  assert_eq(second.owner, "")
+  assert_eq(second.state, "pending")
+  assert_true(second.reason.contains("is at capacity"))
+}

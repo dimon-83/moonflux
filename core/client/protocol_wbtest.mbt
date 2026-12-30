@@ -36,6 +36,7 @@ test "worker beat and placement round-trip" {
     worker: "worker-a",
     address: "host-1",
     data_dir: "/tmp/d",
+    max_tasks: 0,
   }
   match decode_worker_beat(encode_worker_beat(beat)) {
     Ok(back) => {
@@ -53,6 +54,7 @@ test "worker beat and placement round-trip" {
       worker: bad,
       address: "h",
       data_dir: "d",
+      max_tasks: 0,
     })
     assert_true(decode_worker_beat(payload) is Err(_))
   }
@@ -184,4 +186,32 @@ test "sync digest probe round-trips, and malformed shapes are refused" {
   assert_true(decode_sync_digest_response(b"") is Err(_))
   assert_true(decode_sync_digest_response(b"\x01\x00") is Err(_))
   assert_true(decode_sync_digest_response(b"\x02") is Err(_))
+}
+
+///|
+test "worker capacity is an optional beat tail" {
+  let beat = WorkerBeat::{
+    worker: "worker-a",
+    address: "host-1",
+    data_dir: "/tmp/d",
+    max_tasks: 2,
+  }
+  match decode_worker_beat(encode_worker_beat(beat)) {
+    Ok(back) => {
+      assert_eq(back.max_tasks, 2)
+      assert_eq(back.worker, "worker-a")
+    }
+    Err(e) => abort("decode worker beat with capacity: \{e}")
+  }
+  // an old beat (no trailing capacity) still decodes, as unlimited (0)
+  let old = WorkerBeat::{
+    worker: "worker-a",
+    address: "host-1",
+    data_dir: "/tmp/d",
+    max_tasks: 0,
+  }
+  match decode_worker_beat(encode_worker_beat(old)) {
+    Ok(back) => assert_eq(back.max_tasks, 0)
+    Err(e) => abort("decode old worker beat: \{e}")
+  }
 }
