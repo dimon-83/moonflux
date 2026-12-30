@@ -328,6 +328,11 @@
 - auth.json tenant 可选 `max_partitions`（非负整数，0=不限；必须带 `topic_prefix`，否则启动按名拒绝）；`tenant_partition_caps` + `tenant_partition_cap`。SC 与 serve 的 topic create/topic alter 经 `authorize_tenant_topic_creation`/`authorize_tenant_topic_change` 用 `authorize_tenant_partition_quota` 统计前缀内分区总数（alter 减旧计数加新总数），超限 code 10 并审计；删除释放、其他前缀/global root 不受限。
 - 门禁 `scripts/e2e-p156-tenant-partition-quota.sh`（3 腿）；README 决策 244。边界：仅显式声明主题，produce 自动建题不计入/不受限；删除才释放、alter 不能缩小；重叠前缀按 starts_with 统计全部；非每主题上限、非存储字节/cgroup/存储隔离；与 max_topics 独立、无跨 SC 独立计数。
 
+#### 3.3.34 落地回填（2026-12-30，状态主题键空间分片）
+
+- 远程 cluster-data 的 state 主题声明多分区（P）时，`StateContext::open_remote` 先经 `CMD_TOPIC_LIST` 捕获 P；写入按完整物理 key 的标准 FNV-1a 64（`UInt64`，offset basis `14695981039346656037`、prime `1099511628211`）`% P` 分 shard，各 shard 查自己的 `CMD_LEADER` 并经 `Producer::send_partition`（`CMD_PRODUCE_PARTITION`）追加；marker shard 最后；view 启动时重放全部分区。本地 state、`--data-dir --state-remote` 与单分区路径不变。
+- 门禁 `scripts/e2e-p157-state-keyspace-sharding.sh`（2 腿：3 分区首轮每分区有非 progress key 记录、第二次运行四个 key 计数都为 2 证明全分区重放）；`state_wbtest` 3 条；README 决策 245。**边界**：多分区批是每 shard 独立追加，**不是跨分区原子事务**（失败可能留下已写 shard，重试可能重复应用；marker 最后以不越过未写 shard）；P 在 open 时固定，改分区数不自动迁移/重哈希；无存量键迁移/再均衡、无跨实例 owner 转移；无协议/ABI 变化。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

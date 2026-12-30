@@ -59,6 +59,9 @@ struct StateContext {
   data_dir : String
   topic : String
   view : Map[String, Bytes]
+  /// Number of partitions replayed from this state topic (1 for local state;
+  /// remote cluster state reads all declared partitions).
+  partitions : Int32
   /// When set, state writes go to the CLUSTER (the leader of the state topic)
   /// instead of the local log. That is not a preference: a node's data dir has
   /// exactly one writer per partition (P16), and a pipeline process writing
@@ -125,7 +128,7 @@ fn StateContext::open(
     // twice (P18/T76)
     next = entries[entries.length() - 1].offset + 1L
   }
-  Ok(StateContext::{ data_dir, topic, view, remote_write, })
+  Ok(StateContext::{ data_dir, topic, view, partitions: 1, remote_write, })
 }
 
 ///|
@@ -133,12 +136,56 @@ fn StateContext::open(
 /// no local data dir). Replay reads partition 0 from its leader through a
 /// fresh consumer; writes go through `write_state_to_cluster`, so the node
 /// remains the only writer of its log and the state replicates normally.
-fn StateContext::open_remote(
+fn state_topic_partitions(
   sc : String,
   topic : String,
   link : PeerLink,
-) -> Result[StateContext, String] {
-  let leader = match leader_address(sc, topic, 0, link) {
+) -> Result[Int32, String] {
+  let payload = match
+    control_call_secure(sc, @client.CMD_TOPIC_LIST, b"", link) {
+    Ok(payload) => payload
+    Err(e) => return Err("state \{topic}: \{e}")
+  }
+  let topics = match @client.decode_wire_topics(payload) {
+    Ok(topics) => topics
+    Err(e) => return Err("state \{topic}: \{e}")
+  }
+  for entry in topics {
+    if entry.name == topic && entry.partitions > 0 {
+      return Ok(entry.partitions)
+    }
+  }
+  Err(
+    "state \{topic}: no data node hosts it yet — declare it and start a data node",
+  )
+}
+
+///|
+/// Deterministic state-key shard: FNV-1a over the UTF-8 key bytes, modulo the
+/// declared partition count. The same key always maps to the same partition,
+/// so all writers and every replay agree without a coordinator.
+fn state_shard_of(key : Bytes, partitions : Int32) -> Int32 {
+  if partitions <= 1 {
+    return 0
+  }
+  let mut h : UInt64 = 14695981039346656037UL
+  for b in key {
+    h = (h ^ b.to_int().to_uint64()) * 1099511628211UL
+  }
+  (h % partitions.to_uint64()).to_int()
+}
+
+///|
+/// Replays one partition of a remote state topic into the shared view.
+fn replay_state_partition(
+  sc : String,
+  topic : String,
+  partition : Int32,
+  link : PeerLink,
+  view : Map[String, Bytes],
+  cap : Int32,
+) -> Result[Unit, String] {
+  let leader = match leader_address(sc, topic, partition, link) {
     Ok(addr) => addr
     Err(e) => return Err("state \{topic}: \{e}")
   }
@@ -147,8 +194,6 @@ fn StateContext::open_remote(
       "state \{topic}: no data node hosts it yet — declare it and start a data node",
     )
   }
-  let view : Map[String, Bytes] = {}
-  let cap = state_view_cap()
   let (host, port) = parse_listen_addr(leader)
   let consumer = match
     connect_consumer_transport(host, port, link.token, link.tls) {
@@ -158,7 +203,7 @@ fn StateContext::open_remote(
   let mut cursor = 0L
   while true {
     let window = match
-      consumer.fetch_partition_window(topic, 0, cursor, 100000) {
+      consumer.fetch_partition_window(topic, partition, cursor, 100000) {
       Ok(window) => window
       Err(e) => {
         consumer.close()
@@ -196,6 +241,27 @@ fn StateContext::open_remote(
     cursor = window.scan_end
   }
   consumer.close()
+  Ok(())
+}
+
+///|
+fn StateContext::open_remote(
+  sc : String,
+  topic : String,
+  link : PeerLink,
+) -> Result[StateContext, String] {
+  let partitions = match state_topic_partitions(sc, topic, link) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let view : Map[String, Bytes] = {}
+  let cap = state_view_cap()
+  for partition in 0..<partitions {
+    match replay_state_partition(sc, topic, partition, link, view, cap) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
   let wlink = link
   let wtopic = topic
   let wsc = sc
@@ -203,8 +269,9 @@ fn StateContext::open_remote(
     data_dir: "",
     topic,
     view,
+    partitions,
     remote_write: Some(fn(records) {
-      write_state_to_cluster(wsc, wtopic, records, wlink)
+      write_state_to_cluster(wsc, wtopic, records, wlink, partitions)
     }),
   })
 }
@@ -380,7 +447,10 @@ fn StateContext::progress(self : StateContext) -> Int64? {
 /// appended on its own, so a chain with two of them had two appends per
 /// batch and a crash between them left half a batch's state written — which
 /// contradicts the documented "one batch is one transaction" (decision 60).
-/// One append per batch is that promise kept.
+/// One append per batch keeps that promise on the local and single-partition
+/// paths. A remote state topic with several partitions is dispatched per shard
+/// (decision 245), which is not one atomic append across shards; see
+/// `StateContext::commit`.
 fn StateContext::stage(
   self : StateContext,
   updates : Array[@operator.StateEntry],
@@ -469,15 +539,21 @@ fn StateContext::stage_scoped(
 }
 
 ///|
-/// Makes a batch's state durable in ONE append: the entries every stateful
-/// node in the chain staged, plus the runner's progress marker when there is
-/// one (a topic source has offsets; a file has none).
+/// Makes a batch's state durable: the entries every stateful node in the chain
+/// staged, plus the runner's progress marker when there is one (a topic source
+/// has offsets; a file has none). The local and single-partition paths use ONE
+/// append. A remote state topic with several partitions appends one frame per
+/// shard (decision 245): this is NOT atomic across shards. The marker's shard
+/// is appended last, after every other shard's state is durable, so the cursor
+/// never advances past unwritten state; a failure before that can still leave
+/// earlier shards written, and a retry may re-apply them.
 ///
 /// Commit happens only AFTER the sink flush succeeded (sink-first, at-least-once,
 /// README decision 145). The marker is written last, in the same frame as the
-/// state it describes. A crash before the append replays the batch and may
-/// duplicate output; a crash after it has output and state both durable. That
-/// is the boundary this feature can honestly claim, not exactly-once.
+/// state it describes on the single-append paths. A crash before the append
+/// replays the batch and may duplicate output; a crash after it has output and
+/// state both durable. That is the boundary this feature can honestly claim,
+/// not exactly-once.
 fn StateContext::commit(
   self : StateContext,
   entries : Array[@operator.StateEntry],
@@ -510,8 +586,8 @@ fn StateContext::commit(
   }
   match self.remote_write {
     Some(write) =>
-      // one call, one batch: the node appends it as one frame, so the batch's
-      // state and its progress marker stay atomic exactly as they are locally
+      // one call; the single-partition/local path appends it as one frame. A
+      // sharded remote state topic splits the call per partition (decision 245)
       write(records)
     None => {
       let log = match open_topic_log(self.data_dir, self.topic) {

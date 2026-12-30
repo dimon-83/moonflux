@@ -3372,7 +3372,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       Some(fn(records) {
         let ref = @client.PartitionRef::{ topic: "", partition: 0, }
         let _ = ref
-        match write_state_to_cluster(sc, topic_of(applied), records, link) {
+        match write_state_to_cluster(sc, topic_of(applied), records, link, 1) {
           Ok(_) => Ok(())
           Err(e) => Err(e)
         }
@@ -3613,11 +3613,80 @@ fn write_state_to_cluster(
   topic : String,
   records : Array[@protocol.Record],
   link : PeerLink,
+  partitions : Int32,
 ) -> Result[Unit, String] {
-  match append_to_cluster(sc, topic, records, link) {
-    Ok(_) => Ok(())
-    Err(e) => Err(e)
+  // A keyed state topic may be partitioned: every record goes to the shard
+  // chosen by its key, and the caller's view (StateContext::open_remote)
+  // replays all partitions. Single-partition/local state passes 1 and keeps
+  // the old append-to-partition-0 behaviour. A multi-partition batch is several
+  // per-shard appends, not one atomic append across shards: a failure can leave
+  // earlier shards durable. The progress-marker shard is appended last so the
+  // cursor never advances past a shard whose update was not written; a retry
+  // may still re-apply updates already durable in an earlier shard.
+  if partitions <= 1 {
+    match append_to_cluster(sc, topic, records, link) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
+    }
+  } else {
+    let groups : Map[Int32, Array[@protocol.Record]] = {}
+    for record in records {
+      let shard = state_shard_of(record.key, partitions)
+      let group = match groups.get(shard) {
+        Some(group) => group
+        None => {
+          let group : Array[@protocol.Record] = []
+          groups[shard] = group
+          group
+        }
+      }
+      group.push(record)
+    }
+    // The progress marker advances the source cursor, so its shard is appended
+    // LAST: only after every other shard's state update is durable. This does
+    // not make the append atomic across shards (see the comment above), but it
+    // keeps a failure from advancing progress past state that was never written.
+    for shard in state_shard_append_order(records, partitions) {
+      match groups.get(shard) {
+        Some(group) =>
+          if group.length() > 0 {
+            match append_to_cluster_partition(sc, topic, shard, group, link) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+        None => ()
+      }
+    }
+    Ok(())
   }
+}
+
+///|
+/// The order in which a sharded state batch appends its shards. Every shard is
+/// visited once; the shard holding the source progress marker goes last, after
+/// all other shards are durable.
+fn state_shard_append_order(
+  records : Array[@protocol.Record],
+  partitions : Int32,
+) -> Array[Int32] {
+  let marker = @utf8.encode(STATE_PROGRESS_KEY)
+  let mut marker_shard = -1
+  for record in records {
+    if record.key == marker {
+      marker_shard = state_shard_of(record.key, partitions)
+    }
+  }
+  let order : Array[Int32] = []
+  for shard in 0..<partitions {
+    if shard != marker_shard {
+      order.push(shard)
+    }
+  }
+  if marker_shard >= 0 {
+    order.push(marker_shard)
+  }
+  order
 }
 
 ///|
@@ -3636,6 +3705,19 @@ fn append_to_cluster(
   records : Array[@protocol.Record],
   link : PeerLink,
 ) -> Result[Int64, String] {
+  append_to_cluster_partition(sc, topic, 0, records, link)
+}
+
+///|
+/// Appends records to one partition of a topic in the cluster: resolve that
+/// partition's leader through the control plane, then produce there.
+fn append_to_cluster_partition(
+  sc : String,
+  topic : String,
+  partition : Int32,
+  records : Array[@protocol.Record],
+  link : PeerLink,
+) -> Result[Int64, String] {
   if topic.length() == 0 {
     return Err("a cluster append needs a topic name")
   }
@@ -3643,10 +3725,7 @@ fn append_to_cluster(
     control_call_secure(
       sc,
       @client.CMD_LEADER,
-      @client.encode_partition_ref(@client.PartitionRef::{
-        topic,
-        partition: 0,
-      }),
+      @client.encode_partition_ref(@client.PartitionRef::{ topic, partition, }),
       link,
     ) {
     Ok(payload) => payload
@@ -3657,7 +3736,9 @@ fn append_to_cluster(
     Err(e) => return Err("leader lookup for \{topic}: \{e}")
   }
   if view.leader.length() == 0 {
-    return Err("\{topic}[0] has no leader yet; refusing to write nowhere")
+    return Err(
+      "\{topic}[\{partition}] has no leader yet; refusing to write nowhere",
+    )
   }
   let (host, port) = parse_listen_addr(view.leader)
   let producer = match
@@ -3665,7 +3746,7 @@ fn append_to_cluster(
     Ok(producer) => producer
     Err(e) => return Err("produce connect \{view.leader}: \{e}")
   }
-  let sent = producer.send(topic, records)
+  let sent = producer.send_partition(topic, partition, records)
   producer.close()
   match sent {
     Ok((base, _count)) => Ok(base)
