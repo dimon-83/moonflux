@@ -134,10 +134,10 @@ fn asof_compile_key(
   let _ = engine.check_expr_checked(expr, ctx) catch {
     e => return Err("\{label}: static check: \{bounded(error_text(e))}")
   }
-  let compiled = engine.compile(expr) catch {
-    e => return Err("\{label}: compile: \{bounded(error_text(e))}")
+  match standard_transform(engine, expr, functions) {
+    Ok(t) => Ok(t)
+    Err(e) => Err("\{label}: \{e}")
   }
-  Ok(Transform::{ source: expr, expr: compiled, })
 }
 
 ///|
@@ -239,10 +239,7 @@ fn asof_eval_key(
     ("headers_count", @ast.NumVal(record.headers.length().to_double())),
   ])
   let ctx = @ast.ObjectVal([("payload", payload), ("meta", meta)])
-  match
-    (Ok(key_expr.expr.eval(ctx)) catch {
-      e => Err(bounded("eval: \{error_text(e)}"))
-    }) {
+  match eval_standard(key_expr, ctx) {
     Ok(@ast.StrVal(s)) =>
       if s.length() == 0 {
         Err("as-of \{label} must evaluate to a non-empty string")

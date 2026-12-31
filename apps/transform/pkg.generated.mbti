@@ -3,7 +3,6 @@ package "dimon-83/moonflux/apps/transform"
 
 import {
   "dimon-83/mbel/ast",
-  "dimon-83/mbel/engine",
   "dimon-83/moonflux/core/protocol",
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
@@ -157,7 +156,7 @@ pub(all) struct RuleFunction {
 
 pub struct Transform {
   source : String
-  expr : @engine.Expression
+  // private fields
 }
 
 // Type aliases

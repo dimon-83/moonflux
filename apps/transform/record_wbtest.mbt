@@ -64,6 +64,45 @@ test "record: filter, project and key rewrite" {
 }
 
 ///|
+test "record: standard let, slice and if expressions evaluate at runtime" {
+  // The publish-time check and runtime evaluation now share the standard
+  // dialect, so these forms publish and execute instead of failing with
+  // a classic-front-end parse error after the static check accepted them.
+  let rt = match
+    compile_record(
+      Some("let p = payload.price; p > 0"),
+      [
+        ("doubled", "let x = payload.price; x * 2"),
+        ("arr", "payload.arr[1:3]"),
+        ("name", "payload.name[0:2]"),
+        ("pos", "if payload.price > 0 { \"yes\" } else { \"no\" }"),
+      ],
+      None,
+      Some("let k = payload.id; k + \":std\""),
+      [],
+    ) {
+    Ok(rt) => rt
+    Err(e) => abort("compile_record: \{e}")
+  }
+  let rows = match
+    apply_record(
+      rt,
+      record_of(
+        "{\"id\":\"o1\",\"price\":5,\"arr\":[10,20,30,40],\"name\":\"héllo\"}",
+        "orig",
+      ),
+    ) {
+    Ok(rows) => rows
+    Err(e) => abort("apply_record: \{e}")
+  }
+  assert_eq(rows.length(), 1)
+  assert_eq(values_of(rows), [
+    "{\"doubled\":10,\"arr\":[20,30],\"name\":\"hé\",\"pos\":\"yes\"}",
+  ])
+  assert_eq(@utf8.decode_lossy(rows[0].key[0:rows[0].key.length()]), "o1:std")
+}
+
+///|
 test "record: unnest expands one record and projects item fields" {
   let rt = match
     compile_record(

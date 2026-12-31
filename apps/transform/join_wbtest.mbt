@@ -325,3 +325,39 @@ test "join: a non-string key expression fails closed" {
     Err(e) => assert_true(e.contains("left_key"))
   }
 }
+
+///|
+test "join: standard let, slice and if expressions work in keys and on" {
+  let left = [
+    join_rec("{\"id\":\"a1\",\"ts\":1000}"),
+    join_rec("{\"id\":\"b1\",\"ts\":2000}"),
+  ]
+  let right = [
+    join_rec("{\"id\":\"a1\",\"ts\":1500}"),
+    join_rec("{\"id\":\"b1\",\"ts\":2500}"),
+  ]
+  let jt = match
+    compile_join(
+      "rights",
+      "inner",
+      Some(
+        "let same = left.payload.id[0:1] == right.payload.id[0:1]; if same && left.payload.id[0:1] == \"a\" { true } else { false }",
+      ),
+      1000L,
+      Some("let k = payload.id; k[0:1]"),
+      Some("let k = payload.id; k[0:1]"),
+      Some("ts"),
+      Some("ts"),
+      "epoch_ms",
+      [],
+    ) {
+    Ok(jt) => jt
+    Err(e) => abort("compile_join: \{e}")
+  }
+  let rows = match join_ingest_both(jt, new_join_state(), left, right) {
+    Ok(rows) => rows
+    Err(e) => abort("join_ingest_both: \{e}")
+  }
+  assert_eq(rows.length(), 1)
+  assert_true(join_values(rows)[0].contains("\"id\":\"a1\""))
+}

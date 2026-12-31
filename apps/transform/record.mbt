@@ -101,6 +101,7 @@ fn compile_record_expr(
   engine : @mengine.Engine,
   expr : String,
   has_item : Bool,
+  functions : Array[RuleFunction],
 ) -> Result[Transform, String] {
   match check_purity(expr) {
     Ok(_) => ()
@@ -123,10 +124,7 @@ fn compile_record_expr(
   let _ = engine.check_expr_checked(expr, ctx) catch {
     e => return Err(bounded("static check: \{error_text(e)}"))
   }
-  let compiled = engine.compile(expr) catch {
-    e => return Err(bounded("compile: \{error_text(e)}"))
-  }
-  Ok(Transform::{ source: expr, expr: compiled, })
+  standard_transform(engine, expr, functions)
 }
 
 ///|
@@ -161,7 +159,7 @@ pub fn compile_record_with_error(
   let compiled_filter = match filter {
     None => None
     Some(expr) =>
-      match compile_record_expr(engine, expr, false) {
+      match compile_record_expr(engine, expr, false, functions) {
         Ok(t) => Some(t)
         Err(e) => return Err("filter: \{e}")
       }
@@ -169,7 +167,7 @@ pub fn compile_record_with_error(
   let compiled_unnest = match unnest {
     None => None
     Some(expr) =>
-      match compile_record_expr(engine, expr, false) {
+      match compile_record_expr(engine, expr, false, functions) {
         Ok(t) => Some(t)
         Err(e) => return Err("unnest: \{e}")
       }
@@ -178,7 +176,7 @@ pub fn compile_record_with_error(
   let compiled_key = match key {
     None => None
     Some(expr) =>
-      match compile_record_expr(engine, expr, has_item) {
+      match compile_record_expr(engine, expr, has_item, functions) {
         Ok(t) => Some(t)
         Err(e) => return Err("key: \{e}")
       }
@@ -186,7 +184,7 @@ pub fn compile_record_with_error(
   let compiled_project : Array[(String, Transform)] = []
   for _, pair in project {
     let (name, expr) = pair
-    match compile_record_expr(engine, expr, has_item) {
+    match compile_record_expr(engine, expr, has_item, functions) {
       Ok(t) => compiled_project.push((name, t))
       Err(e) => return Err("project.\{name}: \{e}")
     }
@@ -249,8 +247,7 @@ fn eval_record_expr(
   t : Transform,
   ctx : @ast.Value,
 ) -> Result[@ast.Value, String] {
-  match
-    (Ok(t.expr.eval(ctx)) catch { e => Err(bounded("eval: \{error_text(e)}")) }) {
+  match eval_standard(t, ctx) {
     Ok(v) => Ok(v)
     Err(e) => Err("\{t.source}: \{e}")
   }

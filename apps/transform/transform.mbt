@@ -3,9 +3,10 @@
 // unknown-function errors are rejected when rules are applied, never
 // mid-stream (AGENTS §8). Budget tiering bounds every evaluation.
 //
-// Engine choice: Vm mode — `Engine::compile` produces an Expression
-// whose compiled program is cached and reused for every record
-// (hot path: compile once, evaluate per record, report 5.5).
+// Front end: the standard dialect, the same one `check_expr_checked`
+// validates. The checked expression is lowered once to an AST and its
+// Vm program is cached beside the evaluator grammar, so the hot path
+// still compiles once and evaluates per record (report 5.5).
 
 // SPDX-License-Identifier: Apache-2.0
 
@@ -87,16 +88,21 @@ pub const MAX_ERROR_CHARS = 512
 pub struct Transform {
   /// The original expression text (rule asset versioning/display).
   source : String
-  expr : @mengine.Expression
+  // The evaluator view of the engine's grammar. mbel 0.6.1 exposes no
+  // standard-dialect Expression, so we mirror the grammar seeded by
+  // Engine::new (builtin function library plus the registered set) and
+  // compile the lowered standard AST against it once, at publish time.
+  priv grammar : @evaluator.Grammar
+  priv program : @evaluator.Program
 }
 
 ///|
 /// Compiles an expression into a reusable transform. Publish-time
 /// static check first (AGENTS §8): a strict Compile-mode pass with a
 /// probe context rejects syntax errors, unknown functions, unknown
-/// variables, and type violations BEFORE any record flows. Runtime
-/// then compiles once — the Vm program is cached on the Expression
-/// and reused for every record.
+/// variables, and type violations BEFORE any record flows. The same
+/// standard front end then lowers the expression and compiles its Vm
+/// program once; every record reuses that cached program.
 pub fn compile(expr : String) -> Result[Transform, String] {
   compile_with(expr, [])
 }
@@ -126,6 +132,96 @@ fn engine_with_functions(
 }
 
 ///|
+fn upsert_standard_function(
+  list : Array[
+    (String, (Array[@ast.Value]) -> @ast.Value raise @evaluator.EvalError),
+  ],
+  name : String,
+  f : (Array[@ast.Value]) -> @ast.Value raise @evaluator.EvalError,
+) -> Unit {
+  for i in 0..<list.length() {
+    let (existing, _) = list[i]
+    if existing == name {
+      list[i] = (name, f)
+      return
+    }
+  }
+  list.push((name, f))
+}
+
+///|
+/// Rebuilds the evaluator grammar for a standard-dialect expression.
+/// `Engine::new` seeds only the builtin function pool and the default
+/// operator set; user functions are then upserted by name. The grammar
+/// is engine state that mbel does not expose, so this mirrors that
+/// construction from the public pools to keep a cached Vm program.
+fn standard_grammar(
+  engine : @mengine.Engine,
+  functions : Array[RuleFunction],
+) -> Result[@evaluator.Grammar, String] {
+  let grammar = @evaluator.default_grammar()
+  for pair in @mbel_builtin.functions() {
+    let (name, f) = pair
+    upsert_standard_function(grammar.functions, name, f)
+  }
+  for def in functions {
+    match engine.get_function(def.name) {
+      Some(f) => upsert_standard_function(grammar.functions, def.name, f)
+      None =>
+        return Err("function set: registered function '\{def.name}' is missing")
+    }
+  }
+  Ok(grammar)
+}
+
+///|
+/// Lowers a checked standard-dialect expression and compiles its Vm
+/// program. `check_expr_checked` has already accepted the syntax, types
+/// and exposed names; this second parse only materializes the lowered
+/// AST because mbel 0.6.1 has no public checked+compile-to-AST entry.
+fn standard_transform(
+  engine : @mengine.Engine,
+  expr : String,
+  functions : Array[RuleFunction],
+) -> Result[Transform, String] {
+  let grammar = match standard_grammar(engine, functions) {
+    Ok(grammar) => grammar
+    Err(e) => return Err(bounded("compile: \{e}"))
+  }
+  let node = @mexpr.compile_expr_limited(expr, BUDGET_MAX_NODES) catch {
+    @evaluator.EvalErr(msg) => return Err(bounded("compile: \{msg}"))
+  }
+  let node = match node {
+    Some(node) => node
+    None => return Err("compile: Cannot compile an empty expression")
+  }
+  let program = @evaluator.compile_program(
+    @evaluator.constant_fold(node),
+    grammar,
+  ) catch {
+    @evaluator.EvalErr(msg) => return Err(bounded("compile: \{msg}"))
+  }
+  Ok(Transform::{ source: expr, grammar, program, })
+}
+
+///|
+/// Evaluates a compiled standard-dialect transform against one context.
+/// The Vm program and grammar were compiled at publish time, so the hot
+/// path performs no parsing or bytecode compilation.
+fn eval_standard(t : Transform, ctx : @ast.Value) -> Result[@ast.Value, String] {
+  let value = @evaluator.run_program(
+    t.program,
+    t.grammar,
+    ctx,
+    BUDGET_MAX_DEPTH,
+    BUDGET_MAX_STEPS,
+  ) catch {
+    @evaluator.EvalErr(msg) => return Err(bounded("eval: \{msg}"))
+  }
+  Ok(value)
+}
+
+///|
 pub fn compile_with(
   expr : String,
   functions : Array[RuleFunction],
@@ -148,10 +244,7 @@ pub fn compile_with(
   let _ = engine.check_expr_checked(expr, ctx) catch {
     e => return Err(bounded("static check: \{error_text(e)}"))
   }
-  let compiled = engine.compile(expr) catch {
-    e => return Err(bounded("compile: \{error_text(e)}"))
-  }
-  Ok(Transform::{ source: expr, expr: compiled, })
+  standard_transform(engine, expr, functions)
 }
 
 ///|
@@ -243,8 +336,9 @@ pub fn apply(
     ("timestamp", @ast.NumVal(record.timestamp.to_double())),
     ("headers_count", @ast.NumVal(record.headers.length().to_double())),
   ])
-  let out = t.expr.eval(ctx) catch {
-    e => return Err(bounded("eval: \{error_text(e)}"))
+  let out = match eval_standard(t, ctx) {
+    Ok(out) => out
+    Err(e) => return Err(e)
   }
   match out {
     @ast.StrVal(new_value) =>

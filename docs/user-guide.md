@@ -175,13 +175,13 @@ JSON
 | 字段 | 取值 |
 | :--- | :--- |
 | `spec.source.type` | `file`（配 `path`）· `http`（配 `url`，http/1.1；可选 `interval_ms`：0/缺省 = 一次性 GET，正数 = 按间隔轮询，轮询时不返回 `Exhausted` 而返回 `Quiet`）· `http_api`（JSON API：method/body/token/items/pagination；见上）· `stdin` |
-| `spec.transforms[].expr` | mbel 表达式（可选 `functions`：按名引用函数集） |
+| `spec.transforms[].expr` | mbel standard 方言表达式（支持 `let`、数组/字符串切片、`?:`、顶层 `if {}`；可选 `functions`：按名引用函数集） |
 | `spec.transforms[].operator` | wasm 算子文件路径（配 `config`，原样透传给算子） |
 | `spec.transforms[].pattern` | `{"type":"regex","pattern":"…"}`：内核自带引擎的**匹配过滤器**（可选 `"invert":true` 取反）；模式在 **apply 期编译**，不支持的构造按名拒绝（子集与边界见 `core/regex` 与案例 14） |
 | `spec.sources.<name>` | 可选命名附加源（join 右输入），连接器源 file/http/stdin/mqtt/kafka；传 `sources: {name: {...}}` |
-| `spec.transforms[].type="mbel-record"` | 记录级 mbel：`filter`/`project`/`unnest`/`key`，可选 `functions`；上下文 `payload`/`meta`/`item` |
+| `spec.transforms[].type="mbel-record"` | 记录级 mbel（同一 standard 方言）：`filter`/`project`/`unnest`/`key`，可选 `functions`；上下文 `payload`/`meta`/`item` |
 | `spec.transforms[].type="join"` | 双输入窗口连接：`right`（sources 名）、`how`（inner/left/right/full/cross）、`on`、`window_ms`、可选 `left_time_field`/`right_time_field`/`time_format`/`functions`；输出 `{"left":…,"right":…}` |
-| `spec.transforms[].type="as-of"` | 宿主侧双输入 stream-table 查询：`id`、`table`（`spec.sources` 名）、`probe_key`/`table_key`（mbel）、可选时间字段、`time_format`、`max_versions`、`functions`；输出 `{"probe":…,"table":…\|null,"as_of":…}`；处理时可见性、需 `spec.state.topic`、仅 `pipeline run` |
+| `spec.transforms[].type="as-of"` | 宿主侧双输入 stream-table 查询：`id`、`table`（`spec.sources` 名）、`probe_key`/`table_key`（mbel standard 方言）、可选时间字段、`time_format`、`max_versions`、`functions`；输出 `{"probe":…,"table":…\|null,"as_of":…}`；处理时可见性、需 `spec.state.topic`、仅 `pipeline run` |
 | `spec.dead_letter.topic` | 可选 dead-letter topic；`mbel-record` 的 `on_error:"dead_letter"` 需要它，且必须区别于数据/状态/sink topic |
 | `mbel-record.on_error` | `fail`（缺省，整批失败）或 `dead_letter`（坏记录写 DLQ envelope，好记录继续；`filter=false`/空数组不算错误） |
 | `spec.topic.name` | 主题名（白名单校验，`core/spec::valid_topic_name`） |
@@ -550,10 +550,10 @@ moonflux.exe serve --data-dir d --listen 127.0.0.1:19420 --ws
 
 以下例子都在本机跑过，输出的形状与这里一致（值为一次真实运行的截取）。它们逐级组合前面的能力：表达式 → 函数集 → 算子沙箱 → 分区与消费组 → 集群容错 → 安全拓扑。
 
-> **先过四条表达式的硬边界**（全部实测——踩中任何一条都会在 `apply` 期被拒，而不是等运行期）：
-> 1. **条件表达式的语法取决于位置**。顶层三元 `?:` 只在条件是比较/二元表达式时可用（`value == "x" ? a : b`、`len(value) > 2 ? a : b` ✓）；**条件是函数调用时编译报 `Token ?`**，加一个比较即可（`hasSuffix(value, "a") == true ? a : b` ✓），或把条件逻辑搬进函数体。顶层 `if {}` 不合法（`Token value`）；**函数体里 `?:` 与 `if cond { a } else { b }` 都可用**，条件可以是任意表达式——所以惯例是：条件逻辑写进函数集，顶层只做调用与拼装。
-> 2. **发布期静态检查用探针求值**（`value="a"`、`timestamp` 为数字、`headers_count=0`），表达式必须对**任意字符串**成立。越界访问要自己守卫：`if len(split(line, " ")) > i { ... } else { "" }`，否则越界返回 null、`trim(null)` 被拒。
-> 3. **`get(array, index)` 只认浮点索引**：`get(arr, 0)` 与 `get(arr, int(i))` 都走 fallback 返回 null（mbel 的 parity wart），要用 `i * 1.0` 强制成浮点。
+> **先过四条 standard 方言的边界**（全部实测——踩中前两条的静态错误会在 `apply` 期被拒，其余按记录 fail-closed）：
+> 1. **规则表达式统一按 mbel standard 方言检查与运行**：顶层支持 `let`、数组/字符串切片、`?:` 与 `if cond { a } else { b }`；函数调用只要返回布尔值，就可以直接作条件（`hasSuffix(value, "png") ? … : …` ✓）。语法错误、未知名/未知函数与可静态判定的类型错误在 `apply` 期拒绝；classic 方言不再是规则的求值前端。
+> 2. **发布期静态检查只检查、不求值**（`check_expr_checked`）：JSONPath 缺键、坏日期/坏 base64、`value + 1` 这类只有运行期才知道的错误会发布通过，并在坏记录上 fail-closed。越界访问返回 null，需要时自行守卫：`if len(split(line, " ")) > i { ... } else { "" }`。
+> 3. **切片按字符而非字节**：`[a:b]` 用于数组与字符串；字符串按 Unicode 字符计数（`payload.name[0:2]` 对 `héllo` 得 `hé`），越界自动截断，`from > to` 返回空。`get(array, index)` 的整数与浮点索引都可用。
 > 4. **字符串拼接用 `+`**（`concat` 是数组拼接），**`functions` 引用挂在每个用到它的 transform 上**（不是 spec 全局）。
 
 ### 9.1 日志富化：多级表达式 + 函数集
@@ -625,10 +625,12 @@ INFO ok api | DELETE /api/orders/7 took 95ms
 
 | 写法 | 结果 |
 | :--- | :--- |
-| `decorate(value)` 但 transform 没写 `"functions": "weblog"` | `static check: Jexl Function field is not defined` |
-| 用集合里没有的名字，如 `nosuch(value)` | `function set weblog: ... no such function`（名字与类型都在 apply 期拦） |
-| 函数体含 `now` | 部署期被拒（确定性红线：重放必须同输入同输出） |
-| 顶层写 `hasSuffix(value,"png") ? … : …`（条件是调用） | `compile: Token ?`——改成 `hasSuffix(value,"png") == true ? … : …` 或搬进函数体（见边界 1） |
+| `decorate(value)` 但 transform 没写 `"functions": "weblog"` | `static check: unknown function decorate (1:1)`（apply 期） |
+| 用集合里没有的名字，如 `nosuch(value)` | `static check: unknown function nosuch (1:1)`（apply 期） |
+| 函数体含 `now` | 部署期被拒：`rule asset references the clock builtin 'now'`（确定性红线：重放必须同输入同输出） |
+| 可静态判定的类型错误，如 `upper(1)` | `static check: invalid argument for upper (type int) (1:1)`（apply 期） |
+
+顶层 `if {}` 与三元 `?:` 均可直接使用；函数调用返回布尔值即可作条件，不再需要写成 `== true`。
 
 规则调优**不需要重启**：改 `decorate` 的阈值/前缀 → `function-set create`（revision +1）→ `pipeline apply`（重新绑定）→ 下一个请求就生效；`topology.json` 里记着绑定的 revision，漂移可见。
 

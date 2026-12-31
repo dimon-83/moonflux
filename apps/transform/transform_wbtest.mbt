@@ -154,6 +154,16 @@ test "a custom function resolves in the static check and at runtime" {
 }
 
 ///|
+test "a user function can shadow a builtin in the evaluator grammar" {
+  let t = match
+    compile_with("upper(value)", [userfn("upper", ["x"], "lower(x)")]) {
+    Ok(t) => t
+    Err(e) => abort("compile_with: \{e}")
+  }
+  assert_eq(value_of(must_apply(t, rec("HELLO"))), "hello")
+}
+
+///|
 test "an unknown function still fails the static check" {
   assert_true(compile_with("no_such_fn(value)", []) is Err(_))
   // a name that is not in the registered set is equally unknown
@@ -217,15 +227,49 @@ test "data-driven recursion fails closed at runtime" {
 }
 
 ///|
-test "the compiled surface takes ternaries; if-blocks belong in bodies" {
+test "the compiled surface takes ternaries and top-level if-blocks" {
   let fns = [userfn("yes", ["x"], "x == \"a\" ? \"hit\" : \"miss\"")]
   assert_true(compile_with("value == \"a\" ? \"yes\" : \"no\"", []) is Ok(_))
   assert_true(compile_with("yes(value)", fns) is Ok(_))
-  // top-level if-blocks are a check-engine construct only: the Vm
-  // compile stage rejects them (observed), so they never reach service
-  assert_true(
-    compile_with("if value == \"a\" { \"yes\" } else { \"no\" }", []) is Err(_),
-  )
+  // The runtime uses the same standard front end as the publish-time
+  // check, so standard syntax such as a top-level if-block now works.
+  let t = match
+    compile_with("if value == \"a\" { \"yes\" } else { \"no\" }", []) {
+    Ok(t) => t
+    Err(e) => abort("compile_with: \{e}")
+  }
+  assert_eq(value_of(must_apply(t, rec("a"))), "yes")
+  assert_eq(value_of(must_apply(t, rec("b"))), "no")
+}
+
+///|
+test "standard dialect: let bindings, slices and user functions evaluate per record" {
+  // Both constructs were rejected by the old classic runtime front end:
+  // `let` failed to parse and `[a:b]` had no classic spelling.
+  let t = match compile("let body = value[1:4]; upper(body)") {
+    Ok(t) => t
+    Err(e) => abort("compile: \{e}")
+  }
+  assert_eq(value_of(must_apply(t, rec("hello"))), "ELL")
+  // let bindings work with a registered function set too
+  let fns = [userfn("clip", ["s"], "let head = s[0:2]; head")]
+  let t2 = match compile_with("let p = clip(value); upper(p)", fns) {
+    Ok(t) => t
+    Err(e) => abort("compile_with: \{e}")
+  }
+  assert_eq(value_of(must_apply(t2, rec("hello"))), "HE")
+  // standard pipes and aggregates dispatch through the same evaluator
+  // grammar that the publish-time compile mirrored
+  let t3 = match compile("value | upper()") {
+    Ok(t) => t
+    Err(e) => abort("compile pipe: \{e}")
+  }
+  assert_eq(value_of(must_apply(t3, rec("hello"))), "HELLO")
+  let t4 = match compile("string(sum([1, 2, 3]))") {
+    Ok(t) => t
+    Err(e) => abort("compile aggregate: \{e}")
+  }
+  assert_eq(value_of(must_apply(t4, rec("x"))), "6")
 }
 
 ///|

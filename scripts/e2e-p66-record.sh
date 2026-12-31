@@ -10,7 +10,9 @@
 #      project sees `item`, key is evaluated per output row; an empty array
 #      emits no row
 #   4. function set: a record expression resolves the set's user function
-#   5. rejections: an empty node and `item` without unnest fail at publish;
+#   5. standard dialect: filter/project/key use let bindings, array and
+#      string slices, and top-level if-expressions at runtime
+#   6. rejections: an empty node and `item` without unnest fail at publish;
 #      a non-boolean filter fails at run time with the reason and no output
 set -uo pipefail
 
@@ -34,18 +36,19 @@ cat > "$WORK/in.jsonl" <<'EOF'
 {"status":"paid","id":"o3","amount":7,"ts":"2024-01-03","items":[]}
 EOF
 
-# write_spec <out> <name> <transform json> <sink json> [topic-suffix]
+# write_spec <out> <name> <transform json> <sink json> [input-file]
 write_spec() {
   local out="$1" name="$2" transform="$3" sink="$4"
-  python3 - "$out" "$name" "$transform" "$sink" "$WORK" <<'PY'
+  local input="${5:-$WORK/in.jsonl}"
+  python3 - "$out" "$name" "$transform" "$sink" "$input" <<'PY'
 import json, sys
-out, name, transform, sink, work = sys.argv[1:]
+out, name, transform, sink, input_path = sys.argv[1:]
 spec = {
     "apiVersion": "moonflux.io/v1alpha1",
     "kind": "Pipeline",
     "metadata": {"name": name},
     "spec": {
-        "source": {"type": "file", "path": work + "/in.jsonl"},
+        "source": {"type": "file", "path": input_path},
         "topic": {"name": name + "-events"},
         "transforms": [json.loads(transform)],
         "sink": json.loads(sink),
@@ -132,31 +135,55 @@ assert rows == [{"label": "O1!"}, {"label": "O3!"}], rows
 PY
 pass "4. record expression resolved the textkit set's shout() and projected its output"
 
-# ---- 5. publish-time and run-time rejections ----
+# ---- 5. standard-dialect record expressions ----
+cat > "$WORK/std.jsonl" <<'EOF'
+{"status":"paid","id":"o1","price":5,"arr":[10,20,30,40],"name":"héllo"}
+{"status":"paid","id":"o3","price":7,"arr":[5,6,7,8],"name":"wörld"}
+EOF
+T5='{"type":"mbel-record","filter":"let p = payload.price; p > 0","project":{"doubled":"let x = payload.price; x * 2","arr":"payload.arr[1:3]","name":"payload.name[0:2]","pos":"if payload.price > 0 { \"yes\" } else { \"no\" }"},"key":"let k = payload.id; k + \":std\""}'
+write_spec "$WORK/std.json" "p66-std" "$T5" '{"type":"topic","name":"p66-std-out"}' "$WORK/std.jsonl"
+"$EXE" pipeline run --data-dir "$WORK/d5std" --spec "$WORK/std.json" > "$WORK/std.run" 2> "$WORK/std.err" ||
+  { tail -5 "$WORK/std.err" >&2; fail "5: standard-dialect pipeline failed (the classic runtime still rejects let/slices)"; }
+"$EXE" consume --data-dir "$WORK/d5std" --topic p66-std-out --from 0 > "$WORK/std.out" 2> "$WORK/std.consume.err" ||
+  { tail -5 "$WORK/std.consume.err" >&2; fail "5: consume failed"; }
+python3 - "$WORK/std.out" <<'PY' || fail "5: standard-dialect results are wrong"
+import json, sys
+rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+keys = [r[2] for r in rows]
+vals = [json.loads(r[3]) for r in rows]
+assert keys == ["o1:std", "o3:std"], f"keys {keys!r}"
+assert vals == [
+    {"doubled": 10, "arr": [20, 30], "name": "hé", "pos": "yes"},
+    {"doubled": 14, "arr": [6, 7], "name": "wö", "pos": "yes"},
+], vals
+PY
+pass "5. standard let bindings, array/string slices and top-level if-expressions ran in filter, project and key"
+
+# ---- 6. publish-time and run-time rejections ----
 T5='{"type":"mbel-record"}'
 write_spec "$WORK/empty.json" "p66-empty" "$T5" '{"type":"stdout"}'
-if "$EXE" pipeline run --data-dir "$WORK/d5" --spec "$WORK/empty.json" > "$WORK/empty.out" 2> "$WORK/empty.err"; then
-  fail "5: empty mbel-record accepted"
+if "$EXE" pipeline run --data-dir "$WORK/d6" --spec "$WORK/empty.json" > "$WORK/empty.out" 2> "$WORK/empty.err"; then
+  fail "6: empty mbel-record accepted"
 fi
 grep -q "at least one of filter, project, unnest or key" "$WORK/empty.err" ||
-  { tail -5 "$WORK/empty.err" >&2; fail "5: empty-node refusal lacks its reason"; }
+  { tail -5 "$WORK/empty.err" >&2; fail "6: empty-node refusal lacks its reason"; }
 
 T6='{"type":"mbel-record","project":{"sku":"item.sku"}}'
 write_spec "$WORK/no-unnest.json" "p66-no-unnest" "$T6" '{"type":"stdout"}'
-if "$EXE" pipeline run --data-dir "$WORK/d5" --spec "$WORK/no-unnest.json" > "$WORK/no-unnest.out" 2> "$WORK/no-unnest.err"; then
-  fail "5: item without unnest was accepted"
+if "$EXE" pipeline run --data-dir "$WORK/d6" --spec "$WORK/no-unnest.json" > "$WORK/no-unnest.out" 2> "$WORK/no-unnest.err"; then
+  fail "6: item without unnest was accepted"
 fi
 grep -q "item is only available when unnest" "$WORK/no-unnest.err" ||
-  { tail -5 "$WORK/no-unnest.err" >&2; fail "5: item-without-unnest refusal lacks its reason"; }
+  { tail -5 "$WORK/no-unnest.err" >&2; fail "6: item-without-unnest refusal lacks its reason"; }
 
 T7='{"type":"mbel-record","filter":"payload.amount"}'
 write_spec "$WORK/nonbool.json" "p66-nonbool" "$T7" '{"type":"stdout"}'
-if "$EXE" pipeline run --data-dir "$WORK/d5" --spec "$WORK/nonbool.json" > "$WORK/nonbool.out" 2> "$WORK/nonbool.err"; then
-  fail "5: non-boolean filter was accepted"
+if "$EXE" pipeline run --data-dir "$WORK/d6" --spec "$WORK/nonbool.json" > "$WORK/nonbool.out" 2> "$WORK/nonbool.err"; then
+  fail "6: non-boolean filter was accepted"
 fi
 grep -q "filter must evaluate to a boolean" "$WORK/nonbool.err" ||
-  { tail -5 "$WORK/nonbool.err" >&2; fail "5: non-boolean refusal lacks its reason"; }
-[ ! -s "$WORK/nonbool.out" ] || fail "5: failing record batch still emitted output"
-pass "5. empty node and item-without-unnest fail at publish; non-boolean filter fails at run time with no output"
+  { tail -5 "$WORK/nonbool.err" >&2; fail "6: non-boolean refusal lacks its reason"; }
+[ ! -s "$WORK/nonbool.out" ] || fail "6: failing record batch still emitted output"
+pass "6. empty node and item-without-unnest fail at publish; non-boolean filter fails at run time with no output"
 
 echo "E2E-P66-RECORD: $PASS passed"

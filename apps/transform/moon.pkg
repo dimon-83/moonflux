@@ -6,6 +6,7 @@ import {
   "dimon-83/mbel/builtin" @mbel_builtin,
   "dimon-83/mbel/engine" @mengine,
   "dimon-83/mbel/evaluator",
+  "dimon-83/mbel/expr" @mexpr,
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
   "dimon-83/moonflux/apps/operator-sdk" @sdk,

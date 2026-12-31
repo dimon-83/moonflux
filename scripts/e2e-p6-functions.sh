@@ -146,21 +146,23 @@ grep -q "rejected" "$WORK/outside.out" || fail "out-of-set rejection lacks the r
 pass "a function outside the referenced set is rejected at apply"
 
 # ------------------------------------------------------------- surface
-# the expression surface the compiled form accepts: a ternary is the
-# conditional (measured — a top-level `if {}` block is a check-engine
-# construct the compile stage rejects, ticket 36 §评估校核), so both
-# halves are pinned here rather than left to folklore
+# the expression surface the compiled form accepts: the publish-time
+# check and the runtime share the standard dialect, so both a ternary
+# and a top-level `if {}` expression compile and execute
 write_spec "$WORK/spec-ternary.json" 'value == "orange" ? "yes" : "no"' ''
 "$EXE" pipeline apply -f "$WORK/spec-ternary.json" --data-dir "$DATA" > /dev/null \
   || fail "a ternary expression should compile"
 write_spec "$WORK/spec-ifblock.json" \
   'if value == "orange" { "yes" } else { "no" }' ''
-if "$EXE" pipeline apply -f "$WORK/spec-ifblock.json" --data-dir "$DATA" \
-    > "$WORK/ifblock.out" 2>&1; then
-  fail "a top-level if-block should be rejected at apply"
-fi
-grep -q "rejected" "$WORK/ifblock.out" || fail "if-block rejection lacks the reason"
-pass "the compiled expression surface takes ternaries, not top-level if-blocks"
+"$EXE" pipeline apply -f "$WORK/spec-ifblock.json" --data-dir "$DATA" \
+  > "$WORK/ifblock.out" 2>&1 || fail "a top-level if-block should compile"
+"$EXE" pipeline run --spec "$WORK/spec-ifblock.json" --data-dir "$WORK/run-if" \
+  | awk -F'\t' '{print $1}' > "$WORK/ifblock.run" \
+  || fail "the top-level if-block failed at run time"
+printf 'yes\nno\n' > "$WORK/ifblock.expect"
+diff -u "$WORK/ifblock.expect" "$WORK/ifblock.run" \
+  || fail "top-level if-block output is wrong"
+pass "the compiled expression surface takes ternaries and top-level if-blocks"
 
 # ---------------------------------------------------------------- (2)
 # the good spec: the expression calls the custom function, and the

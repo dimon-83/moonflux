@@ -93,10 +93,10 @@ fn compile_join_key(
   let _ = engine.check_expr_checked(expr, ctx) catch {
     e => return Err("\{label}: static check: \{bounded(error_text(e))}")
   }
-  let compiled = engine.compile(expr) catch {
-    e => return Err("\{label}: compile: \{bounded(error_text(e))}")
+  match standard_transform(engine, expr, functions) {
+    Ok(t) => Ok(t)
+    Err(e) => Err("\{label}: \{e}")
   }
-  Ok(Transform::{ source: expr, expr: compiled, })
 }
 
 ///|
@@ -200,10 +200,10 @@ pub fn compile_join(
       let _ = engine.check_expr_checked(expr, ctx) catch {
         e => return Err("on: static check: \{bounded(error_text(e))}")
       }
-      let compiled = engine.compile(expr) catch {
-        e => return Err("on: compile: \{bounded(error_text(e))}")
+      match standard_transform(engine, expr, functions) {
+        Ok(t) => Some(t)
+        Err(e) => return Err("on: \{e}")
       }
-      Some(Transform::{ source: expr, expr: compiled, })
     }
   }
   let left_key_t = match left_key {
@@ -294,10 +294,7 @@ fn join_row(
     Some(expr) => {
       let ctx = record_context(payload, None)
       let side_label = if is_left { "left" } else { "right" }
-      match
-        (Ok(expr.expr.eval(ctx)) catch {
-          e => Err(bounded("eval: \{error_text(e)}"))
-        }) {
+      match eval_standard(expr, ctx) {
         Ok(@ast.StrVal(s)) => s
         Ok(other) =>
           return Err(
@@ -323,10 +320,7 @@ fn join_eval_on(
         ("left", join_side_context(left.payload, left.record)),
         ("right", join_side_context(right.payload, right.record)),
       ])
-      match
-        (Ok(expr.expr.eval(ctx)) catch {
-          e => Err(bounded("eval: \{error_text(e)}"))
-        }) {
+      match eval_standard(expr, ctx) {
         Ok(@ast.BoolVal(true)) => Ok(true)
         Ok(@ast.BoolVal(false)) => Ok(false)
         Ok(other) =>

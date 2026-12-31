@@ -167,6 +167,38 @@ test "as-of boundaries and multiple versions select the latest <= probe time" {
 }
 
 ///|
+test "as-of: standard let, slice and if expressions work in keys" {
+  let t = match
+    compile_asof(
+      "sliced",
+      "prices",
+      "let k = payload.k; k[0:2]",
+      "let k = payload.k; if k != \"\" { k[0:2] } else { k }",
+      Some("t"),
+      Some("t"),
+      "epoch_ms",
+      8,
+      [],
+      "",
+    ) {
+    Ok(t) => t
+    Err(e) => abort("compile_asof: \{e}")
+  }
+  let rows = asof_round(
+    t,
+    new_asof_state(),
+    ["{\"k\":\"aa-2\",\"t\":200}", "{\"k\":\"bb-2\",\"t\":200}"],
+    ["{\"k\":\"aa-1\",\"t\":100,\"price\":10}"],
+  )
+  assert_eq(rows.length(), 2)
+  assert_eq(asof_str(rows[0], "status"), "matched")
+  assert_eq(asof_str(rows[0], "key"), "aa")
+  assert_eq(asof_table_num(rows[0], "price"), 10L)
+  assert_eq(asof_str(rows[1], "status"), "no_version")
+  assert_eq(asof_str(rows[1], "key"), "bb")
+}
+
+///|
 test "as-of no match and future-only are distinct and emit null" {
   let t = asof_make(8)
   let st = new_asof_state()
