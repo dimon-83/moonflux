@@ -209,7 +209,7 @@
 - source 处理握手、掩码帧、ping→pong、分片和 close；每个 text/binary 消息一条 record；`send` 只有一条 text 初始消息；源 retryable、无自动重连循环。sink 每条 record 一条消息，`frame:"binary"`（默认）或 `"text"`（整批 UTF-8 预校验）；sink 不消费服务端帧/ping。
 - `wss://` 必须显式 `ca`（无系统信任库）；握手头（Host/Upgrade/Connection/Sec-WebSocket-*）由 connector 管理，用户 headers 不得覆盖；URL 不内嵌凭据。
 - **入站 WebSocket 接收器 `ws-server`（决策 259）已实现**：外部 WS 客户端连入、共享密钥认证、掩码帧/text-binary/分片/ping-pong、`X-Moonflux-Key` 连接级 key、可选 `--ack`，经 `webhook_append` 写本地或集群 topic；它是明文 WS 桥（无 TLS termination/mTLS），不是 `serve --ws` 的 MFS gateway。没有 sender 去重/持久队列、per-message key、消息批/JSON 拆条、metrics。
-- **WebSocket 服务端推送/订阅 sink 仍未实现**；没有 subprotocol/扩展、FlowSpec/编辑器暴露；调度任务拒绝 ws source/extra source。
+- **WebSocket 服务端推送/订阅 `ws-push`（决策 261）已实现**：独立命令 `ws-push --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /ws] [--from end|beginning|offset:N] [--frame binary|text]`；外部客户端经共享密钥握手后订阅一个 topic，服务端把每条 record value 推成 WS 消息；本地不缓存 follower 读、集群经 SC/leader fetch；每连接非阻塞 outbox（1MiB 高水位暂停、8MiB 或 5s 无进展断开）；最多 64 连接。**边界**：实时共享游标 fanout，不是持久 connector/PipelineSpec sink；无 ack/per-subscriber 游标/resume/redelivery/持久队列，新连接从当前游标加入，无订阅者时游标不前进；明文 WS、无 TLS termination/mTLS、无 subprotocol/扩展、FlowSpec/编辑器/metrics/逐订阅者授权；集群运行中 fetch 失败退出、不自动换 leader；`ws-server` 自身仍只有入站接收模式。
 
 **架构级语义边界（决策 260；开工前先读）**
 

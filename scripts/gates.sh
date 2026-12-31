@@ -611,6 +611,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p171-ws-server.sh" scripts/e2e-p171-ws-server.sh
   # Architecture-semantics contract guard: no EOS, no leader epoch, no generic DAG
   step "e2e-p172-architecture-semantics.sh" scripts/e2e-p172-architecture-semantics.sh
+  # WebSocket server-push subscription server (ws-push)
+  step "e2e-p173-ws-push.sh" scripts/e2e-p173-ws-push.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

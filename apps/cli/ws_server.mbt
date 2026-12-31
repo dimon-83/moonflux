@@ -27,6 +27,11 @@ priv struct WsServerConfig {
   secret : String
   ack : Bool
   bridge : WebhookConfig
+  /// True for the server-push subscription role: records flow from a topic
+  /// to subscribed clients, and inbound data frames are refused.
+  push : Bool
+  /// Sink frame type for push mode: "binary" (default) or "text".
+  frame : String
 }
 
 ///|
@@ -38,6 +43,10 @@ priv struct WsServerConn {
   mut key : Bytes
   mut frag_opcode : Int32
   mut frag_data : Bytes
+  /// Nonblocking data-path outbox. Push mode queues frames here so one slow
+  /// subscriber cannot block the event loop; receive mode leaves it empty.
+  mut outbox : Bytes
+  mut outbox_progress_ms : Int64
 }
 
 ///|
@@ -242,7 +251,12 @@ fn ws_server_try_frames(cfg : WsServerConfig, conn : WsServerConn) -> Unit {
         return
       }
       WS_TEXT | WS_BINARY =>
-        if conn.frag_opcode != 0 {
+        if cfg.push {
+          ws_server_protocol_close(
+            conn, 1008, "ws-push is a subscription; it does not accept data frames",
+          )
+          return
+        } else if conn.frag_opcode != 0 {
           ws_server_protocol_close(
             conn, 1002, "new data frame while fragmented message is open",
           )
@@ -254,7 +268,12 @@ fn ws_server_try_frames(cfg : WsServerConfig, conn : WsServerConn) -> Unit {
           conn.frag_data = payload
         }
       WS_CONTINUATION =>
-        if conn.frag_opcode == 0 {
+        if cfg.push {
+          ws_server_protocol_close(
+            conn, 1008, "ws-push is a subscription; it does not accept data frames",
+          )
+          return
+        } else if conn.frag_opcode == 0 {
           ws_server_protocol_close(
             conn, 1002, "continuation without fragmented message",
           )
@@ -447,13 +466,23 @@ fn cmd_ws_server(argv : Array[String]) -> Unit {
     secret,
     link: peer_link(flags),
   }
-  let cfg = WsServerConfig::{ path, secret, ack, bridge, }
+  let cfg = WsServerConfig::{
+    path,
+    secret,
+    ack,
+    bridge,
+    push: false,
+    frame: "",
+  }
   let destination = match bridge.control {
     Some(sc) => "cluster topic \{bridge.topic} via \{sc}"
     None => "local topic \{bridge.topic} under \{bridge.data_dir}"
   }
   note(
     "ws-server listening on ws://\{host}:\{port}\{path} -> \{destination}; authenticate with Authorization: Bearer <secret> (or X-Webhook-Secret); X-Moonflux-Key names each record's key",
+  )
+  warn(
+    "ws-server: plaintext WebSocket with shared-secret auth; put TLS in front of it before exposing it beyond a trusted network\n",
   )
   let mut conns : Array[WsServerConn] = []
   let chunk : FixedArray[Byte] = FixedArray::make(65536, b'\x00')
@@ -493,6 +522,8 @@ fn cmd_ws_server(argv : Array[String]) -> Unit {
                 key: b"",
                 frag_opcode: 0,
                 frag_data: b"",
+                outbox: b"",
+                outbox_progress_ms: 0L,
               })
             }
           Err(_) => ()

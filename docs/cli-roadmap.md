@@ -388,6 +388,10 @@
 
 - `pipeline plan` 新增 `semantics:` 行：`delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=N; sinks=N; outbox=on|off`。这是现状声明，不是开关；`spec`/`delivery` 中的 `exactly_once`/`transactions`/`leader_epoch`/`nodes`/`edges`/`branches` 仍按 unknown-field 拒绝。门禁 `scripts/e2e-p172-architecture-semantics.sh` 3 腿；设计稿 [`architecture-semantics.md`](architecture-semantics.md)。EOS/事务、leader epoch、通用 DAG 均未实现。README 决策 260。
 
+#### 3.3.48 落地回填（2026-12-31，WebSocket 服务端推送/订阅 ws-push）
+
+- 新增命令 `ws-push --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /ws] [--from end|beginning|offset:N] [--frame binary|text]`：共享密钥认证；外部 WS 客户端订阅一个 topic，服务端推每条记录的 value；本地 `open_topic_log_shared` follower 读、集群经 SC/leader fetch；每连接非阻塞 outbox（1MiB 高水位暂停、8MiB/5s 无进展断开）；最多 64 连接。门禁 `scripts/e2e-p173-ws-push.sh` 6 腿。**边界**：实时共享游标 fanout，无 ack/per-subscriber 游标/resume/持久队列；不是 PipelineSpec sink，也不是 `serve --ws`；明文 WS、无 TCP TLS termination。README 决策 261。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

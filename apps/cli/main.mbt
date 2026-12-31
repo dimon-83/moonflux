@@ -120,6 +120,9 @@ fn usage() -> Unit {
   println(
     "  ws-server --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /ws] [--ack]",
   )
+  println(
+    "  ws-push   --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /ws] [--from end|beginning|offset:N] [--frame binary|text]",
+  )
   println("  group    list|describe|commit --remote host:port ...")
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
@@ -281,6 +284,7 @@ fn main {
     text == "gateway" ||
     text == "webhook" ||
     text == "ws-server" ||
+    text == "ws-push" ||
     text == "cluster" ||
     text == "topic" ||
     text == "state" ||
@@ -326,6 +330,7 @@ fn main {
     "gateway" => cmd_gateway(rest)
     "webhook" => cmd_webhook(rest)
     "ws-server" => cmd_ws_server(rest)
+    "ws-push" => cmd_ws_push(rest)
     "cluster" => cmd_cluster(rest)
     "topic" => cmd_topic(rest)
     "state" => cmd_state(rest)
