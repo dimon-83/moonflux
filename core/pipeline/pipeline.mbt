@@ -146,6 +146,11 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
           "mbel",
           "join: how=\{spec.how} right=\{spec.right} window_ms=\{spec.window_ms} on=\{match spec.on { Some(e) => e; None => "-" }}",
         )
+      AsOfTransform(spec) =>
+        (
+          "mbel",
+          "as-of: id=\{spec.id} table=\{spec.table} probe_key=\{spec.probe_key} table_key=\{spec.table_key} max_versions=\{spec.max_versions} time_format=\{spec.time_format}",
+        )
     }
     processes.push(Process::{
       name: "transform-\{i}",

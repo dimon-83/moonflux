@@ -384,6 +384,120 @@ test "join rejects a missing right source, bad how and missing on" {
 }
 
 ///|
+test "as-of parses with defaults and a declared table source" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"probes.jsonl\"},\"sources\":{\"prices\":{\"type\":\"file\",\"path\":\"prices.jsonl\"}},\"transforms\":[{\"type\":\"as-of\",\"id\":\"price_at_event\",\"table\":\"prices\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\"}],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"asof-state\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Ok(spec) => {
+      assert_eq(spec.sources.length(), 1)
+      match spec.transforms[0] {
+        AsOfTransform(a) => {
+          assert_eq(a.id, "price_at_event")
+          assert_eq(a.table, "prices")
+          assert_eq(a.probe_key, "payload.symbol")
+          assert_eq(a.table_key, "payload.symbol")
+          assert_eq(a.probe_time_field, None)
+          assert_eq(a.table_time_field, None)
+          assert_eq(a.time_format, "epoch_ms")
+          assert_eq(a.max_versions, 8)
+          assert_eq(a.functions, "")
+        }
+        _ => abort("expected AsOfTransform")
+      }
+    }
+    Err(errors) => abort("as-of spec rejected: \{errors}")
+  }
+}
+
+///|
+test "as-of parses explicit time fields, format, retention and functions" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"probes.jsonl\"},\"sources\":{\"prices\":{\"type\":\"file\",\"path\":\"prices.jsonl\"}},\"transforms\":[{\"type\":\"as-of\",\"id\":\"price_at_event\",\"table\":\"prices\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\",\"probe_time_field\":\"event_ms\",\"table_time_field\":\"effective_ms\",\"time_format\":\"iso8601\",\"max_versions\":3,\"functions\":\"fx\"}],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"asof-state\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Ok(spec) =>
+      match spec.transforms[0] {
+        AsOfTransform(a) => {
+          assert_eq(a.probe_time_field, Some("event_ms"))
+          assert_eq(a.table_time_field, Some("effective_ms"))
+          assert_eq(a.time_format, "iso8601")
+          assert_eq(a.max_versions, 3)
+          assert_eq(a.functions, "fx")
+        }
+        _ => abort("expected AsOfTransform")
+      }
+    Err(errors) => abort("as-of spec rejected: \{errors}")
+  }
+}
+
+///|
+test "as-of rejects bad ids, duplicate ids, undeclared tables and bad values" {
+  let base = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"probes.jsonl\"},\"sources\":{\"prices\":{\"type\":\"file\",\"path\":\"prices.jsonl\"}},\"transforms\":[%s],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"asof-state\"},\"sink\":{\"type\":\"stdout\"}}}"
+  let good = "{\"type\":\"as-of\",\"id\":\"p1\",\"table\":\"prices\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\"}"
+  let bad_id = "{\"type\":\"as-of\",\"id\":\"bad/id\",\"table\":\"prices\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\"}"
+  let bad_table = "{\"type\":\"as-of\",\"id\":\"p1\",\"table\":\"nope\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\"}"
+  let bad_versions = "{\"type\":\"as-of\",\"id\":\"p1\",\"table\":\"prices\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\",\"max_versions\":0}"
+  let bad_format = "{\"type\":\"as-of\",\"id\":\"p1\",\"table\":\"prices\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\",\"time_format\":\"seconds\"}"
+  let bad_field = "{\"type\":\"as-of\",\"id\":\"p1\",\"table\":\"prices\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\",\"bogus\":1}"
+  let foreign_field = "{\"type\":\"as-of\",\"id\":\"p1\",\"table\":\"prices\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\",\"how\":\"inner\"}"
+  match parse_spec(base.replace(old="%s", new=bad_id)) {
+    Err(errors) =>
+      assert_true(errors.iter().any(fn(e) { e.message.contains("1..64") }))
+    Ok(_) => abort("bad as-of id accepted")
+  }
+  match parse_spec(base.replace(old="%s", new=bad_table)) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) { e.message.contains("not declared in spec.sources") }),
+      )
+    Ok(_) => abort("undeclared as-of table accepted")
+  }
+  match parse_spec(base.replace(old="%s", new=bad_versions)) {
+    Err(errors) =>
+      assert_true(errors.iter().any(fn(e) { e.message.contains("1 and 1024") }))
+    Ok(_) => abort("bad max_versions accepted")
+  }
+  match parse_spec(base.replace(old="%s", new=bad_format)) {
+    Err(errors) =>
+      assert_true(
+        errors.iter().any(fn(e) { e.message.contains("epoch_ms or iso8601") }),
+      )
+    Ok(_) => abort("bad as-of time_format accepted")
+  }
+  match parse_spec(base.replace(old="%s", new=bad_field)) {
+    Err(errors) => assert_eq(errors[0].code, "unknown-field")
+    Ok(_) => abort("unknown as-of field accepted")
+  }
+  match parse_spec(base.replace(old="%s", new=foreign_field)) {
+    Err(errors) => assert_eq(errors[0].code, "unknown-field")
+    Ok(_) => abort("a join field on an as-of node was accepted")
+  }
+  let two = good + "," + good
+  match parse_spec(base.replace(old="%s", new=two)) {
+    Err(errors) =>
+      assert_true(
+        errors.iter().any(fn(e) { e.message.contains("duplicate as-of id") }),
+      )
+    Ok(_) => abort("duplicate as-of id accepted")
+  }
+}
+
+///|
+test "as-of requires a state topic" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"probes.jsonl\"},\"sources\":{\"prices\":{\"type\":\"file\",\"path\":\"prices.jsonl\"}},\"transforms\":[{\"type\":\"as-of\",\"id\":\"p1\",\"table\":\"prices\",\"probe_key\":\"payload.symbol\",\"table_key\":\"payload.symbol\"}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) {
+          e.message.contains("as-of transforms require a state topic")
+        }),
+      )
+    Ok(_) => abort("as-of without state topic accepted")
+  }
+}
+
+///|
 test "extra topic and group sources are allowed as join inputs" {
   let topic_text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"left.jsonl\"},\"sources\":{\"rights\":{\"type\":\"topic\",\"name\":\"t2\"}},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"inner\",\"on\":\"true\",\"window_ms\":1000}],\"topic\":{\"name\":\"t\"},\"state\":{\"topic\":\"join-state\"},\"sink\":{\"type\":\"stdout\"}}}"
   match parse_spec(topic_text) {

@@ -1767,6 +1767,39 @@ fn load_join_states(
 }
 
 ///|
+fn load_asof_states(
+  chain : Array[CompiledNode],
+  state : StateContext?,
+  pipeline : String,
+) -> Result[Unit, String] {
+  match state {
+    None => {
+      for node in chain {
+        if node is AsOf(_, _) {
+          return Err(
+            "as-of transforms require a state topic so retained table versions survive a run boundary",
+          )
+        }
+      }
+      Ok(())
+    }
+    Some(ctx) => {
+      for node in chain {
+        if node is AsOf(at, ast) {
+          let prefix = @transform.asof_state_prefix(pipeline, at.id)
+          let entries = ctx.entries_with_prefix(prefix)
+          match @transform.asof_restore(at, ast, pipeline, entries) {
+            Ok(_) => ()
+            Err(e) => return Err("as-of state: \{e}")
+          }
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+///|
 fn write_dead_letters(
   data_dir : String,
   topic : String,
@@ -3451,6 +3484,10 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       }
   }
   match load_join_states(chain, state, applied.pipeline) {
+    Ok(_) => ()
+    Err(e) => fail(e)
+  }
+  match load_asof_states(chain, state, applied.pipeline) {
     Ok(_) => ()
     Err(e) => fail(e)
   }

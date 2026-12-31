@@ -628,6 +628,8 @@ if [ "$MODE" != "fast" ]; then
   # prebuilt release path: package with libwasmtime, serve it locally, and
   # install with the one-line installer (no MoonBit toolchain involved)
   step "e2e-p180-prebuilt-release-install.sh" scripts/e2e-p180-prebuilt-release-install.sh
+  # As-of stream-table transform (built-in two-input transform)
+  step "e2e-p181-asof.sh" scripts/e2e-p181-asof.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

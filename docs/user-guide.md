@@ -181,10 +181,13 @@ JSON
 | `spec.sources.<name>` | 可选命名附加源（join 右输入），连接器源 file/http/stdin/mqtt/kafka；传 `sources: {name: {...}}` |
 | `spec.transforms[].type="mbel-record"` | 记录级 mbel：`filter`/`project`/`unnest`/`key`，可选 `functions`；上下文 `payload`/`meta`/`item` |
 | `spec.transforms[].type="join"` | 双输入窗口连接：`right`（sources 名）、`how`（inner/left/right/full/cross）、`on`、`window_ms`、可选 `left_time_field`/`right_time_field`/`time_format`/`functions`；输出 `{"left":…,"right":…}` |
+| `spec.transforms[].type="as-of"` | 宿主侧双输入 stream-table 查询：`id`、`table`（`spec.sources` 名）、`probe_key`/`table_key`（mbel）、可选时间字段、`time_format`、`max_versions`、`functions`；输出 `{"probe":…,"table":…\|null,"as_of":…}`；处理时可见性、需 `spec.state.topic`、仅 `pipeline run` |
 | `spec.dead_letter.topic` | 可选 dead-letter topic；`mbel-record` 的 `on_error:"dead_letter"` 需要它，且必须区别于数据/状态/sink topic |
 | `mbel-record.on_error` | `fail`（缺省，整批失败）或 `dead_letter`（坏记录写 DLQ envelope，好记录继续；`filter=false`/空数组不算错误） |
 | `spec.topic.name` | 主题名（白名单校验，`core/spec::valid_topic_name`） |
 | `spec.sink.type` | `stdout` · `file`（配 `path`，按行追加 value）· `http`（配 `url`；HTTP sink 可选 `breaker_failures` + `breaker_cooldown_ms`，两者必须同时给且为正整数，缺省关闭） |
+
+**as-of / stream-table（决策 275）**：`spec.transforms` 新增 `type:"as-of"` 的宿主侧双输入查询。`table` 指向 `spec.sources` 中的表流，`probe_key`/`table_key` 给出 mbel key 表达式；`max_versions` 保留最近 N 个不同有效时间版本，截断用 `too_old` 显式报告。每轮先吸收表更新再按当前顺序评估 probe；每条 probe 输出 `{"probe":…,"table":row|null,"as_of":{"matched":…,"status":"matched"|"no_version"|"future_only"|"too_old",…}}`，保留 probe 的 key/timestamp/headers。可见性是**处理时**、轮次敏感：晚到的表更正只影响后续 probe，不回溯改写；需要 `spec.state.topic`，仅 `pipeline run`，FlowSpec/编辑器暂未暴露，不是 exactly-once。完整边界见 [`feature-matrix.md`](feature-matrix.md) 与 README 275。
 
 ## 3. 最小集群：1 控制面 + 2 数据节点
 

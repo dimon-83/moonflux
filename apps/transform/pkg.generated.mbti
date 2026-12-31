@@ -6,9 +6,12 @@ import {
   "dimon-83/mbel/engine",
   "dimon-83/moonflux/core/protocol",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
+pub const ASOF_STATE_ROOT : String = "__moonflux_host__/as-of/"
+
 pub const BUDGET_MAX_DEPTH : Int32 = 100
 
 pub const BUDGET_MAX_NODES : Int32 = 10000
@@ -25,9 +28,21 @@ pub fn apply_chain(Array[Transform], @protocol.Record) -> Result[@protocol.Recor
 
 pub fn apply_record(RecordTransform, @protocol.Record) -> Result[Array[@protocol.Record], String]
 
+pub fn asof_collect_updates(AsofTransform, AsofState, String) -> Result[Array[(String, Bytes)], String]
+
+pub fn asof_ingest_table(AsofTransform, AsofState, Array[@protocol.Record]) -> Result[Unit, String]
+
+pub fn asof_lookup_probes(AsofTransform, AsofState, Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
+
+pub fn asof_restore(AsofTransform, AsofState, String, Array[(String, Bytes)]) -> Result[Unit, String]
+
+pub fn asof_state_prefix(String, String) -> String
+
 pub fn check_purity(String) -> Result[Unit, String]
 
 pub fn compile(String) -> Result[Transform, String]
+
+pub fn compile_asof(String, String, String, String, String?, String?, String, Int32, Array[RuleFunction], String) -> Result[AsofTransform, String]
 
 pub fn compile_join(String, String, String?, Int64, String?, String?, String?, String?, String, Array[RuleFunction]) -> Result[JoinTransform, String]
 
@@ -53,6 +68,8 @@ pub fn join_restore(JoinTransform, JoinState, String, Int32, Array[(String, Byte
 
 pub fn join_state_prefix(String, Int32) -> String
 
+pub fn new_asof_state() -> AsofState
+
 pub fn new_join_state() -> JoinState
 
 pub fn record_on_error(RecordTransform) -> String
@@ -62,6 +79,33 @@ pub fn validate_functions(Array[RuleFunction]) -> Result[Unit, String]
 // Errors
 
 // Types and methods
+pub struct AsofKeyState {
+  versions : Array[AsofVersion]
+  mut evicted_min : Int64?
+}
+
+pub struct AsofState {
+  mut rows : Map[String, AsofKeyState]
+  mut dirty_keys : Array[String]
+}
+
+pub struct AsofTransform {
+  id : String
+  table : String
+  probe_key : Transform
+  table_key : Transform
+  probe_time_field : String?
+  table_time_field : String?
+  time_format : String
+  max_versions : Int32
+  signature : String
+}
+
+pub struct AsofVersion {
+  t : Int64
+  row : @json.Json
+}
+
 pub struct JoinBucket {
   mut left : Array[JoinRow]
   mut right : Array[JoinRow]

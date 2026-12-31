@@ -622,5 +622,6 @@ fn transform_function_set(t : @spec.TransformSpec) -> String {
     @spec.CalloutTransform(_callout) => ""
     @spec.RecordTransform(spec) => spec.functions
     @spec.JoinTransform(spec) => spec.functions
+    @spec.AsOfTransform(spec) => spec.functions
   }
 }

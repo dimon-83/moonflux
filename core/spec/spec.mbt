@@ -564,6 +564,12 @@ pub(all) enum TransformSpec {
   /// record stream, the right side is the named extra source. Output payload
   /// is always {"left": <object|null>, "right": <object|null>}.
   JoinTransform(JoinSpec)
+  /// A two-input as-of stream-table lookup: probes are the pipeline's current
+  /// record stream, table updates come from a named extra source. A probe is
+  /// enriched with the latest table row whose effective time is <= its probe
+  /// time. Output payload is always
+  /// {"probe": <object>, "table": <object|null>, "as_of": {...}}.
+  AsOfTransform(AsOfSpec)
 }
 
 ///|
@@ -588,6 +594,31 @@ pub(all) struct JoinSpec {
   /// epoch_ms | iso8601 (for time fields; default epoch_ms).
   time_format : String
   /// Optional function-set name for `on`.
+  functions : String
+}
+
+///|
+/// Configuration of an `as-of` transform. Table updates are the extra source
+/// named by `table`; probes are the primary (left) stream. `probe_time_field`
+/// and `table_time_field` are optional JSON fields; omitted means the protocol
+/// record timestamp. `max_versions` is the retained distinct effective times
+/// per lookup key.
+#derive(Debug, Eq, Show)
+pub(all) struct AsOfSpec {
+  /// Stable state identity, unique among as-of nodes in one pipeline.
+  id : String
+  /// Name of an entry in spec.sources carrying table updates.
+  table : String
+  /// mbel string expressions producing the lookup key for probes/table rows.
+  probe_key : String
+  table_key : String
+  probe_time_field : String?
+  table_time_field : String?
+  /// epoch_ms | iso8601 (for configured time fields; default epoch_ms).
+  time_format : String
+  /// Distinct effective times retained per key (1..1024).
+  max_versions : Int32
+  /// Optional function-set name for the key expressions.
   functions : String
 }
 
@@ -1481,6 +1512,259 @@ fn parse_join_spec(
 }
 
 ///|
+/// The stable as-of state identity. Restricted to a slash-free identifier so
+/// it can be a state-key path component without escaping.
+fn valid_asof_id(text : String) -> Bool {
+  let n = text.length()
+  if n == 0 || n > 64 {
+    return false
+  }
+  for i in 0..<n {
+    let c = text[i]
+    let alnum = (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9')
+    if i == 0 {
+      if !alnum {
+        return false
+      }
+    } else if !(alnum || c == '.' || c == '_' || c == '-') {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Parses one `as-of` transform. Source-reference and duplicate-id checks run
+/// after all transforms are parsed, so a typo or collision is reported at the
+/// transform's own path before the spec can reach a run.
+fn parse_asof_spec(
+  t : Map[String, Json],
+  path : String,
+  errors : Array[SpecError],
+) -> AsOfSpec? {
+  let mut valid = true
+  let id = match t.get("id") {
+    Some(String(s)) =>
+      if valid_asof_id(s) {
+        s
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.id",
+          code: "bad-value",
+          message: "id must be 1..64 chars of [A-Za-z0-9][A-Za-z0-9._-]*",
+        })
+        valid = false
+        ""
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.id",
+        code: "bad-type",
+        message: "id must be a string",
+      })
+      valid = false
+      ""
+    }
+    None => {
+      errors.push(SpecError::{
+        path: "\{path}.id",
+        code: "missing-field",
+        message: "as-of requires id (a stable unique state identity)",
+      })
+      valid = false
+      ""
+    }
+  }
+  let table = match t.get("table") {
+    Some(String(s)) =>
+      if s.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.table",
+          code: "bad-value",
+          message: "table source name must not be empty",
+        })
+        valid = false
+        ""
+      } else {
+        s
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.table",
+        code: "bad-type",
+        message: "table must be a source name string",
+      })
+      valid = false
+      ""
+    }
+    None => {
+      errors.push(SpecError::{
+        path: "\{path}.table",
+        code: "missing-field",
+        message: "as-of requires table (a name in spec.sources)",
+      })
+      valid = false
+      ""
+    }
+  }
+  let required_expr = fn(key : String) -> String {
+    match t.get(key) {
+      Some(String(s)) =>
+        if s.length() == 0 {
+          errors.push(SpecError::{
+            path: "\{path}.\{key}",
+            code: "bad-value",
+            message: "\{key} must not be empty",
+          })
+          valid = false
+          ""
+        } else {
+          s
+        }
+      Some(_) => {
+        errors.push(SpecError::{
+          path: "\{path}.\{key}",
+          code: "bad-type",
+          message: "\{key} must be a string expression",
+        })
+        valid = false
+        ""
+      }
+      None => {
+        errors.push(SpecError::{
+          path: "\{path}.\{key}",
+          code: "missing-field",
+          message: "as-of requires \{key}",
+        })
+        valid = false
+        ""
+      }
+    }
+  }
+  let probe_key = required_expr("probe_key")
+  let table_key = required_expr("table_key")
+  let optional_field = fn(key : String) -> String? {
+    match t.get(key) {
+      None => None
+      Some(String(s)) =>
+        if s.length() == 0 {
+          errors.push(SpecError::{
+            path: "\{path}.\{key}",
+            code: "bad-value",
+            message: "\{key} must not be empty",
+          })
+          valid = false
+          None
+        } else {
+          Some(s)
+        }
+      Some(_) => {
+        errors.push(SpecError::{
+          path: "\{path}.\{key}",
+          code: "bad-type",
+          message: "\{key} must be a string",
+        })
+        valid = false
+        None
+      }
+    }
+  }
+  let probe_time_field = optional_field("probe_time_field")
+  let table_time_field = optional_field("table_time_field")
+  let time_format = match t.get("time_format") {
+    None => "epoch_ms"
+    Some(String(s)) =>
+      if s == "epoch_ms" || s == "iso8601" {
+        s
+      } else {
+        errors.push(SpecError::{
+          path: "\{path}.time_format",
+          code: "bad-value",
+          message: "time_format must be epoch_ms or iso8601",
+        })
+        valid = false
+        ""
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.time_format",
+        code: "bad-type",
+        message: "time_format must be a string",
+      })
+      valid = false
+      ""
+    }
+  }
+  let max_versions : Int32 = match t.get("max_versions") {
+    None => 8
+    Some(Number(n, ..)) => {
+      let v = n.to_int64()
+      if v.to_double() != n || v < 1L || v > 1024L {
+        errors.push(SpecError::{
+          path: "\{path}.max_versions",
+          code: "bad-value",
+          message: "max_versions must be an integer between 1 and 1024",
+        })
+        valid = false
+        8
+      } else {
+        v.to_int()
+      }
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.max_versions",
+        code: "bad-type",
+        message: "max_versions must be a number",
+      })
+      valid = false
+      8
+    }
+  }
+  let functions = match t.get("functions") {
+    None => ""
+    Some(String(s)) =>
+      if s.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.functions",
+          code: "bad-value",
+          message: "functions must name a function set",
+        })
+        valid = false
+        ""
+      } else {
+        s
+      }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.functions",
+        code: "bad-type",
+        message: "functions must be a string (a function set name)",
+      })
+      valid = false
+      ""
+    }
+  }
+  if valid {
+    Some(AsOfSpec::{
+      id,
+      table,
+      probe_key,
+      table_key,
+      probe_time_field,
+      table_time_field,
+      time_format,
+      max_versions,
+      functions,
+    })
+  } else {
+    None
+  }
+}
+
+///|
 /// Parses and validates a PipelineSpec document. Returns every
 /// validation error found (empty list means success is impossible:
 /// an `Err` always carries at least one error).
@@ -1588,13 +1872,21 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
           ),
         ),
       ) => {
-        if state is None &&
-          transforms.iter().any(fn(t) { t is JoinTransform(_) }) {
-          errors.push(SpecError::{
-            path: "$.spec.state",
-            code: "missing-field",
-            message: "join transforms require a state topic (join state is persisted there)",
-          })
+        if state is None {
+          if transforms.iter().any(fn(t) { t is JoinTransform(_) }) {
+            errors.push(SpecError::{
+              path: "$.spec.state",
+              code: "missing-field",
+              message: "join transforms require a state topic (join state is persisted there)",
+            })
+          }
+          if transforms.iter().any(fn(t) { t is AsOfTransform(_) }) {
+            errors.push(SpecError::{
+              path: "$.spec.state",
+              code: "missing-field",
+              message: "as-of transforms require a state topic (table versions are persisted there)",
+            })
+          }
         }
         let uses_dlq = transforms
           .iter()
@@ -3529,18 +3821,26 @@ fn parse_body(
       for i, item in items {
         let path = "$.spec.transforms[\{i}]"
         if item is Object(t) {
-          reject_unknown_keys(
-            path,
-            t,
-            [
-              "type", "expr", "functions", "module", "operator", "config", "function",
-              "pattern", "invert", "method", "url", "body", "headers", "mode", "cassette",
-              "timeout_ms", "filter", "project", "unnest", "key", "on_error", "right",
-              "how", "on", "window_ms", "left_time_field", "right_time_field", "time_format",
-              "left_key", "right_key",
-            ],
-            errors,
-          )
+          // As-of fields are a closed set: a join/wasm field on an as-of node
+          // is a typo, not something to ignore. Other node types retain their
+          // existing accepted-key surface.
+          let known_keys : Array[String] = [
+            "type", "expr", "functions", "module", "operator", "config", "function",
+            "pattern", "invert", "method", "url", "body", "headers", "mode", "cassette",
+            "timeout_ms", "filter", "project", "unnest", "key", "on_error", "right",
+            "how", "on", "window_ms", "left_time_field", "right_time_field", "time_format",
+            "left_key", "right_key", "id", "table", "probe_key", "table_key", "probe_time_field",
+            "table_time_field", "max_versions",
+          ]
+          let allowed_keys : Array[String] = match t.get("type") {
+            Some(String("as-of")) =>
+              [
+                "type", "id", "table", "probe_key", "table_key", "probe_time_field",
+                "table_time_field", "time_format", "max_versions", "functions",
+              ]
+            _ => known_keys
+          }
+          reject_unknown_keys(path, t, allowed_keys, errors)
           match t.get("type") {
             Some(String("mbel-record")) => ()
             _ =>
@@ -3923,11 +4223,16 @@ fn parse_body(
                 Some(spec) => out.push(JoinTransform(spec))
                 None => ()
               }
+            Some(String("as-of")) =>
+              match parse_asof_spec(t, path, errors) {
+                Some(spec) => out.push(AsOfTransform(spec))
+                None => ()
+              }
             Some(String(other)) =>
               errors.push(SpecError::{
                 path: "\{path}.type",
                 code: "bad-value",
-                message: "unknown transform type \"\{other}\" (supported: expr, wasm, builtin, scalar, regex, callout, mbel-record, join)",
+                message: "unknown transform type \"\{other}\" (supported: expr, wasm, builtin, scalar, regex, callout, mbel-record, join, as-of)",
               })
             _ =>
               errors.push(SpecError::{
@@ -3973,6 +4278,37 @@ fn parse_body(
           code: "bad-value",
           message: "join right source '\{j.right}' is not declared in spec.sources",
         })
+      }
+    }
+  }
+  // An as-of table handle must name a declared extra source, and its id is
+  // the stable state identity: duplicates would make two nodes share rows.
+  let asof_ids : Array[String] = []
+  for i, t in transforms {
+    if t is AsOfTransform(a) {
+      let mut found = false
+      for _, pair in sources {
+        let (name, _) = pair
+        if name == a.table {
+          found = true
+          break
+        }
+      }
+      if !found {
+        errors.push(SpecError::{
+          path: "$.spec.transforms[\{i}].table",
+          code: "bad-value",
+          message: "as-of table source '\{a.table}' is not declared in spec.sources",
+        })
+      }
+      if asof_ids.contains(a.id) {
+        errors.push(SpecError::{
+          path: "$.spec.transforms[\{i}].id",
+          code: "bad-value",
+          message: "duplicate as-of id '\{a.id}' in this pipeline",
+        })
+      } else {
+        asof_ids.push(a.id)
       }
     }
   }

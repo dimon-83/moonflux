@@ -30,6 +30,8 @@ priv enum CompiledNode {
   Record(@transform.RecordTransform)
   /// A windowed two-input join (M2): right source name, transform, state.
   Join(String, @transform.JoinTransform, @transform.JoinState)
+  /// A two-input as-of stream-table lookup: table source + transform + state.
+  AsOf(@transform.AsofTransform, @transform.AsofState)
   /// A trusted operator compiled into this binary (the native runtime).
   /// Unlike Wasm/Stateful there is no guest instance, no artifact path and
   /// no fuel meter; `has_state` decides whether it takes the stateful path.
@@ -94,6 +96,7 @@ fn resolved_function_sets(
       @spec.CalloutTransform(_callout) => ""
       @spec.RecordTransform(spec) => spec.functions
       @spec.JoinTransform(spec) => spec.functions
+      @spec.AsOfTransform(spec) => spec.functions
     }
     if name != "" {
       let mut seen = false
@@ -143,6 +146,23 @@ fn resolve_rule_functions(
     }
   }
   Ok(functions)
+}
+
+///|
+/// The function-set binding recorded in an as-of state signature. Applying a
+/// changed function set re-binds the expression at publish time; including
+/// the revision here makes old state refuse rather than reinterpret.
+fn resolve_rule_binding(
+  store : MetadataStore,
+  set_name : String,
+) -> Result[String, String] {
+  if set_name == "" {
+    return Ok("")
+  }
+  match get_function_set(store, set_name) {
+    Ok(set) => Ok("\{set_name}@\{set.revision}")
+    Err(e) => Err("function set \{set_name}: \{e}")
+  }
 }
 
 ///|
@@ -200,6 +220,32 @@ fn compile_node(
         ) {
         Ok(joined) => Ok(Join(spec.right, joined, @transform.new_join_state()))
         Err(e) => Err("join: \{e}")
+      }
+    }
+    AsOfTransform(spec) => {
+      let functions = match resolve_rule_functions(store, spec.functions) {
+        Ok(functions) => functions
+        Err(e) => return Err(e)
+      }
+      let binding = match resolve_rule_binding(store, spec.functions) {
+        Ok(binding) => binding
+        Err(e) => return Err(e)
+      }
+      match
+        @transform.compile_asof(
+          spec.id,
+          spec.table,
+          spec.probe_key,
+          spec.table_key,
+          spec.probe_time_field,
+          spec.table_time_field,
+          spec.time_format,
+          spec.max_versions,
+          functions,
+          binding,
+        ) {
+        Ok(compiled) => Ok(AsOf(compiled, @transform.new_asof_state()))
+        Err(e) => Err("as-of: \{e}")
       }
     }
     CalloutTransform(c) =>
@@ -530,6 +576,61 @@ fn apply_nodes_watermark(
               })
             }
           Err(e) => return Err("join state: \{e}")
+        }
+      }
+      AsOf(at, ast) => {
+        let rights = match join_rights {
+          Some(rights) => rights
+          None =>
+            return Err(
+              "an as-of node needs pipeline run with its table source: the fetch path has no second input",
+            )
+        }
+        let ctx = match state {
+          Some(ctx) => ctx
+          None =>
+            return Err(
+              "an as-of node needs a state topic: add \"state\": {\"topic\": \"...\"} to the spec (a fetch path has nowhere to keep state)",
+            )
+        }
+        let table_records = match rights.get(at.table) {
+          Some(records) => records
+          None => []
+        }
+        // Table updates first, probes second: a row in this round is visible
+        // to this round's probes regardless of which feed was pulled first.
+        match @transform.asof_ingest_table(at, ast, table_records) {
+          Ok(_) => ()
+          Err(e) => return Err("as-of: \{e}")
+        }
+        let out = match @transform.asof_lookup_probes(at, ast, current) {
+          Ok(out) => out
+          Err(e) => return Err("as-of: \{e}")
+        }
+        current = out
+        let updates = match
+          @transform.asof_collect_updates(at, ast, pipeline_name) {
+          Ok(updates) => updates
+          Err(e) => return Err("as-of state: \{e}")
+        }
+        let mut new_rows = 0
+        for pair in updates {
+          let (key, _) = pair
+          if !ctx.view.contains(key) {
+            new_rows = new_rows + 1
+          }
+        }
+        if ctx.view.length() + new_rows > state_view_cap() {
+          return Err(
+            "state view is full (\{ctx.view.length() + new_rows} keys would exceed \{state_view_cap()}; raise MOONFLUX_STATE_KEYS or rethink the key space) — no state was written",
+          )
+        }
+        for pair in updates {
+          let (key, value) = pair
+          // Mirror the guest-state staging contract: a later node in this
+          // batch (and the next batch) sees the rows, and the cap counts them.
+          ctx.view[key] = value
+          staged.push(@operator.StateEntry::{ key: @utf8.encode(key), value, })
         }
       }
       Stateful(instance) => {

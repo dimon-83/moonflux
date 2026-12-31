@@ -22,6 +22,19 @@ pub fn valid_topic_name(String) -> Bool
 
 // Types and methods
 #derive(Eq, Show, @debug.Debug)
+pub(all) struct AsOfSpec {
+  id : String
+  table : String
+  probe_key : String
+  table_key : String
+  probe_time_field : String?
+  table_time_field : String?
+  time_format : String
+  max_versions : Int32
+  functions : String
+}
+
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct CalloutSpec {
   method : String
   url : String
@@ -172,6 +185,7 @@ pub(all) enum TransformSpec {
   CalloutTransform(CalloutSpec)
   RecordTransform(RecordSpec)
   JoinTransform(JoinSpec)
+  AsOfTransform(AsOfSpec)
 }
 
 #derive(Eq, Show, @debug.Debug)
