@@ -54,7 +54,9 @@ READ_RE = re.compile(
 )
 # fed by a pipe, a file, a here-string, a dup'd fd, or a `done < file`
 REDIRECTED = re.compile(r"\||<\s*[\"$'\w]|-u\s+\d|done\s*<")
-BACKGROUND = re.compile(r"&\s*(#.*)?$")
+# A trailing `&&` is a shell line continuation, not a background launch; the
+# negative lookbehind keeps it from being reported as one.
+BACKGROUND = re.compile(r"(?<!&)&\s*(#.*)?$")
 TRAP_EXIT = re.compile(r"trap\s+\S+\s+EXIT|trap\s+'[^']*'\s+EXIT")
 KILLED = re.compile(r"kill\b|pkill\b|wait\b")
 WAIT_BARE = re.compile(r"^\s*wait\s*$")
