@@ -432,7 +432,8 @@ done
 pass "5. invalid configs refused at init: p=101/-1/50.5, missing p, p on avg, and unknown op median"
 
 # ---- 6. white-box config/value tests (clear config error messages) --------
-moon test --target native apps/operator-aggregate > "$WORK/unit.log" 2>&1 ||
+moon test --target native apps/operator-aggregate apps/operator-aggregate-logic \
+  > "$WORK/unit.log" 2>&1 ||
   { tail -25 "$WORK/unit.log" >&2; fail "6: aggregate unit tests failed"; }
 grep -q "failed: 0" "$WORK/unit.log" ||
   { tail -10 "$WORK/unit.log" >&2; fail "6: aggregate unit tests did not report a clean run"; }
