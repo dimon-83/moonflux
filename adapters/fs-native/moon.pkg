@@ -13,11 +13,11 @@ supported_targets = "native"
 import {
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/string",
-  "moonflux/core/log",
+  "dimon-83/moonflux/core/log",
 }
 
 import {
-  "moonflux/core/protocol",
+  "dimon-83/moonflux/core/protocol",
 } for "wbtest"
 
 options(

@@ -14,11 +14,11 @@ import {
   "moonbitlang/core/buffer",
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
-  "moonflux/core/client",
-  "moonflux/core/codec",
-  "moonflux/core/pipeline",
-  "moonflux/core/protocol",
-  "moonflux/core/spec",
+  "dimon-83/moonflux/core/client",
+  "dimon-83/moonflux/core/codec",
+  "dimon-83/moonflux/core/pipeline",
+  "dimon-83/moonflux/core/protocol",
+  "dimon-83/moonflux/core/spec",
 }
 
 pkgtype(kind: "executable")

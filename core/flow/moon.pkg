@@ -4,5 +4,5 @@
 import {
   "moonbitlang/core/json",
   "moonbitlang/core/string",
-  "moonflux/core/spec",
+  "dimon-83/moonflux/core/spec",
 }

@@ -2,7 +2,7 @@
 // apps/operator-upper: the uppercase operator module (wasm guest).
 
 import {
-  "moonflux/apps/operator-sdk" @sdk,
+  "dimon-83/moonflux/apps/operator-sdk" @sdk,
 }
 
 pkgtype(kind: "executable")

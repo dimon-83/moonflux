@@ -2,6 +2,6 @@
 // comparison, the way the servers will use them.
 
 import {
-  "moonflux/core/auth",
-  "moonflux/core/client",
+  "dimon-83/moonflux/core/auth",
+  "dimon-83/moonflux/core/client",
 }

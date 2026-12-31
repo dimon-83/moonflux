@@ -25,10 +25,13 @@
 // are not emitted.
 //
 // Ranking is deterministic: score descending (order="desc") or ascending
-// (order="asc"), ties broken by the label's canonical JSON text ascending
-// (a string label is compared with its quotes and escapes, a number label by
-// its canonical numeric text), and further ties keep arrival order (a stable
-// insertion sort). Only the top n candidates are kept in state.
+// (order="asc"), ties broken by the label's canonical JSON text ascending in
+// lexicographic code-unit order (a string label is compared with its JSON
+// quotes/escapes, a number label by its canonical numeric text), and further
+// ties keep arrival order (a stable insertion sort). Only the top n candidates
+// are kept in state. Note that MoonBit's String::compare is shortlex (length
+// first), so the tie-break uses String::lexical_compare on purpose: "10" sorts
+// before "2" and "aa" before "b", which is what "JSON text ascending" means.
 //
 // A record whose score field is missing or null contributes no candidate but
 // still participates in window progression and late handling. A non-numeric
@@ -391,7 +394,7 @@ fn candidate_before(order : String, a : Candidate, b : Candidate) -> Bool {
       a.score > b.score
     }
   } else {
-    a.label_json.compare(b.label_json) < 0
+    a.label_json.lexical_compare(b.label_json) < 0
   }
 }
 

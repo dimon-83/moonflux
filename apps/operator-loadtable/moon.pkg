@@ -6,9 +6,9 @@
 
 import {
   "moonbitlang/core/encoding/utf8",
-  "moonflux/apps/operator-sdk" @sdk,
-  "moonflux/core/operator",
-  "moonflux/core/protocol",
+  "dimon-83/moonflux/apps/operator-sdk" @sdk,
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/protocol",
 }
 
 pkgtype(kind: "executable")

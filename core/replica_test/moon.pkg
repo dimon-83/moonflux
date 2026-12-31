@@ -1,4 +1,4 @@
 // Blackbox tests for moonflux/core/replica.
 import {
-  "moonflux/core/replica",
+  "dimon-83/moonflux/core/replica",
 }

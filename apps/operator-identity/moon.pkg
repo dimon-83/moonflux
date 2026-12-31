@@ -3,7 +3,7 @@
 // ABI v1 surface: three pub functions exported via link.wasm.exports.
 
 import {
-  "moonflux/apps/operator-sdk" @sdk,
+  "dimon-83/moonflux/apps/operator-sdk" @sdk,
 }
 
 pkgtype(kind: "executable")

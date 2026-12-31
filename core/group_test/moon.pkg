@@ -2,6 +2,6 @@
 // the way the control plane and the CLI will use it.
 
 import {
-  "moonflux/core/group",
-  "moonflux/core/cluster",
+  "dimon-83/moonflux/core/group",
+  "dimon-83/moonflux/core/cluster",
 }

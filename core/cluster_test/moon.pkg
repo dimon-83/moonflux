@@ -1,4 +1,4 @@
 // Blackbox tests for moonflux/core/cluster.
 import {
-  "moonflux/core/cluster",
+  "dimon-83/moonflux/core/cluster",
 }

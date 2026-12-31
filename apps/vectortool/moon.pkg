@@ -1,6 +1,6 @@
 import {
-  "moonflux/core/codec",
-  "moonflux/core/protocol",
+  "dimon-83/moonflux/core/codec",
+  "dimon-83/moonflux/core/protocol",
 }
 
 pkgtype(kind: "executable")

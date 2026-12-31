@@ -11,7 +11,7 @@ import {
 
 import {
   "moonbitlang/core/env",
-  "moonflux/adapters/net-native" @net,
+  "dimon-83/moonflux/adapters/net-native" @net,
 } for "wbtest"
 
 options(

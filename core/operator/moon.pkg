@@ -6,7 +6,7 @@ import {
   "moonbitlang/core/buffer",
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
-  "moonflux/core/protocol",
+  "dimon-83/moonflux/core/protocol",
 }
 
 import {

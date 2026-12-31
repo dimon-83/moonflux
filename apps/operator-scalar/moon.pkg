@@ -5,7 +5,7 @@
 // and a scalar server, which is what the gate's coexistence leg needs.
 
 import {
-  "moonflux/apps/operator-sdk" @sdk,
+  "dimon-83/moonflux/apps/operator-sdk" @sdk,
 }
 
 pkgtype(kind: "executable")

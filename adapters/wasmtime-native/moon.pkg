@@ -16,12 +16,12 @@ supported_targets = "native"
 import {
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/env",
-  "moonflux/core/operator",
-  "moonflux/core/protocol",
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/protocol",
 }
 
 import {
-  "moonflux/adapters/fs-native" @fs,
+  "dimon-83/moonflux/adapters/fs-native" @fs,
 } for "wbtest"
 
 options(

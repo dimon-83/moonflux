@@ -6,7 +6,7 @@ supported_targets = "native"
 
 import {
   "moonbitlang/core/env",
-  "moonflux/core/client" @kernel,
-  "moonflux/adapters/net-native" @net,
-  "moonflux/adapters/tls-native" @tls,
+  "dimon-83/moonflux/core/client" @kernel,
+  "dimon-83/moonflux/adapters/net-native" @net,
+  "dimon-83/moonflux/adapters/tls-native" @tls,
 }

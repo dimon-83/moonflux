@@ -4,5 +4,5 @@
 // what makes rebalances replayable and reviewable.
 
 import {
-  "moonflux/core/cluster",
+  "dimon-83/moonflux/core/cluster",
 }

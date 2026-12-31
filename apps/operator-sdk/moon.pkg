@@ -8,6 +8,6 @@ import {
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
   "moonbitlang/core/string",
-  "moonflux/core/operator",
-  "moonflux/core/protocol",
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/protocol",
 }
