@@ -201,7 +201,7 @@ kill -TERM "$RUNNER2_PID" 2>/dev/null; wait "$RUNNER2_PID" 2>/dev/null
 VIEW=$("$EXE" task schedule --data-dir "$WORK/d-cron")
 echo "$VIEW" | grep -q "schedule=$CRON" ||
   { echo "$VIEW" >&2; fail "1: task schedule --data-dir does not show the expression"; }
-echo "$VIEW" | grep -q "next_fire=2026-12-" ||
+echo "$VIEW" | grep -qE 'next_fire=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z' ||
   { echo "$VIEW" >&2; fail "1: task schedule --data-dir does not show an ISO next fire time"; }
 echo "$VIEW" | grep -q "skipped=" || fail "1: task schedule view lacks counters"
 # the supervisor's own skipped-tick record lives in a runner-owned file (the
