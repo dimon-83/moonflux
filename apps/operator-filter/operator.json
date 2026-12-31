@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 1,
   "category": "stateless",
+  "runtime": "both",
   "summary": "config-driven filter (1 -> 0 or 1 -> 1)",
   "package": "apps/operator-filter",
   "artifact": "operator-filter.wasm",

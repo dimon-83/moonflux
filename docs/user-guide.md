@@ -364,6 +364,22 @@ moonflux.exe operator describe --file operator.wasm       # 预算 tier 与墙�
 
 失败 fail-closed：trap / 拒绝 / 超预算（记录数 + fuel）都是结构化错误，**半批绝不落 Sink**。
 
+**native 内置算子（受信任、编译进二进制，决策 269）**：
+
+```json
+{ "type": "builtin", "operator": "std.upper@1.0.0", "config": {} }
+```
+
+- 不需要 `.wasm` 文件、`MOONFLUX_OPERATORS_DIR` 或 `libwasmtime`：`moon install dimon-83/moonflux/apps/moonflux` 之后直接可用（当前内置 `std.identity/std.upper/std.keyconst/std.filter/std.predicate/std.keyfield@1.0.0`，均无状态）。
+- 只能指名**已编入这个二进制**的 catalog id；未知 id、非内置 id、未知 config key 都在 apply/运行前按名拒绝。**没有**动态加载第三方 native 插件的路径——不可信代码继续走 wasm ABI。
+- native 与 wasm 包装共享 `apps/operator-logic` 的同一份纯逻辑，门禁对同一批记录做逐字节对拍。native 没有 wasm fuel 计量（与宿主同信任级，靠评审与测试）；记录分片上限仍是 `MOONFLUX_OP_BATCH_RECORDS`（默认 64），墙钟仍只报告。
+- FlowSpec 会自动选择 catalog 声明为 native/both 的算子（当前是 `std.keyfield`）；显式 `{"type":"wasm","module":"..."}` 与其余算子（`std.threshold-run`、`std.aggregate` 等）不变。
+- 查看：`moonflux operator describe --operator std.upper@1.0.0` 显示 `module builtin`；`operator list` 的 runtime 列显示 `builtin`。门禁：`scripts/e2e-p178-native-operators.sh`。
+
+**算子扩展（C，决策 268）**：`std.sequence` 是 ABI v3 keyed-state 的通用序列算子：单条有序正模式、每步 AND 谓词（`eq/ne/lt/le/gt/ge/in/not_in/exists/not_exists/any`）、显式 `capture`、事件时间 `within_ms`、`late` reject/drop、有界多尝试与 eager all-overlap 匹配；输出 `moonflux.sequence.match.v1`。配置与完整边界见 [`feature-matrix.md`](feature-matrix.md) 对应行；仍需 `spec.state.topic`。
+
+**算子扩展（A/B，决策 266/267）**：`std.aggregate` 新增 `var`（总体方差）、`stddevs`（样本标准差）、`percentile`（nearest-rank，整数 `p` 0..100）、`last_value`；新增 `std.topn`（按 key/事件时间 tumbling 窗口，按数值 `score_field` 对 `label_field` 做 Top-N，支持 desc/asc 与 late reject/drop）与 `std.timeseries`（逐 key 的每秒 `rate` 和 `alpha`/`half_life_ms` 两种 EWMA 计算列）。三者都是 ABI v3 keyed state 算子，要求 `spec.state.topic`；配置与完整边界见 [`feature-matrix.md`](feature-matrix.md) 的对应行。
+
 ## 6. 安全面配置
 
 **认证**（默认关闭但启动明示；`auth.json` 放在各进程的 data-dir）：

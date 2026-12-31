@@ -146,6 +146,33 @@ fn operator_catalog_find(spec : String) -> Result[Json, String] {
 }
 
 ///|
+/// True when the catalog entry names an operator compiled into this
+/// binary as a native operator. The manifest/catalog `runtime` field is
+/// honoured when present ("native" or "both"); an older catalog without
+/// the field falls back to the compiled-in registry, which is the only
+/// authority on what this binary can actually run.
+fn operator_native_available(entry : Json) -> Bool {
+  let compiled = @native_op.native_operator_supported(
+    operator_catalog_string(entry, "id"),
+    operator_catalog_string(entry, "version"),
+  )
+  match operator_catalog_string(entry, "runtime") {
+    "" | "native" | "both" => compiled
+    _ => false
+  }
+}
+
+///|
+/// How `operator list`/`describe` labels the runtime of a catalog entry.
+fn operator_runtime_label(entry : Json) -> String {
+  if operator_native_available(entry) {
+    "builtin"
+  } else {
+    "wasm"
+  }
+}
+
+///|
 fn operator_wasm_path(entry : Json) -> Result[String, String] {
   let package_name = operator_catalog_string(entry, "package")
   let artifact = operator_catalog_string(entry, "artifact")
@@ -194,6 +221,37 @@ fn operator_wasm_path(entry : Json) -> Result[String, String] {
 /// same constants the runtime enforces), so they cannot drift from it.
 fn operator_describe(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  // A builtin has no artifact to load: describe what the binary carries.
+  // --file still describes a concrete wasm module, builtin or not.
+  if flags.get("file") is None {
+    match flags.get("operator") {
+      Some(spec) =>
+        match operator_catalog_find(spec) {
+          Ok(entry) =>
+            if operator_native_available(entry) {
+              println(
+                "module      builtin (compiled into this moonflux binary)",
+              )
+              println(
+                "operator    \{operator_catalog_string(entry, "id")}@\{operator_catalog_string(entry, "version")}",
+              )
+              println("runtime     native")
+              println(
+                "chunk       up to \{op_batch_records()} records per call (MOONFLUX_OP_BATCH_RECORDS; default \{DEFAULT_OP_BATCH_RECORDS})",
+              )
+              println(
+                "budget      no wasm fuel meter: a native operator is trusted platform code, reviewed and tested like the rest of the host",
+              )
+              println(
+                "note        config is validated at apply time; an unknown id, a non-builtin id or a rejected config never reaches a stream",
+              )
+              cli_exit(0)
+            }
+          Err(e) => fail("describe: \{e}")
+        }
+      None => ()
+    }
+  }
   let path = match flags.get("file") {
     Some(path) => path
     None =>
@@ -294,8 +352,8 @@ fn operator_list(argv : Array[String]) -> Unit {
         }
         let extra = match operator_catalog_entry_for_package("apps/\{entry}") {
           Some(c) =>
-            "\{operator_catalog_string(c, "id")}@\{operator_catalog_string(c, "version")}\t\{operator_catalog_string(c, "category")}"
-          None => "-\t-"
+            "\{operator_catalog_string(c, "id")}@\{operator_catalog_string(c, "version")}\t\{operator_catalog_string(c, "category")}\t\{operator_runtime_label(c)}"
+          None => "-\t-\t-"
         }
         println("\{entry}\t\{status}\t\{extra}")
       }

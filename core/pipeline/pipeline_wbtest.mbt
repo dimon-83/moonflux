@@ -96,6 +96,22 @@ test "wasm transform carries its operator config into the plan" {
 }
 
 ///|
+const SPEC_BUILTIN : String = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"file-to-stdout\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"a.txt\"},\"transforms\":[{\"type\":\"builtin\",\"operator\":\"std.upper@1.0.0\",\"config\":{\"mode\":\"x\"}}],\"topic\":{\"name\":\"events\"},\"sink\":{\"type\":\"stdout\"}}}"
+
+///|
+test "builtin transform plans as a runnable native process" {
+  let t = compile(spec(SPEC_BUILTIN))
+  assert_eq(t.processes.length(), 4)
+  assert_eq(t.processes[2].name, "transform-0")
+  assert_eq(t.processes[2].capability, "native")
+  assert_eq(
+    t.processes[2].detail,
+    "builtin operator: std.upper@1.0.0 config={\"mode\":\"x\"}",
+  )
+  assert_true(runnable(t))
+}
+
+///|
 test "render_diff prints stable human-readable output" {
   let a = compile(spec(SPEC_A))
   let b = compile(spec(SPEC_B))

@@ -1,5 +1,5 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/core/flow"
+package "dimon-83/moonflux/core/flow"
 
 import {
   "moonbitlang/core/debug",

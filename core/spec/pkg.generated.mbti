@@ -1,5 +1,5 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/core/spec"
+package "dimon-83/moonflux/core/spec"
 
 import {
   "moonbitlang/core/debug",
@@ -166,6 +166,7 @@ pub(all) struct TopicSpec {
 pub(all) enum TransformSpec {
   ExprTransform(String, String)
   WasmTransform(String, String)
+  BuiltinTransform(String, String)
   ScalarTransform(String)
   RegexTransform(String, Bool)
   CalloutTransform(CalloutSpec)

@@ -527,6 +527,13 @@ pub(all) enum TransformSpec {
   ExprTransform(String, String)
   /// module path + operator config (compact JSON text, "{}" = none)
   WasmTransform(String, String)
+  /// A trusted operator compiled into the moonflux binary, named by its
+  /// catalog id (`std.upper@1.0.0`, version optional) plus its config
+  /// (compact JSON text). Apply resolves the id against the embedded
+  /// catalog AND the host's native registry, so a spec cannot name a
+  /// module that is not compiled in. This is NOT a third-party loading
+  /// path: untrusted code only ever arrives through WasmTransform.
+  BuiltinTransform(String, String)
   /// ABI v2 scalar function name (P26): resolved through the node's
   /// scalar registry at apply time. The record's value is passed as
   /// one string argument; richer record-to-argument mapping awaits a
@@ -3526,10 +3533,10 @@ fn parse_body(
             path,
             t,
             [
-              "type", "expr", "functions", "module", "config", "function", "pattern",
-              "invert", "method", "url", "body", "headers", "mode", "cassette", "timeout_ms",
-              "filter", "project", "unnest", "key", "on_error", "right", "how", "on",
-              "window_ms", "left_time_field", "right_time_field", "time_format",
+              "type", "expr", "functions", "module", "operator", "config", "function",
+              "pattern", "invert", "method", "url", "body", "headers", "mode", "cassette",
+              "timeout_ms", "filter", "project", "unnest", "key", "on_error", "right",
+              "how", "on", "window_ms", "left_time_field", "right_time_field", "time_format",
               "left_key", "right_key",
             ],
             errors,
@@ -3622,6 +3629,42 @@ fn parse_body(
                     path: "\{path}.module",
                     code: "missing-field",
                     message: "wasm transforms require a module path",
+                  })
+              }
+            Some(String("builtin")) =>
+              match t.get("operator") {
+                Some(String(operator_id)) =>
+                  if operator_id.length() == 0 {
+                    errors.push(SpecError::{
+                      path: "\{path}.operator",
+                      code: "bad-value",
+                      message: "builtin operator id must not be empty",
+                    })
+                  } else {
+                    // The operator's config is interpreted by the operator;
+                    // the kernel only insists it is a JSON object (same rule
+                    // as a wasm transform's config).
+                    match t.get("config") {
+                      None => out.push(BuiltinTransform(operator_id, "{}"))
+                      Some(config) =>
+                        if config is Object(_) {
+                          out.push(
+                            BuiltinTransform(operator_id, config.stringify()),
+                          )
+                        } else {
+                          errors.push(SpecError::{
+                            path: "\{path}.config",
+                            code: "bad-type",
+                            message: "config must be a JSON object",
+                          })
+                        }
+                    }
+                  }
+                _ =>
+                  errors.push(SpecError::{
+                    path: "\{path}.operator",
+                    code: "missing-field",
+                    message: "builtin transforms require an operator id (e.g. std.upper@1.0.0)",
                   })
               }
             Some(String("scalar")) =>
@@ -3884,7 +3927,7 @@ fn parse_body(
               errors.push(SpecError::{
                 path: "\{path}.type",
                 code: "bad-value",
-                message: "unknown transform type \"\{other}\" (supported: expr, wasm, scalar, regex, callout, mbel-record, join)",
+                message: "unknown transform type \"\{other}\" (supported: expr, wasm, builtin, scalar, regex, callout, mbel-record, join)",
               })
             _ =>
               errors.push(SpecError::{

@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 1,
   "category": "stateless",
+  "runtime": "both",
   "summary": "set every record key to a constant",
   "package": "apps/operator-keyconst",
   "artifact": "operator-keyconst.wasm",

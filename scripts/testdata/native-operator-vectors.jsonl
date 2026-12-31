@@ -1,0 +1,7 @@
+{"event_name":"AnalyticsSessionStart","mph":61,"overdraft":true,"note":"first"}
+{"event_name":"Rust","mph":30,"overdraft":false}
+{"event_name":"jump","mph":60,"overdraft":true}
+{"event_name":"Zig","mph":"fast","overdraft":false}
+{"name":"noevent","mph":75}
+plain text line
+{"event_name":"Café","mph":90.5,"overdraft":true}

@@ -1,9 +1,9 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/core/group"
+package "dimon-83/moonflux/core/group"
 
 import {
+  "dimon-83/moonflux/core/cluster",
   "moonbitlang/core/debug",
-  "moonflux/core/cluster",
 }
 
 // Values

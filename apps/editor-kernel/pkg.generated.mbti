@@ -1,5 +1,5 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/apps/editor-kernel"
+package "dimon-83/moonflux/apps/editor-kernel"
 
 // Values
 pub fn mf_editor_abi_version() -> Int32

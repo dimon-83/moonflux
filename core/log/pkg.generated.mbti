@@ -1,10 +1,10 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/core/log"
+package "dimon-83/moonflux/core/log"
 
 import {
+  "dimon-83/moonflux/core/protocol",
   "moonbitlang/core/buffer",
   "moonbitlang/core/debug",
-  "moonflux/core/protocol",
 }
 
 // Values

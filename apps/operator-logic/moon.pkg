@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// apps/operator-logic: pure per-record/operator logic shared by a wasm
+// guest wrapper and the compiled-in native wrapper. No ABI, no globals,
+// no IO: both runtimes call the same functions, which is what makes the
+// byte-level parity gate meaningful.
+
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "dimon-83/moonflux/core/protocol",
+  "dimon-83/moonflux/apps/operator-sdk" @sdk,
+}

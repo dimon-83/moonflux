@@ -18,6 +18,10 @@ OUT = ROOT / "apps" / "moonflux" / "operator_catalog.mbt"
 REQUIRED = ["id", "version", "abi", "category", "summary", "package", "artifact", "status"]
 VALID_ABI = {1, 2, 3}
 VALID_STATUS = {"stable", "experimental", "example", "test"}
+# Optional runtime declaration: "native" and "both" are executed from the
+# host's compiled-in registry when the operator is present there; "wasm"
+# and an absent field mean the wasm artifact is the only runtime.
+VALID_RUNTIME = {"wasm", "native", "both"}
 
 
 def fail(msg: str) -> None:
@@ -39,6 +43,10 @@ def collect() -> str:
             fail(f"{manifest}: abi must be one of {sorted(VALID_ABI)}")
         if data["status"] not in VALID_STATUS:
             fail(f"{manifest}: status must be one of {sorted(VALID_STATUS)}")
+        if "runtime" in data and data["runtime"] not in VALID_RUNTIME:
+            fail(
+                f"{manifest}: runtime must be one of {sorted(VALID_RUNTIME)}"
+            )
         if data["id"] in ids:
             fail(f"{manifest}: duplicate operator id {data['id']!r}")
         ids.add(data["id"])

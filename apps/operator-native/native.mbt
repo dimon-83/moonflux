@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+// apps/operator-native: trusted builtin operators compiled into the
+// moonflux binary (the "native" runtime).
+//
+// Why this exists: the wasm path pays a wasmtime instance, artifact
+// lookup and a fuel meter for every operator. Trusted operators that
+// ship with the platform can instead be plain MoonBit functions linked
+// into the executable. The trade is explicit: native code is as trusted
+// as the rest of the host (review + tests), so there is no wasm fuel
+// meter here and no dynamic loading. Untrusted code MUST keep using the
+// wasm ABI; a spec can only name a builtin that is compiled in AND
+// declared in the operator catalog.
+//
+// The operator logic itself lives in apps/operator-logic, shared with
+// the wasm guest wrappers. This package only owns construction and the
+// (state, records) adapter the host calls.
+//
+// The processing interface mirrors the stateful guest contract
+// (state entries in, state entries + records out) so the host has one
+// shape for stateless and stateful native operators.
+
+///|
+/// One constructed native operator instance. Construction (including
+/// config validation) happens once at apply/compile time; `process` is
+/// the per-batch transform. Instances are per compiled node, never
+/// shared across threads.
+pub(all) struct NativeOperator {
+  id : String
+  version : String
+  /// True when the operator reads/writes keyed state. A stateful native
+  /// node requires a state topic exactly like a wasm stateful node.
+  has_state : Bool
+  process : (Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[
+    (Array[@operator.StateEntry], Array[@protocol.Record]),
+    String,
+  ]
+}
+
+///|
+/// The single table of builtin operators compiled into this binary. It
+/// is the source of truth for "is it compiled in"; the catalog's
+/// `runtime` field is metadata and must agree with it. Constructor
+/// coverage is pinned by the match in `native_operator_create`.
+fn native_operator_versions() -> Array[(String, String)] {
+  [
+    ("std.filter", "1.0.0"),
+    ("std.identity", "1.0.0"),
+    ("std.keyconst", "1.0.0"),
+    ("std.keyfield", "1.0.0"),
+    ("std.predicate", "1.0.0"),
+    ("std.upper", "1.0.0"),
+  ]
+}
+
+///|
+fn native_operator_version(id : String) -> String? {
+  for entry in native_operator_versions() {
+    if entry.0 == id {
+      return Some(entry.1)
+    }
+  }
+  None
+}
+
+///|
+/// True only when `id@version` names an operator actually compiled into
+/// this binary. Used by the host before a builtin transform may run.
+pub fn native_operator_supported(id : String, version : String) -> Bool {
+  match native_operator_version(id) {
+    Some(v) => v == version
+    None => false
+  }
+}
+
+///|
+/// All builtin operators compiled into this binary, as `(id, version)`
+/// pairs in id order. `operator list` uses this to report builtins even
+/// when no wasm artifact exists.
+pub fn native_operator_ids() -> Array[(String, String)] {
+  native_operator_versions()
+}
+
+///|
+/// Wraps a stateless per-batch function in the common (state, records)
+/// interface. Only stateless operators use this in the first slice.
+fn stateless_operator(
+  id : String,
+  version : String,
+  process : (Array[@protocol.Record]) -> Result[Array[@protocol.Record], String],
+) -> NativeOperator {
+  let wrapped = fn(_state, records) {
+    match process(records) {
+      Ok(out) => Ok(([], out))
+      Err(e) => Err(e)
+    }
+  }
+  NativeOperator::{ id, version, has_state: false, process: wrapped, }
+}
+
+///|
+fn parse_builtin_config(config : String) -> Result[Map[String, Json], String] {
+  match @sdk.parse_config(@utf8.encode(config)) {
+    Ok(cfg) => Ok(cfg)
+    Err(e) => Err("config: \{e}")
+  }
+}
+
+///|
+/// Constructs a builtin operator from its catalog id/version and the
+/// config text passed through by the spec (already a JSON object).
+/// Unknown ids, wrong versions and invalid configs are refused by name
+/// here, at apply time.
+pub fn native_operator_create(
+  id : String,
+  version : String,
+  config : String,
+) -> Result[NativeOperator, String] {
+  if !native_operator_supported(id, version) {
+    return Err(
+      "not compiled into this binary as a native operator: \{id}@\{version}",
+    )
+  }
+  let cfg = match parse_builtin_config(config) {
+    Ok(cfg) => cfg
+    Err(e) => return Err(e)
+  }
+  match id {
+    "std.identity" => {
+      // the wasm identity accepts any object config and ignores it; the
+      // native wrapper keeps that contract rather than tightening it
+      let op = @sdk.identity()
+      Ok(stateless_operator(id, version, op.process))
+    }
+    "std.upper" => {
+      // same contract as operator-upper: any JSON object config is ignored
+      let op = @sdk.uppercase()
+      Ok(stateless_operator(id, version, op.process))
+    }
+    "std.keyconst" =>
+      match @logic.KeyConstConfig::parse(cfg) {
+        Ok(c) => {
+          let run = fn(records) { c.process(records) }
+          Ok(stateless_operator(id, version, run))
+        }
+        Err(e) => Err(e)
+      }
+    "std.filter" =>
+      match @logic.FilterConfig::parse(cfg) {
+        Ok(c) => {
+          let run = fn(records) { c.process(records) }
+          Ok(stateless_operator(id, version, run))
+        }
+        Err(e) => Err(e)
+      }
+    "std.predicate" =>
+      match @logic.PredicateConfig::parse(cfg) {
+        Ok(c) => {
+          let run = fn(records) { c.process(records) }
+          Ok(stateless_operator(id, version, run))
+        }
+        Err(e) => Err(e)
+      }
+    "std.keyfield" =>
+      match @logic.KeyFieldConfig::parse(cfg) {
+        Ok(c) => {
+          let run = fn(records) { c.process(records) }
+          Ok(stateless_operator(id, version, run))
+        }
+        Err(e) => Err(e)
+      }
+    _ =>
+      Err(
+        "no native implementation for '\{id}' in this binary (compiled-in operators: \{native_operator_ids().map(fn(p) { p.0 }).join(", ")})",
+      )
+  }
+}

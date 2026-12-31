@@ -1,5 +1,5 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/apps/operator-fixture"
+package "dimon-83/moonflux/apps/operator-fixture"
 
 // Values
 pub fn mf_op_abi_version() -> Int32

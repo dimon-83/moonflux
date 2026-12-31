@@ -122,6 +122,8 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
         }
       WasmTransform(module_id, config) =>
         ("wasm", "wasm operator: \{module_id} config=\{config}")
+      BuiltinTransform(operator_id, config) =>
+        ("native", "builtin operator: \{operator_id} config=\{config}")
       ScalarTransform(name) => ("wasm", "scalar fn: \{name} (v2, sandboxed)")
       RegexTransform(pattern, invert) =>
         (

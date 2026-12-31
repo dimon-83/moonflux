@@ -107,19 +107,31 @@ fn flow_build_one(
       Ok(entry) => entry
       Err(e) => fail("flow: \{e}")
     }
-    let path = match operator_wasm_path(entry) {
-      Ok(path) => path
-      Err(e) => fail("flow: \{e}")
-    }
-    let tm : Map[String, Json] = {}
-    tm["type"] = Json::string("wasm")
-    tm["module"] = Json::string(path)
-    tm["config"] = t.config
-    transforms.push(Json::object(tm))
     let om : Map[String, Json] = {}
     om["id"] = Json::string(t.operator_id)
     om["version"] = Json::string(t.version)
-    om["module"] = Json::string(path)
+    if operator_native_available(entry) {
+      // The operator is compiled into this binary: no wasm artifact is
+      // resolved and no path is recorded. The spec carries the same
+      // catalog id a user would write by hand; its config is unchanged.
+      let tm : Map[String, Json] = {}
+      tm["type"] = Json::string("builtin")
+      tm["operator"] = Json::string("\{t.operator_id}@\{t.version}")
+      tm["config"] = t.config
+      transforms.push(Json::object(tm))
+      om["runtime"] = Json::string("builtin")
+    } else {
+      let path = match operator_wasm_path(entry) {
+        Ok(path) => path
+        Err(e) => fail("flow: \{e}")
+      }
+      let tm : Map[String, Json] = {}
+      tm["type"] = Json::string("wasm")
+      tm["module"] = Json::string(path)
+      tm["config"] = t.config
+      transforms.push(Json::object(tm))
+      om["module"] = Json::string(path)
+    }
     operators.push(Json::object(om))
   }
   for t in flow.post_transforms {
@@ -282,13 +294,19 @@ fn flow_plan(argv : Array[String]) -> Unit {
         Ok(entry) => entry
         Err(e) => fail("flow: \{e}")
       }
-      let module = match operator_wasm_path(entry) {
-        Ok(module) => module
-        Err(e) => fail("flow: \{e}")
+      if operator_native_available(entry) {
+        println(
+          "            \{t.operator_id}@\{t.version} -> builtin (compiled into this binary)\n              config=\{t.config.stringify()}",
+        )
+      } else {
+        let module = match operator_wasm_path(entry) {
+          Ok(module) => module
+          Err(e) => fail("flow: \{e}")
+        }
+        println(
+          "            \{t.operator_id}@\{t.version} -> \{module}\n              config=\{t.config.stringify()}",
+        )
       }
-      println(
-        "            \{t.operator_id}@\{t.version} -> \{module}\n              config=\{t.config.stringify()}",
-      )
     }
     for t in task.post_transforms {
       println("post        \{t.stringify()}")

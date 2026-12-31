@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// apps/operator-native: trusted operators compiled into the moonflux
+// binary. Native-only by construction: this package is linked into the
+// host executable and is never a guest ABI. Untrusted code stays wasm.
+
+supported_targets = "native"
+
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "dimon-83/moonflux/core/protocol",
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/apps/operator-sdk" @sdk,
+  "dimon-83/moonflux/apps/operator-logic" @logic,
+}

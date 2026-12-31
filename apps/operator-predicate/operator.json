@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 1,
   "category": "stateless",
+  "runtime": "both",
   "summary": "JSON field predicate",
   "package": "apps/operator-predicate",
   "artifact": "operator-predicate.wasm",

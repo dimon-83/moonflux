@@ -1,5 +1,5 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/core/replica"
+package "dimon-83/moonflux/core/replica"
 
 import {
   "moonbitlang/core/debug",

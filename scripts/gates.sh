@@ -613,6 +613,9 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p172-architecture-semantics.sh" scripts/e2e-p172-architecture-semantics.sh
   # WebSocket server-push subscription server (ws-push)
   step "e2e-p173-ws-push.sh" scripts/e2e-p173-ws-push.sh
+  # native builtin operators: compiled into the binary, byte-identical to
+  # their wasm siblings, no wasm artifact/libwasmtime needed
+  step "e2e-p178-native-operators.sh" scripts/e2e-p178-native-operators.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

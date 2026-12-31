@@ -1,5 +1,5 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/core/codec"
+package "dimon-83/moonflux/core/codec"
 
 import {
   "moonbitlang/core/debug",

@@ -1,5 +1,5 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/apps/operator-tumble"
+package "dimon-83/moonflux/apps/operator-tumble"
 
 // Values
 pub fn mf_op_abi_version() -> Int32

@@ -1,5 +1,5 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/core/protocol_test"
+package "dimon-83/moonflux/core/protocol_test"
 
 import {
   "moonbitlang/core/debug",

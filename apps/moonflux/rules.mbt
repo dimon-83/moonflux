@@ -30,6 +30,10 @@ priv enum CompiledNode {
   Record(@transform.RecordTransform)
   /// A windowed two-input join (M2): right source name, transform, state.
   Join(String, @transform.JoinTransform, @transform.JoinState)
+  /// A trusted operator compiled into this binary (the native runtime).
+  /// Unlike Wasm/Stateful there is no guest instance, no artifact path and
+  /// no fuel meter; `has_state` decides whether it takes the stateful path.
+  Builtin(@native_op.NativeOperator)
 }
 
 ///|
@@ -79,6 +83,8 @@ fn resolved_function_sets(
     let name = match t {
       @spec.ExprTransform(_expr, functions) => functions
       @spec.WasmTransform(_module_id, _config) => ""
+      // a builtin operator is compiled in and reads no function set
+      @spec.BuiltinTransform(_operator, _config) => ""
       // a scalar transform references a name in the node's scalar
       // registry, not a function set (P26): nothing to collect here
       @spec.ScalarTransform(_function) => ""
@@ -228,6 +234,31 @@ fn compile_node(
             Ok(Wasm(instance))
           }
         Err(e) => Err("wasm operator \"\{module_id}\": \{e}")
+      }
+    }
+    BuiltinTransform(operator, config) => {
+      // Two gates, both at apply time: the id must be in the embedded
+      // catalog, and it must be compiled into this binary as a native
+      // operator. The catalog's runtime field may say `native`/`both`;
+      // a stale catalog without the field falls back to the compiled-in
+      // registry, which is the authoritative fact.
+      let entry = match operator_catalog_find(operator) {
+        Ok(entry) => entry
+        Err(e) => return Err(e)
+      }
+      if !operator_native_available(entry) {
+        return Err(
+          "operator '\{operator}' is not available as a builtin in this binary (it is a wasm-catalog operator); use a wasm transform or FlowSpec",
+        )
+      }
+      match
+        @native_op.native_operator_create(
+          operator_catalog_string(entry, "id"),
+          operator_catalog_string(entry, "version"),
+          config,
+        ) {
+        Ok(op) => Ok(Builtin(op))
+        Err(e) => Err("builtin operator '\{operator}': \{e}")
       }
     }
     RegexTransform(pattern, invert) =>
@@ -574,6 +605,50 @@ fn apply_nodes_watermark(
         }
         current = collected
       }
+      Builtin(op) =>
+        if op.has_state {
+          // Same shape as the wasm stateful arm: per node namespace, one
+          // transaction per call-sized piece, updates staged and committed
+          // only after the sink flush succeeds.
+          let ctx = match state {
+            Some(ctx) => ctx
+            None =>
+              return Err(
+                "a stateful builtin operator needs a state topic: add \"state\": {\"topic\": \"...\"} to the spec (a fetch path has nowhere to keep state)",
+              )
+          }
+          let mut collected : Array[@protocol.Record] = []
+          let ns = op_state_prefix(state_scope, idx)
+          for piece in op_batches(current) {
+            let keys = match state_batch_keys(piece) {
+              Ok(keys) => keys
+              Err(e) => return Err(e)
+            }
+            match (op.process)(ctx.entries_for_scoped(keys, ns), piece) {
+              Ok((updates, out)) => {
+                let entries = match ctx.stage_scoped(updates, ns) {
+                  Ok(entries) => entries
+                  Err(e) => return Err(e)
+                }
+                for e in entries {
+                  staged.push(e)
+                }
+                collected = collected + out
+              }
+              Err(e) => return Err("builtin \{op.id}: \{e}")
+            }
+          }
+          current = collected
+        } else {
+          let mut collected : Array[@protocol.Record] = []
+          for piece in op_batches(current) {
+            match (op.process)([], piece) {
+              Ok((_updates, out)) => collected = collected + out
+              Err(e) => return Err("builtin \{op.id}: \{e}")
+            }
+          }
+          current = collected
+        }
       Callout(callout) =>
         // the one arm that leaves the process: its determinism is the
         // spec's explicit choice (live / record / replay), and a replay

@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 1,
   "category": "stateless",
+  "runtime": "both",
   "summary": "set record key from a JSON field",
   "package": "apps/operator-keyfield",
   "artifact": "operator-keyfield.wasm",

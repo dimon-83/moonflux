@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-// ABI v1 surface of the constant-key stamper.
-//
-// Config (through mf_op_init; unknown keys are refused):
-//   {"key": "sentences"}
-//
-// Every record leaves with that key and its value untouched. Use it when the
-// next operator's state is a GLOBAL accumulator: the host hands a guest the
-// state for the keys in its batch, so "one accumulator" means "one key".
+// ABI v1 surface of the constant-key stamper. The config contract and
+// record semantics live in apps/operator-logic (shared with the native
+// wrapper); this file is only the wasm envelope around them.
 
 ///|
-priv struct KeyConstState {
-  mut key : String
+priv struct Holder {
+  mut cfg : @logic.KeyConstConfig?
 }
 
 ///|
-let state : KeyConstState = KeyConstState::{ key: "", }
+let state : Holder = Holder::{ cfg: None, }
 
 ///|
 pub fn mf_op_abi_version() -> Int32 {
@@ -32,22 +27,13 @@ pub fn mf_op_init(config : Bytes) -> Int32 {
     Ok(cfg) => cfg
     Err(_) => return -1
   }
-  for key in cfg.keys() {
-    match key {
-      "key" => ()
-      _ => return -1
+  match @logic.KeyConstConfig::parse(cfg) {
+    Ok(parsed) => {
+      state.cfg = Some(parsed)
+      0
     }
+    Err(_) => -1
   }
-  match @sdk.config_string(cfg, "key") {
-    Some(text) => {
-      if text.length() == 0 {
-        return -1
-      }
-      state.key = text
-    }
-    None => return -1
-  }
-  0
 }
 
 ///|
@@ -55,16 +41,10 @@ pub fn mf_op_process(input : Bytes) -> Bytes {
   let stamper = @sdk.GuestOperator::{
     name: "keyconst",
     process: fn(records) {
-      let out : Array[@protocol.Record] = []
-      for r in records {
-        out.push(@protocol.Record::{
-          timestamp: r.timestamp,
-          key: @utf8.encode(state.key),
-          value: r.value,
-          headers: r.headers,
-        })
+      match state.cfg {
+        Some(cfg) => cfg.process(records)
+        None => Err("keyconst was not initialized")
       }
-      Ok(out)
     },
   }
   let _ = @sdk.run_buffered(stamper, input)

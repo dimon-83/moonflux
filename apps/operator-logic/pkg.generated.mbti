@@ -1,0 +1,51 @@
+// Generated file, DON'T EDIT IT
+package "dimon-83/moonflux/apps/operator-logic"
+
+import {
+  "dimon-83/moonflux/core/protocol",
+  "moonbitlang/core/json",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+pub(all) struct FilterConfig {
+  min_len : Int32?
+  contains : String?
+}
+pub fn FilterConfig::parse(Map[String, @json.Json]) -> Result[Self, String]
+pub fn FilterConfig::process(Self, Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
+
+pub(all) struct KeyConstConfig {
+  key : String
+}
+pub fn KeyConstConfig::parse(Map[String, @json.Json]) -> Result[Self, String]
+pub fn KeyConstConfig::process(Self, Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
+
+pub(all) struct KeyFieldConfig {
+  field : String
+  default : String
+  has_default : Bool
+  lowercase : Bool
+  labels : Map[String, String]
+}
+pub fn KeyFieldConfig::parse(Map[String, @json.Json]) -> Result[Self, String]
+pub fn KeyFieldConfig::process(Self, Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
+
+pub(all) struct PredicateConfig {
+  field : String
+  op : String
+  number : Double
+  text : String
+  boolean : Bool
+  kind : Int32
+  keep_missing : Bool
+}
+pub fn PredicateConfig::parse(Map[String, @json.Json]) -> Result[Self, String]
+pub fn PredicateConfig::process(Self, Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
+
+// Type aliases
+
+// Traits

@@ -1206,3 +1206,58 @@ test "file sink parses a path and other sinks reject path" {
     is Err(_),
   )
 }
+
+///|
+test "builtin transform parses operator id and config" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":[{\"type\":\"builtin\",\"operator\":\"std.upper@1.0.0\",\"config\":{\"mode\":\"x\"}}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(text) {
+    Ok(spec) => {
+      assert_eq(spec.transforms.length(), 1)
+      assert_true(
+        spec.transforms[0]
+        is BuiltinTransform("std.upper@1.0.0", "{\"mode\":\"x\"}"),
+      )
+    }
+    Err(errors) => abort("builtin transform rejected: \{errors}")
+  }
+  // config is optional and defaults to an empty object
+  let no_config = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":[{\"type\":\"builtin\",\"operator\":\"std.upper\"}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(no_config) {
+    Ok(spec) =>
+      assert_true(spec.transforms[0] is BuiltinTransform("std.upper", "{}"))
+    Err(errors) => abort("builtin without config rejected: \{errors}")
+  }
+}
+
+///|
+test "builtin transform refuses a missing id, a non-string id and a non-object config" {
+  let head = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":["
+  let tail = "],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  let cases : Array[(String, String, String)] = [
+    ("{\"type\":\"builtin\"}", "missing-field", "$.spec.transforms[0].operator"),
+    (
+      "{\"type\":\"builtin\",\"operator\":\"\"}", "bad-value", "$.spec.transforms[0].operator",
+    ),
+    (
+      "{\"type\":\"builtin\",\"operator\":42}", "missing-field", "$.spec.transforms[0].operator",
+    ),
+    (
+      "{\"type\":\"builtin\",\"operator\":\"std.upper\",\"config\":[]}", "bad-type",
+      "$.spec.transforms[0].config",
+    ),
+    (
+      "{\"type\":\"builtin\",\"operator\":\"std.upper\",\"mystery\":1}", "unknown-field",
+      "$.spec.transforms[0].mystery",
+    ),
+  ]
+  for c in cases {
+    let text = head + c.0 + tail
+    match parse_spec(text) {
+      Err(errors) => {
+        assert_eq(errors[0].code, c.1)
+        assert_eq(errors[0].path, c.2)
+      }
+      Ok(_) => abort("invalid builtin transform accepted: \{c.0}")
+    }
+  }
+}

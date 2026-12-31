@@ -1,11 +1,11 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/apps/operator-sdk"
+package "dimon-83/moonflux/apps/operator-sdk"
 
 import {
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/protocol",
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
-  "moonflux/core/operator",
-  "moonflux/core/protocol",
 }
 
 // Values

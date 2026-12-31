@@ -1,9 +1,9 @@
 // Generated file, DON'T EDIT IT
-package "moonflux/core/operator"
+package "dimon-83/moonflux/core/operator"
 
 import {
+  "dimon-83/moonflux/core/protocol",
   "moonbitlang/core/debug",
-  "moonflux/core/protocol",
 }
 
 // Values

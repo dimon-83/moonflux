@@ -611,6 +611,8 @@ fn transform_function_set(t : @spec.TransformSpec) -> String {
   match t {
     @spec.ExprTransform(_expr, functions) => functions
     @spec.WasmTransform(_module_id, _config) => ""
+    // a builtin operator is compiled in and reads no function set
+    @spec.BuiltinTransform(_operator, _config) => ""
     // a scalar transform references a name in the node's scalar registry, not
     // a function set (P26): nothing to collect here
     @spec.ScalarTransform(_function) => ""

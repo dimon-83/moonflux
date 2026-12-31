@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 1,
   "category": "stateless",
+  "runtime": "both",
   "summary": "uppercase record text (plus scalar upper surface)",
   "package": "apps/operator-upper",
   "artifact": "operator-upper.wasm",

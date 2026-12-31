@@ -90,3 +90,13 @@ scripts/build-operators.sh          # 构建全部模块并跑探针
 
 - **WASI / wasm32-wasip2 / 组件模型（WIT）**：WASI 会带来导入段与 IO 能力，直接摧毁"纯函数"的结构性事实（AGENTS §9 明确列为不首期引入）。
 - **仓库内提供 Rust 工具链**（`sdfg` 式 proc-macro、crates.io 解析）：那是把参考系统的工具链假设搬进来；要写 Rust guest，用你自己的工具链产出无导入 wasm 即可。
+
+## 9. 受信任内置 native 算子（不是第三方路径，决策 269）
+
+只有**随 moonflux 源码一起编译进二进制**的平台受信任算子可以走 native 运行时；第三方/租户提交的算子**必须继续走上面的 wasm ABI**。仓库没有、也不应增加动态加载 `.so`/第三方 native 插件的入口。
+
+- spec 写法：`{"type":"builtin","operator":"std.upper@1.0.0","config":{...}}`。只能指名 catalog 中 `runtime` 为 `native`/`both` 且确实编入当前二进制的 id。
+- 一份逻辑、两种包装：纯逻辑放 `apps/operator-logic`（配置契约 + 批语义），wasm 包装（`apps/operator-*`）与 native 包装（`apps/operator-native`）调用同一份函数。新增内置算子时不要在 native 侧重写一遍语义，否则对拍门禁失去意义。
+- native 没有 wasm fuel 计量（它是受信任代码，与宿主同信任级，靠评审与测试）；记录分片上限（`MOONFLUX_OP_BATCH_RECORDS`）与状态事务语义照旧。不得把 native 说成有燃料预算或沙箱隔离。
+- 当前内置：`std.identity/std.upper/std.keyconst/std.filter/std.predicate/std.keyfield@1.0.0`（无状态）。新增 native 算子要同时改：清单 `runtime`、`apps/operator-native` 注册表、共享纯逻辑、对拍门禁、文档。
+- 证据：`scripts/e2e-p178-native-operators.sh`（同一批记录上 builtin 与 wasm 输出逐字节一致；builtin-only 在空 operators 目录 + 故意坏掉的 `MOONFLUX_WASMTIME_LIB` 下仍可运行）。
