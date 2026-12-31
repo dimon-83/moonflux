@@ -194,6 +194,14 @@
 - **Kafka consumer group 纪律（决策 256）**：组协议是自用的 `moonflux`/`single-partition`，不要把“能加入 Kafka broker 的组协调器”说成“与 Kafka 标准 consumer 互操作”；Java range/sticky 消费者不能加入同一组。每个源固定一个 topic/partition；JoinGroup 后 leader 按 member_id 排序把每个 (topic,partition) 分给第一个请求者，重复请求者得空 assignment。必须心跳（`heartbeat_ms` ≤ session/3）、按 generation fence、对 22/25/27 有界重加入；follower/空 assignment 仍心跳但不得消费。组偏移用 OffsetFetch（已提交优先，否则回退 `from`），并在下一 pull 开头 OffsetCommit 上一批 next_offset（至少一次）；失去 assignment 时不要回写旧偏移（可重放，不可丢）。没有 LeaveGroup（靠 session timeout）、static membership、group admin 或组 lag 指标。
 - **两个容易致命的格式点**：RecordBatch v2 的 **CRC 从 attributes（偏移 21）起覆盖**——baseOffset/batchLength 不在其内，broker 改写偏移正是靠这个（我们自己解析时也必须照此校验）；**请求与应答一样带 4 字节长度前缀**（少了它 broker 把 api_key 当长度读，表现为连接期挂住——门禁抓到过）。
 - **失败即丢会话**：sink/source 任何操作失败都关连接、清状态，下一轮重新解析元数据——"leader 动了就再问一次"，不做静默重连循环（与 P19 的连接器纪律同源）。
+
+**数据库集成边界（决策 257）**
+
+- **路线先说清**：本阶段数据库读取走 REST/PostgREST 桥接（现有 `http_api`），**不是原生数据库连接器**；不得用“HTTP 能连 DB”冒充 JDBC/ODBC/CDC。
+- 不新增 `database`/`jdbc`/`odbc`/`cdc` source 类型，不实现 JDBC/ODBC/原生 CDC、数据库事务、upsert 或数据库写入 sink；`http_api` 是 source。
+- PostgREST 读取只用 `limit`/`offset` 等既有能力：不解析 `Content-Range`、不自动 keyset、不保证并发写下的快照一致；静态 `Authorization` 会随 spec 落盘，优先 token endpoint 或受信网关。
+- 外部 CDC（Debezium/Kafka Connect→Kafka）是候选而非已实现；当前 Kafka source 每源固定一个分区，多分区 CDC 需按分区部署或补多分区源。outbox→webhook 也是应用级模式，不是数据库事务 CDC。
+- 将来若要原生驱动/CDC，先按 [`docs/database-integration.md`](docs/database-integration.md) §6 立设计与门禁（依赖/平台矩阵、类型、事务/CDC、安全、后端矩阵），不得直接塞进 `http_api` 当原生能力。
 ## 3. 目录与包结构（MoonBit 约定）
 
 ```
@@ -359,6 +367,7 @@ moonflux/
 | 定时批任务与增量游标方案 | [docs/cron-batch-tasks.md](docs/cron-batch-tasks.md) | 已实现（决策 183/188）：任务文档 `schedule`（5 段 UTC）+ 超时/重叠策略/持久去重/跨 runner 锁/计数与下次触发视图 + 源级游标（HTTP 字段/模板、文件偏移、group drain）；门禁 `scripts/e2e-p109-cron-batch.sh` 5 腿 |
 | 工业场景测试用例 | [examples/industrial/README.md](examples/industrial/README.md) | 4 个冻结、逐字节对拍的工业场景（监测告警 / 复杂规则判定 / 数据补全 / 窗口聚合）；门禁 `scripts/e2e-p78-industrial-scenarios.sh` |
 | FlowSpec v1（M1） | [docs/flow-spec.md](docs/flow-spec.md) | 声明式 Pipeline DSL：数据源 / schema / 规则→算子 / 结果日志 / 事件订阅；`flow plan\|apply\|list\|run` |
+| 数据库集成路线设计稿 | [docs/database-integration.md](docs/database-integration.md) | 决策 257：REST/PostgREST 读取桥接优先；原生 JDBC/ODBC/CDC 本阶段不做；外部 CDC 候选、单分区边界与重新评审门槛 |
 | 立项评估报告 | [docs/fluvio-moonbit-evaluation.md](docs/fluvio-moonbit-evaluation.md) | 架构与选型的全部证据（7 章） |
 | 对标参考工作规约 | [docs/fluvio-reference-guide.md](docs/fluvio-reference-guide.md) | 在 Fluvio 参考仓库作业时的硬规则 |
 | CLI 命令工具规划 | [docs/cli-roadmap.md](docs/cli-roadmap.md) | 命令面分阶段规划（对标 Fluvio CLI；README 决策 13） |

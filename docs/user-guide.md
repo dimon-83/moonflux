@@ -139,6 +139,17 @@ JSON
 - `pagination.mode` 为 `none`（缺省）、`page`、`offset` 或 `cursor`。page/offset 必须给正 `size`，空页或短页停止；cursor 需要 `next` 字段，响应给的下一 token 写入下一次请求；`max_pages` 到达时停止并警告。`interval_ms>0` 为轮询源，按间隔重开一轮；`min_request_interval_ms` 只做请求节流，未到期返回 Quiet 不阻塞。HTTP/网络错误由 pipeline 的源重试承担（轮询源可重试，一次性源失败退出）；没有 429 Retry-After 专用处理。
 - `http_api` 暂不支持 `source.cursor`（按名拒绝）和 FlowSpec（FlowSpec 仍只认旧 `http`）。旧 `http` source 的方法、轮询、行格式和 cursor 行为完全不变。
 
+**数据库集成路线（决策 257）**：本阶段只做 **REST/PostgREST 读取桥接**，用现有 `http_api`；它**不是原生数据库连接器**，不提供数据库事务、数据库写入、upsert、原生 CDC 或数据库类型映射。PostgREST 的最小读取形态示例：
+
+```json
+{"type":"http_api","url":"http://127.0.0.1:3000/items?select=id,value&order=id.asc&limit={size}&offset={offset}","method":"GET",
+ "headers":{"Accept":"application/json","Accept-Profile":"public"},
+ "interval_ms":0,"response":{"format":"json","key":"id"},
+ "pagination":{"mode":"offset","start":0,"size":2,"max_pages":10}}
+```
+
+`Accept-Profile` 选择 PostgREST schema；每个根 JSON 数组项成为一条 record，key 取 `id`，空/短页停止。Token 获取/刷新走 `auth`（`${VAR}` 只在 auth headers/body 展开），静态 `Authorization` 会落入 `topology.json`，优先 token endpoint 或受信网关。偏移分页需要稳定 `order`/不变表；并发写可能漏读或重读。**原生 JDBC/ODBC/CDC 本阶段不做**：外部 CDC 的方向是 Debezium/Kafka Connect→Kafka→现有 Kafka source；当前 Kafka source 每个源固定一个分区，多分区 CDC 还需按分区部署或补多分区源。完整矩阵、边界和将来评审门槛见 [`database-integration.md`](database-integration.md)；门禁 `scripts/e2e-p169-postgrest-bridge.sh`。
+
 **HTTP 入站 webhook receiver（决策 253）**：需要外部系统主动 POST 时，运行独立的 `moonflux webhook`（它不是 pipeline source）：`moonflux webhook --listen 127.0.0.1:PORT --topic T --data-dir DIR --secret S`（集群目标用 `--control SC`）。只接受 POST 到 `--path`（缺省 `/webhook`）；必须配置共享密钥（`--secret` 或 `MOONFLUX_WEBHOOK_SECRET`），请求带 `Authorization: Bearer S` 或 `X-Webhook-Secret: S`；`X-Moonflux-Key` 会作为这批记录的 key。`--format json`（缺省的 JSON 对象或顶层数组）、`ndjson`（每行合法 JSON）或 `raw`（整个 body 一条）决定记录映射。接收器在 append 到目标 topic 成功后返回 `202 {"accepted":N}`，失败 503；body 上限 4 MiB，最多 10000 条记录；没有 TLS（放在受信网络或 TLS 终止代理后）、没有 sender 幂等/持久队列，集群目标主题需先声明并有 leader。它是“入站 POST → 主题队列”的桥，下游继续用 `topic`/`group` source 消费。
 
 **file sink（决策 253）**：PipelineSpec 可声明 `"sink":{"type":"file","path":"/var/data/out.jsonl"}`（或放进 `sinks` 数组作为多路输出之一）；每个记录的 value 追加一行，父目录自动创建，重复运行不截断。它是 pipeline 进程所在主机的普通文件，**不参与集群复制**，不写 key/headers，也没有 fsync/原子 rename/日志轮转；需要这些保证时使用 topic sink 或外部管道。`path` 只能用于 file sink，其他 sink 带 `path` 或 file sink 缺/空 path 都在 apply 期按名拒绝。
