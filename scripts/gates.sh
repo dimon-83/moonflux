@@ -632,6 +632,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p181-asof.sh" scripts/e2e-p181-asof.sh
   # native analytic/timeseries: output/state parity with wasm, mixed-runtime state, clean-cwd run
   step "e2e-p182-native-series.sh" scripts/e2e-p182-native-series.sh
+  # chunked HTTP responses + positional array items (direct Tencent-style APIs)
+  step "e2e-p185-http-chunked-array.sh" scripts/e2e-p185-http-chunked-array.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

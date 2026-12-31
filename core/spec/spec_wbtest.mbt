@@ -1238,6 +1238,8 @@ test "http_api source parses POST, token auth, JSON items and pagination" {
           assert_eq(api.response.format, "json")
           assert_eq(api.response.items_path, "data.items")
           assert_eq(api.response.key_path, "id")
+          assert_eq(api.response.array_fields, [])
+          assert_eq(api.response.array_number_fields, [])
           assert_eq(api.pagination.mode, "page")
           assert_eq(api.pagination.start, 1L)
           assert_eq(api.pagination.size, 2L)
@@ -1257,6 +1259,49 @@ test "http_api source parses POST, token auth, JSON items and pagination" {
         _ => abort("expected an http_api source")
       }
     Err(errors) => abort("valid http_api source rejected: \{errors}")
+  }
+}
+
+///|
+test "http_api response array_fields declare positional fields and numeric coercion" {
+  let body = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"api-fields\"},\"spec\":{\"source\":{\"type\":\"http_api\",\"url\":\"http://127.0.0.1:1/api\",\"response\":{\"items\":\"data.sz002164.qfqday\",\"key\":\"date\",\"array_fields\":[\"date\",\"open\",\"close\",\"high\",\"low\",\"volume\"],\"array_number_fields\":[\"open\",\"close\",\"high\",\"low\",\"volume\"]}},\"topic\":{\"name\":\"api-fields-in\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(body) {
+    Ok(spec) =>
+      match spec.source {
+        HttpApiSource(api) => {
+          assert_eq(api.response.items_path, "data.sz002164.qfqday")
+          assert_eq(api.response.key_path, "date")
+          assert_eq(api.response.array_fields, [
+            "date", "open", "close", "high", "low", "volume",
+          ])
+          assert_eq(api.response.array_number_fields, [
+            "open", "close", "high", "low", "volume",
+          ])
+        }
+        _ => abort("expected an http_api source")
+      }
+    Err(errors) => abort("valid array_fields response rejected: \{errors}")
+  }
+}
+
+///|
+test "http_api response array_fields reject ambiguous or malformed mappings" {
+  let template = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"api-bad-fields\"},\"spec\":{\"source\":{\"type\":\"http_api\",\"url\":\"http://127.0.0.1:1/api\",\"response\":RESP},\"topic\":{\"name\":\"api-bad-fields-in\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"}}}"
+  let bad : Array[String] = [
+    "{\"array_fields\":[]}", "{\"array_fields\":\"date\"}", "{\"array_fields\":[\"date\",\"date\"]}",
+    "{\"array_fields\":[\"\"]}", "{\"array_fields\":[1]}", "{\"array_number_fields\":[\"open\"]}",
+    "{\"array_number_fields\":\"open\"}", "{\"array_number_fields\":[\"\"]}", "{\"array_fields\":[\"open\"],\"array_number_fields\":[\"close\"]}",
+    "{\"array_fields\":[\"open\"],\"array_number_fields\":[\"open\",\"open\"]}",
+    "{\"array_fields\":[\"open\"],\"array_number_fields\":\"open\"}", "{\"format\":\"lines\",\"array_fields\":[\"open\"]}",
+    "{\"format\":\"lines\",\"array_fields\":[\"open\"],\"array_number_fields\":[\"open\"]}",
+    "{\"unknown_field\":[\"open\"]}",
+  ]
+  for response in bad {
+    let spec = template.replace(old="RESP", new=response)
+    match parse_spec(spec) {
+      Ok(_) => abort("invalid response mapping was accepted: \{response}")
+      Err(_) => ()
+    }
   }
 }
 

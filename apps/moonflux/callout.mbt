@@ -479,6 +479,14 @@ fn live_exchange(
         }
         let part = Bytes::from_fixedarray(chunk, len=n)
         out.write_bytes(part[0:n])
+        match @connectors.http_response_complete(out.to_bytes()) {
+          Ok(true) => break
+          Ok(false) => ()
+          Err(e) => {
+            let _ = stream.close()
+            return Err(e)
+          }
+        }
       }
       Err(e) => {
         let _ = stream.close()

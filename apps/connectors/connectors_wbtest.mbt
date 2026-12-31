@@ -73,6 +73,113 @@ test "response parsing: status, body, binary preservation" {
 }
 
 ///|
+test "response parsing: chunked transfer coding is decoded" {
+  // Multiple chunks, mixed-case header, a stale Content-Length and a trailer:
+  // Transfer-Encoding wins and the trailer section is consumed, not returned.
+  let response = b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nTransfer-Encoding: Chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: yes\r\n\r\n"
+  match parse_http_response(response) {
+    Ok((status, body)) => {
+      assert_eq(status, 200)
+      assert_eq(body, b"Wikipedia")
+    }
+    Err(e) => abort("chunked parse failed: \{e}")
+  }
+  // Chunk extensions are ignored, and chunk data is binary-safe: the CRLF
+  // inside the data is payload, not framing.
+  let binary = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n6;ext=1\r\na\r\nb\x00c\r\n0\r\n\r\n"
+  match parse_http_response(binary) {
+    Ok((_, body)) => assert_eq(body, b"a\r\nb\x00c")
+    Err(e) => abort("binary chunked parse failed: \{e}")
+  }
+  // An empty chunked body and a zero chunk with an extension both finish.
+  match
+    parse_http_response(
+      b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    ) {
+    Ok((status, body)) => {
+      assert_eq(status, 204)
+      assert_eq(body.length(), 0)
+    }
+    Err(e) => abort("empty chunked parse failed: \{e}")
+  }
+  match
+    parse_http_response(
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;ext\r\n\r\n",
+    ) {
+    Ok((_, body)) => assert_eq(body.length(), 0)
+    Err(e) => abort("zero chunk extension parse failed: \{e}")
+  }
+}
+
+///|
+test "response parsing: malformed and unsupported chunked framing is refused" {
+  let cases : Array[(Bytes, String)] = [
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n",
+      "invalid chunk size",
+    ),
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWikiX\r\n0\r\n\r\n",
+      "not followed by CRLF",
+    ),
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n", "missing terminal chunk",
+    ),
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\npayload", "unsupported Transfer-Encoding",
+    ),
+    (
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", "unsupported Transfer-Encoding",
+    ),
+  ]
+  for case in cases {
+    let (bytes, needle) = case
+    match parse_http_response(bytes) {
+      Ok(_) => abort("malformed chunked response was accepted: \{needle}")
+      Err(e) => assert_true(e.contains(needle))
+    }
+  }
+}
+
+///|
+test "response framing: chunked completion stops before EOF" {
+  match
+    http_framing_for_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n") {
+    Ok(Chunked) => ()
+    Ok(_) => abort("chunked framing not recognized")
+    Err(e) => abort("chunked framing refused: \{e}")
+  }
+  match http_framing_for_head("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n") {
+    Ok(Length(4)) => ()
+    _ => abort("content-length framing not recognized")
+  }
+  match
+    http_framing_for_head(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n",
+    ) {
+    Ok(Chunked) => ()
+    _ => abort("Transfer-Encoding must win over Content-Length")
+  }
+  assert_eq(chunked_body_complete(b"4\r\nWi"), Ok(false))
+  assert_eq(chunked_body_complete(b"4\r\nWiki\r\n0\r\nX: y\r\n\r\n"), Ok(true))
+  assert_eq(chunked_body_complete(b"4\r\nWiki\r\n"), Ok(false))
+  assert_eq(
+    http_response_complete(
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n",
+    ),
+    Ok(true),
+  )
+  assert_eq(
+    http_response_complete(
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWi",
+    ),
+    Ok(false),
+  )
+  assert_true(chunked_body_complete(b"4\r\nWikiX\r\n0\r\n\r\n") is Err(_))
+  assert_true(chunked_body_complete(b"zz\r\n") is Err(_))
+}
+
+///|
 test "text records: CRLF trimmed, blank lines dropped" {
   let records = records_from_text("alpha\r\n\r\nbravo\ncharlie\n", 7L)
   assert_eq(records.length(), 3)

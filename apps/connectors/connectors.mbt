@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // apps/connectors: Source/Sink framework (P1) — the external read/write
 // edge of the data path. P1 ships: file, stdin, and HTTP GET sources;
-// stdout and HTTP POST sinks. HTTP is a minimal plain-HTTP/1.1 client
-// on top of net-native (the P1 scope cut: no TLS, no redirects, no
-// chunked bodies beyond what the fixture needs). P19 adds a
+// stdout and HTTP POST sinks. HTTP is a minimal HTTP/1.1 client on top
+// of net-native (the P1 scope cut: no redirects; TLS and chunked
+// response framing were added later). P19 adds a
 // subscription source (MQTT) and gives the framework what a streaming
 // source needs: a pull that can say "nothing right now" without lying
 // "exhausted", or being re-read.
@@ -574,8 +574,9 @@ pub fn parse_http_url(
 }
 
 ///|
-/// Builds a plain HTTP/1.1 request (Connection: close keeps response
-/// reading trivial: body runs to EOF).
+/// Builds a plain HTTP/1.1 request. It asks for `Connection: close`, but
+/// servers may still keep the connection alive; the response reader stops
+/// at the advertised framing (Content-Length or the terminal chunk).
 pub fn build_http_request(
   verb : String,
   host : String,
@@ -615,16 +616,16 @@ pub fn build_http_request(
 }
 
 ///|
-/// Splits a complete HTTP response into (status, body). Response
-/// headers are discarded; the status line and the CRLFCRLF boundary
-/// are validated.
+/// Splits a complete HTTP response into (status, body). The status line
+/// and the CRLFCRLF boundary are validated; chunked transfer coding is
+/// decoded (other transfer codings are refused by name).
 pub fn parse_http_response(bytes : Bytes) -> Result[(Int32, Bytes), String] {
   let text = @utf8.decode_lossy(bytes[0:bytes.length()])
   let boundary = match text.find("\r\n\r\n") {
     Some(idx) => idx
     None => return Err("response has no header terminator")
   }
-  let head = text[0:boundary]
+  let head = text[0:boundary].to_owned()
   let status_line = match head.split("\n").head() {
     Some(line) => line.to_owned()
     None => return Err("empty response")
@@ -642,7 +643,16 @@ pub fn parse_http_response(bytes : Bytes) -> Result[(Int32, Bytes), String] {
     Ok(status) => status
     Err(_) => return Err("bad status code in: \{status_line}")
   }
-  let body = bytes[boundary + 4:bytes.length()].to_owned()
+  let raw_body = bytes[boundary + 4:bytes.length()].to_owned()
+  let body = match http_framing_for_head(head) {
+    Ok(Chunked) =>
+      match decode_chunked_body(raw_body) {
+        Ok(body) => body
+        Err(e) => return Err(e)
+      }
+    Ok(_) => raw_body
+    Err(e) => return Err(e)
+  }
   Ok((status, body))
 }
 
@@ -690,30 +700,81 @@ fn http_past_deadline(deadline : Int64) -> Bool {
 }
 
 ///|
-/// The `Content-Length` a response promises, if it says so. The two spellings
-/// below cover what real servers send; anything else falls back to
-/// "read until the peer closes", which the read loop also handles — so a server
-/// we cannot measure is still read correctly, just less promptly.
-fn response_content_length(bytes : Bytes) -> Int32? {
-  let text = @utf8.decode_lossy(bytes[0:bytes.length()])
-  for marker in ["\r\nContent-Length: ", "\r\ncontent-length: "] {
-    match text.find(marker) {
+/// How the response body is delimited. Chunked transfer coding wins over
+/// Content-Length when both are present, as RFC 9112 requires.
+priv enum HttpFraming {
+  Chunked
+  Length(Int32)
+  CloseDelimited
+}
+
+///|
+/// Case-insensitive response header lookup over the header block (the
+/// first line is the status line and is skipped). Repeated headers are
+/// returned in order; that matters for Transfer-Encoding and for servers
+/// that spell a header name with mixed case.
+fn response_header_values(head : String, name : String) -> Array[String] {
+  let want = name.to_lower()
+  let out : Array[String] = []
+  let mut first = true
+  for raw_line in head.split("\n") {
+    let line = raw_line.trim().to_owned()
+    if first {
+      first = false
+      continue
+    }
+    if line.length() == 0 {
+      continue
+    }
+    match line.split_once(":") {
+      Some((key, value)) =>
+        if key.trim().to_owned().to_lower() == want {
+          out.push(value.trim().to_owned())
+        }
       None => ()
-      Some(at) => {
-        let rest = text[at + marker.length():text.length()]
-        let mut digits = ""
-        for part in rest.split("\r\n") {
-          digits = part.to_owned()
-          break
+    }
+  }
+  out
+}
+
+///|
+/// Decides how the body is framed. Only `Transfer-Encoding: chunked` is
+/// supported; any other transfer coding is refused by name rather than
+/// handed to the caller as if it were plain bytes.
+fn http_framing_for_head(head : String) -> Result[HttpFraming, String] {
+  let mut chunked = false
+  for value in response_header_values(head, "Transfer-Encoding") {
+    for raw_coding in value.split(",") {
+      let coding = raw_coding.trim().to_owned().to_lower()
+      if coding.length() == 0 {
+        return Err("invalid Transfer-Encoding header: empty coding")
+      }
+      if coding == "chunked" {
+        if chunked {
+          return Err(
+            "invalid Transfer-Encoding header: chunked appears more than once",
+          )
         }
-        match (Ok(@string.parse_int(digits)) catch { e => Err(e) }) {
-          Ok(n) => return Some(n)
-          Err(_) => return None
-        }
+        chunked = true
+      } else {
+        return Err(
+          "unsupported Transfer-Encoding: \{value} (only chunked is supported)",
+        )
       }
     }
   }
-  None
+  if chunked {
+    return Ok(Chunked)
+  }
+  for value in response_header_values(head, "Content-Length") {
+    match (Ok(@string.parse_int(value)) catch { e => Err(e) }) {
+      Ok(n) if n >= 0 => return Ok(Length(n))
+      // An unparseable length falls back to close-delimited reading, the
+      // historical behavior when no usable length was advertised.
+      _ => ()
+    }
+  }
+  Ok(CloseDelimited)
 }
 
 ///|
@@ -724,6 +785,171 @@ fn response_header_end(bytes : Bytes) -> Int32? {
     Some(at) => Some(at + 4)
     None => None
   }
+}
+
+///|
+fn find_crlf(bytes : Bytes, from : Int32) -> Int32? {
+  let mut i = from
+  while i + 1 < bytes.length() {
+    if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+      return Some(i)
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+/// Parses one chunk-size line (`digits[;ext]`) as a non-negative size.
+fn parse_chunk_size_line(line : String) -> Result[Int64, String] {
+  let digits = match line.find(";") {
+    Some(at) => line[0:at].to_owned()
+    None => line
+  }
+  let digits = digits.trim().to_owned()
+  if digits.length() == 0 {
+    return Err("chunked response: empty chunk size")
+  }
+  let mut value = 0L
+  for i in 0..<digits.length() {
+    let c = digits[i].to_int()
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 97 + 10
+    } else if c >= 65 && c <= 70 {
+      c - 65 + 10
+    } else {
+      return Err("chunked response: invalid chunk size \"\{digits}\"")
+    }
+    // Keep the accumulated size within Int32 so the caller can index a
+    // Bytes value without overflow. Anything larger cannot fit the
+    // response budget anyway.
+    if value > 134217727L {
+      return Err("chunked response: chunk size is too large")
+    }
+    value = value * 16L + d.to_int64()
+  }
+  Ok(value)
+}
+
+///|
+/// Scans chunked framing from the raw message body. Returns true when the
+/// terminal zero chunk and its trailer section are complete, false when
+/// more bytes are needed, and Err on malformed framing. When `out` is
+/// supplied, the decoded data is appended to it without copying the whole
+/// body into a string (chunk data is binary-safe).
+fn chunked_body_scan(body : Bytes, out : Buffer?) -> Result[Bool, String] {
+  let mut pos = 0
+  while true {
+    let line_end = match find_crlf(body, pos) {
+      Some(at) => at
+      None => return Ok(false)
+    }
+    let line = @utf8.decode_lossy(body[pos:line_end])
+    let size = match parse_chunk_size_line(line) {
+      Ok(size) => size
+      Err(e) => return Err(e)
+    }
+    pos = line_end + 2
+    if size == 0L {
+      // Trailer section: zero or more header lines, then an empty line.
+      while true {
+        let end = match find_crlf(body, pos) {
+          Some(at) => at
+          None => return Ok(false)
+        }
+        if end == pos {
+          return Ok(true)
+        }
+        pos = end + 2
+      }
+    }
+    let remaining = (body.length() - pos).to_int64()
+    if remaining < size + 2L {
+      return Ok(false)
+    }
+    let data_end = pos + size.to_int()
+    if body[data_end] != b'\r' || body[data_end + 1] != b'\n' {
+      return Err("chunked response: chunk data is not followed by CRLF")
+    }
+    match out {
+      Some(buffer) => buffer.write_bytes(body[pos:data_end])
+      None => ()
+    }
+    pos = data_end + 2
+  }
+  Ok(false)
+}
+
+///|
+fn chunked_body_complete(body : Bytes) -> Result[Bool, String] {
+  chunked_body_scan(body, None)
+}
+
+///|
+fn decode_chunked_body(body : Bytes) -> Result[Bytes, String] {
+  let out = Buffer::Buffer()
+  match chunked_body_scan(body, Some(out)) {
+    Ok(true) => Ok(out.to_bytes())
+    Ok(false) => Err("chunked response is truncated: missing terminal chunk")
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Tracks the response framing across reads, so a chunked response that
+/// keeps the connection alive stops at its terminal chunk instead of
+/// waiting for EOF (and a Content-Length response stops at its promised
+/// length).
+priv struct ResponseProgress {
+  mut head_end : Int32?
+  mut framing : HttpFraming?
+}
+
+///|
+fn new_response_progress() -> ResponseProgress {
+  ResponseProgress::{ head_end: None, framing: None, }
+}
+
+///|
+fn ResponseProgress::complete(
+  self : ResponseProgress,
+  bytes : Bytes,
+) -> Result[Bool, String] {
+  if self.head_end is None {
+    match response_header_end(bytes) {
+      None => return Ok(false)
+      Some(head_end) => {
+        let head = @utf8.decode_lossy(bytes[0:head_end])
+        let framing = match http_framing_for_head(head) {
+          Ok(framing) => framing
+          Err(e) => return Err(e)
+        }
+        self.head_end = Some(head_end)
+        self.framing = Some(framing)
+      }
+    }
+  }
+  let head_end = match self.head_end {
+    Some(head_end) => head_end
+    None => return Ok(false)
+  }
+  match self.framing {
+    Some(Chunked) =>
+      chunked_body_complete(bytes[head_end:bytes.length()].to_owned())
+    Some(Length(want)) => Ok(bytes.length() - head_end >= want)
+    _ => Ok(false)
+  }
+}
+
+///|
+/// True once the accumulated response bytes contain a complete body under
+/// its framing (Content-Length or the terminal chunked chunk). A
+/// close-delimited response is never complete before EOF; its callers still
+/// call `parse_http_response` once the peer closes.
+pub fn http_response_complete(bytes : Bytes) -> Result[Bool, String] {
+  new_response_progress().complete(bytes)
 }
 
 ///|
@@ -816,9 +1042,10 @@ fn https_exchange(
 }
 
 ///|
-/// Writes the request, then reads until the peer closes (the request asks for
-/// `Connection: close`). One deadline covers both, so a peer that stalls is a
-/// failure rather than a hang.
+/// Writes the request, then reads until the response framing says it is
+/// complete (Content-Length or the terminal chunked chunk) or the peer
+/// closes. One deadline covers both, so a peer that stalls is a failure
+/// rather than a hang.
 fn https_exchange_ready(
   session : @tls.TlsSession,
   fd : Int32,
@@ -845,6 +1072,7 @@ fn https_exchange_ready(
   }
   let chunk : FixedArray[Byte] = FixedArray::make(65536, b'\x00')
   let out = Buffer::Buffer()
+  let progress = new_response_progress()
   while true {
     match session.read_some(chunk, 65536) {
       Ok(Some(0)) => break
@@ -855,18 +1083,17 @@ fn https_exchange_ready(
         // A complete response is the stop condition, not the peer closing: many
         // servers (python's http.server among them) end the connection without a
         // TLS close_notify, which OpenSSL 3 reports as an error rather than an
-        // EOF. Reading by Content-Length sidesteps that entirely.
-        match (response_content_length(so_far), response_header_end(so_far)) {
-          (Some(want), Some(head)) =>
-            if so_far.length() - head >= want {
-              break
-            }
-          _ => ()
-        }
+        // EOF. Reading by framing (Content-Length or the terminal chunk) sidesteps
+        // that entirely, and also stops on a keep-alive connection.
         if so_far.length() > @protocol.MAX_BATCH_BYTES {
           return Err(
             "https response exceeds the payload budget (\{@protocol.MAX_BATCH_BYTES} bytes)",
           )
+        }
+        match progress.complete(so_far) {
+          Ok(true) => break
+          Ok(false) => ()
+          Err(e) => return Err(e)
         }
         if http_past_deadline(deadline) {
           return Err("TLS read timed out")
@@ -934,15 +1161,32 @@ fn http_exchange(
       return Err("send: \{e}")
     }
   }
-  // read to EOF (Connection: close)
+  // Read to the response framing boundary (Content-Length or the terminal
+  // chunk), falling back to EOF for close-delimited responses.
   let out = Buffer::Buffer()
   let chunk : FixedArray[Byte] = FixedArray::make(65536, b'\x00')
+  let progress = new_response_progress()
   while true {
     match stream.recv(chunk, 65536) {
       Ok(0) => break
       Ok(n) => {
         let part = Bytes::from_fixedarray(chunk, len=n)
         out.write_bytes(part[0:n])
+        let so_far = out.to_bytes()
+        if so_far.length() > @protocol.MAX_BATCH_BYTES {
+          let _ = stream.close()
+          return Err(
+            "http response exceeds the payload budget (\{@protocol.MAX_BATCH_BYTES} bytes)",
+          )
+        }
+        match progress.complete(so_far) {
+          Ok(true) => break
+          Ok(false) => ()
+          Err(e) => {
+            let _ = stream.close()
+            return Err(e)
+          }
+        }
       }
       Err(e) => {
         let _ = stream.close()

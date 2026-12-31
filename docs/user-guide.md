@@ -136,7 +136,7 @@ JSON
 
 **服务端推送/订阅（`ws-push`，决策 261）**：`moonflux ws-push --listen 127.0.0.1:PORT --topic T (--data-dir DIR | --control SC) [--secret S] [--path /ws] [--from end|beginning|offset:N] [--frame binary|text]`。认证握手同 `ws-server`；外部客户端连入后订阅该命令绑定的单个 topic，服务端将每条 record 的 value 推成一条 WS 消息（默认 binary，`--frame text` 要求合法 UTF-8 并先校验取到的窗口）。`--from` 默认 `end`（从当前末尾开始），`beginning` 或 `offset:N` 重放已有记录。**订阅者共享服务器游标**：新连接从当前游标加入，不补发已推记录；没有 ack、per-subscriber 游标、持久队列或恢复；断开/被丢弃的订阅者可能漏记录；没有订阅者时游标不前进（积压保留）。慢订阅者有有界 outbox：任一订阅者积压到 1MiB 时暂停共享游标，达 8MiB 或 5s 无写入进展就断开该订阅者。边界：明文 WS 监听（无 TLS termination/mTLS），无 subprotocol/扩展、FlowSpec/编辑器、metrics 或逐订阅者授权；集群模式启动时解析 leader，运行中 fetch 失败退出、不自动换 leader；`ws-push` 不是 PipelineSpec sink，也不承载 `serve --ws`。门禁 `scripts/e2e-p173-ws-push.sh` 覆盖本地/集群、beginning/end/offset、text、双订阅与拒绝路径。
 
-**HTTP API source（`http_api`，决策 252）**：除旧的行式 `http` GET 源外，新增 JSON API 源 `{"type":"http_api"}`，覆盖“token 登录 → POST 查询 → 分页取 JSON”的常见 REST 路径：
+**HTTP API source（`http_api`，决策 252/280）**：除旧的行式 `http` GET 源外，新增 JSON API 源 `{"type":"http_api"}`，覆盖“token 登录 → POST 查询 → 分页取 JSON”的常见 REST 路径；响应支持 `Transfer-Encoding: chunked`，位置数组行可用 `array_fields` 映射成对象：
 
 ```json
 {"type":"http_api","url":"https://api.example.com/query","method":"POST",
@@ -151,7 +151,16 @@ JSON
 
 - `method` 支持 GET/POST；`body`/`url`/headers 可含精确占位符 `{page}`、`{offset}`、`{cursor}`、`{size}`；JSON 字符串里使用 `{cursor}` 时请自行写引号。
 - `auth` 的 token URL 是独立 POST/GET 请求；`auth.body`/headers 中的 `${VAR}` 只在该请求时从节点环境展开，缺变量按名失败；token 在进程内缓存、按 `expires_in` 与 `refresh_before_ms` 提前刷新，遇到 401 会重新认证并重试当前业务请求一次。HTTPS 仍需显式 `ca`；没有隐式系统信任库。
-- `response.items` 是点分隔 JSON 字段路径（空=根数组）；每个 item 序列化为 record value，`response.key` 可作为 record key。`format:"lines"` 保留按行记录。
+- `response.items` 是点分隔 JSON 字段路径（空=根数组）；每个 item 一条 record，`response.key` 可作为 record key。`format:"lines"` 保留按行记录。响应支持 `Transfer-Encoding: chunked`（分块、chunk extension、trailer；连接 keep-alive 时在终止块后停止读取），明文与 HTTPS 共用；其它 transfer coding 按名拒绝。只解 chunked，不处理 `Content-Encoding: gzip`。
+- **数组行适配**：若 item 是位置数组（如行情 K 线 `["2024-06-06","3.970",...]`），设 `response.array_fields` 按位置映射成对象（item 长度必须与字段数完全一致），`response.array_number_fields` 可把其中指定字段的数字字符串转成 JSON number；`response.key` 在映射后的对象上提取。
+
+    ```json
+    "response":{"format":"json","items":"data.sz002164.qfqday","key":"date",
+      "array_fields":["date","open","close","high","low","volume"],
+      "array_number_fields":["open","close","high","low","volume"]}
+    ```
+
+    接入 `mbel-record` 时可从日期派生数值日期，例如 `"date_num": "int(replace(payload.date, \"-\", \"\"))"`。未设 `array_fields` 时 item 原样序列化（数组仍是数组）；对象 item 不要配 `array_fields`，字段数不匹配或声明数字字段却不是数字会按记录 fail-closed。
 - `pagination.mode` 为 `none`（缺省）、`page`、`offset` 或 `cursor`。page/offset 必须给正 `size`，空页或短页停止；cursor 需要 `next` 字段，响应给的下一 token 写入下一次请求；`max_pages` 到达时停止并警告。`interval_ms>0` 为轮询源，按间隔重开一轮；`min_request_interval_ms` 只做请求节流，未到期返回 Quiet 不阻塞。HTTP/网络错误由 pipeline 的源重试承担（轮询源可重试，一次性源失败退出）；没有 429 Retry-After 专用处理。
 - `http_api` 暂不支持 `source.cursor`（按名拒绝）和 FlowSpec（FlowSpec 仍只认旧 `http`）。旧 `http` source 的方法、轮询、行格式和 cursor 行为完全不变。
 
@@ -174,7 +183,7 @@ JSON
 
 | 字段 | 取值 |
 | :--- | :--- |
-| `spec.source.type` | `file`（配 `path`）· `http`（配 `url`，http/1.1；可选 `interval_ms`：0/缺省 = 一次性 GET，正数 = 按间隔轮询，轮询时不返回 `Exhausted` 而返回 `Quiet`）· `http_api`（JSON API：method/body/token/items/pagination；见上）· `stdin` |
+| `spec.source.type` | `file`（配 `path`）· `http`（配 `url`，HTTP/1.1 支持 `Content-Length` 与 `Transfer-Encoding: chunked`；可选 `interval_ms`：0/缺省 = 一次性 GET，正数 = 按间隔轮询，轮询时不返回 `Exhausted` 而返回 `Quiet`）· `http_api`（JSON API：method/body/token/items/key/`array_fields`/`array_number_fields`/pagination；响应解 chunked；见上）· `stdin` |
 | `spec.transforms[].expr` | mbel standard 方言表达式（支持 `let`、数组/字符串切片、`?:`、顶层 `if {}`；可选 `functions`：按名引用函数集） |
 | `spec.transforms[].operator` | wasm 算子文件路径（配 `config`，原样透传给算子） |
 | `spec.transforms[].pattern` | `{"type":"regex","pattern":"…"}`：内核自带引擎的**匹配过滤器**（可选 `"invert":true` 取反）；模式在 **apply 期编译**，不支持的构造按名拒绝（子集与边界见 `core/regex` 与案例 14） |
@@ -346,6 +355,7 @@ moonflux.exe function-set list   --remote 127.0.0.1:19451
 - `{field}` 是记录值里的 JSON 标量字段，`{value}` 是整段值；**其它花括号是字面量**（JSON 请求体因此可以直接写）。
 - `headers` 里的 `${VAR}` 在 apply 时从节点环境展开；**磁带只记 method/URL/请求体/响应体，凭据永不入磁带**。
 - `timeout_ms`（默认 2000）是出站的硬期限：挂住的端点按名失败，不挂住进程。
+- 响应体支持 `Content-Length` 与 `Transfer-Encoding: chunked`（keep-alive 时在终止块后停止读取）；其它 transfer coding 与 `Content-Encoding` 压缩体不支持。
 
 **窗口**（窗口就是键的形状，所以它和状态是同一套东西）：
 

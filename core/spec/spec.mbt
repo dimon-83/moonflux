@@ -48,11 +48,16 @@ pub(all) struct HttpApiAuthSpec {
 /// How an `http_api` response becomes records. `json` is the default: items at
 /// `items_path` (empty means the root array) each become one record. `lines`
 /// keeps the old newline-oriented shape for compatibility/convenience.
+/// `array_fields` optionally maps positional array items to named object
+/// fields (the shape `mbel-record` needs); `array_number_fields` names the
+/// subset of those fields whose string values are coerced to JSON numbers.
 #derive(Debug, Eq, Show)
 pub(all) struct HttpResponseSpec {
   format : String
   items_path : String
   key_path : String
+  array_fields : Array[String]
+  array_number_fields : Array[String]
 }
 
 ///|
@@ -2450,19 +2455,26 @@ fn parse_http_api_response(
         format: "json",
         items_path: "",
         key_path: "",
+        array_fields: [],
+        array_number_fields: [],
       })
     Some(Object(obj)) => obj
     Some(_) => {
       errors.push(SpecError::{
         path,
         code: "bad-type",
-        message: "response must be an object describing items/format/key",
+        message: "response must be an object describing items/format/key/array_fields",
       })
       return None
     }
   }
   let before = errors.length()
-  reject_unknown_keys(path, obj, ["format", "items", "key"], errors)
+  reject_unknown_keys(
+    path,
+    obj,
+    ["format", "items", "key", "array_fields", "array_number_fields"],
+    errors,
+  )
   let format = match obj.get("format") {
     None => "json"
     Some(String(f)) if f == "json" || f == "lines" => f
@@ -2499,6 +2511,105 @@ fn parse_http_api_response(
       ""
     }
   }
+  let array_fields : Array[String] = match obj.get("array_fields") {
+    None => []
+    Some(Array(items)) => {
+      let fields : Array[String] = []
+      if items.length() == 0 {
+        errors.push(SpecError::{
+          path: "\{path}.array_fields",
+          code: "bad-value",
+          message: "response array_fields must name at least one field",
+        })
+      }
+      for i, item in items {
+        match item {
+          String(name) if name.length() > 0 =>
+            if fields.contains(name) {
+              errors.push(SpecError::{
+                path: "\{path}.array_fields[\{i}]",
+                code: "bad-value",
+                message: "duplicate response array field \"\{name}\"",
+              })
+            } else {
+              fields.push(name)
+            }
+          String(_) =>
+            errors.push(SpecError::{
+              path: "\{path}.array_fields[\{i}]",
+              code: "bad-value",
+              message: "response array_fields entries must not be empty",
+            })
+          _ =>
+            errors.push(SpecError::{
+              path: "\{path}.array_fields[\{i}]",
+              code: "bad-type",
+              message: "response array_fields entries must be field-name strings",
+            })
+        }
+      }
+      fields
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.array_fields",
+        code: "bad-type",
+        message: "response array_fields must be an array of field-name strings",
+      })
+      []
+    }
+  }
+  let array_number_fields : Array[String] = match
+    obj.get("array_number_fields") {
+    None => []
+    Some(Array(items)) => {
+      let fields : Array[String] = []
+      for i, item in items {
+        match item {
+          String(name) if name.length() > 0 =>
+            if fields.contains(name) {
+              errors.push(SpecError::{
+                path: "\{path}.array_number_fields[\{i}]",
+                code: "bad-value",
+                message: "duplicate response number field \"\{name}\"",
+              })
+            } else {
+              fields.push(name)
+            }
+          String(_) =>
+            errors.push(SpecError::{
+              path: "\{path}.array_number_fields[\{i}]",
+              code: "bad-value",
+              message: "response array_number_fields entries must not be empty",
+            })
+          _ =>
+            errors.push(SpecError::{
+              path: "\{path}.array_number_fields[\{i}]",
+              code: "bad-type",
+              message: "response array_number_fields entries must be field-name strings",
+            })
+        }
+      }
+      fields
+    }
+    Some(_) => {
+      errors.push(SpecError::{
+        path: "\{path}.array_number_fields",
+        code: "bad-type",
+        message: "response array_number_fields must be an array of field-name strings",
+      })
+      []
+    }
+  }
+  for i, name in array_number_fields {
+    if !array_fields.contains(name) {
+      errors.push(SpecError::{
+        path: "\{path}.array_number_fields[\{i}]",
+        code: "bad-value",
+        message: "response array_number_fields entry \"\{name}\" is not one of response.array_fields",
+      })
+    }
+  }
   if format == "lines" && items_path.length() > 0 {
     errors.push(SpecError::{
       path: "\{path}.items",
@@ -2506,10 +2617,30 @@ fn parse_http_api_response(
       message: "response items only applies to format=json; lines ignores it",
     })
   }
+  if format == "lines" && array_fields.length() > 0 {
+    errors.push(SpecError::{
+      path: "\{path}.array_fields",
+      code: "bad-value",
+      message: "response array_fields only applies to format=json; lines ignores it",
+    })
+  }
+  if format == "lines" && array_number_fields.length() > 0 {
+    errors.push(SpecError::{
+      path: "\{path}.array_number_fields",
+      code: "bad-value",
+      message: "response array_number_fields only applies to format=json; lines ignores it",
+    })
+  }
   if errors.length() > before {
     return None
   }
-  Some(HttpResponseSpec::{ format, items_path, key_path, })
+  Some(HttpResponseSpec::{
+    format,
+    items_path,
+    key_path,
+    array_fields,
+    array_number_fields,
+  })
 }
 
 ///|

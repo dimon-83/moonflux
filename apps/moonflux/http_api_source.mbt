@@ -393,6 +393,64 @@ fn http_api_item_key(item : Json, key_path : String) -> Result[Bytes, String] {
 }
 
 ///|
+/// Coerces one mapped numeric field. Tencent-style APIs return numbers as
+/// JSON strings ("3.970"); explicit `array_number_fields` turns exactly
+/// those strings into JSON numbers without guessing about other fields.
+fn http_api_number_value(value : Json) -> Result[Json, String] {
+  match value {
+    Number(n, ..) => Ok(Json::number(n))
+    String(text) => {
+      let text = text.trim().to_owned()
+      match (Ok(@json.parse(text)) catch { e => Err(e) }) {
+        Ok(Number(n, ..)) => Ok(Json::number(n))
+        _ => Err("expected a number or numeric string, got \"\{text}\"")
+      }
+    }
+    _ => Err("expected a number or numeric string")
+  }
+}
+
+///|
+/// Maps a positional JSON array item to a JSON object with the configured
+/// field names. The length must match exactly: silently dropping extra
+/// columns would lose data, and filling missing ones would invent it.
+fn http_api_shape_array_item(
+  item : Json,
+  fields : Array[String],
+  number_fields : Array[String],
+  index : Int32,
+) -> Result[Json, String] {
+  match item {
+    Array(values) => {
+      if values.length() != fields.length() {
+        return Err(
+          "response item \{index} has \{values.length()} elements but response.array_fields declares \{fields.length()}",
+        )
+      }
+      let shaped : Map[String, Json] = {}
+      for j, field in fields {
+        let raw = values[j]
+        let value = if number_fields.contains(field) {
+          match http_api_number_value(raw) {
+            Ok(value) => value
+            Err(e) =>
+              return Err("response item \{index} field \"\{field}\": \{e}")
+          }
+        } else {
+          raw
+        }
+        shaped[field] = value
+      }
+      Ok(Json::object(shaped))
+    }
+    _ =>
+      Err(
+        "response item \{index} is not an array; response.array_fields maps array items to objects",
+      )
+  }
+}
+
+///|
 fn http_api_records_from_json(
   spec : @spec.HttpApiSpec,
   doc : Json,
@@ -413,14 +471,28 @@ fn http_api_records_from_json(
       return Err("response has no array at \"\{spec.response.items_path}\"")
   }
   let records : Array[@protocol.Record] = []
-  for item in items {
-    let key = match http_api_item_key(item, spec.response.key_path) {
+  for i, item in items {
+    let shaped = if spec.response.array_fields.length() > 0 {
+      match
+        http_api_shape_array_item(
+          item,
+          spec.response.array_fields,
+          spec.response.array_number_fields,
+          i,
+        ) {
+        Ok(shaped) => shaped
+        Err(e) => return Err(e)
+      }
+    } else {
+      item
+    }
+    let key = match http_api_item_key(shaped, spec.response.key_path) {
       Ok(key) => key
       Err(e) => return Err(e)
     }
-    let value = match item {
+    let value = match shaped {
       String(s) => @utf8.encode(s)
-      _ => @utf8.encode(item.stringify())
+      _ => @utf8.encode(shaped.stringify())
     }
     records.push(@protocol.Record::{ timestamp: now, key, value, headers: [], })
   }

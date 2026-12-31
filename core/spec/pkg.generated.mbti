@@ -95,6 +95,8 @@ pub(all) struct HttpResponseSpec {
   format : String
   items_path : String
   key_path : String
+  array_fields : Array[String]
+  array_number_fields : Array[String]
 }
 
 #derive(Eq, Show, @debug.Debug)
