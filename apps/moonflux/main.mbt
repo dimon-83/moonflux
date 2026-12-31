@@ -353,7 +353,7 @@ fn main {
 /// The single version fact for the CLI. `VERSION` at the repository root is
 /// what a release archive carries; `scripts/package-release.sh` refuses to
 /// package a binary whose reported version does not match that file.
-const MOONFLUX_VERSION : String = "0.1.2"
+const MOONFLUX_VERSION : String = "0.1.3"
 
 ///|
 /// `moonflux version` — the installed wrapper sets MOONFLUX_VERSION_FILE to

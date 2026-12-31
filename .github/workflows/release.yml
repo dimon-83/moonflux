@@ -36,7 +36,7 @@ jobs:
         include:
           - os: ubuntu-latest
             wasmtime: wasmtime-v48.0.2-x86_64-linux-c-api
-          - os: macos-14
+          - os: macos-15
             wasmtime: wasmtime-v48.0.2-aarch64-macos-c-api
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60

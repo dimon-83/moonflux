@@ -225,7 +225,7 @@ jobs:
     concurrency:
       group: ci-full-macos-${{ github.ref }}
       cancel-in-progress: false
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     env:
       MOONFLUX_WASMTIME_LIB: /usr/local/lib/libwasmtime.dylib
@@ -245,7 +245,7 @@ jobs:
         run: moon update
       - name: Install wasmtime 48.0.2 C API
         run: |
-          W=wasmtime-v48.0.2-aarch64-macos-c-api   # macos-14 runners are arm64
+          W=wasmtime-v48.0.2-aarch64-macos-c-api   # macos-15 runners are arm64
           curl -sSfL -o wasmtime.tar.xz \
             "https://github.com/bytecodealliance/wasmtime/releases/download/v48.0.2/$W.tar.xz"
           tar -xJf wasmtime.tar.xz
