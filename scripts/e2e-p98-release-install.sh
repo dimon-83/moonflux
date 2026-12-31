@@ -7,7 +7,7 @@
 #   2. install-release.sh installs it; the wrapper reports the release version
 #      and resolves catalog operators from the installed operators dir even
 #      when invoked from an unrelated working directory.
-#   3. a second archive labelled 0.1.5 is installed with `upgrade`: current
+#   3. a second archive labelled 0.1.6 is installed with `upgrade`: current
 #      switches atomically, the old release stays on disk, version flips.
 #   4. `rollback` returns to the previous VERSION (current symlink and version).
 #   5. an archive that does not match its .sha256 is refused.
@@ -53,20 +53,20 @@ pass "2. install: wrapper reports $VERSION and resolves catalog operators from /
 # ---- 3. build a second labelled archive and upgrade ----
 mkdir -p "$WORK/v2"
 tar -xzf "$ARCHIVE" -C "$WORK/v2"
-printf '0.1.5\n' > "$WORK/v2/VERSION"
-tar -czf "$WORK/moonflux-0.1.5.tar.gz" -C "$WORK/v2" bin operators VERSION
-(cd "$WORK" && shasum -a 256 moonflux-0.1.5.tar.gz > moonflux-0.1.5.tar.gz.sha256)
-scripts/install-release.sh upgrade --prefix "$PREFIX" --archive "$WORK/moonflux-0.1.5.tar.gz" \
-  --sha256 "$WORK/moonflux-0.1.5.tar.gz.sha256" > "$WORK/upgrade.out" 2>&1 ||
+printf '0.1.6\n' > "$WORK/v2/VERSION"
+tar -czf "$WORK/moonflux-0.1.6.tar.gz" -C "$WORK/v2" bin operators VERSION
+(cd "$WORK" && shasum -a 256 moonflux-0.1.6.tar.gz > moonflux-0.1.6.tar.gz.sha256)
+scripts/install-release.sh upgrade --prefix "$PREFIX" --archive "$WORK/moonflux-0.1.6.tar.gz" \
+  --sha256 "$WORK/moonflux-0.1.6.tar.gz.sha256" > "$WORK/upgrade.out" 2>&1 ||
   { cat "$WORK/upgrade.out" >&2; fail "3: upgrade failed"; }
 GOT="$("$PREFIX/bin/moonflux" version 2>&1)"
-[ "$GOT" = "moonflux 0.1.5" ] || fail "3: upgraded wrapper reports '$GOT'"
-[ "$(basename "$(readlink "$PREFIX/current")")" = "0.1.5" ] || fail "3: current did not switch to 0.1.5"
+[ "$GOT" = "moonflux 0.1.6" ] || fail "3: upgraded wrapper reports '$GOT'"
+[ "$(basename "$(readlink "$PREFIX/current")")" = "0.1.6" ] || fail "3: current did not switch to 0.1.6"
 [ -d "$PREFIX/releases/$VERSION" ] || fail "3: old release was deleted by upgrade"
 (cd /tmp && "$PREFIX/bin/moonflux" operator list > "$WORK/oplist2.txt" 2>&1) ||
   { cat "$WORK/oplist2.txt" >&2; fail "3: operator list failed after upgrade"; }
 grep -q "std.aggregate@1.0.0" "$WORK/oplist2.txt" || fail "3: operator resolution broke after upgrade"
-pass "3. upgrade switched current to 0.1.5 and kept the previous release on disk"
+pass "3. upgrade switched current to 0.1.6 and kept the previous release on disk"
 
 # ---- 4. rollback ----
 scripts/install-release.sh rollback --prefix "$PREFIX" > "$WORK/rollback.out" 2>&1 ||
@@ -76,7 +76,7 @@ GOT="$("$PREFIX/bin/moonflux" version 2>&1)"
 [ "$(basename "$(readlink "$PREFIX/current")")" = "$VERSION" ] || fail "4: current did not return to $VERSION"
 scripts/install-release.sh status --prefix "$PREFIX" > "$WORK/status.out" 2>&1 || fail "4: status failed"
 grep -q "^current: $VERSION$" "$WORK/status.out" || { cat "$WORK/status.out" >&2; fail "4: status lacks current"; }
-grep -q "^previous: 0.1.5$" "$WORK/status.out" || { cat "$WORK/status.out" >&2; fail "4: status lacks previous"; }
+grep -q "^previous: 0.1.6$" "$WORK/status.out" || { cat "$WORK/status.out" >&2; fail "4: status lacks previous"; }
 pass "4. rollback returned to $VERSION and status reports both releases"
 
 # ---- 5. checksum mismatch is refused ----

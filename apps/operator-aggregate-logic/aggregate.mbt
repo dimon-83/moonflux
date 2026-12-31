@@ -491,6 +491,11 @@ priv struct KeyState {
   mut seq : Int64
   mut wins : Array[Win]
   mut events : Array[Array[Json]]
+  /// Derived cache (never persisted): for a stats-free count window, the
+  /// JSON text of each collect-field value of each retained event, in the
+  /// same order as `events`. Keeping text here means a window emitter joins
+  /// preformatted numbers instead of converting 60 doubles per field per row.
+  mut event_texts : Array[Array[String?]]
   mut event_ts : Array[Int64]
   mut late_dropped : Int64
 }
@@ -502,6 +507,7 @@ fn new_key_state() -> KeyState {
     seq: 0L,
     wins: [],
     events: [],
+    event_texts: [],
     event_ts: [],
     late_dropped: 0L,
   }
@@ -1564,6 +1570,125 @@ fn count_field_needs_stats(cfg : AggConfig, idx : Int32) -> Bool {
 }
 
 ///|
+/// True when every aggregate over a count window is served from the retained
+/// event array alone: collect, last_value, or count without a field. In that
+/// case no running stats (sum/sumsq/min/max) are needed and the window can
+/// be emitted directly, skipping the per-row rebuild of Win/Stats.
+fn ensure_count_texts(cfg : AggConfig, ks : KeyState) -> Unit {
+  if ks.event_texts.length() == ks.events.length() {
+    return
+  }
+  let rows : Array[Array[String?]] = []
+  for ev in ks.events {
+    let texts : Array[String?] = []
+    for i in 0..<cfg.fields.length() {
+      if cfg.collect_mask[i] {
+        texts.push(
+          match ev[i] {
+            Number(n, ..) => Some(n.to_string())
+            _ => None
+          },
+        )
+      } else {
+        texts.push(None)
+      }
+    }
+    rows.push(texts)
+  }
+  ks.event_texts = rows
+}
+
+///|
+fn count_window_stats_free(cfg : AggConfig) -> Bool {
+  for agg in cfg.aggregates {
+    if agg.op == "collect" || agg.op == "last_value" {
+      continue
+    }
+    if agg.op == "count" && agg.field_idx < 0 {
+      continue
+    }
+    return false
+  }
+  true
+}
+
+///|
+/// The stats-free count-window emitter. Byte format matches emit_window:
+/// window_start/end, group, aggregates in config order, then late_dropped
+/// when late is "drop". collect emits the retained numeric values in arrival
+/// order (nulls are not stored, as in add_value_to_stats); last_value is the
+/// last numeric value seen or null; count is the retained row count.
+fn emit_count_window_direct(
+  cfg : AggConfig,
+  ks : KeyState,
+  group : String,
+  out : Array[@protocol.Record],
+  r : @protocol.Record,
+) -> Unit {
+  ensure_count_texts(cfg, ks)
+  let start = ks.seq - cfg.count_size
+  let sb = StringBuilder::new()
+  sb.write_string(
+    "{\"window_start\":\{start},\"window_end\":\{ks.seq},\"group\":\"\{group}\"",
+  )
+  for agg in cfg.aggregates {
+    sb.write_string(",\"\{agg.alias}\":")
+    match agg.op {
+      "collect" => {
+        sb.write_string("[")
+        let mut first = true
+        for row in ks.event_texts {
+          match row[agg.field_idx] {
+            Some(text) =>
+              if first {
+                sb.write_string(text)
+                first = false
+              } else {
+                sb.write_string(",")
+                sb.write_string(text)
+              }
+            None => ()
+          }
+        }
+        sb.write_string("]")
+      }
+      "last_value" => {
+        // The newest retained event is last; scan backwards for the newest
+        // numeric value (trailing nulls are possible).
+        let mut last : Double? = None
+        let mut i = ks.events.length() - 1
+        while i >= 0 {
+          match ks.events[i][agg.field_idx] {
+            Number(n, ..) => {
+              last = Some(n)
+              break
+            }
+            _ => i -= 1
+          }
+        }
+        match last {
+          Some(n) => sb.write_string(n.to_string())
+          None => sb.write_string("null")
+        }
+      }
+      _ =>
+        // only count with field_idx < 0 remains (see count_window_stats_free)
+        sb.write_string(ks.events.length().to_string())
+    }
+  }
+  if cfg.late == "drop" {
+    sb.write_string(",\"late_dropped\":\{ks.late_dropped}")
+  }
+  sb.write_string("}")
+  out.push(@protocol.Record::{
+    timestamp: r.timestamp,
+    key: @utf8.encode("\{group}@\{start}"),
+    value: @utf8.encode(sb.to_string()),
+    headers: r.headers,
+  })
+}
+
+///|
 fn emit_count_window(
   cfg : AggConfig,
   ks : KeyState,
@@ -1571,6 +1696,10 @@ fn emit_count_window(
   out : Array[@protocol.Record],
   r : @protocol.Record,
 ) -> Result[Unit, String] {
+  if count_window_stats_free(cfg) {
+    emit_count_window_direct(cfg, ks, group, out, r)
+    return Ok(())
+  }
   let w = new_win(cfg.fields.length())
   w.start = ks.seq - cfg.count_size
   w.end = ks.seq
@@ -1617,9 +1746,33 @@ fn count_add_row(
     Err(e) => return Err(e)
   }
   ks.seq += 1L
-  ks.events.push(vals)
-  while ks.events.length().to_int64() > cfg.count_size {
-    let _ = ks.events.remove(0)
+  if count_window_stats_free(cfg) {
+    // Keep the derived text cache aligned with the retained events.
+    ensure_count_texts(cfg, ks)
+    let texts : Array[String?] = []
+    for i in 0..<cfg.fields.length() {
+      if cfg.collect_mask[i] {
+        texts.push(
+          match vals[i] {
+            Number(n, ..) => Some(n.to_string())
+            _ => None
+          },
+        )
+      } else {
+        texts.push(None)
+      }
+    }
+    ks.events.push(vals)
+    ks.event_texts.push(texts)
+    while ks.events.length().to_int64() > cfg.count_size {
+      let _ = ks.events.remove(0)
+      let _ = ks.event_texts.remove(0)
+    }
+  } else {
+    ks.events.push(vals)
+    while ks.events.length().to_int64() > cfg.count_size {
+      let _ = ks.events.remove(0)
+    }
   }
   if ks.seq >= cfg.count_size && ks.seq % cfg.count_interval == 0L {
     match emit_count_window(cfg, ks, group, out, r) {
