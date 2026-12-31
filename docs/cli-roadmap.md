@@ -380,6 +380,10 @@
 
 - 新增 `source/sink` 类型 `ws`（独立于 `serve --ws` 浏览器 MFS 传输）：`ws://`/`wss://`、headers、显式 CA、source 可选初始 text `send`、sink `frame:"binary"|"text"`（binary 默认）。source 处理握手、掩码帧、ping/pong、分片，每个 text/binary 消息一条 record，retryable/永不 Exhausted；sink 每条 record 一条消息，text 整批 UTF-8 预校验，连接跨 flush 复用。保留握手头和非法 URL/ca/frame/send 在 apply 拒绝，调度任务拒绝 ws 源。SHA-1/Base64 下沉 `core/codec`，`cli/ws.mbt` 保留兼容包装。门禁 `scripts/e2e-p170-ws-connector.sh`（4 腿：plain source headers/订阅/ping/分片/二进制、sink binary+text、wss 显式 CA、apply 拒绝）；p169/p168/p167/p20 回归。**边界**：只有客户端角色；入站 WS server connector 未实现；无 subprotocol/扩展、source 内自动重连、sink 服务端 ping 处理、FlowSpec/编辑器暴露。README 决策 258。
 
+#### 3.3.46 落地回填（2026-12-31，WebSocket 入站服务端接收器）
+
+- 新增独立命令 `ws-server --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /ws] [--ack]`：共享密钥必需（`--secret`/`MOONFLUX_WS_SECRET`，Bearer/X-Webhook-Secret 常量时间校验）；GET upgrade 握手（Upgrade/Connection/Version 13/Key），错密钥 401、错路径 404、非 WS GET 400；掩码客户端帧、text/binary 消息一条一 record、分片重组、ping→pong、close；text UTF-8 校验；`X-Moonflux-Key` 为连接级 record key；`--ack` 时 append 成功后发 text `{"accepted":1}`，失败发错误并关闭；复用 `webhook_append` 写本地或集群 topic。poll 驱动非阻塞读、最多 64 连接、message 受 record 预算；明文 WS，无 TLS termination。门禁 `scripts/e2e-p171-ws-server.sh`（2 腿：认证文本/分片/二进制 + ack + topic key；错密钥 401 与 plain GET 400）；p170/p169/p168/p167/p20 回归。**边界**：不是 `serve --ws` 的 MFS gateway；无 sender 去重/持久队列、per-message key、消息批/JSON 拆条、metrics；服务端推送/订阅 sink 未做。README 决策 259。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

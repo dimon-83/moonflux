@@ -117,6 +117,9 @@ fn usage() -> Unit {
   println(
     "  webhook  --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /webhook] [--format json|ndjson|raw]",
   )
+  println(
+    "  ws-server --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /ws] [--ack]",
+  )
   println("  group    list|describe|commit --remote host:port ...")
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
@@ -203,7 +206,9 @@ fn flag_is_boolean(name : String) -> Bool {
   name == "drain" ||
   name == "json" ||
   // wide run listing: placement columns are a switch, not a value
-  name == "wide"
+  name == "wide" ||
+  // inbound ws receiver: --ack asks it to answer every accepted message
+  name == "ack"
 }
 
 ///|
@@ -275,6 +280,7 @@ fn main {
     text == "sc" ||
     text == "gateway" ||
     text == "webhook" ||
+    text == "ws-server" ||
     text == "cluster" ||
     text == "topic" ||
     text == "state" ||
@@ -319,6 +325,7 @@ fn main {
     "sc" => cmd_sc(rest)
     "gateway" => cmd_gateway(rest)
     "webhook" => cmd_webhook(rest)
+    "ws-server" => cmd_ws_server(rest)
     "cluster" => cmd_cluster(rest)
     "topic" => cmd_topic(rest)
     "state" => cmd_state(rest)

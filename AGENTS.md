@@ -208,7 +208,8 @@
 - `type:"ws"` 是**客户端角色**的独立 RFC 6455 数据 connector：source 消费外部 WS 服务端消息，sink 向外部 WS 服务端发消息；`serve --ws` 仍是浏览器 MFS 传输，不是数据 connector，不得为它增加第二套命令语义。
 - source 处理握手、掩码帧、ping→pong、分片和 close；每个 text/binary 消息一条 record；`send` 只有一条 text 初始消息；源 retryable、无自动重连循环。sink 每条 record 一条消息，`frame:"binary"`（默认）或 `"text"`（整批 UTF-8 预校验）；sink 不消费服务端帧/ping。
 - `wss://` 必须显式 `ca`（无系统信任库）；握手头（Host/Upgrade/Connection/Sec-WebSocket-*）由 connector 管理，用户 headers 不得覆盖；URL 不内嵌凭据。
-- **入站 WebSocket server connector（外部 WS 客户端连入并 append 到 topic，或服务端推送 sink）尚未实现**；没有 subprotocol/扩展、FlowSpec/编辑器暴露；调度任务拒绝 ws source/extra source。
+- **入站 WebSocket 接收器 `ws-server`（决策 259）已实现**：外部 WS 客户端连入、共享密钥认证、掩码帧/text-binary/分片/ping-pong、`X-Moonflux-Key` 连接级 key、可选 `--ack`，经 `webhook_append` 写本地或集群 topic；它是明文 WS 桥（无 TLS termination/mTLS），不是 `serve --ws` 的 MFS gateway。没有 sender 去重/持久队列、per-message key、消息批/JSON 拆条、metrics。
+- **WebSocket 服务端推送/订阅 sink 仍未实现**；没有 subprotocol/扩展、FlowSpec/编辑器暴露；调度任务拒绝 ws source/extra source。
 ## 3. 目录与包结构（MoonBit 约定）
 
 ```
