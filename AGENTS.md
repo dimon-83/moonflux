@@ -384,6 +384,7 @@ moonflux/
 | 定时批任务与增量游标方案 | [docs/cron-batch-tasks.md](docs/cron-batch-tasks.md) | 已实现（决策 183/188）：任务文档 `schedule`（5 段 UTC）+ 超时/重叠策略/持久去重/跨 runner 锁/计数与下次触发视图 + 源级游标（HTTP 字段/模板、文件偏移、group drain）；门禁 `scripts/e2e-p109-cron-batch.sh` 5 腿 |
 | 工业场景测试用例 | [examples/industrial/README.md](examples/industrial/README.md) | 4 个冻结、逐字节对拍的工业场景（监测告警 / 复杂规则判定 / 数据补全 / 窗口聚合）；门禁 `scripts/e2e-p78-industrial-scenarios.sh` |
 | FlowSpec v1（M1） | [docs/flow-spec.md](docs/flow-spec.md) | 声明式 Pipeline DSL：数据源 / schema / 规则→算子 / 结果日志 / 事件订阅；`flow plan\|apply\|list\|run` |
+| AI 交互面规划（MCP + Skill） | [docs/ai-mcp-skill-plan.md](docs/ai-mcp-skill-plan.md) | 决策 277 规划稿：`moonflux mcp serve`（stdio → Streamable HTTP）、纯 `core/mcp`、结构化 host API、版本化 Skill 目录；只读默认、plan→apply 两段式、既有角色/审计 |
 | 数据库集成路线设计稿 | [docs/database-integration.md](docs/database-integration.md) | 决策 257：REST/PostgREST 读取桥接优先；原生 JDBC/ODBC/CDC 本阶段不做；外部 CDC 候选、单分区边界与重新评审门槛 |
 | 架构级语义边界与设计稿 | [docs/architecture-semantics.md](docs/architecture-semantics.md) | 决策 260：当前至少一次 / 无 leader epoch / 无通用 DAG；`pipeline plan` 语义声明与 p172 守门；候选设计与重审门槛 |
 | 立项评估报告 | [docs/fluvio-moonbit-evaluation.md](docs/fluvio-moonbit-evaluation.md) | 架构与选型的全部证据（7 章） |
