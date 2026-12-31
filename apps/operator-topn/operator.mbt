@@ -37,7 +37,7 @@
 // still participates in window progression and late handling. A non-numeric
 // score and a missing/null/non-string/non-number label are refused by name.
 //
-// Late records (a window at or before the current window):
+// Late records (a record whose window is older than the active window):
 //   late="reject" (default) fails the whole batch by name; nothing is emitted
 //                 and no state is written (fail-closed);
 //   late="drop"   skips the row and increments a cumulative per-group

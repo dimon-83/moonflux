@@ -1,0 +1,16 @@
+{
+  "id": "std.sequence",
+  "version": "1.0.0",
+  "abi": 3,
+  "category": "stateful",
+  "summary": "ordered event-time sequence matching with bounded active attempts",
+  "package": "apps/operator-sequence",
+  "artifact": "operator-sequence.wasm",
+  "state": {
+    "keyed": true,
+    "encodingVersion": 1
+  },
+  "emits": "on-match",
+  "deterministic": true,
+  "status": "stable"
+}

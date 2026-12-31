@@ -22,7 +22,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-CLI = ROOT / "apps" / "cli"
+CLI = ROOT / "apps" / "moonflux"
 boolean_use = re.compile(r'flags\.get\("([a-z0-9-]+)"\)\s+is\s+Some\(_\)')
 value_use = re.compile(r'flags\.get\("([a-z0-9-]+)"\)\s+is\s+Some\((?!_\))')
 bare_use = re.compile(r'flags\.(?:get|require)\("([a-z0-9-]+)"\)(?!\s+is\s+Some)')

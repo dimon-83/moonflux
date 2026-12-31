@@ -11,7 +11,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-MAIN = ROOT / "apps" / "cli" / "main.mbt"
+MAIN = ROOT / "apps" / "moonflux" / "main.mbt"
 
 
 def main() -> int:

@@ -1,0 +1,16 @@
+{
+  "id": "std.timeseries",
+  "version": "1.0.0",
+  "abi": 3,
+  "category": "temporal",
+  "summary": "per-key event-time rate and EWMA (alpha or half-life) columns",
+  "package": "apps/operator-timeseries",
+  "artifact": "operator-timeseries.wasm",
+  "state": {
+    "keyed": true,
+    "encodingVersion": 1
+  },
+  "emits": "every-record",
+  "deterministic": true,
+  "status": "stable"
+}
