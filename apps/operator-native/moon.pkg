@@ -13,4 +13,6 @@ import {
   "dimon-83/moonflux/apps/operator-sdk" @sdk,
   "dimon-83/moonflux/apps/operator-logic" @logic,
   "dimon-83/moonflux/apps/operator-aggregate-logic" @agg_logic,
+  "dimon-83/moonflux/apps/operator-analytic-logic" @analytic_logic,
+  "dimon-83/moonflux/apps/operator-timeseries-logic" @ts_logic,
 }

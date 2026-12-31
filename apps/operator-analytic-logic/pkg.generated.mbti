@@ -1,0 +1,36 @@
+// Generated file, DON'T EDIT IT
+package "dimon-83/moonflux/apps/operator-analytic-logic"
+
+import {
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/protocol",
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn analytic_default_config() -> AnalyticConfig
+
+pub fn analytic_parse_config(Bytes) -> Result[AnalyticConfig, String]
+
+pub fn analytic_process(AnalyticConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
+
+// Errors
+
+// Types and methods
+pub struct AnalyticConfig {
+  mut columns : Array[ColumnSpec]
+}
+
+pub struct ColumnSpec {
+  op : String
+  fields : Array[String]
+  alias : String
+  offset : Int32
+  ignore_null : Bool
+  default_value : @json.Json
+  has_default : Bool
+}
+
+// Type aliases
+
+// Traits

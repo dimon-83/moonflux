@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 3,
   "category": "temporal",
+  "runtime": "both",
   "summary": "per-key event-time rate and EWMA (alpha or half-life) columns",
   "package": "apps/operator-timeseries",
   "artifact": "operator-timeseries.wasm",

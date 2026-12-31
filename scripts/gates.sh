@@ -630,6 +630,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p180-prebuilt-release-install.sh" scripts/e2e-p180-prebuilt-release-install.sh
   # As-of stream-table transform (built-in two-input transform)
   step "e2e-p181-asof.sh" scripts/e2e-p181-asof.sh
+  # native analytic/timeseries: output/state parity with wasm, mixed-runtime state, clean-cwd run
+  step "e2e-p182-native-series.sh" scripts/e2e-p182-native-series.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 3,
   "category": "stateful",
+  "runtime": "both",
   "summary": "cross-event analytic functions (lag/latest/changed/had_changed/acc_*)",
   "package": "apps/operator-analytic",
   "artifact": "operator-analytic.wasm",

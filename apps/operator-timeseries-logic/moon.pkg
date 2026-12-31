@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// apps/operator-timeseries-logic: the pure logic of std.timeseries
+// (per-key rate/EWMA over event time), shared by the wasm ABI wrapper
+// and the compiled-in native wrapper. No ABI, no globals, no IO.
+
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "dimon-83/moonflux/apps/operator-sdk" @sdk,
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/protocol",
+}

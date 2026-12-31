@@ -23,7 +23,7 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
   curl -fsSL https://raw.githubusercontent.com/dimon-83/moonflux/main/scripts/install-from-release.sh | sh
   # 固定版本 / 指定前缀（环境变量作用于 sh，不是 curl）：
   curl -fsSL https://raw.githubusercontent.com/dimon-83/moonflux/main/scripts/install-from-release.sh \
-    | MOONFLUX_VERSION=0.1.3 MOONFLUX_PREFIX="$HOME/.moonflux" sh
+    | MOONFLUX_VERSION=0.1.4 MOONFLUX_PREFIX="$HOME/.moonflux" sh
   ```
   安装器下载 `moonflux-<version>-<os>-<arch>.tar.gz` 与 `.sha256`，校验后安装到 `$MOONFLUX_PREFIX`（默认 `$HOME/.moonflux`），包装器在 `$MOONFLUX_PREFIX/bin/moonflux`。归档在打包时若带 libwasmtime（`lib/libwasmtime.*`），包装器会自动把 `MOONFLUX_WASMTIME_LIB` 指向它，用户无需另外安装 wasmtime；native 内置算子不依赖它。**目标机不需要 MoonBit 工具链。**
 - **从 mooncakes 安装（源码路径，面向开发者）**：`moon install dimon-83/moonflux/apps/moonflux`（默认落到 `~/.moon/bin/moonflux`，本机需 MoonBit 工具链与 native 构建环境；二进制已内嵌 wasm 运行时算子，首次解析时解包到 `$HOME/.moonflux/operators/<version>-<id>/`，**无需**再执行 `scripts/build-operators.sh`）。`mooncakes` 是 MoonBit 的**源码 registry**，`moon install` 必然在目标机编译；上游 [moonbitlang/moon#2269](https://github.com/moonbitlang/moon/issues/2269) 正在讨论预编译 CLI 分发。因此最终用户应使用上面的 GitHub Releases 路径，mooncakes 路径留给需要从源码构建的开发者。
@@ -33,11 +33,11 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
 **版本化产物、安装、升级与回滚（第一步；边界见 `production-readiness.md` §3.2）**：
 
 ```bash
-moonflux.exe version                               # moonflux 0.1.3（= 仓库 VERSION）
-MOONFLUX_WASMTIME_LIB=/path/libwasmtime.* scripts/package-release.sh  # dist/moonflux-0.1.3-<os>-<arch>.tar.gz + .sha256（含 lib/ 可选）
+moonflux.exe version                               # moonflux 0.1.4（= 仓库 VERSION）
+MOONFLUX_WASMTIME_LIB=/path/libwasmtime.* scripts/package-release.sh  # dist/moonflux-0.1.4-<os>-<arch>.tar.gz + .sha256（含 lib/ 可选）
 scripts/package-release.sh --sign-key release-key.pem  # 同上 + 分离式 .sig（openssl dgst -sha256 -sign）
 scripts/install-release.sh install --prefix /opt/moonflux \
-  --archive dist/moonflux-0.1.3-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.3-<os>-<arch>.tar.gz.sha256 \
+  --archive dist/moonflux-0.1.4-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.4-<os>-<arch>.tar.gz.sha256 \
   --verify-key release-pub.pem                   # 给了公钥就必须有 .sig 且验证通过
 /opt/moonflux/bin/moonflux version            # 包装器按当前 release 的 VERSION 报告
 scripts/install-release.sh upgrade --prefix /opt/moonflux --archive <new.tar.gz> --sha256 <new.sha256>
@@ -381,7 +381,7 @@ moonflux.exe operator describe --file operator.wasm       # 预算 tier 与墙�
 { "type": "builtin", "operator": "std.upper@1.0.0", "config": {} }
 ```
 
-- 不需要 `.wasm` 文件、`MOONFLUX_OPERATORS_DIR` 或 `libwasmtime`：`moon install dimon-83/moonflux/apps/moonflux` 之后直接可用。当前内置 **10 个**：`std.identity/std.upper/std.keyconst/std.filter/std.predicate/std.keyfield@1.0.0`（无状态）与 `std.dedupe/std.counter/std.threshold-run/std.aggregate@1.0.0`（键控状态，需要 `spec.state.topic`，语义与 wasm 版本一致：状态键/值、批内状态进出、sink 成功后提交、命名空间都走同一宿主路径；aggregate/threshold-run 支持既有的 watermark/EOF 控制通道）。
+- 不需要 `.wasm` 文件、`MOONFLUX_OPERATORS_DIR` 或 `libwasmtime`：`moon install dimon-83/moonflux/apps/moonflux` 之后直接可用。当前内置 **12 个**：`std.identity/std.upper/std.keyconst/std.filter/std.predicate/std.keyfield@1.0.0`（无状态）与 `std.dedupe/std.counter/std.threshold-run/std.aggregate/std.analytic/std.timeseries@1.0.0`（键控状态，需要 `spec.state.topic`，语义与 wasm 版本一致：状态键/值、批内状态进出、sink 成功后提交、命名空间都走同一宿主路径；aggregate/threshold-run 支持既有的 watermark/EOF 控制通道）。`std.analytic`/`std.timeseries` 自决策 279 起为 native（不再受 wasm 单次 50M fuel 的批大小限制、无需 wasmtime），原 wasm 路径仍可用于显式 `{"type":"wasm"}`。
 - 只能指名**已编入这个二进制**的 catalog id；未知 id、非内置 id、未知 config key 都在 apply/运行前按名拒绝。**没有**动态加载第三方 native 插件的路径——不可信代码继续走 wasm ABI。
 - native 与 wasm 包装共享 `apps/operator-logic` 的同一份纯逻辑，门禁对同一批记录的输出与状态做逐字节对拍；native 写的状态可被 wasm 算子继续读（反之亦然）。native 没有 wasm fuel 计量（与宿主同信任级，靠评审与测试）；记录分片上限仍是 `MOONFLUX_OP_BATCH_RECORDS`（默认 64），墙钟仍只报告。
 - FlowSpec 会自动选择 catalog 声明为 native/both 的算子：`consecutive`（`std.keyfield` + `std.threshold-run`）与 `aggregate`（`std.keyfield` + `std.aggregate`；HAVING 仍是规则后的 mbel-record）现在**都不需要 wasm 产物**。显式 `{"type":"wasm","module":"..."}` 路径不变；门禁 `scripts/e2e-p61-flow-cod.sh`（8 腿，consecutive）与 `scripts/e2e-p77-flow-aggregate.sh`（3 腿，aggregate）覆盖全 builtin 的 flow apply/run。

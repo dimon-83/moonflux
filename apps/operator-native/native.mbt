@@ -48,6 +48,7 @@ pub(all) struct NativeOperator {
 fn native_operator_versions() -> Array[(String, String)] {
   [
     ("std.aggregate", "1.0.0"),
+    ("std.analytic", "1.0.0"),
     ("std.counter", "1.0.0"),
     ("std.dedupe", "1.0.0"),
     ("std.filter", "1.0.0"),
@@ -56,6 +57,7 @@ fn native_operator_versions() -> Array[(String, String)] {
     ("std.keyfield", "1.0.0"),
     ("std.predicate", "1.0.0"),
     ("std.threshold-run", "1.0.0"),
+    ("std.timeseries", "1.0.0"),
     ("std.upper", "1.0.0"),
   ]
 }
@@ -204,6 +206,47 @@ pub fn native_operator_create(
         has_watermark: true,
         process: fn(state_in, records) {
           @agg_logic.aggregate_process(aggregate_config, state_in, records)
+        },
+      })
+    }
+    "std.analytic" => {
+      // Empty config is accepted at construction and refused by the process
+      // ("analytic is not configured"), the same init contract as wasm.
+      let bare = match @sdk.parse_config(@utf8.encode(config)) {
+        Ok(raw) => raw.length() == 0
+        Err(e) => return Err("config: \{e}")
+      }
+      let analytic_config = if bare {
+        @analytic_logic.analytic_default_config()
+      } else {
+        match @analytic_logic.analytic_parse_config(@utf8.encode(config)) {
+          Ok(cfg) => cfg
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(NativeOperator::{
+        id,
+        version,
+        has_state: true,
+        has_watermark: false,
+        process: fn(state_in, records) {
+          @analytic_logic.analytic_process(analytic_config, state_in, records)
+        },
+      })
+    }
+    "std.timeseries" => {
+      let ts_config = match
+        @ts_logic.timeseries_parse_config(@utf8.encode(config)) {
+        Ok(cfg) => cfg
+        Err(e) => return Err(e)
+      }
+      Ok(NativeOperator::{
+        id,
+        version,
+        has_state: true,
+        has_watermark: false,
+        process: fn(state_in, records) {
+          @ts_logic.timeseries_process(ts_config, state_in, records)
         },
       })
     }

@@ -1546,6 +1546,24 @@ fn row_values(
 }
 
 ///|
+
+///|
+/// Whether field `idx` has any aggregate that needs the full running stats
+/// (count/sum/avg/min/max/stddev/var/stddevs/percentile). collect and
+/// last_value are served from the event array alone; a count window emits
+/// once per row, so skipping sums/min/max for those fields avoids most of
+/// the per-row window rebuild without changing any arithmetic order for
+/// the fields that do need the stats.
+fn count_field_needs_stats(cfg : AggConfig, idx : Int32) -> Bool {
+  for agg in cfg.aggregates {
+    if agg.field_idx == idx && agg.op != "collect" && agg.op != "last_value" {
+      return true
+    }
+  }
+  false
+}
+
+///|
 fn emit_count_window(
   cfg : AggConfig,
   ks : KeyState,
@@ -1556,11 +1574,26 @@ fn emit_count_window(
   let w = new_win(cfg.fields.length())
   w.start = ks.seq - cfg.count_size
   w.end = ks.seq
-  for ev in ks.events {
-    w.rows += 1L
-    for i, v in ev {
-      match v {
-        Number(n, ..) => add_value_to_stats(w.stats[i], n, cfg.collect_mask[i])
+  w.rows = ks.events.length().to_int64()
+  for i in 0..<cfg.fields.length() {
+    let fs = w.stats[i]
+    let need = count_field_needs_stats(cfg, i)
+    let collect = cfg.collect_mask[i]
+    for ev in ks.events {
+      match ev[i] {
+        Number(n, ..) =>
+          if need {
+            add_value_to_stats(fs, n, collect)
+          } else {
+            // collect/last_value only: no sums needed. Values still enter
+            // in arrival order, so `vals` and `last` match the full path.
+            fs.nv += 1L
+            fs.last = n
+            fs.has_last = true
+            if collect {
+              fs.vals.push(n)
+            }
+          }
         Null => ()
         _ => return Err("retained count event value must be numeric or null")
       }

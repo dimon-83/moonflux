@@ -1,0 +1,37 @@
+// Generated file, DON'T EDIT IT
+package "dimon-83/moonflux/apps/operator-timeseries-logic"
+
+import {
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/protocol",
+}
+
+// Values
+pub fn timeseries_default_config() -> TsConfig
+
+pub fn timeseries_parse_config(Bytes) -> Result[TsConfig, String]
+
+pub fn timeseries_process(TsConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
+
+// Errors
+
+// Types and methods
+pub struct ColSpec {
+  op : String
+  field : String
+  alias : String
+  alpha : Double
+  half_life_ms : Double
+  has_alpha : Bool
+  has_half_life : Bool
+}
+
+pub struct TsConfig {
+  mut time_field : String
+  mut time_format : String
+  mut columns : Array[ColSpec]
+}
+
+// Type aliases
+
+// Traits

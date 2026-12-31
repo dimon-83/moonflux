@@ -1,0 +1,8 @@
+{"name":"a","v":1,"amount":10,"ts":0}
+{"name":"a","v":2,"amount":20,"ts":1000}
+{"name":"a","v":2,"amount":-5,"ts":2000}
+{"name":"a","v":4,"amount":30,"ts":3000}
+{"name":"a","v":3,"amount":15,"ts":4000}
+{"name":"a","v":5,"amount":-10,"ts":5000}
+{"name":"a","v":6,"amount":25,"ts":6000}
+{"name":"a","v":4,"amount":5,"ts":7000}

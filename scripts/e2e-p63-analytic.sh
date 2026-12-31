@@ -181,8 +181,8 @@ pass "4. non-numeric accumulator input refused by name; the failed batch emitted
 
 # ---- 5. catalog/operator surface ----
 "$EXE" operator list > "$WORK/oplist.txt" 2>&1 || fail "5: operator list failed"
-grep -q "operator-analytic	ok	std.analytic@1.0.0	stateful" "$WORK/oplist.txt" ||
+grep -q "operator-analytic	builtin	std.analytic@1.0.0	stateful	builtin" "$WORK/oplist.txt" ||
   { cat "$WORK/oplist.txt" >&2; fail "5: std.analytic missing from operator list/catalog"; }
-pass "5. operator list resolves std.analytic@1.0.0 through the embedded catalog"
+pass "5. operator list resolves std.analytic@1.0.0 as a compiled-in builtin"
 
 echo "E2E-P63-ANALYTIC: $PASS passed"

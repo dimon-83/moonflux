@@ -34,7 +34,7 @@ fn run_native(
 test "native registry rejects unknown ids and versions" {
   assert_true(native_operator_supported("std.upper", "1.0.0"))
   assert_false(native_operator_supported("std.upper", "9.9.9"))
-  assert_false(native_operator_supported("std.analytic", "1.0.0"))
+  assert_false(native_operator_supported("std.topn", "1.0.0"))
   match native_operator_create("std.nope", "1.0.0", "{}") {
     Err(e) => assert_true(e.contains("not compiled into this binary"))
     Ok(_) => abort("unknown native operator accepted")
