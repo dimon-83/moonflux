@@ -25,11 +25,11 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
 **版本化产物、安装、升级与回滚（第一步；边界见 `production-readiness.md` §3.2）**：
 
 ```bash
-moonflux.exe version                               # moonflux 0.1.1（= 仓库 VERSION）
-scripts/package-release.sh                    # dist/moonflux-0.1.1-<os>-<arch>.tar.gz + .sha256
+moonflux.exe version                               # moonflux 0.1.2（= 仓库 VERSION）
+scripts/package-release.sh                    # dist/moonflux-0.1.2-<os>-<arch>.tar.gz + .sha256
 scripts/package-release.sh --sign-key release-key.pem  # 同上 + 分离式 .sig（openssl dgst -sha256 -sign）
 scripts/install-release.sh install --prefix /opt/moonflux \
-  --archive dist/moonflux-0.1.1-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.1-<os>-<arch>.tar.gz.sha256 \
+  --archive dist/moonflux-0.1.2-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.2-<os>-<arch>.tar.gz.sha256 \
   --verify-key release-pub.pem                   # 给了公钥就必须有 .sig 且验证通过
 /opt/moonflux/bin/moonflux version            # 包装器按当前 release 的 VERSION 报告
 scripts/install-release.sh upgrade --prefix /opt/moonflux --archive <new.tar.gz> --sha256 <new.sha256>
