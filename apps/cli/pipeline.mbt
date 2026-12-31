@@ -372,6 +372,16 @@ fn load_spec_doc(path : String) -> (@spec.PipelineSpec, Json) {
 }
 
 ///|
+/// The delivery/topology contract of a compiled pipeline, stated where an
+/// operator reads the plan. This is a declaration, not a switch: every field
+/// reports what the runtime already does. The gate for these words is
+/// scripts/e2e-p172-architecture-semantics.sh.
+fn pipeline_semantics_text(spec : @spec.PipelineSpec) -> String {
+  let outbox = if spec.outbox { "on" } else { "off" }
+  "semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=\{spec.sources.length()}; sinks=\{spec.sinks.length()}; outbox=\{outbox}"
+}
+
+///|
 fn pipeline_plan(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   let spec_path = flags.require("file")
@@ -387,6 +397,7 @@ fn pipeline_plan(argv : Array[String]) -> Unit {
   }
   let ops = @pipeline.diff(old, new_topology)
   println("pipeline \{new_topology.pipeline} (spec \{spec_path})")
+  println(pipeline_semantics_text(spec))
   println("processes:")
   for p in new_topology.processes {
     println("  \{p.name} [\{p.capability}] (\{p.role}): \{p.detail}")

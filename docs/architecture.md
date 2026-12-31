@@ -237,6 +237,13 @@ flowchart TB
 | 门禁产物 | E2E 脚本测 `moon build --target native` 产出的 **debug** 二进制（`MOONFLUX_EXE` 可覆盖）——门禁测"这次构建"是事实不是巧合 |
 | 持续集成 | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)：`fast`（跳过端到端部分）随推送在 Linux，`full`（全量）手动在 macOS；两者跑的都是本仓库的 `gates.sh`，工具链随 CI 安装的 `latest` 对齐（决策 51） |
 
+## 11. 架构级语义边界（决策 260）
+
+- 当前投递、拓扑与 leader epoch 的契约由 `pipeline plan` 的 `semantics:` 行声明，并由 `scripts/e2e-p172-architecture-semantics.sh` 守门；完整候选设计与功能门禁形态见 [`architecture-semantics.md`](architecture-semantics.md)。
+- 至少一次、无事务/恰好一次；数据面无 leader epoch；pipeline 是线性链 + sink fanout，没有通用 DAG。
+- `delivery.outbox` 是至少一次下的每 sink 进度/幂等键，不是事务；`sinks` fanout 不是分支 DAG；任务间 topic 接力不是单 task DAG。
+- 三项能力若立项，各自新增 README 决策与功能门禁；p172 不能作为其功能证据。
+
 ## 维护规则
 
 - 架构变更（新包、依赖方向、循环形状、协议扩展）落地时**同步本文对应小节**；行为语义的对标验证状态仍以 [`compatibility-matrix.md`](compatibility-matrix.md) 为唯一真相，能力清单以 [`feature-matrix.md`](feature-matrix.md) 为唯一真相——本文只负责"为什么是这个形状"与"代码在哪"。

@@ -210,6 +210,14 @@
 - `wss://` 必须显式 `ca`（无系统信任库）；握手头（Host/Upgrade/Connection/Sec-WebSocket-*）由 connector 管理，用户 headers 不得覆盖；URL 不内嵌凭据。
 - **入站 WebSocket 接收器 `ws-server`（决策 259）已实现**：外部 WS 客户端连入、共享密钥认证、掩码帧/text-binary/分片/ping-pong、`X-Moonflux-Key` 连接级 key、可选 `--ack`，经 `webhook_append` 写本地或集群 topic；它是明文 WS 桥（无 TLS termination/mTLS），不是 `serve --ws` 的 MFS gateway。没有 sender 去重/持久队列、per-message key、消息批/JSON 拆条、metrics。
 - **WebSocket 服务端推送/订阅 sink 仍未实现**；没有 subprotocol/扩展、FlowSpec/编辑器暴露；调度任务拒绝 ws source/extra source。
+
+**架构级语义边界（决策 260；开工前先读）**
+
+- **当前契约**：`pipeline plan` 打印 `semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=N; sinks=N; outbox=on|off`；p172 钉住它。声明是现状，不是开关。
+- **不得以 connector/spec 参数冒充**：`exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches` 等字段在 apply 期按 `unknown-field` 拒绝。outbox（决策 166）是至少一次下的崩溃恢复/接收端幂等，不是事务；sink fanout（决策 162）是同一批输出的 fanout，不是通用 DAG；topic 接力是任务边界，不是单 task DAG。
+- **leader epoch 仍不存在**：租约自围栏（决策 167）不是 epoch；不得在复制/ACK/截断/客户端里假设 epoch，也不得为了“像 Kafka”引入半套字段。若立项，按 [`docs/architecture-semantics.md`](docs/architecture-semantics.md) 同时定义元数据/协议/选举/截断/持久化/混合版本，并新增功能门禁。
+- **EOS/事务、通用 DAG 均未实现**；若开工，先写独立 README 决策和可证伪的崩溃/故障/编译门禁。p172 只是声明与拒绝的守门，不能作为功能证据。
+
 ## 3. 目录与包结构（MoonBit 约定）
 
 ```
@@ -376,6 +384,7 @@ moonflux/
 | 工业场景测试用例 | [examples/industrial/README.md](examples/industrial/README.md) | 4 个冻结、逐字节对拍的工业场景（监测告警 / 复杂规则判定 / 数据补全 / 窗口聚合）；门禁 `scripts/e2e-p78-industrial-scenarios.sh` |
 | FlowSpec v1（M1） | [docs/flow-spec.md](docs/flow-spec.md) | 声明式 Pipeline DSL：数据源 / schema / 规则→算子 / 结果日志 / 事件订阅；`flow plan\|apply\|list\|run` |
 | 数据库集成路线设计稿 | [docs/database-integration.md](docs/database-integration.md) | 决策 257：REST/PostgREST 读取桥接优先；原生 JDBC/ODBC/CDC 本阶段不做；外部 CDC 候选、单分区边界与重新评审门槛 |
+| 架构级语义边界与设计稿 | [docs/architecture-semantics.md](docs/architecture-semantics.md) | 决策 260：当前至少一次 / 无 leader epoch / 无通用 DAG；`pipeline plan` 语义声明与 p172 守门；候选设计与重审门槛 |
 | 立项评估报告 | [docs/fluvio-moonbit-evaluation.md](docs/fluvio-moonbit-evaluation.md) | 架构与选型的全部证据（7 章） |
 | 对标参考工作规约 | [docs/fluvio-reference-guide.md](docs/fluvio-reference-guide.md) | 在 Fluvio 参考仓库作业时的硬规则 |
 | CLI 命令工具规划 | [docs/cli-roadmap.md](docs/cli-roadmap.md) | 命令面分阶段规划（对标 Fluvio CLI；README 决策 13） |

@@ -384,6 +384,10 @@
 
 - 新增独立命令 `ws-server --listen host:port --topic T (--data-dir D | --control SC) [--secret S] [--path /ws] [--ack]`：共享密钥必需（`--secret`/`MOONFLUX_WS_SECRET`，Bearer/X-Webhook-Secret 常量时间校验）；GET upgrade 握手（Upgrade/Connection/Version 13/Key），错密钥 401、错路径 404、非 WS GET 400；掩码客户端帧、text/binary 消息一条一 record、分片重组、ping→pong、close；text UTF-8 校验；`X-Moonflux-Key` 为连接级 record key；`--ack` 时 append 成功后发 text `{"accepted":1}`，失败发错误并关闭；复用 `webhook_append` 写本地或集群 topic。poll 驱动非阻塞读、最多 64 连接、message 受 record 预算；明文 WS，无 TLS termination。门禁 `scripts/e2e-p171-ws-server.sh`（2 腿：认证文本/分片/二进制 + ack + topic key；错密钥 401 与 plain GET 400）；p170/p169/p168/p167/p20 回归。**边界**：不是 `serve --ws` 的 MFS gateway；无 sender 去重/持久队列、per-message key、消息批/JSON 拆条、metrics；服务端推送/订阅 sink 未做。README 决策 259。
 
+#### 3.3.47 落地回填（2026-12-31，架构语义的声明与守门）
+
+- `pipeline plan` 新增 `semantics:` 行：`delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=N; sinks=N; outbox=on|off`。这是现状声明，不是开关；`spec`/`delivery` 中的 `exactly_once`/`transactions`/`leader_epoch`/`nodes`/`edges`/`branches` 仍按 unknown-field 拒绝。门禁 `scripts/e2e-p172-architecture-semantics.sh` 3 腿；设计稿 [`architecture-semantics.md`](architecture-semantics.md)。EOS/事务、leader epoch、通用 DAG 均未实现。README 决策 260。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；
