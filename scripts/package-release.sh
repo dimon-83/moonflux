@@ -10,6 +10,9 @@
 #   bin/moonflux-bin           the native CLI
 #   operators/<pkg>/<artifact> all operator-*.wasm modules, in the same
 #                              <pkg>/<artifact> layout MOONFLUX_OPERATORS_DIR reads
+#   lib/libwasmtime.*          present when MOONFLUX_WASMTIME_LIB pointed at a
+#                              runtime library; the installed wrapper prefers
+#                              this copy over a system library
 #   VERSION                    the release version
 #
 # Without --binary the native release build is compiled
@@ -64,11 +67,22 @@ for wasm in "$ROOT"/_build/wasm/debug/build/apps/operator-*/operator-*.wasm; do
 done
 [ "$copied" -gt 0 ] || { echo "package-release: no operator wasm artifacts found" >&2; exit 1; }
 
+TAR_ITEMS=(bin operators VERSION)
+if [ -n "${MOONFLUX_WASMTIME_LIB:-}" ]; then
+  [ -f "$MOONFLUX_WASMTIME_LIB" ] || {
+    echo "package-release: MOONFLUX_WASMTIME_LIB is not a file: $MOONFLUX_WASMTIME_LIB" >&2
+    exit 1
+  }
+  mkdir -p "$STAGE/lib"
+  cp "$MOONFLUX_WASMTIME_LIB" "$STAGE/lib/"
+  TAR_ITEMS+=(lib)
+fi
+
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 mkdir -p "$OUT"
 NAME="moonflux-$VERSION-$OS-$ARCH.tar.gz"
-tar -czf "$OUT/$NAME" -C "$STAGE" bin operators VERSION
+tar -czf "$OUT/$NAME" -C "$STAGE" "${TAR_ITEMS[@]}"
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "$OUT" && sha256sum "$NAME" > "$NAME.sha256")
 else

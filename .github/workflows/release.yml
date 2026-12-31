@@ -1,0 +1,132 @@
+# moonflux prebuilt release workflow.
+#
+# MoonBit's registry (`moon install`) is a SOURCE registry: it compiles a
+# package on the user's machine, so it always needs the MoonBit toolchain and
+# a C toolchain. That is fine for library/developer use but is not a binary
+# distribution channel (upstream discussion: moonbitlang/moon#2269). This
+# workflow builds the native CLI for the supported hosts and publishes
+# checksummed archives as GitHub Release assets; scripts/install-from-release.sh
+# downloads, verifies and installs them without a MoonBit toolchain.
+#
+# Trigger: push a vX.Y.Z tag (must equal VERSION), or run this workflow with
+# an existing tag as the input. Assets are built for Linux x86_64 and macOS
+# arm64. libwasmtime is bundled so wasm-runtime operators need no separate
+# runtime install either.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (vX.Y.Z)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            wasmtime: wasmtime-v48.0.2-x86_64-linux-c-api
+          - os: macos-14
+            wasmtime: wasmtime-v48.0.2-aarch64-macos-c-api
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Verify the tag matches VERSION
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          [ "$TAG" = "v$VERSION" ] || {
+            echo "release: tag $TAG does not match VERSION $VERSION" >&2
+            exit 1
+          }
+      - name: Install MoonBit (build-time only)
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Cache the MoonBit registry index
+        uses: actions/cache@v4
+        with:
+          path: ~/.moon/registry
+          key: moon-registry-${{ runner.os }}
+      - name: Fetch the MoonBit registry index
+        run: moon update
+      - name: Install wasmtime 48.0.2 C API
+        run: |
+          W="${{ matrix.wasmtime }}"
+          curl -sSfL -o wasmtime.tar.xz \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v48.0.2/$W.tar.xz"
+          tar -xJf wasmtime.tar.xz
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo cp -R "$W/include/." /usr/local/include/
+          sudo cp -R "$W/lib/." /usr/local/lib/
+          if [ "$RUNNER_OS" = "Linux" ]; then sudo ldconfig; fi
+          test -f /usr/local/include/wasmtime.h
+      - name: Show toolchain
+        run: |
+          moon version --all
+          python3 --version
+          uname -a
+      - name: Build and package
+        run: |
+          case "$RUNNER_OS" in
+            Linux) export MOONFLUX_WASMTIME_LIB=/usr/local/lib/libwasmtime.so ;;
+            macOS) export MOONFLUX_WASMTIME_LIB=/usr/local/lib/libwasmtime.dylib ;;
+            *) echo "release: unsupported runner OS $RUNNER_OS" >&2; exit 1 ;;
+          esac
+          test -f "$MOONFLUX_WASMTIME_LIB"
+          bash scripts/package-release.sh --out dist
+          ls -l dist
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: moonflux-release-${{ matrix.os }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          mapfile -t files < <(find artifacts -type f \( -name 'moonflux-*.tar.gz' -o -name 'moonflux-*.tar.gz.sha256' \))
+          [ "${#files[@]}" -gt 0 ] || { echo "release: no built assets found" >&2; exit 1; }
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            notes="$(printf '%s\n' \
+              "Prebuilt moonflux $VERSION CLI archives (Linux x86_64, macOS arm64)." \
+              "" \
+              "Native builtin operators are compiled into the binary; wasm-runtime operators and libwasmtime are bundled in the archive." \
+              "" \
+              "Install without a MoonBit toolchain:" \
+              "  curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/scripts/install-from-release.sh | sh")"
+            gh release create "$TAG" --title "moonflux $VERSION" --notes "$notes"
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber

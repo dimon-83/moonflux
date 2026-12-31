@@ -18,7 +18,15 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
 - **`moon update` 是首次克隆的前置步骤**（CI 首跑实测）：唯一的依赖 `dimon-83/mbel@0.6.1` 的**源码已随仓库 vendored** 在 `.mooncakes/`（随 git 追踪），但 moon 解析依赖仍要过 registry 索引——索引不在时每条 moon 命令都报 `Failed to resolve registry dependency dimon-83/mbel: module was not found in the registry`（`--frozen` 也一样失败）。moon 自己会提示 `you may need to run 'moon update'`。
 - **工具链必须与 CI 同版本**（决策 51）：CI 装 MoonBit 的 `latest`（版本化下载 URL 被 CDN 403，钉不住旧版），仓库的格式以该版本为准——两个格式器方向相反（新版给结构体字面量补尾随逗号、旧版删掉），因此**旧版本地工具链会让 `moon fmt --check` 朝相反方向报红**，`moon info` 也会把这些 `.mbti` 改回去。升级一条命令：`moon upgrade`（升级后重跑 `scripts/gates.sh fast` 确认 12 步绿）。
 
-- **从 mooncakes 安装（开发者路径）**：`moon install dimon-83/moonflux/apps/moonflux`（默认落到 `~/.moon/bin/moonflux`，本机需 MoonBit 工具链与 native 构建环境；二进制已内嵌全部 catalog 算子 wasm，首次解析时解包到 `$HOME/.moonflux/operators/<version>-<id>/`，**无需**再执行 `scripts/build-operators.sh`；生产仍推荐 release 归档或 Docker）。
+- **预编译安装（最终用户推荐；不需要 MoonBit 工具链或 C 编译器）**：GitHub Releases 提供 Linux x86_64 与 macOS arm64 的 native 归档，一行安装：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/dimon-83/moonflux/main/scripts/install-from-release.sh | sh
+  # 固定版本 / 指定前缀（环境变量作用于 sh，不是 curl）：
+  curl -fsSL https://raw.githubusercontent.com/dimon-83/moonflux/main/scripts/install-from-release.sh \
+    | MOONFLUX_VERSION=0.1.2 MOONFLUX_PREFIX="$HOME/.moonflux" sh
+  ```
+  安装器下载 `moonflux-<version>-<os>-<arch>.tar.gz` 与 `.sha256`，校验后安装到 `$MOONFLUX_PREFIX`（默认 `$HOME/.moonflux`），包装器在 `$MOONFLUX_PREFIX/bin/moonflux`。归档在打包时若带 libwasmtime（`lib/libwasmtime.*`），包装器会自动把 `MOONFLUX_WASMTIME_LIB` 指向它，用户无需另外安装 wasmtime；native 内置算子不依赖它。**目标机不需要 MoonBit 工具链。**
+- **从 mooncakes 安装（源码路径，面向开发者）**：`moon install dimon-83/moonflux/apps/moonflux`（默认落到 `~/.moon/bin/moonflux`，本机需 MoonBit 工具链与 native 构建环境；二进制已内嵌 wasm 运行时算子，首次解析时解包到 `$HOME/.moonflux/operators/<version>-<id>/`，**无需**再执行 `scripts/build-operators.sh`）。`mooncakes` 是 MoonBit 的**源码 registry**，`moon install` 必然在目标机编译；上游 [moonbitlang/moon#2269](https://github.com/moonbitlang/moon/issues/2269) 正在讨论预编译 CLI 分发。因此最终用户应使用上面的 GitHub Releases 路径，mooncakes 路径留给需要从源码构建的开发者。
 - CLI 是**单二进制多子命令**：`serve`（单机 all-in-one）、`spu`（数据节点）、`sc`（控制面）加上各运维子命令，都从同一个 `moonflux.exe` 出。
 - 门禁脚本默认测 **debug** 构建（`moon build --target native` 的产物）；`MOONFLUX_EXE` 可指向任意构建，但别把门禁指向一个碰巧存在的旧 release——它曾让一次门禁跑在上一轮的二进制上。
 
@@ -26,7 +34,7 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
 
 ```bash
 moonflux.exe version                               # moonflux 0.1.2（= 仓库 VERSION）
-scripts/package-release.sh                    # dist/moonflux-0.1.2-<os>-<arch>.tar.gz + .sha256
+MOONFLUX_WASMTIME_LIB=/path/libwasmtime.* scripts/package-release.sh  # dist/moonflux-0.1.2-<os>-<arch>.tar.gz + .sha256（含 lib/ 可选）
 scripts/package-release.sh --sign-key release-key.pem  # 同上 + 分离式 .sig（openssl dgst -sha256 -sign）
 scripts/install-release.sh install --prefix /opt/moonflux \
   --archive dist/moonflux-0.1.2-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.2-<os>-<arch>.tar.gz.sha256 \
@@ -37,7 +45,7 @@ scripts/install-release.sh status --prefix /opt/moonflux
 scripts/install-release.sh rollback --prefix /opt/moonflux
 ```
 
-- 归档含 `bin/moonflux-bin`、`operators/<pkg>/<artifact>`（`operator list/describe` 通过 wrapper 设置的 `MOONFLUX_OPERATORS_DIR` 找到它们）与 `VERSION`；校验和与归档不一致按名拒绝。
+- 归档含 `bin/moonflux-bin`、`operators/<pkg>/<artifact>`（`operator list/describe` 通过 wrapper 设置的 `MOONFLUX_OPERATORS_DIR` 找到它们）与 `VERSION`；打包时若设置了 `MOONFLUX_WASMTIME_LIB` 还含 `lib/libwasmtime.*`，安装包装器会在 `MOONFLUX_WASMTIME_LIB` 未指定时自动使用它。校验和与归档不一致按名拒绝。
 - 升级保留旧 `releases/<version>`，`current` 是符号链接，回滚只切链接；spec 里显式写 `_build/wasm/...` 的模块路径仍按进程 cwd 解析（安装不重写 spec）。
 - 签名是**可选**的：不给 `--verify-key` 仍可安装，但归档旁存在 `.sig` 时会明确警告 `NOT checked`；给了 `--verify-key` 则缺签名/坏签名/换公钥都按名拒绝且不动 `current`。`.sha256` 只证明与随附摘要一致（两者可一起被替换），签名证明**谁签的**；不提供密钥管理/吊销/时间戳。
 - **未做**：完整跨版本协议矩阵与自动滚动升级（手动滚动升级探针见决策 203，认证/双向 TLS 混版探针见决策 206）、内置 wasmtime（`libwasmtime` 需宿主提供）。

@@ -625,6 +625,9 @@ if [ "$MODE" != "fast" ]; then
   # native stateful builtins: output/state parity with wasm, cross-runtime
   # state continuation, and a stateful run without any wasm artifact
   step "e2e-p179-native-stateful-operators.sh" scripts/e2e-p179-native-stateful-operators.sh
+  # prebuilt release path: package with libwasmtime, serve it locally, and
+  # install with the one-line installer (no MoonBit toolchain involved)
+  step "e2e-p180-prebuilt-release-install.sh" scripts/e2e-p180-prebuilt-release-install.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -54,6 +54,15 @@ write_wrapper() {
 PREFIX="$(cd "$(dirname "$0")/.." && pwd)"
 export MOONFLUX_VERSION_FILE="${MOONFLUX_VERSION_FILE:-$PREFIX/current/VERSION}"
 export MOONFLUX_OPERATORS_DIR="${MOONFLUX_OPERATORS_DIR:-$PREFIX/current/operators}"
+# A release may bundle libwasmtime; use it unless the caller chose a library.
+if [ -z "${MOONFLUX_WASMTIME_LIB:-}" ] && [ -d "$PREFIX/current/lib" ]; then
+  for _mf_lib in "$PREFIX/current/lib"/libwasmtime.*; do
+    if [ -f "$_mf_lib" ]; then
+      export MOONFLUX_WASMTIME_LIB="$_mf_lib"
+      break
+    fi
+  done
+fi
 exec "$PREFIX/current/bin/moonflux-bin" "$@"
 WRAP
   chmod +x "$PREFIX/bin/moonflux"
