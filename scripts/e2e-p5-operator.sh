@@ -88,15 +88,15 @@ CLEAN="$WORK/clean"; mkdir -p "$CLEAN/home"
   || { cat "$WORK/embedded-list.out"; fail "5: embedded operator list failed"; }
 grep -q "operator-upper	builtin" "$WORK/embedded-list.out" \
   || { cat "$WORK/embedded-list.out"; fail "5: embedded fallback did not list operator-upper builtin"; }
-grep -q "operator-threshold-run	ok" "$WORK/embedded-list.out" \
-  || { cat "$WORK/embedded-list.out"; fail "5: embedded fallback did not list operator-threshold-run ok"; }
+grep -q "operator-fixture	ok" "$WORK/embedded-list.out" \
+  || { cat "$WORK/embedded-list.out"; fail "5: embedded fallback did not list operator-fixture ok"; }
 ( cd "$CLEAN" && env -u MOONFLUX_OPERATORS_DIR HOME="$CLEAN/home" \
-    MOONFLUX_OPERATORS_CACHE="$CLEAN/opcache" "$EXE" operator describe --operator std.threshold-run@1.0.0 ) \
+    MOONFLUX_OPERATORS_CACHE="$CLEAN/opcache" "$EXE" operator describe --operator std.fixture@1.0.0 ) \
   > "$WORK/embedded-describe.out" 2>&1 \
   || { cat "$WORK/embedded-describe.out"; fail "5: embedded operator describe failed"; }
 grep -q "abi_version 1" "$WORK/embedded-describe.out" \
   || { cat "$WORK/embedded-describe.out"; fail "5: embedded describe did not report the ABI"; }
-find "$CLEAN/opcache" -name 'operator-threshold-run.wasm' | grep -q . \
+find "$CLEAN/opcache" -name 'operator-fixture.wasm' | grep -q . \
   || fail "5: embedded operator was not extracted to the cache"
 pass "embedded operators: a clean cwd with no _build extracts and resolves catalog operators"
 

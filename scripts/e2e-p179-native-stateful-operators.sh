@@ -172,4 +172,57 @@ diff -u "$WORK/counter.expected" "$WORK/clean.out" \
   || fail "7: clean-cwd builtin counter output is not the anchored totals"
 pass "7. builtin stateful pipeline runs from a clean cwd with no wasm artifacts and no libwasmtime"
 
+# ---- 8. threshold-run parity (the FlowSpec consecutive operator) --------
+# The stateful alert engine is now native too: the same COD fixture the
+# FlowSpec gate uses must give byte-identical alerts AND state records.
+TH_WASM="$(op_wasm operator-threshold-run)"
+TH_CFG='{"value_field":"cod","time_field":"ts","time_format":"iso8601","op":"gt","threshold":300,"bucket_ms":3600000,"consecutive":8,"late":"reject","event_firing":"COD_CONSECUTIVE_EXCEED","event_resolved":"COD_RECOVERED","firing_status":"FIRING","resolved_status":"RESOLVED","quality_field":"quality","good_quality":["good"]}'
+TH_SRC="$ROOT/examples/flows/cod-alert/samples.jsonl"
+cat > "$WORK/th-b.json" <<SPEC
+{
+  "apiVersion": "moonflux.io/v1alpha1",
+  "kind": "Pipeline",
+  "metadata": { "name": "threshold-parity" },
+  "spec": {
+    "source": { "type": "file", "path": "$TH_SRC" },
+    "transforms": [
+      { "type": "builtin", "operator": "std.keyfield@1.0.0", "config": {"field":"point"} },
+      { "type": "builtin", "operator": "std.threshold-run@1.0.0", "config": $TH_CFG }
+    ],
+    "topic": { "name": "native-threshold-in" },
+    "state": { "topic": "st" },
+    "sink": { "type": "stdout" }
+  }
+}
+SPEC
+cat > "$WORK/th-w.json" <<SPEC
+{
+  "apiVersion": "moonflux.io/v1alpha1",
+  "kind": "Pipeline",
+  "metadata": { "name": "threshold-parity" },
+  "spec": {
+    "source": { "type": "file", "path": "$TH_SRC" },
+    "transforms": [
+      { "type": "wasm", "module": "$KEY_WASM", "config": {"field":"point"} },
+      { "type": "wasm", "module": "$TH_WASM", "config": $TH_CFG }
+    ],
+    "topic": { "name": "native-threshold-in" },
+    "state": { "topic": "st" },
+    "sink": { "type": "stdout" }
+  }
+}
+SPEC
+run_spec "$WORK/th-b.json" "$WORK/dth-b" "$WORK/th-b.out" \
+  || { cat "$WORK/th-b.out.err"; fail "8: builtin threshold-run run failed"; }
+run_spec "$WORK/th-w.json" "$WORK/dth-w" "$WORK/th-w.out" \
+  || { cat "$WORK/th-w.out.err"; fail "8: wasm threshold-run run failed"; }
+[ "$(wc -l < "$WORK/th-b.out" | tr -d ' ')" = "2" ] || fail "8: threshold-run should emit FIRING + RESOLVED"
+grep -q "COD_CONSECUTIVE_EXCEED" "$WORK/th-b.out" || fail "8: FIRING alert missing"
+grep -q "COD_RECOVERED" "$WORK/th-b.out" || fail "8: RESOLVED alert missing"
+diff -u "$WORK/th-w.out" "$WORK/th-b.out" || fail "8: builtin threshold-run output differs from wasm"
+state_of "$WORK/dth-b" > "$WORK/th-b.state"
+state_of "$WORK/dth-w" > "$WORK/th-w.state"
+diff -u "$WORK/th-w.state" "$WORK/th-b.state" || fail "8: builtin threshold-run state differs from wasm"
+pass "8. builtin and wasm threshold-run emit identical FIRING/RESOLVED alerts and state"
+
 echo "E2E-P179-NATIVE-STATEFUL-OPERATORS: $PASS passed"

@@ -155,12 +155,12 @@ pass "2. unknown FlowSpec field refused at plan time"
 
 # ---- 3. operator catalog/list/describe knows threshold-run ----
 "$EXE" operator list > "$WORK/oplist.txt" 2>&1 || fail "3: operator list failed"
-grep -q "operator-threshold-run	ok	std.threshold-run@1.0.0	stateful" "$WORK/oplist.txt" ||
-  { cat "$WORK/oplist.txt" >&2; fail "3: threshold-run not listed healthy/catalogued"; }
+grep -q "operator-threshold-run	builtin	std.threshold-run@1.0.0	stateful	builtin" "$WORK/oplist.txt" ||
+  { cat "$WORK/oplist.txt" >&2; fail "3: threshold-run not listed builtin/catalogued"; }
 "$EXE" operator describe --operator std.threshold-run@1.0.0 > "$WORK/opdesc.txt" 2>&1 ||
   { cat "$WORK/opdesc.txt" >&2; fail "3: describe by id@version failed"; }
-grep -q "abi_version" "$WORK/opdesc.txt" || fail "3: describe omitted abi_version"
-pass "3. operator list/describe resolve std.threshold-run@1.0.0 through the embedded catalog"
+grep -q "module      builtin" "$WORK/opdesc.txt" || fail "3: describe did not say module builtin"
+pass "3. operator list/describe resolve std.threshold-run@1.0.0 as a compiled-in builtin"
 
 # ---- 4. main scenario: 8 consecutive >300 -> FIRING, recovery -> RESOLVED ----
 DATA="$WORK/data-main"

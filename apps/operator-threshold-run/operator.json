@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 3,
   "category": "stateful",
+  "runtime": "both",
   "summary": "event-time bucket consecutive threshold with alert and recovery",
   "package": "apps/operator-threshold-run",
   "artifact": "operator-threshold-run.wasm",

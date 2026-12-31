@@ -14,6 +14,12 @@ pub fn dedupe_process(Array[@operator.StateEntry], Array[@protocol.Record]) -> R
 
 pub fn require_empty_config(Map[String, @json.Json], String) -> Result[Unit, String]
 
+pub fn threshold_default_config() -> ThresholdConfig
+
+pub fn threshold_parse_config(Bytes) -> Result[ThresholdConfig, String]
+
+pub fn threshold_process(ThresholdConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
+
 // Errors
 
 // Types and methods
@@ -51,6 +57,23 @@ pub(all) struct PredicateConfig {
 }
 pub fn PredicateConfig::parse(Map[String, @json.Json]) -> Result[Self, String]
 pub fn PredicateConfig::process(Self, Array[@protocol.Record]) -> Result[Array[@protocol.Record], String]
+
+pub struct ThresholdConfig {
+  mut value_field : String
+  mut time_field : String
+  mut time_format : String
+  mut op : String
+  mut threshold : Double
+  mut bucket_ms : Int64
+  mut consecutive : Int64
+  mut late : String
+  mut quality_field : String
+  mut good_quality : Array[String]
+  mut event_firing : String
+  mut event_resolved : String
+  mut firing_status : String
+  mut resolved_status : String
+}
 
 // Type aliases
 

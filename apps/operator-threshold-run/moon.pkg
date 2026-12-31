@@ -7,6 +7,7 @@ import {
   "moonbitlang/core/json",
   "moonbitlang/core/string",
   "dimon-83/moonflux/apps/operator-sdk" @sdk,
+  "dimon-83/moonflux/apps/operator-logic" @logic,
   "dimon-83/moonflux/core/operator",
   "dimon-83/moonflux/core/protocol",
 }

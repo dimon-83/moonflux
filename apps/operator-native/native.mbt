@@ -50,6 +50,7 @@ fn native_operator_versions() -> Array[(String, String)] {
     ("std.keyconst", "1.0.0"),
     ("std.keyfield", "1.0.0"),
     ("std.predicate", "1.0.0"),
+    ("std.threshold-run", "1.0.0"),
     ("std.upper", "1.0.0"),
   ]
 }
@@ -192,6 +193,31 @@ pub fn native_operator_create(
         version,
         has_state: true,
         process: @logic.counter_process,
+      })
+    }
+    "std.threshold-run" => {
+      // An empty config is accepted at construction and refused by the
+      // process ("threshold-run is not configured"), matching the wasm
+      // init contract used by operator verify/list.
+      let bare = match @sdk.parse_config(@utf8.encode(config)) {
+        Ok(raw) => raw.length() == 0
+        Err(e) => return Err("config: \{e}")
+      }
+      let threshold_config = if bare {
+        @logic.threshold_default_config()
+      } else {
+        match @logic.threshold_parse_config(@utf8.encode(config)) {
+          Ok(cfg) => cfg
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(NativeOperator::{
+        id,
+        version,
+        has_state: true,
+        process: fn(state_in, records) {
+          @logic.threshold_process(threshold_config, state_in, records)
+        },
       })
     }
     _ =>

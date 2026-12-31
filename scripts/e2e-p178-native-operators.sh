@@ -156,13 +156,13 @@ grep -q "operator-upper	builtin	std.upper@1.0.0	stateless	builtin" "$WORK/list.o
   || { cat "$WORK/list.out"; fail "6: operator list does not mark upper as builtin"; }
 pass "6. describe reports module=builtin and list labels the runtime builtin"
 
-# ---- 7. FlowSpec auto-selects the native keyfield, keeps wasm ----------
+# ---- 7. FlowSpec's consecutive rule now compiles fully native --------
 FLOW_PLAN="$("$EXE" flow plan --file examples/flows/cod-alert/flow.json 2>&1)" \
   || { printf '%s\n' "$FLOW_PLAN"; fail "7: flow plan failed"; }
 printf '%s\n' "$FLOW_PLAN" | grep -q "std.keyfield@1.0.0 -> builtin (compiled into this binary)" \
   || { printf '%s\n' "$FLOW_PLAN"; fail "7: FlowSpec did not auto-select the native keyfield"; }
-printf '%s\n' "$FLOW_PLAN" | grep -q "std.threshold-run@1.0.0 -> " \
-  || { printf '%s\n' "$FLOW_PLAN"; fail "7: threshold-run disappeared from the plan"; }
-pass "7. FlowSpec auto-selects the native keyfield and still resolves wasm for threshold-run"
+printf '%s\n' "$FLOW_PLAN" | grep -q "std.threshold-run@1.0.0 -> builtin (compiled into this binary)" \
+  || { printf '%s\n' "$FLOW_PLAN"; fail "7: FlowSpec did not auto-select the native threshold-run"; }
+pass "7. FlowSpec compiles the consecutive rule (keyfield + threshold-run) to native builtins"
 
 echo "E2E-P178-NATIVE-OPERATORS: $PASS passed"

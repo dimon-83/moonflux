@@ -370,11 +370,11 @@ moonflux.exe operator describe --file operator.wasm       # 预算 tier 与墙�
 { "type": "builtin", "operator": "std.upper@1.0.0", "config": {} }
 ```
 
-- 不需要 `.wasm` 文件、`MOONFLUX_OPERATORS_DIR` 或 `libwasmtime`：`moon install dimon-83/moonflux/apps/moonflux` 之后直接可用。当前内置 **8 个**：`std.identity/std.upper/std.keyconst/std.filter/std.predicate/std.keyfield@1.0.0`（无状态）与 `std.dedupe/std.counter@1.0.0`（键控状态，需要 `spec.state.topic`，语义与 wasm 版本一致：状态键/值、批内状态进出、sink 成功后提交、命名空间都走同一宿主路径）。
+- 不需要 `.wasm` 文件、`MOONFLUX_OPERATORS_DIR` 或 `libwasmtime`：`moon install dimon-83/moonflux/apps/moonflux` 之后直接可用。当前内置 **9 个**：`std.identity/std.upper/std.keyconst/std.filter/std.predicate/std.keyfield@1.0.0`（无状态）与 `std.dedupe/std.counter/std.threshold-run@1.0.0`（键控状态，需要 `spec.state.topic`，语义与 wasm 版本一致：状态键/值、批内状态进出、sink 成功后提交、命名空间都走同一宿主路径）。
 - 只能指名**已编入这个二进制**的 catalog id；未知 id、非内置 id、未知 config key 都在 apply/运行前按名拒绝。**没有**动态加载第三方 native 插件的路径——不可信代码继续走 wasm ABI。
 - native 与 wasm 包装共享 `apps/operator-logic` 的同一份纯逻辑，门禁对同一批记录的输出与状态做逐字节对拍；native 写的状态可被 wasm 算子继续读（反之亦然）。native 没有 wasm fuel 计量（与宿主同信任级，靠评审与测试）；记录分片上限仍是 `MOONFLUX_OP_BATCH_RECORDS`（默认 64），墙钟仍只报告。
-- FlowSpec 会自动选择 catalog 声明为 native/both 的算子（当前是 `std.keyfield`）；显式 `{"type":"wasm","module":"..."}` 与其余算子（`std.threshold-run`、`std.aggregate` 等）不变。
-- 查看：`moonflux operator describe --operator std.upper@1.0.0` 显示 `module builtin`；`operator list` 对内置显示 status/runtime `builtin`（即使干净安装里没有它的 `.wasm`）。mooncakes 安装只嵌入 wasm 运行时的算子 wasm（生成器跳过 `runtime` 为 native/both 的清单），native 算子随二进制编译。门禁：`scripts/e2e-p178-native-operators.sh`（无状态/FlowSpec）与 `scripts/e2e-p179-native-stateful-operators.sh`（dedupe/counter 与跨 runtime 状态）。
+- FlowSpec 会自动选择 catalog 声明为 native/both 的算子：`consecutive` 规则的 `std.keyfield` 与 `std.threshold-run` 现在都是 builtin，**整条规则不需要 wasm 产物**；`aggregate` 规则仍解析 `std.aggregate` wasm。显式 `{"type":"wasm","module":"..."}` 路径不变，门禁 `scripts/e2e-p61-flow-cod.sh`（8 腿）覆盖全 builtin 的 flow apply/run。
+- 查看：`moonflux operator describe --operator std.upper@1.0.0` 显示 `module builtin`；`operator list` 对内置显示 status/runtime `builtin`（即使干净安装里没有它的 `.wasm`）。mooncakes 安装只嵌入 wasm 运行时的算子 wasm（生成器跳过 `runtime` 为 native/both 的清单），native 算子随二进制编译。门禁：`scripts/e2e-p178-native-operators.sh`（无状态/FlowSpec）、`scripts/e2e-p179-native-stateful-operators.sh`（dedupe/counter/threshold-run 与跨 runtime 状态）与 `scripts/e2e-p61-flow-cod.sh`（全 builtin 的 consecutive 流程）。
 
 **算子扩展（C，决策 268）**：`std.sequence` 是 ABI v3 keyed-state 的通用序列算子：单条有序正模式、每步 AND 谓词（`eq/ne/lt/le/gt/ge/in/not_in/exists/not_exists/any`）、显式 `capture`、事件时间 `within_ms`、`late` reject/drop、有界多尝试与 eager all-overlap 匹配；输出 `moonflux.sequence.match.v1`。配置与完整边界见 [`feature-matrix.md`](feature-matrix.md) 对应行；仍需 `spec.state.topic`。
 
