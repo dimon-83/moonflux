@@ -372,6 +372,10 @@
 
 - `kafka://` 保留；新增 `kafkas://[user:pass@]host:port/topic?ca=<bundle>`（默认 9093，显式 CA、校验链与主机名）；`?sasl=plain` 仅 TLS + 非空 userinfo（PLAIN，先于 ApiVersions 的 SaslHandshake v0 + 原始 token）；`?acks=0|1|all` 默认 1（acks=0 不等响应）；RecordBatch v2 的 record headers 双向保留（顺序/字节值；null value→空 bytes；负/超 1024 header/null key 拒绝）。门禁 `scripts/e2e-p167-kafka-hardening.sh`（4 腿：TLS+SASL acks=all 往返；acks=0；Kafka→Kafka headers；缺 CA/明文 SASL/缺凭据/错 CA/错密码 fail-closed），p20 回归。**边界**：仍无 consumer group、无幂等/事务、无 SCRAM/OAUTHBEARER/SASL_PLAINTEXT/mTLS、无 CA 热轮换、无 headers 过滤或专项大小上限；未接 FlowSpec。无新协议/ABI；README 决策 255。
 
+#### 3.3.44 落地回填（2026-12-31，Kafka consumer group）
+
+- `?group=NAME`（1..255）+ `session_timeout_ms`/`rebalance_timeout_ms`/`heartbeat_ms`（默认 10000/10000/3000；无 group 调参拒绝，heartbeat ≤ session/3，rebalance ≥ session）。FindCoordinator v0/JoinGroup v1/SyncGroup v0/Heartbeat v0/OffsetFetch v1/OffsetCommit v2；自用 `moonflux`/`single-partition` 组协议（单源固定 topic/partition，leader 按 member_id 分配，follower 空 assignment）。组内已有提交偏移优先，否则回退 `from`；心跳/世代 fence/有界重加入；下一 pull 开头 OffsetCommit 上一批 next_offset（至少一次，丢 assignment 不回写旧偏移）；组源 retryable=true，无 LeaveGroup。门禁 `scripts/e2e-p168-kafka-consumer-group.sh`（3 腿：单成员提交/重启续读；双成员归属/leader 死后接管；组 URL 校验），p167/p20 回归。**边界**：不是标准 Kafka consumer 组互操作，无 range/sticky、无 static membership/group admin/组 lag 指标、每源固定一分区；提交窗口可重放；无幂等/事务。README 决策 256。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

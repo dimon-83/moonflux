@@ -750,6 +750,11 @@ fn kafka_url_ok(url : String) -> Bool {
   }
   let mut has_ca = false
   let mut has_sasl = false
+  let mut has_group = false
+  let mut group_tuning = false
+  let mut session_timeout_ms = 10000
+  let mut rebalance_timeout_ms = 10000
+  let mut heartbeat_ms = 3000
   if query.length() > 0 {
     for pair in query.split("&") {
       let pair = pair.to_owned()
@@ -796,6 +801,39 @@ fn kafka_url_ok(url : String) -> Bool {
                 "0" | "1" | "all" | "-1" => ()
                 _ => return false
               }
+            "group" =>
+              if value.length() == 0 || value.length() > 255 {
+                return false
+              } else {
+                has_group = true
+              }
+            "session_timeout_ms" =>
+              match
+                (Ok(@string.parse_int(value.to_owned())) catch { e => Err(e) }) {
+                Ok(n) if n >= 1000 && n <= 300000 => {
+                  session_timeout_ms = n
+                  group_tuning = true
+                }
+                _ => return false
+              }
+            "rebalance_timeout_ms" =>
+              match
+                (Ok(@string.parse_int(value.to_owned())) catch { e => Err(e) }) {
+                Ok(n) if n >= 1000 && n <= 600000 => {
+                  rebalance_timeout_ms = n
+                  group_tuning = true
+                }
+                _ => return false
+              }
+            "heartbeat_ms" =>
+              match
+                (Ok(@string.parse_int(value.to_owned())) catch { e => Err(e) }) {
+                Ok(n) if n >= 100 && n <= 300000 => {
+                  heartbeat_ms = n
+                  group_tuning = true
+                }
+                _ => return false
+              }
             _ => return false
           }
         None => return false
@@ -816,6 +854,17 @@ fn kafka_url_ok(url : String) -> Bool {
   }
   if has_credentials && !has_sasl {
     return false
+  }
+  if group_tuning && !has_group {
+    return false
+  }
+  if has_group {
+    if heartbeat_ms * 3 > session_timeout_ms {
+      return false
+    }
+    if rebalance_timeout_ms < session_timeout_ms {
+      return false
+    }
   }
   true
 }
@@ -2603,7 +2652,7 @@ fn parse_source_object(
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (and optional ?sasl=plain with userinfo)",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
         })
         None
       }
@@ -2788,7 +2837,7 @@ fn parse_sink_object(
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (and optional ?sasl=plain with userinfo)",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
         })
         None
       }

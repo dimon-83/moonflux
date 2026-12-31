@@ -408,6 +408,34 @@ test "kafka URLs parse TLS, SASL, acks, and refuse unsafe combinations" {
     Ok(target) => assert_eq(target.acks, 0)
     Err(e) => abort("kafka acks=0 failed: \{e}")
   }
+  match
+    parse_kafka_url(
+      "kafka://broker/events?group=g1&session_timeout_ms=4000&rebalance_timeout_ms=6000&heartbeat_ms=1000",
+    ) {
+    Ok(target) => {
+      assert_eq(target.group, Some("g1"))
+      assert_eq(target.session_timeout_ms, 4000)
+      assert_eq(target.rebalance_timeout_ms, 6000)
+      assert_eq(target.heartbeat_ms, 1000)
+    }
+    Err(e) => abort("kafka group options failed: \{e}")
+  }
+  assert_true(parse_kafka_url("kafka://broker/events?group=") is Err(_))
+  assert_true(
+    parse_kafka_url("kafka://broker/events?heartbeat_ms=1000") is Err(_),
+  )
+  assert_true(
+    parse_kafka_url(
+      "kafka://broker/events?group=g&session_timeout_ms=4000&heartbeat_ms=2000",
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_kafka_url(
+      "kafka://broker/events?group=g&session_timeout_ms=6000&rebalance_timeout_ms=4000&heartbeat_ms=1000",
+    )
+    is Err(_),
+  )
   assert_true(parse_kafka_url("kafkas://broker/events") is Err(_))
   assert_true(parse_kafka_url("kafka://broker/events?ca=/tmp/ca.pem") is Err(_))
   assert_true(parse_kafka_url("kafka://u:p@broker/events") is Err(_))
@@ -421,6 +449,100 @@ test "kafka URLs parse TLS, SASL, acks, and refuse unsafe combinations" {
     is Err(_),
   )
   assert_true(parse_kafka_url("kafka://broker/events?acks=bogus") is Err(_))
+}
+
+///|
+test "kafka group assignment is deterministic and only one member owns a partition" {
+  let members = [
+    (
+      "m2",
+      kafka_group_member_metadata(KafkaUrl::{
+        host: "h",
+        port: 9092,
+        topic: "events",
+        partition: 0,
+        from: Earliest,
+        gzip: false,
+        tls: false,
+        ca: "",
+        sasl: None,
+        user: None,
+        password: None,
+        acks: 1,
+        group: Some("g"),
+        session_timeout_ms: 10000,
+        rebalance_timeout_ms: 10000,
+        heartbeat_ms: 3000,
+      }),
+    ),
+    (
+      "m1",
+      kafka_group_member_metadata(KafkaUrl::{
+        host: "h",
+        port: 9092,
+        topic: "events",
+        partition: 0,
+        from: Earliest,
+        gzip: false,
+        tls: false,
+        ca: "",
+        sasl: None,
+        user: None,
+        password: None,
+        acks: 1,
+        group: Some("g"),
+        session_timeout_ms: 10000,
+        rebalance_timeout_ms: 10000,
+        heartbeat_ms: 3000,
+      }),
+    ),
+    (
+      "m3",
+      kafka_group_member_metadata(KafkaUrl::{
+        host: "h",
+        port: 9092,
+        topic: "events",
+        partition: 1,
+        from: Earliest,
+        gzip: false,
+        tls: false,
+        ca: "",
+        sasl: None,
+        user: None,
+        password: None,
+        acks: 1,
+        group: Some("g"),
+        session_timeout_ms: 10000,
+        rebalance_timeout_ms: 10000,
+        heartbeat_ms: 3000,
+      }),
+    ),
+  ]
+  let assigned = kafka_group_assignments(members)
+  assert_eq(assigned.length(), 3)
+  assert_eq(assigned[0].0, "m1")
+  assert_true(assigned[0].1.length() > 0)
+  assert_eq(assigned[1].0, "m2")
+  assert_eq(assigned[1].1.length(), 0)
+  assert_eq(assigned[2].0, "m3")
+  assert_true(assigned[2].1.length() > 0)
+  let reader = @codec.Reader::new(assigned[0].1)
+  match kr_i16(reader) {
+    Ok(version) => assert_eq(version, 1)
+    Err(e) => abort("assignment version: \{e}")
+  }
+  match kr_array_len(reader) {
+    Ok(Some(count)) => assert_eq(count, 1)
+    _ => abort("assignment count missing")
+  }
+  match kr_string(reader) {
+    Ok(topic) => assert_eq(topic, "events")
+    Err(e) => abort("assignment topic: \{e}")
+  }
+  match kr_i32(reader) {
+    Ok(partition) => assert_eq(partition, 0)
+    Err(e) => abort("assignment partition: \{e}")
+  }
 }
 
 ///|

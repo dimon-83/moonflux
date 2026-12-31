@@ -28,6 +28,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 
 API_PRODUCE = 0
 API_FETCH = 1
@@ -35,6 +36,13 @@ API_LIST_OFFSETS = 2
 API_METADATA = 3
 API_API_VERSIONS = 18
 API_SASL_HANDSHAKE = 17
+API_OFFSET_COMMIT = 8
+API_OFFSET_FETCH = 9
+API_FIND_COORDINATOR = 10
+API_JOIN_GROUP = 11
+API_HEARTBEAT = 12
+API_LEAVE_GROUP = 13
+API_SYNC_GROUP = 14
 
 NODE_ID = 1
 
@@ -314,6 +322,22 @@ class Partition:
         self.batches = []  # (base_offset, blob with the base patched in)
 
 
+class GroupState:
+    def __init__(self, group_id):
+        self.group_id = group_id
+        self.state = "Empty"  # Empty | PreparingRebalance | CompletingRebalance | Stable
+        self.generation = 0
+        self.protocol_type = None
+        self.protocol_name = "single-partition"
+        self.leader = None
+        self.members = {}  # member_id -> metadata dict
+        self.joined = set()
+        self.assignments = {}
+        self.committed = {}  # (topic, partition) -> offset
+        self.join_members = []
+        self.rebalance_deadline = 0.0
+
+
 class Broker:
     def __init__(self, host, port, topic, facts_path, received_path,
                  produce_version_max, dump_path=None, compress_gzip=False,
@@ -336,6 +360,9 @@ class Broker:
             self.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self.tls_context.load_cert_chain(tls_cert, tls_key)
         self.lock = threading.Lock()
+        self.group_cond = threading.Condition(threading.RLock())
+        self.groups = {}
+        self.next_member_id = 1
         self.partition = Partition()
         if seed_records:
             records = []
@@ -386,6 +413,13 @@ class Broker:
             (API_LIST_OFFSETS, 1, 1),
             (API_METADATA, 1, 1),
             (API_API_VERSIONS, 0, 0),
+            (API_OFFSET_COMMIT, 2, 2),
+            (API_OFFSET_FETCH, 1, 1),
+            (API_FIND_COORDINATOR, 0, 0),
+            (API_JOIN_GROUP, 1, 1),
+            (API_HEARTBEAT, 0, 0),
+            (API_LEAVE_GROUP, 0, 0),
+            (API_SYNC_GROUP, 0, 0),
         ]
         body = w_i16(0) + w_i32(len(declared))
         for key, lo, hi in declared:
@@ -519,6 +553,358 @@ class Broker:
                 body += w_bytes(served)
         return body
 
+    # -- consumer groups ---------------------------------------------------
+
+    def _group(self, group_id):
+        group = self.groups.get(group_id)
+        if group is None:
+            group = GroupState(group_id)
+            self.groups[group_id] = group
+        return group
+
+    def _start_rebalance(self, group):
+        group.state = "PreparingRebalance"
+        group.joined = set()
+        group.assignments = {}
+        now = time.monotonic()
+        timeouts = [m["rebalance_timeout_ms"] for m in group.members.values()] or [10000]
+        group.rebalance_deadline = now + max(timeouts) / 1000.0
+        self.group_cond.notify_all()
+
+    def _maybe_complete_join(self, group):
+        active = set(group.members)
+        if (group.state == "PreparingRebalance" and active
+                and group.joined >= active):
+            group.generation += 1
+            group.state = "CompletingRebalance"
+            group.leader = min(active)
+            group.assignments = {}
+            group.join_members = [
+                (mid, group.members[mid]["metadata"]) for mid in sorted(active)
+            ]
+            self.group_cond.notify_all()
+            return True
+        return False
+
+    def _expire_group(self, group, now):
+        dead = [
+            mid for mid, member in group.members.items()
+            if now - member["last_heartbeat"] >= member["session_timeout_ms"] / 1000.0
+        ]
+        if not dead:
+            return
+        for mid in dead:
+            del group.members[mid]
+            group.joined.discard(mid)
+        if not group.members:
+            group.state = "Empty"
+            group.joined = set()
+            group.assignments = {}
+            group.leader = None
+            group.protocol_type = None
+            group.protocol_name = "single-partition"
+        elif group.state == "Stable" or (
+                group.state == "CompletingRebalance" and group.leader in dead):
+            self._start_rebalance(group)
+        elif group.state == "PreparingRebalance":
+            self._maybe_complete_join(group)
+        self.group_cond.notify_all()
+
+    def join_group(self, correlation, reader):
+        group_id = reader.string()
+        session_timeout = reader.i32()
+        rebalance_timeout = reader.i32()
+        request_member_id = reader.string()
+        protocol_type = reader.string()
+        protocol_count = reader.i32()
+        protocols = []
+        for _ in range(protocol_count):
+            pname = reader.string()
+            pmeta = reader.bytes_field()
+            protocols.append((pname, pmeta))
+        with self.group_cond:
+            group = self._group(group_id)
+            now = time.monotonic()
+            self._expire_group(group, now)
+            # A new join during the sync phase waits for the current
+            # generation to become stable, then starts a fresh rebalance.
+            while group.state == "CompletingRebalance":
+                self._expire_group(group, time.monotonic())
+                if group.state != "CompletingRebalance":
+                    break
+                self.group_cond.wait(0.1)
+            if group.protocol_type is None:
+                group.protocol_type = protocol_type
+            elif group.protocol_type != protocol_type:
+                self.fact(
+                    "joingroup_rejected group=%s reason=protocol_type"
+                    % group_id
+                )
+                return (w_i16(23) + w_i32(-1) + w_string("")
+                        + w_string("") + w_string("") + w_i32(0))
+            protocol_name = protocols[0][0] if protocols else ""
+            metadata = protocols[0][1] if protocols else b""
+            member_id = request_member_id
+            if member_id == "":
+                member_id = "m%d" % self.next_member_id
+                self.next_member_id += 1
+            elif member_id not in group.members:
+                self.fact(
+                    "joingroup_rejected group=%s member=%s reason=unknown"
+                    % (group_id, member_id)
+                )
+                return (w_i16(25) + w_i32(-1) + w_string("")
+                        + w_string("") + w_string("") + w_i32(0))
+            group.members[member_id] = {
+                "session_timeout_ms": session_timeout,
+                "rebalance_timeout_ms": rebalance_timeout,
+                "protocol_name": protocol_name,
+                "metadata": metadata,
+                "last_heartbeat": now,
+            }
+            group.protocol_name = protocol_name
+            if group.state in ("Empty", "Stable"):
+                self._start_rebalance(group)
+            elif group.state == "PreparingRebalance":
+                group.rebalance_deadline = max(
+                    group.rebalance_deadline,
+                    now + rebalance_timeout / 1000.0,
+                )
+            group.joined.add(member_id)
+            self._maybe_complete_join(group)
+            while True:
+                now = time.monotonic()
+                member = group.members.get(member_id)
+                if member is None:
+                    return (w_i16(25) + w_i32(-1) + w_string("")
+                            + w_string("") + w_string("") + w_i32(0))
+                member["last_heartbeat"] = now
+                self._expire_group(group, now)
+                if member_id not in group.members:
+                    return (w_i16(25) + w_i32(-1) + w_string("")
+                            + w_string("") + w_string("") + w_i32(0))
+                if group.state == "CompletingRebalance" and member_id in group.joined:
+                    break
+                if group.state == "Stable":
+                    self._start_rebalance(group)
+                    group.joined.add(member_id)
+                if group.state == "PreparingRebalance":
+                    if self._maybe_complete_join(group):
+                        break
+                    remaining = group.rebalance_deadline - now
+                    if remaining <= 0:
+                        for mid in list(group.members):
+                            if mid not in group.joined:
+                                del group.members[mid]
+                                group.joined.discard(mid)
+                        if self._maybe_complete_join(group):
+                            break
+                        if not group.members:
+                            group.state = "Empty"
+                            group.joined = set()
+                            return (w_i16(25) + w_i32(-1) + w_string("")
+                                    + w_string("") + w_string("") + w_i32(0))
+                    self.group_cond.wait(max(0.02, min(max(remaining, 0.02), 0.2)))
+                else:
+                    self.group_cond.wait(0.05)
+            generation = group.generation
+            leader = group.leader
+            members_snapshot = list(group.join_members)
+            pname = group.protocol_name
+            body = (w_i16(0) + w_i32(generation) + w_string(pname)
+                    + w_string(leader) + w_string(member_id)
+                    + w_i32(len(members_snapshot)))
+            for mid, meta in members_snapshot:
+                body += w_string(mid) + w_bytes(meta)
+            self.fact(
+                "joingroup group=%s member=%s generation=%d leader=%s members=%d protocol=%s"
+                % (group_id, member_id, generation, leader,
+                   len(members_snapshot), pname)
+            )
+            return body
+
+    def sync_group(self, correlation, reader):
+        group_id = reader.string()
+        generation = reader.i32()
+        member_id = reader.string()
+        count = reader.i32()
+        assignments = {}
+        for _ in range(count):
+            mid = reader.string()
+            assignments[mid] = reader.bytes_field()
+        with self.group_cond:
+            group = self.groups.get(group_id)
+            assignment = b""
+            error = 0
+            if group is None:
+                error = 25
+            else:
+                now = time.monotonic()
+                self._expire_group(group, now)
+                if member_id not in group.members:
+                    error = 25
+                elif generation != group.generation:
+                    error = 22
+                elif group.state == "PreparingRebalance":
+                    error = 27
+                elif group.leader == member_id:
+                    group.assignments = assignments
+                    group.state = "Stable"
+                    self.group_cond.notify_all()
+                    assignment = group.assignments.get(member_id, b"")
+                else:
+                    while (group.state == "CompletingRebalance"
+                           and group.generation == generation
+                           and member_id in group.members):
+                        now = time.monotonic()
+                        group.members[member_id]["last_heartbeat"] = now
+                        self._expire_group(group, now)
+                        if member_id not in group.members:
+                            break
+                        if group.generation != generation:
+                            break
+                        if group.state != "CompletingRebalance":
+                            break
+                        deadline = group.rebalance_deadline
+                        if now >= deadline:
+                            break
+                        self.group_cond.wait(0.05)
+                    if member_id not in group.members:
+                        error = 25
+                    elif group.generation != generation:
+                        error = 22
+                    elif group.state != "Stable":
+                        error = 27
+                    else:
+                        assignment = group.assignments.get(member_id, b"")
+            self.fact(
+                "syncgroup group=%s member=%s generation=%d error=%d assignments=%d"
+                % (group_id, member_id, generation, error, len(assignments))
+            )
+            return w_i16(error) + w_bytes(assignment)
+
+    def heartbeat(self, correlation, reader):
+        group_id = reader.string()
+        generation = reader.i32()
+        member_id = reader.string()
+        with self.group_cond:
+            group = self.groups.get(group_id)
+            error = 0
+            if group is None:
+                error = 25
+            else:
+                now = time.monotonic()
+                member = group.members.get(member_id)
+                if member is None:
+                    error = 25
+                else:
+                    member["last_heartbeat"] = now
+                    self._expire_group(group, now)
+                    if member_id not in group.members:
+                        error = 25
+                    elif generation != group.generation:
+                        error = 22
+                    elif group.state != "Stable":
+                        error = 27
+            self.fact(
+                "heartbeat group=%s member=%s generation=%d error=%d"
+                % (group_id, member_id, generation, error)
+            )
+            return w_i16(error)
+
+    def leave_group(self, correlation, reader):
+        group_id = reader.string()
+        member_id = reader.string()
+        with self.group_cond:
+            group = self.groups.get(group_id)
+            error = 0
+            if group is None or member_id not in group.members:
+                error = 25
+            else:
+                del group.members[member_id]
+                group.joined.discard(member_id)
+                if group.members:
+                    self._start_rebalance(group)
+                else:
+                    group.state = "Empty"
+                    group.leader = None
+                    group.assignments = {}
+                    group.joined = set()
+            self.fact(
+                "leavegroup group=%s member=%s error=%d"
+                % (group_id, member_id, error)
+            )
+            return w_i16(error)
+
+    def find_coordinator(self, correlation, reader):
+        group_id = reader.string()
+        self.fact("findcoordinator group=%s" % group_id)
+        return w_i16(0) + w_i32(NODE_ID) + w_string(self.host) + w_i32(self.port)
+
+    def offset_fetch(self, correlation, reader):
+        group_id = reader.string()
+        topic_count = reader.i32()
+        requested = []
+        for _ in range(topic_count):
+            name = reader.string()
+            part_count = reader.i32()
+            parts = [reader.i32() for _ in range(part_count)]
+            requested.append((name, parts))
+        with self.group_cond:
+            group = self.groups.get(group_id)
+            body = w_i32(len(requested))
+            for name, parts in requested:
+                body += w_string(name) + w_i32(len(parts))
+                for part in parts:
+                    offset = -1
+                    if group is not None:
+                        offset = group.committed.get((name, part), -1)
+                    body += w_i32(part) + w_i64(offset) + w_string("") + w_i16(0)
+                    self.fact(
+                        "offsetfetch group=%s topic=%s partition=%d offset=%d"
+                        % (group_id, name, part, offset)
+                    )
+            return body
+
+    def offset_commit(self, correlation, reader):
+        group_id = reader.string()
+        generation = reader.i32()
+        member_id = reader.string()
+        _retention = reader.i64()
+        topic_count = reader.i32()
+        requested = []
+        for _ in range(topic_count):
+            name = reader.string()
+            part_count = reader.i32()
+            parts = []
+            for _ in range(part_count):
+                index = reader.i32()
+                offset = reader.i64()
+                metadata = reader.string()
+                parts.append((index, offset, metadata))
+            requested.append((name, parts))
+        with self.group_cond:
+            group = self.groups.get(group_id)
+            if group is None or member_id not in group.members:
+                error = 25
+            elif generation != group.generation:
+                error = 22
+            else:
+                error = 0
+                for name, parts in requested:
+                    for index, offset, _metadata in parts:
+                        group.committed[(name, index)] = offset
+        body = w_i32(len(requested))
+        for name, parts in requested:
+            body += w_string(name) + w_i32(len(parts))
+            for index, offset, _metadata in parts:
+                body += w_i32(index) + w_i16(error)
+                self.fact(
+                    "offsetcommit group=%s member=%s generation=%d topic=%s partition=%d offset=%d error=%d"
+                    % (group_id, member_id, generation, name, index, offset, error)
+                )
+        return body
+
     # -- the loop ----------------------------------------------------------
 
     def handle(self, conn):
@@ -586,6 +972,20 @@ class Broker:
                         continue
                 elif api_key == API_FETCH:
                     body = self.fetch(correlation, reader)
+                elif api_key == API_FIND_COORDINATOR:
+                    body = self.find_coordinator(correlation, reader)
+                elif api_key == API_JOIN_GROUP:
+                    body = self.join_group(correlation, reader)
+                elif api_key == API_SYNC_GROUP:
+                    body = self.sync_group(correlation, reader)
+                elif api_key == API_HEARTBEAT:
+                    body = self.heartbeat(correlation, reader)
+                elif api_key == API_LEAVE_GROUP:
+                    body = self.leave_group(correlation, reader)
+                elif api_key == API_OFFSET_FETCH:
+                    body = self.offset_fetch(correlation, reader)
+                elif api_key == API_OFFSET_COMMIT:
+                    body = self.offset_commit(correlation, reader)
                 else:
                     raise ValueError("unexpected api key %d" % api_key)
                 conn.sendall(w_i32(4 + len(body)) + w_i32(correlation) + body)

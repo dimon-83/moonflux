@@ -177,6 +177,30 @@ test "kafka URLs validate TLS, SASL and acks at apply time" {
     )
     is Err(_),
   )
+  assert_true(
+    parse_spec(
+      template.replace(
+        old="URL",
+        new="kafka://broker/events?group=g1&session_timeout_ms=4000&rebalance_timeout_ms=6000&heartbeat_ms=1000",
+      ),
+    )
+    is Ok(_),
+  )
+  assert_true(
+    parse_spec(
+      template.replace(old="URL", new="kafka://broker/events?heartbeat_ms=1000"),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      template.replace(
+        old="URL",
+        new="kafka://broker/events?group=g&session_timeout_ms=4000&heartbeat_ms=2000",
+      ),
+    )
+    is Err(_),
+  )
 }
 
 ///|

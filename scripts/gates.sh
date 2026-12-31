@@ -601,6 +601,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p166-mqtt-hardening.sh" scripts/e2e-p166-mqtt-hardening.sh
   # Kafka hardening: kafkas CA + SASL/PLAIN, acks, headers retention
   step "e2e-p167-kafka-hardening.sh" scripts/e2e-p167-kafka-hardening.sh
+  # Kafka consumer groups: membership, heartbeats, offsets, rebalance
+  step "e2e-p168-kafka-consumer-group.sh" scripts/e2e-p168-kafka-consumer-group.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

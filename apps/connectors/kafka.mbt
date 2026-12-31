@@ -25,11 +25,14 @@
 // a mis-parse at 3 a.m.
 //
 // Boundaries, written as boundaries rather than TODOs: compression is
-// gzip only (other codecs are refused by name), no consumer groups (the
-// read offset lives in this process), no idempotence/transactions
-// (producer_id = -1), TLS only through `kafkas://` with an explicit CA,
-// SASL only PLAIN and only over TLS, acks 0/1/all (default 1), record
-// headers preserved, partition 0 unless the URL says otherwise.
+// gzip only (other codecs are refused by name); without `?group=NAME` the
+// read offset lives in this process, while with it the source joins the
+// group's custom single-partition protocol, heartbeats, fetches committed
+// offsets and commits after processing (at-least-once; no LeaveGroup on
+// process exit); no idempotence/transactions (producer_id = -1); TLS only
+// through `kafkas://` with an explicit CA, SASL only PLAIN and only over
+// TLS, acks 0/1/all (default 1), record headers preserved, partition 0
+// unless the URL says otherwise.
 
 ///|
 /// Where a kafka source starts reading. `Earliest`/`Latest` resolve
@@ -43,8 +46,9 @@ pub(all) enum KafkaFrom {
 
 ///|
 /// A parsed `kafka[s]://[user:pass@]host:port/topic` URL with partition/from/
-/// compression, TLS CA, SASL/PLAIN and acks options. The topic is the URL's
-/// path; the bootstrap address is host:port (default 9092 plain, 9093 TLS).
+/// compression, TLS CA, SASL/PLAIN, acks and consumer-group options. The
+/// topic is the URL's path; the bootstrap address is host:port (default 9092
+/// plain, 9093 TLS).
 #derive(Debug)
 pub(all) struct KafkaUrl {
   host : String
@@ -66,6 +70,12 @@ pub(all) struct KafkaUrl {
   password : String?
   /// Produce acks: 0 = fire and forget, 1 = leader (default), -1 = all ISR.
   acks : Int32
+  /// `?group=NAME`: join a Kafka consumer group. Without it, offsets are
+  /// process memory only (the original P20 behavior).
+  group : String?
+  session_timeout_ms : Int32
+  rebalance_timeout_ms : Int32
+  heartbeat_ms : Int32
 }
 
 ///|
@@ -127,6 +137,11 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
   let mut ca = ""
   let mut sasl : String? = None
   let mut acks = 1
+  let mut group : String? = None
+  let mut session_timeout_ms = 10000
+  let mut rebalance_timeout_ms = 10000
+  let mut heartbeat_ms = 3000
+  let mut group_tuning = false
   if query.length() > 0 {
     for pair in query.split("&") {
       let pair = pair.to_owned()
@@ -193,6 +208,45 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
                 other =>
                   return Err("kafka acks must be 0, 1, or all (got \{other})")
               }
+            "group" =>
+              if value.length() == 0 {
+                return Err("kafka group must not be empty")
+              } else {
+                group = Some(value.to_owned())
+              }
+            "session_timeout_ms" =>
+              match
+                (Ok(@string.parse_int(value[0:value.length()])) catch {
+                  e => Err(e)
+                }) {
+                Ok(n) if n > 0 => {
+                  session_timeout_ms = n
+                  group_tuning = true
+                }
+                _ => return Err("kafka session_timeout_ms must be positive")
+              }
+            "rebalance_timeout_ms" =>
+              match
+                (Ok(@string.parse_int(value[0:value.length()])) catch {
+                  e => Err(e)
+                }) {
+                Ok(n) if n > 0 => {
+                  rebalance_timeout_ms = n
+                  group_tuning = true
+                }
+                _ => return Err("kafka rebalance_timeout_ms must be positive")
+              }
+            "heartbeat_ms" =>
+              match
+                (Ok(@string.parse_int(value[0:value.length()])) catch {
+                  e => Err(e)
+                }) {
+                Ok(n) if n > 0 => {
+                  heartbeat_ms = n
+                  group_tuning = true
+                }
+                _ => return Err("kafka heartbeat_ms must be positive")
+              }
             other => return Err("unknown kafka url parameter: \{other}")
           }
         None => return Err("kafka url parameters look like key=value")
@@ -227,6 +281,31 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
   } else if user is Some(_) || password is Some(_) {
     return Err("kafka url credentials require ?sasl=plain")
   }
+  match group {
+    Some(name) => {
+      if name.length() > 255 {
+        return Err("kafka group must be at most 255 characters")
+      }
+      if session_timeout_ms < 1000 || session_timeout_ms > 300000 {
+        return Err("kafka session_timeout_ms must be 1000..300000")
+      }
+      if rebalance_timeout_ms < 1000 || rebalance_timeout_ms > 600000 {
+        return Err("kafka rebalance_timeout_ms must be 1000..600000")
+      }
+      if heartbeat_ms < 100 || heartbeat_ms * 3 > session_timeout_ms {
+        return Err(
+          "kafka heartbeat_ms must be >=100 and at most one third of session_timeout_ms",
+        )
+      }
+      if rebalance_timeout_ms < session_timeout_ms {
+        return Err("kafka rebalance_timeout_ms must be >= session_timeout_ms")
+      }
+    }
+    None =>
+      if group_tuning {
+        return Err("kafka group tuning options require ?group=NAME")
+      }
+  }
   Ok(KafkaUrl::{
     host,
     port,
@@ -240,6 +319,10 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
     user,
     password,
     acks,
+    group,
+    session_timeout_ms,
+    rebalance_timeout_ms,
+    heartbeat_ms,
   })
 }
 
@@ -1189,14 +1272,22 @@ fn kafka_connect(
       return Err(e)
     }
   }
-  for
-    requirement in [
-      (0, 3, 3, "Produce v3"),
-      (1, 4, 4, "Fetch v4"),
-      (2, 1, 1, "ListOffsets v1"),
-      (3, 1, 1, "Metadata v1"),
-      (18, 0, 0, "ApiVersions v0"),
-    ] {
+  let requirements : Array[(Int32, Int32, Int32, String)] = [
+    (0, 3, 3, "Produce v3"),
+    (1, 4, 4, "Fetch v4"),
+    (2, 1, 1, "ListOffsets v1"),
+    (3, 1, 1, "Metadata v1"),
+    (18, 0, 0, "ApiVersions v0"),
+  ]
+  if target.group is Some(_) {
+    requirements.push((8, 2, 2, "OffsetCommit v2"))
+    requirements.push((9, 1, 1, "OffsetFetch v1"))
+    requirements.push((10, 0, 0, "FindCoordinator v0"))
+    requirements.push((11, 1, 1, "JoinGroup v1"))
+    requirements.push((12, 0, 0, "Heartbeat v0"))
+    requirements.push((14, 0, 0, "SyncGroup v0"))
+  }
+  for requirement in requirements {
     let (key, min, max, label) = requirement
     match versions.get(key) {
       Some(range) =>
@@ -1621,6 +1712,695 @@ fn kafka_fetch(
 }
 
 // ---------------------------------------------------------------------------
+// Consumer groups (custom single-partition protocol)
+//
+// The group coordinator is a Kafka broker; the group protocol is our own
+// ("moonflux" / "single-partition") so a source consumes exactly the
+// topic/partition named in its URL. Members exchange a small metadata blob
+// (topic, partition); the leader assigns each requested partition to one
+// member deterministically by member id, and others receive an empty
+// assignment. This is real JoinGroup/SyncGroup/Heartbeat fencing, but it is
+// not the Java consumer's range/sticky assignor.
+
+///|
+priv enum KafkaGroupFailure {
+  GroupRetry(Int32, String)
+  GroupFatal(String)
+}
+
+///|
+fn kafka_group_failure_text(failure : KafkaGroupFailure) -> String {
+  match failure {
+    GroupRetry(code, message) =>
+      "group rejoin required (\{message}, error code \{code})"
+    GroupFatal(message) => message
+  }
+}
+
+///|
+fn kafka_group_code_failure(code : Int32, what : String) -> KafkaGroupFailure {
+  // ILLEGAL_GENERATION (22), UNKNOWN_MEMBER_ID (25), REBALANCE_IN_PROGRESS (27).
+  if code == 22 || code == 25 || code == 27 {
+    GroupRetry(code, "\{what}: broker error code \{code}")
+  } else {
+    GroupFatal("\{what}: broker error code \{code}")
+  }
+}
+
+///|
+/// The JoinGroup v1 answer: the member id the coordinator assigned, the
+/// generation, the leader, and every member's protocol metadata. The leader
+/// assigns; followers receive the leader's assignments through SyncGroup.
+priv struct KafkaJoinResult {
+  member_id : String
+  generation_id : Int32
+  leader_id : String
+  members : Array[(String, Bytes)]
+}
+
+///|
+priv struct KafkaGroupState {
+  conn : KafkaConn
+  transport : KafkaTransport
+  mut member_id : String
+  mut generation_id : Int32
+  mut leader : Bool
+  mut assigned : Bool
+  mut last_heartbeat_ms : Int64
+}
+
+///|
+fn kafka_group_close(group : KafkaGroupState) -> Unit {
+  kafka_transport_close(group.transport)
+}
+
+///|
+/// FindCoordinator v0 for a consumer group. The answer is advertised to the
+/// bootstrap broker, not guessed from the topic leader.
+fn kafka_find_coordinator(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  group_id : String,
+) -> Result[(String, Int32), KafkaGroupFailure] {
+  let body = Buffer::Buffer()
+  kw_string(body, group_id)
+  let answer = match
+    kafka_request(conn, transport, 10, 0, body.to_bytes(), 3000) {
+    Ok(answer) => answer
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let reader = @codec.Reader::new(answer)
+  let error = match kr_i16(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  if error != 0 {
+    return Err(kafka_group_code_failure(error, "FindCoordinator"))
+  }
+  let _coordinator_id = match kr_i32(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let host = match kr_string(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let port = match kr_i32(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  Ok((host, port))
+}
+
+///|
+fn kafka_open_group(
+  leader_conn : KafkaConn,
+  leader_transport : KafkaTransport,
+  target : KafkaUrl,
+) -> Result[KafkaGroupState, String] {
+  let group_id = match target.group {
+    Some(group_id) => group_id
+    None => return Err("group is not configured")
+  }
+  let (host, port) = match
+    kafka_find_coordinator(leader_conn, leader_transport, group_id) {
+    Ok(address) => address
+    Err(failure) => return Err(kafka_group_failure_text(failure))
+  }
+  let conn = KafkaConn::{ correlation: 0, }
+  let transport = match kafka_connect(host, port, target, conn) {
+    Ok(transport) => transport
+    Err(e) => return Err(e)
+  }
+  Ok(KafkaGroupState::{
+    conn,
+    transport,
+    member_id: "",
+    generation_id: -1,
+    leader: false,
+    assigned: false,
+    last_heartbeat_ms: 0L,
+  })
+}
+
+///|
+/// Our custom protocol metadata: version 1 + the one topic/partition the
+/// source wants. The protocol type is "moonflux", so it never collides with
+/// the Java consumer's "consumer" protocol subscribers.
+fn kafka_group_member_metadata(target : KafkaUrl) -> Bytes {
+  let metadata = Buffer::Buffer()
+  kw_i16(metadata, 1)
+  kw_string(metadata, target.topic)
+  kw_i32(metadata, target.partition)
+  metadata.to_bytes()
+}
+
+///|
+/// Parses one member's metadata; malformed metadata gets no assignment rather
+/// than failing the whole group (the leader cannot see that member's intent).
+fn kafka_parse_member_metadata(metadata : Bytes) -> (String, Int32)? {
+  let reader = @codec.Reader::new(metadata)
+  let version = match kr_i16(reader) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  if version != 1 {
+    return None
+  }
+  let topic = match kr_string(reader) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let partition = match kr_i32(reader) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  Some((topic, partition))
+}
+
+///|
+/// JoinGroup v1: member id "" requests a new identity; a known member id
+/// rejoins after a rebalance. The response includes every member's metadata.
+fn kafka_join_group(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  target : KafkaUrl,
+  group_id : String,
+  member_id : String,
+) -> Result[KafkaJoinResult, KafkaGroupFailure] {
+  let body = Buffer::Buffer()
+  kw_string(body, group_id)
+  kw_i32(body, target.session_timeout_ms)
+  kw_i32(body, target.rebalance_timeout_ms)
+  kw_string(body, member_id)
+  kw_string(body, "moonflux")
+  kw_i32(body, 1) // one protocol: single-partition
+  kw_string(body, "single-partition")
+  kw_bytes(body, kafka_group_member_metadata(target))
+  let answer = match
+    kafka_request(
+      conn,
+      transport,
+      11,
+      1,
+      body.to_bytes(),
+      target.rebalance_timeout_ms + 2000,
+    ) {
+    Ok(answer) => answer
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let reader = @codec.Reader::new(answer)
+  let error = match kr_i16(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  if error != 0 {
+    return Err(kafka_group_code_failure(error, "JoinGroup"))
+  }
+  let generation_id = match kr_i32(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let _protocol = match kr_string(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let leader_id = match kr_string(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let assigned_member_id = match kr_string(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let member_count = match kr_array_len(reader) {
+    Ok(Some(count)) => count
+    Ok(None) => return Err(GroupFatal("JoinGroup: null members array"))
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let members : Array[(String, Bytes)] = []
+  for _i in 0..<member_count {
+    let id = match kr_string(reader) {
+      Ok(v) => v
+      Err(e) => return Err(GroupFatal(e))
+    }
+    let metadata = match kr_bytes_field(reader) {
+      Ok(v) => v
+      Err(e) => return Err(GroupFatal(e))
+    }
+    members.push((id, metadata))
+  }
+  Ok(KafkaJoinResult::{
+    member_id: assigned_member_id,
+    generation_id,
+    leader_id,
+    members,
+  })
+}
+
+///|
+/// SyncGroup v0. The leader passes assignments; followers pass an empty array
+/// and wait for the coordinator to return their assignment bytes.
+fn kafka_sync_group(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  target : KafkaUrl,
+  group_id : String,
+  generation_id : Int32,
+  member_id : String,
+  assignments : Array[(String, Bytes)]?,
+) -> Result[Array[(String, Int32)], KafkaGroupFailure] {
+  let body = Buffer::Buffer()
+  kw_string(body, group_id)
+  kw_i32(body, generation_id)
+  kw_string(body, member_id)
+  match assignments {
+    Some(assignments) => {
+      kw_i32(body, assignments.length())
+      for assignment in assignments {
+        kw_string(body, assignment.0)
+        kw_bytes(body, assignment.1)
+      }
+    }
+    None => kw_i32(body, 0)
+  }
+  let answer = match
+    kafka_request(
+      conn,
+      transport,
+      14,
+      0,
+      body.to_bytes(),
+      target.rebalance_timeout_ms + 2000,
+    ) {
+    Ok(answer) => answer
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let reader = @codec.Reader::new(answer)
+  let error = match kr_i16(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  if error != 0 {
+    return Err(kafka_group_code_failure(error, "SyncGroup"))
+  }
+  let bytes = match kr_bytes_field(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let out : Array[(String, Int32)] = []
+  if bytes.length() == 0 {
+    return Ok(out)
+  }
+  let assignment_reader = @codec.Reader::new(bytes)
+  let version = match kr_i16(assignment_reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  if version != 1 {
+    return Err(GroupFatal("unsupported group assignment version \{version}"))
+  }
+  let count = match kr_array_len(assignment_reader) {
+    Ok(Some(count)) => count
+    Ok(None) => return Err(GroupFatal("group assignment: null partitions"))
+    Err(e) => return Err(GroupFatal(e))
+  }
+  for _i in 0..<count {
+    let topic = match kr_string(assignment_reader) {
+      Ok(v) => v
+      Err(e) => return Err(GroupFatal(e))
+    }
+    let partition = match kr_i32(assignment_reader) {
+      Ok(v) => v
+      Err(e) => return Err(GroupFatal(e))
+    }
+    out.push((topic, partition))
+  }
+  Ok(out)
+}
+
+///|
+/// Deterministically assigns each requested (topic, partition) to one member.
+/// Members are sorted by id and the first claimant wins; everyone else gets
+/// empty assignment bytes. This is the leader-side assignor for our custom
+/// single-partition protocol.
+fn kafka_group_assignments(
+  members : Array[(String, Bytes)],
+) -> Array[(String, Bytes)] {
+  let ordered = members.copy()
+  ordered.sort_by(fn(a, b) { a.0.compare(b.0) })
+  let claimed : Map[String, String] = {}
+  let out : Array[(String, Bytes)] = []
+  for member in ordered {
+    let (id, metadata) = member
+    let mut assignment = b""
+    match kafka_parse_member_metadata(metadata) {
+      Some((topic, partition)) => {
+        let key = "\{topic}:\{partition}"
+        match claimed.get(key) {
+          Some(_) => ()
+          None => {
+            claimed[key] = id
+            let buf = Buffer::Buffer()
+            kw_i16(buf, 1)
+            kw_i32(buf, 1)
+            kw_string(buf, topic)
+            kw_i32(buf, partition)
+            assignment = buf.to_bytes()
+          }
+        }
+      }
+      None => ()
+    }
+    out.push((id, assignment))
+  }
+  out
+}
+
+///|
+fn kafka_group_assignment_contains(
+  assignments : Array[(String, Int32)],
+  topic : String,
+  partition : Int32,
+) -> Bool {
+  for assignment in assignments {
+    if assignment.0 == topic && assignment.1 == partition {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Heartbeat v0. The answer code is the coordinator's generation/rebalance
+/// fence; codes 22/25/27 make the caller rejoin.
+fn kafka_heartbeat(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  group_id : String,
+  generation_id : Int32,
+  member_id : String,
+) -> Result[Unit, KafkaGroupFailure] {
+  let body = Buffer::Buffer()
+  kw_string(body, group_id)
+  kw_i32(body, generation_id)
+  kw_string(body, member_id)
+  let answer = match
+    kafka_request(conn, transport, 12, 0, body.to_bytes(), 3000) {
+    Ok(answer) => answer
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let reader = @codec.Reader::new(answer)
+  let error = match kr_i16(reader) {
+    Ok(v) => v
+    Err(e) => return Err(GroupFatal(e))
+  }
+  if error != 0 {
+    return Err(kafka_group_code_failure(error, "Heartbeat"))
+  }
+  Ok(())
+}
+
+///|
+/// OffsetFetch v1: the group's committed offset for our exact topic/partition.
+/// `None` means there is no committed offset yet; the caller then applies the
+/// URL's `from` policy.
+fn kafka_group_offset_fetch(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  group_id : String,
+  topic : String,
+  partition : Int32,
+) -> Result[Int64?, KafkaGroupFailure] {
+  let body = Buffer::Buffer()
+  kw_string(body, group_id)
+  kw_i32(body, 1) // topics
+  kw_string(body, topic)
+  kw_i32(body, 1) // partitions
+  kw_i32(body, partition)
+  let answer = match
+    kafka_request(conn, transport, 9, 1, body.to_bytes(), 3000) {
+    Ok(answer) => answer
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let reader = @codec.Reader::new(answer)
+  let topic_count = match kr_array_len(reader) {
+    Ok(Some(count)) => count
+    Ok(None) => return Err(GroupFatal("OffsetFetch: null topics"))
+    Err(e) => return Err(GroupFatal(e))
+  }
+  for _t in 0..<topic_count {
+    let _name = match kr_string(reader) {
+      Ok(v) => v
+      Err(e) => return Err(GroupFatal(e))
+    }
+    let part_count = match kr_array_len(reader) {
+      Ok(Some(count)) => count
+      Ok(None) => return Err(GroupFatal("OffsetFetch: null partitions"))
+      Err(e) => return Err(GroupFatal(e))
+    }
+    for _p in 0..<part_count {
+      let index = match kr_i32(reader) {
+        Ok(v) => v
+        Err(e) => return Err(GroupFatal(e))
+      }
+      let offset = match kr_i64(reader) {
+        Ok(v) => v
+        Err(e) => return Err(GroupFatal(e))
+      }
+      let _metadata = match kr_string(reader) {
+        Ok(v) => v
+        Err(e) => return Err(GroupFatal(e))
+      }
+      let error = match kr_i16(reader) {
+        Ok(v) => v
+        Err(e) => return Err(GroupFatal(e))
+      }
+      if error != 0 {
+        return Err(kafka_group_code_failure(error, "OffsetFetch"))
+      }
+      if index == partition {
+        return Ok(if offset < 0L { None } else { Some(offset) })
+      }
+    }
+  }
+  Err(GroupFatal("OffsetFetch answered nothing for \{topic}[\{partition}]"))
+}
+
+///|
+/// OffsetCommit v2 while the caller owns a live generation. The commit is
+/// made only after the previous batch has been processed (at-least-once).
+fn kafka_group_offset_commit(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  group_id : String,
+  generation_id : Int32,
+  member_id : String,
+  topic : String,
+  partition : Int32,
+  offset : Int64,
+) -> Result[Unit, KafkaGroupFailure] {
+  let body = Buffer::Buffer()
+  kw_string(body, group_id)
+  kw_i32(body, generation_id)
+  kw_string(body, member_id)
+  kw_i64(body, -1L) // retention_time: broker default
+  kw_i32(body, 1) // topics
+  kw_string(body, topic)
+  kw_i32(body, 1) // partitions
+  kw_i32(body, partition)
+  kw_i64(body, offset)
+  kw_string(body, "") // metadata
+  let answer = match
+    kafka_request(conn, transport, 8, 2, body.to_bytes(), 3000) {
+    Ok(answer) => answer
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let reader = @codec.Reader::new(answer)
+  let topic_count = match kr_array_len(reader) {
+    Ok(Some(count)) => count
+    Ok(None) => return Err(GroupFatal("OffsetCommit: null topics"))
+    Err(e) => return Err(GroupFatal(e))
+  }
+  let mut committed = false
+  for _t in 0..<topic_count {
+    let _name = match kr_string(reader) {
+      Ok(v) => v
+      Err(e) => return Err(GroupFatal(e))
+    }
+    let part_count = match kr_array_len(reader) {
+      Ok(Some(count)) => count
+      Ok(None) => return Err(GroupFatal("OffsetCommit: null partitions"))
+      Err(e) => return Err(GroupFatal(e))
+    }
+    for _p in 0..<part_count {
+      let index = match kr_i32(reader) {
+        Ok(v) => v
+        Err(e) => return Err(GroupFatal(e))
+      }
+      let error = match kr_i16(reader) {
+        Ok(v) => v
+        Err(e) => return Err(GroupFatal(e))
+      }
+      if error != 0 {
+        return Err(kafka_group_code_failure(error, "OffsetCommit"))
+      }
+      if index == partition {
+        committed = true
+      }
+    }
+  }
+  if committed {
+    Ok(())
+  } else {
+    Err(GroupFatal("OffsetCommit answered nothing for \{topic}[\{partition}]"))
+  }
+}
+
+///|
+/// Joins (or rejoins) and synchronizes once. Leader members compute the
+/// assignment from the JoinGroup member list; followers send no assignment
+/// and receive the leader's bytes from SyncGroup.
+fn kafka_group_join_and_sync(
+  target : KafkaUrl,
+  group : KafkaGroupState,
+) -> Result[Unit, KafkaGroupFailure] {
+  let group_id = match target.group {
+    Some(group_id) => group_id
+    None => return Err(GroupFatal("group is not configured"))
+  }
+  let join = match
+    kafka_join_group(
+      group.conn,
+      group.transport,
+      target,
+      group_id,
+      group.member_id,
+    ) {
+    Ok(join) => join
+    Err(failure) => return Err(failure)
+  }
+  group.member_id = join.member_id
+  group.generation_id = join.generation_id
+  group.leader = join.leader_id == join.member_id
+  let assignments = if group.leader {
+    Some(kafka_group_assignments(join.members))
+  } else {
+    None
+  }
+  let assigned = match
+    kafka_sync_group(
+      group.conn,
+      group.transport,
+      target,
+      group_id,
+      join.generation_id,
+      join.member_id,
+      assignments,
+    ) {
+    Ok(assigned) => assigned
+    Err(failure) => return Err(failure)
+  }
+  group.last_heartbeat_ms = kafka_now_ms()
+  group.assigned = kafka_group_assignment_contains(
+    assigned,
+    target.topic,
+    target.partition,
+  )
+  Ok(())
+}
+
+///|
+/// Rejoin after a rebalance/fence, retrying a bounded number of times. A
+/// UNKNOWN_MEMBER_ID response discards the id; other retryable fences keep it
+/// so the coordinator can recognize the same member.
+fn kafka_group_rejoin(
+  target : KafkaUrl,
+  group : KafkaGroupState,
+) -> Result[Unit, String] {
+  let mut last = "group rejoin did not complete"
+  for _i in 0..<3 {
+    match kafka_group_join_and_sync(target, group) {
+      Ok(_) => return Ok(())
+      Err(GroupRetry(code, message)) => {
+        if code == 25 {
+          group.member_id = ""
+        }
+        last = kafka_group_failure_text(GroupRetry(code, message))
+      }
+      Err(GroupFatal(message)) => return Err(message)
+    }
+  }
+  Err(last)
+}
+
+///|
+/// Ensures membership is current and heartbeats when due. Rebalance-fenced
+/// heartbeats trigger a bounded rejoin; other failures are returned.
+fn kafka_group_ensure(
+  target : KafkaUrl,
+  group : KafkaGroupState,
+) -> Result[Unit, String] {
+  if group.member_id == "" {
+    return kafka_group_rejoin(target, group)
+  }
+  let now = kafka_now_ms()
+  if now - group.last_heartbeat_ms < target.heartbeat_ms.to_int64() {
+    return Ok(())
+  }
+  let group_id = match target.group {
+    Some(group_id) => group_id
+    None => return Err("group is not configured")
+  }
+  match
+    kafka_heartbeat(
+      group.conn,
+      group.transport,
+      group_id,
+      group.generation_id,
+      group.member_id,
+    ) {
+    Ok(_) => {
+      group.last_heartbeat_ms = now
+      Ok(())
+    }
+    Err(GroupRetry(code, _message)) => {
+      if code == 25 {
+        group.member_id = ""
+      }
+      kafka_group_rejoin(target, group)
+    }
+    Err(GroupFatal(message)) => Err(message)
+  }
+}
+
+///|
+fn kafka_group_commit(
+  target : KafkaUrl,
+  group : KafkaGroupState,
+  offset : Int64,
+) -> Result[Unit, String] {
+  let group_id = match target.group {
+    Some(group_id) => group_id
+    None => return Err("group is not configured")
+  }
+  match
+    kafka_group_offset_commit(
+      group.conn,
+      group.transport,
+      group_id,
+      group.generation_id,
+      group.member_id,
+      target.topic,
+      target.partition,
+      offset,
+    ) {
+    Ok(_) => Ok(())
+    Err(failure) => Err(kafka_group_failure_text(failure))
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The connector pair
 
 ///|
@@ -1753,32 +2533,196 @@ pub fn kafka_sink(url : String) -> Sink {
 }
 
 ///|
-/// A source's session, with the read position the broker never asked
-/// about (no consumer group: the offset is this process's memory, and
-/// a restart re-applies the URL's `from`).
+/// A source's session and read position. Without a group the offset is this
+/// process's memory (the original P20 behavior); with a group the offset is
+/// committed through OffsetCommit after the previous batch was processed.
 priv struct KafkaSourceState {
   mut session : KafkaSession?
   mut transport : KafkaTransport?
   mut next_offset : Int64
   mut resolved : Bool
+  mut group : KafkaGroupState?
+  mut pending_commit : Int64?
 }
 
 ///|
-/// Kafka source: resolve the start offset once (`from`), then each pull
-/// fetches one window. Records keep their Kafka offsets, keys, and
-/// timestamps; an empty response after the broker's own wait is
-/// `Quiet`.
+fn kafka_source_drop_group(state : KafkaSourceState) -> Unit {
+  match state.group {
+    Some(group) => {
+      kafka_group_close(group)
+      state.group = None
+    }
+    None => ()
+  }
+}
+
+///|
+/// One group-mode pull. Membership is ensured first (JoinGroup/SyncGroup on
+/// first use, Heartbeat when due, bounded rejoin after a fence). The
+/// coordinator alone decides which member owns our partition; an unassigned
+/// member stays in the group and returns Quiet. The previous batch's next
+/// offset is committed only while we still own the partition, so losing it
+/// can cause replay (at-least-once) but never moves a newer owner's offset
+/// backwards.
+fn kafka_source_group_pull(
+  target : KafkaUrl,
+  state : KafkaSourceState,
+  conn : KafkaConn,
+  transport : KafkaTransport,
+) -> Result[SourcePull, String] {
+  if state.group is None {
+    let opened = match kafka_open_group(conn, transport, target) {
+      Ok(group) => group
+      Err(e) => return Err(e)
+    }
+    state.group = Some(opened)
+    state.resolved = false
+  }
+  let group = match state.group {
+    Some(group) => group
+    None => return Err("kafka group lost")
+  }
+  let previous_generation = group.generation_id
+  match kafka_group_ensure(target, group) {
+    Ok(_) => ()
+    Err(e) => {
+      kafka_group_close(group)
+      state.group = None
+      return Err(e)
+    }
+  }
+  if group.generation_id != previous_generation {
+    state.resolved = false
+  }
+  if !group.assigned {
+    // Not our partition (or the link was fenced and another member now owns
+    // it). Do not commit: a newer owner may already be ahead.
+    state.pending_commit = None
+    state.resolved = false
+    return Ok(Quiet)
+  }
+  match state.pending_commit {
+    Some(offset) =>
+      match kafka_group_commit(target, group, offset) {
+        Ok(_) => state.pending_commit = None
+        Err(e) => {
+          kafka_group_close(group)
+          state.group = None
+          return Err(e)
+        }
+      }
+    None => ()
+  }
+  if !state.resolved {
+    let group_id = match target.group {
+      Some(group_id) => group_id
+      None => return Err("group is not configured")
+    }
+    let committed = match
+      kafka_group_offset_fetch(
+        group.conn,
+        group.transport,
+        group_id,
+        target.topic,
+        target.partition,
+      ) {
+      Ok(offset) => offset
+      Err(failure) => {
+        kafka_group_close(group)
+        state.group = None
+        return Err(kafka_group_failure_text(failure))
+      }
+    }
+    let offset = match committed {
+      Some(offset) => offset
+      None =>
+        match target.from {
+          At(offset) => offset
+          Earliest | Latest => {
+            let timestamp = if target.from is Earliest { -2L } else { -1L }
+            match
+              kafka_resolve_offset(
+                conn,
+                transport,
+                target.topic,
+                target.partition,
+                timestamp,
+              ) {
+              Ok(offset) => offset
+              Err(e) => {
+                kafka_group_close(group)
+                state.group = None
+                kafka_transport_close(transport)
+                state.session = None
+                state.transport = None
+                state.resolved = false
+                return Err(e)
+              }
+            }
+          }
+        }
+    }
+    state.next_offset = offset
+    state.resolved = true
+  }
+  let records = match
+    kafka_fetch(
+      conn,
+      transport,
+      target.topic,
+      target.partition,
+      state.next_offset,
+    ) {
+    Ok(records) => records
+    Err(e) => {
+      kafka_group_close(group)
+      state.group = None
+      kafka_transport_close(transport)
+      state.session = None
+      state.transport = None
+      state.resolved = false
+      return Err(e)
+    }
+  }
+  if records.length() == 0 {
+    return Ok(Quiet)
+  }
+  let out : Array[@protocol.Record] = []
+  let mut highest = state.next_offset
+  for entry in records {
+    out.push(entry.record)
+    if entry.offset >= highest {
+      highest = entry.offset + 1L
+    }
+  }
+  state.next_offset = highest
+  state.pending_commit = Some(highest)
+  Ok(Records(out))
+}
+
+///|
+/// Kafka source: resolve the start offset once (`from`) without a group, or
+/// join a group and use its committed offset (falling back to `from`) when
+/// `?group=` is present. Each pull fetches one window; records keep their
+/// Kafka offsets, keys, headers and timestamps. An empty response after the
+/// broker's own wait is `Quiet`.
 pub fn kafka_source(url : String) -> Source {
   let parsed = parse_kafka_url(url)
+  let retryable = match parsed {
+    Ok(target) => target.group is Some(_)
+    Err(_) => false
+  }
   let state : KafkaSourceState = KafkaSourceState::{
     session: None,
     transport: None,
     next_offset: 0L,
     resolved: false,
+    group: None,
+    pending_commit: None,
   }
   Source::{
     name: "kafka:\{url}",
-    retryable: false,
+    retryable,
     pull: fn() {
       let target = match parsed {
         Ok(target) => target
@@ -1800,6 +2744,9 @@ pub fn kafka_source(url : String) -> Source {
       let conn = match state.session {
         Some(s) => s.conn
         None => return Err("kafka session lost")
+      }
+      if target.group is Some(_) {
+        return kafka_source_group_pull(target, state, conn, transport)
       }
       if !state.resolved {
         match target.from {
