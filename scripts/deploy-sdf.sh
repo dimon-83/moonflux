@@ -44,7 +44,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
+EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
 DEPLOY="${MOONFLUX_DEPLOY_DIR:-$ROOT/_deploy}"
 PORT="${MOONFLUX_DEPLOY_PORT:-19801}"
 METRICS_PORT="${MOONFLUX_DEPLOY_METRICS_PORT:-19802}"

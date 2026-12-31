@@ -16,7 +16,7 @@ are an external system's protocol, with a transformation in between.
    Both brokers' facts also confirm the sink speaks real Kafka (`acks=1`, `crc=ok`, `codec=none`).
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 python3 scripts/kafka_test_broker.py --listen 127.0.0.1:20013 --topic orders-in \
   --received /tmp/orders-in.txt &
 python3 scripts/kafka_test_broker.py --listen 127.0.0.1:20014 --topic orders-paid \

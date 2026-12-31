@@ -10,7 +10,7 @@ one sentence becomes N word records.
 timestamp and headers — the tokens are fragments of one event, not new events.
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/04-flat-map-words/spec.json
 ```
 

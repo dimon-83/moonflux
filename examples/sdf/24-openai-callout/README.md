@@ -5,7 +5,7 @@
 并按模型累计**调用次数**。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 O=examples/sdf/24-openai-callout
 OPENAI_API_KEY=sk-… $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-replay.json
 # 1  1  2  3     ← 第 1 条 gpt-3.5-turbo、第 2 条 gpt-4、第 3 条 gpt-3.5-turbo（=2）、第 4 条 gpt-3.5-turbo（=3）

@@ -11,7 +11,7 @@ A chain mixes engines freely; each node's contract is respected (the operator
 sees the whole batch, the rule sees one record).
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/03-filter-map-uppercase/spec.json
 ```
 

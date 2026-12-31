@@ -18,7 +18,7 @@ def main() -> int:
     src = MAIN.read_text(encoding="utf-8")
     block = src.split("fn is_command", 1)
     if len(block) != 2:
-        print("audit-verbs: could not find is_command in apps/cli/main.mbt")
+        print("audit-verbs: could not find is_command in apps/moonflux/main.mbt")
         return 1
     body = block[1].split("\n  }", 1)[0]
     named = set(re.findall(r'text == "([a-z-]+)"', body))

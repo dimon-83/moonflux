@@ -18,4 +18,4 @@ SC 校验（复用 `core/spec` 的解析与 `compile_node` 的发布期检查口
 
 ### 关账（2026-09-17）
 
-落地：新命令 `CMD_CLUSTER_PIPELINE_APPLY = 32` / `CMD_CLUSTER_PIPELINE_FETCH = 33`（**不复用 19**：19 的语义是"部署到这台 broker"，集群语义单独一条命令——ticket 里要求的留痕）；`apps/cli/assets.mbt` 的 `ClusterAsset`（`pipeline.json` 原子写、修订单调、发布期校验复用 `parse_spec` + `compile_node`，**坏 spec 不落盘**）；`pipeline apply --remote <sc>` 为集群口径，`--data-dir` 仍为单机口径。
+落地：新命令 `CMD_CLUSTER_PIPELINE_APPLY = 32` / `CMD_CLUSTER_PIPELINE_FETCH = 33`（**不复用 19**：19 的语义是"部署到这台 broker"，集群语义单独一条命令——ticket 里要求的留痕）；`apps/moonflux/assets.mbt` 的 `ClusterAsset`（`pipeline.json` 原子写、修订单调、发布期校验复用 `parse_spec` + `compile_node`，**坏 spec 不落盘**）；`pipeline apply --remote <sc>` 为集群口径，`--data-dir` 仍为单机口径。

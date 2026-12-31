@@ -12,7 +12,7 @@ filter and its own topic. Both branches are asserted to partition the input:
 two ERROR lines, one WARN line, no overlap.
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/05-split-two-streams/spec-errors.json
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/05-split-two-streams/spec-warns.json
 ```

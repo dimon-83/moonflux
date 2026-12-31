@@ -104,7 +104,7 @@ COPY --from=builder /usr/local/lib/libwasmtime.so* /usr/local/lib/
 RUN ldconfig
 
 WORKDIR /opt/moonflux
-COPY --from=builder /src/_build/native/release/build/apps/cli/cli.exe /usr/local/bin/moonflux
+COPY --from=builder /src/_build/native/release/build/apps/moonflux/moonflux.exe /usr/local/bin/moonflux
 COPY --from=builder /src/_build/wasm/debug/build/apps/ /opt/moonflux/_build/wasm/debug/build/apps/
 COPY --from=builder /src/examples/ /opt/moonflux/examples/
 # The one-command way to run a catalog case on moonflux, inside this image:

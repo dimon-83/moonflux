@@ -1,6 +1,6 @@
 # 71 — P16 进程级有界日志缓存
 
-**What to build:** `apps/cli/logcache.mbt`：进程级缓存（LRU，`MOONFLUX_LOG_CACHE` 默认 128，≤ 0 即
+**What to build:** `apps/moonflux/logcache.mbt`：进程级缓存（LRU，`MOONFLUX_LOG_CACHE` 默认 128，≤ 0 即
 关闭）；`store.mbt` 的 `open_partition_log` 命中即复用（原实现改名 `open_partition_log_uncached`，
 恢复语义不变）；每次真实打开往 **stderr** 记一行 `opened topic[p] (log end N, M segment(s))`——既是
 运维可见性也是门禁的结构计数器。两条不变量让缓存安全：**缓存是唯一持有者**（无调用点跨调用持有句柄，

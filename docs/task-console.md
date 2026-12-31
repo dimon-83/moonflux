@@ -15,13 +15,13 @@
 
 | 事实 | 出处 | 对设计的影响 |
 | :--- | :--- | :--- |
-| 已应用拓扑是**一节点一份**：`<data-dir>/topology.json = {pipeline, spec, cluster_revision?}` | [`apps/cli/pipeline.mbt`](../apps/cli/pipeline.mbt) | 多任务必须改这份文档的形状 |
-| 采纳的**修订号存在同一份文档里**（`cluster_revision`），节点凭它判"控制面还没追上" | `apps/cli/assets.mbt` | 多管道文档天然可以带**一个**文档级修订 |
-| 控制面每个节点一套 `RuleState`（单链 + 单管道名 + 时间戳） | [`apps/cli/rules.mbt`](../apps/cli/rules.mbt) | 取数路径要按 **topic 选链**，不是"选那条链" |
+| 已应用拓扑是**一节点一份**：`<data-dir>/topology.json = {pipeline, spec, cluster_revision?}` | [`apps/moonflux/pipeline.mbt`](../apps/moonflux/pipeline.mbt) | 多任务必须改这份文档的形状 |
+| 采纳的**修订号存在同一份文档里**（`cluster_revision`），节点凭它判"控制面还没追上" | `apps/moonflux/assets.mbt` | 多管道文档天然可以带**一个**文档级修订 |
+| 控制面每个节点一套 `RuleState`（单链 + 单管道名 + 时间戳） | [`apps/moonflux/rules.mbt`](../apps/moonflux/rules.mbt) | 取数路径要按 **topic 选链**，不是"选那条链" |
 | **`pipeline run` 对平台完全不可见**（进程里没有 REGISTER/HEARTBEAT） | grep 实测 = 0 命中 | 运行登记是"任务管理"的地基，否则控制台只能猜进程 |
 | 权限是闭合四类：`Root / ReadWrite / ReadOnly(is_data_read) / Node(is_node_command)` | [`core/auth`](../core/auth/) | 运行登记属**Node 类**（能伪造心跳就能骗平台），运行列表属只读 |
 | 编辑器已就位：`web/editor/index.html` + `apps/editor-kernel`（js、ABI 2、13 导出，页面自断言 ABI） | 两个文件 | 控制台是**加一个页面/一层面板**，不是从零写前端 |
-| `serve --ws` 同端口 WS 网关；非 upgrade 的 HTTP 得到带原因的 400 | [`apps/cli/hub.mbt`](../apps/cli/hub.mbt) | **今天 `serve` 不服务静态文件**——"一条命令启动管理台"要显式决定 |
+| `serve --ws` 同端口 WS 网关；非 upgrade 的 HTTP 得到带原因的 400 | [`apps/moonflux/hub.mbt`](../apps/moonflux/hub.mbt) | **今天 `serve` 不服务静态文件**——"一条命令启动管理台"要显式决定 |
 | 观测面齐：`cluster status/offsets/segments`、`group describe`、`partition list` + `/metrics` + `/healthz` | CLI + P35 | T1 的活指标**复用既有命令**，不新增协议语义 |
 | **没有任何 Docker 产物** | `find` 空 | Docker 形态要新建（含 healthcheck） |
 

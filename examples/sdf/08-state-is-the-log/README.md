@@ -23,7 +23,7 @@ service state**. What it has instead:
    replayed stream and keeps its own state.
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 D=$(mktemp -d)
 # the keyed updates first: the log belongs to one writer per phase (P16)
 for line in sensor-1=21 sensor-2=30 sensor-1=22; do

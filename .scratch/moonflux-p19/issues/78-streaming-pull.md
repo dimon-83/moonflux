@@ -14,7 +14,7 @@
 - [x] `apps/connectors`：`SourcePull` 枚举 + `Source.pull` 签名 + 三源改造（`OnceState` 记已
       交付：file/stdin/http 第二次 pull 报 `Exhausted`）；`connectors_wbtest` 同步（含
       "一次性源不重放"的显式断言）
-- [x] `apps/cli/pipeline.mbt`：run 循环（`Quiet` → `cli_sleep_ms(50)`，空 `Records` 同 Quiet，
+- [x] `apps/moonflux/pipeline.mbt`：run 循环（`Quiet` → `cli_sleep_ms(50)`，空 `Records` 同 Quiet，
       `Exhausted` → exit 0）；sink 构造提前到循环外（流式运行多批共用一个会话）
 - [x] 回归：`e2e-p0p` / `e2e-p1-connectors` / `e2e-p1-rules` 全绿（一次性语义逐字节不变）
 - [x] wbtest：三态语义（Records→Exhausted；错误保留重试语义——读失败不置 delivered）

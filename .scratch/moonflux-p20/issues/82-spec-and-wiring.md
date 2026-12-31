@@ -9,7 +9,7 @@
 **Status:** done (2026-09-23)
 
 - [x] `core/spec`：两个变体 + 校验 + 解析臂 + 文案（supported 列表加 kafka）
-- [x] `apps/cli/pipeline.mbt`：`KafkaSource(url)` / `KafkaSink(url)` 构造
+- [x] `apps/moonflux/pipeline.mbt`：`KafkaSource(url)` / `KafkaSink(url)` 构造
 - [x] `core/pipeline`：source/sink detail（`kafka 源/汇: url`）
 - [x] spec wbtest：正例（源+汇）、缺 topic、非法 partition、未知类型例仍是 `amqp`
 - [x] **回归提醒**：语料/单测里凡把某个当前未知的类型名当「未知例子」的，本轮上线后不要再用

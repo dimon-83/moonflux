@@ -19,7 +19,7 @@
 
 ## 落地记录
 
-- **形态：poll 驱动的事件循环（不是线程）**。`ConnectionHub`（`apps/cli/hub.mbt`）持有所有活跃连接，
+- **形态：poll 驱动的事件循环（不是线程）**。`ConnectionHub`（`apps/moonflux/hub.mbt`）持有所有活跃连接，
   统一 poll：谁有数据就推进谁的协议状态机；**半个帧留在缓冲里等下一轮**，谁都不阻塞谁。
   应答进每连接的 outbox，按 socket 可写性排空（`send_some` 返回 0 = 缓冲满 = 下一轮再写），
   所以一个只写不读的对端也不能把循环卡住。

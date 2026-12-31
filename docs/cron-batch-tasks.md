@@ -152,12 +152,12 @@ eKuiper 的 [IIoT](https://ekuiper.org/docs/zh/v2.0/usecases/iiot.html) 与 [IoV
 
 | 切片 | 内容 | 门禁与测试（`scripts/e2e-p109-cron-batch.sh` 4 腿 + wbtest） |
 | :--- | :--- | :--- |
-| S1 ✅ | 任务文档 `schedule` + 纯函数 cron 解析/匹配（5 段 UTC，`apps/cli/cron.mbt`）+ runner 按分钟触发（同分钟去重、重叠跳过、错过不补、失败不立即重启、`restart` 对 scheduled 任务不生效、stop 禁用） | 腿 1：坏表达式 apply 按名拒绝；当前分钟表达式触发一次且 `restart:always` 不复活；wbtest `cron_wbtest.mbt`（5 条） |
+| S1 ✅ | 任务文档 `schedule` + 纯函数 cron 解析/匹配（5 段 UTC，`apps/moonflux/cron.mbt`）+ runner 按分钟触发（同分钟去重、重叠跳过、错过不补、失败不立即重启、`restart` 对 scheduled 任务不生效、stop 禁用） | 腿 1：坏表达式 apply 按名拒绝；当前分钟表达式触发一次且 `restart:always` 不复活；wbtest `cron_wbtest.mbt`（5 条） |
 | S2 ✅ | 游标文件 `<data_dir>/cursors/<task>.json`（原子写、损坏按名拒绝）+ HTTP `mode:"field"` + `{cursor}` 占位符（url/headers）+ 源记录字段最大 + sink flush 成功后推进（`BatchDelivery.advance_cursors`） | 腿 2：两轮 `since={cursor}` 只取增量、第三轮无新数据空跑、sink 持续失败时游标不落盘；`cursors_wbtest.mbt` 5 条 + `core/spec` 游标解析测试 5 条 |
 | S3 ✅ | 文件 `mode:"offset"`（从字节偏移读到最后一个完整行；尾行不完整不推进）+ `on_rotate:"refuse\|restart"`（`refuse` 缺省） | 腿 3：首轮两行、追加只读新增、无换行尾行不交付、补齐换行后交付、截短按名拒绝；`on_rotate:"restart"` 由 spec 解析测试覆盖 |
 | S4 ✅ | `group` 源 drain：scheduled 任务由 runner 传 `--drain`；每分区首见时取本轮 HW 为上界，过滤上界之后的记录，全部追平后提交/离组/退出 0 | 腿 4：两轮不重放已提交偏移、新记录只来一次、无新数据 drain 立即退出；wbtest 走既有 group 源门禁 |
 
-验收口径沿用 AGENTS §6：内核只新增 `core/spec` 的 `CursorSpec` 声明解析（仍零 IO/零时钟），调度/游标存储/文件/HTTP/group 逻辑都在 `apps/cli` 与既有源。`moon test --target native apps/cli` 86/86、`core/spec` 34/34；`scripts/e2e-p109-cron-batch.sh` 5/5 并已接入 `scripts/gates.sh`。README 决策 183 / feature-matrix 已同步。
+验收口径沿用 AGENTS §6：内核只新增 `core/spec` 的 `CursorSpec` 声明解析（仍零 IO/零时钟），调度/游标存储/文件/HTTP/group 逻辑都在 `apps/moonflux` 与既有源。`moon test --target native apps/moonflux` 86/86、`core/spec` 34/34；`scripts/e2e-p109-cron-batch.sh` 5/5 并已接入 `scripts/gates.sh`。README 决策 183 / feature-matrix 已同步。
 
 ## 6.1 上线前加固（决策 188）
 
@@ -170,7 +170,7 @@ eKuiper 的 [IIoT](https://ekuiper.org/docs/zh/v2.0/usecases/iiot.html) 与 [IoV
 - **触发时刻与状态面**：`task schedule --data-dir <D>` 逐任务显示 `schedule`、`overlap`、`timeout_ms`、`state`、`pending`、`last_fire`、`last_exit`、`skipped/missed/failed/timeouts` 与 ISO-8601 下次触发 `next_fire`；`cron_next_after`/`cron_count_matches`/`cron_iso_utc` 是纯函数并有 wbtest。
 - **告警通道**：当前把跳过/超时/错过/失败写入 runner 日志文件与 `task schedule --data-dir` 计数（`runner.log` 由 `task logs --data-dir` 合并显示）；尚无外部告警推送或 `/metrics` 指标导出。
 
-**验证**：`scripts/e2e-p109-cron-batch.sh` 扩到 **5 腿**（新增腿 5：timeout 终止并计 `timeouts=1`、`task schedule --data-dir` 显示下次触发与计数、两 runner 同数据目录只跑一次；腿 1 追加同分钟重启不二次触发与调度视图断言）；`moon test --target native apps/cli` 86/86，`core/spec` 34/34。
+**验证**：`scripts/e2e-p109-cron-batch.sh` 扩到 **5 腿**（新增腿 5：timeout 终止并计 `timeouts=1`、`task schedule --data-dir` 显示下次触发与计数、两 runner 同数据目录只跑一次；腿 1 追加同分钟重启不二次触发与调度视图断言）；`moon test --target native apps/moonflux` 86/86，`core/spec` 34/34。
 
 **仍未覆盖/边界**：`queue`/`parallel` 的端到端门禁需要跨两个匹配分钟，当前由纯函数/状态机代码覆盖而非门禁；`task schedule --remote` 仍只显示原来的放置表（不含 schedule/next_fire/计数），编辑器也未展示；时间仍是 UTC 分钟（无时区、秒级、假期日历）；时钟回拨没有单调时钟防护；没有 backfill / 手动立即触发命令；轮换只能检测文件变短；游标未随任务跨 worker 迁移。
 

@@ -25,7 +25,7 @@
 - [x] `scripts/gates.sh` 全量回归 **35/35 绿**（p8/p14 竞态修复后重跑确认）
 
 **首版基线（2026-09-22，Apple Silicon / darwin 25.4.0 arm64，debug 构建，
-`_build/native/debug` 的 `cli.exe`，本地铁环回）**——数字是**报告**，供对照，不是门禁：
+`_build/native/debug` 的 `moonflux.exe`，本地铁环回）**——数字是**报告**，供对照，不是门禁：
 
 | 场景 | 修 ticket 75 前 | 修后 |
 | :--- | :--- | :--- |

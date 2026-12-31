@@ -35,7 +35,7 @@ VERSION="$(tr -d '[:space:]' < VERSION)"
 [ -n "$VERSION" ] || { echo "package-release: VERSION is empty" >&2; exit 1; }
 if [ -z "$BINARY" ]; then
   moon build --target native --release >/dev/null
-  BINARY="$ROOT/_build/native/release/build/apps/cli/cli.exe"
+  BINARY="$ROOT/_build/native/release/build/apps/moonflux/moonflux.exe"
 fi
 [ -x "$BINARY" ] || { echo "package-release: binary not executable: $BINARY" >&2; exit 1; }
 REPORTED="$("$BINARY" version)"

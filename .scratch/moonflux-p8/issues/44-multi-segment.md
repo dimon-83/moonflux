@@ -16,7 +16,7 @@
       （append 只写活动段 ⇒ 空洞不可能；open 时校验并报 `Storage` 而非静默修补）
 - [x] `adapters/fs-native`：目录式布局 `partition-N/<20位零填充 base>.log`（+ 后续 `.idx`），
       `open`/`list`/`remove` 由 fs 适配器实现；`MemorySegmentStore` 供内核测试
-- [x] `apps/cli/store.mbt`：`open_partition_log` 建段存储；**旧单文件布局一次性迁移**（把
+- [x] `apps/moonflux/store.mbt`：`open_partition_log` 建段存储；**旧单文件布局一次性迁移**（把
       `partition-N.log` 重命名进 `partition-N/` 作为 base 0 段，重命名是原子的；迁移留一行日志）
 - [x] 单测：滚动后跨段读（含跨段边界的 `read`/`read_raw`）、空尾段丢弃、段序列校验、truncate 跨段
 
@@ -25,8 +25,8 @@
 落地：`core/log`（`SegmentInfo`/`SegmentStore`/`MemorySegmentStore`/`SegmentSummary`；`open_store` 取代单文件
 `open`——后者保留为"单段存储"的便利构造，既有调用与测试全部不变；`append`/`read`/`read_raw`/`append_raw`/
 两种 `truncate` 全部按段路由；滚动在批边界后发生）；`adapters/fs-native/segment.mbt`（目录式布局
-`<20 位零填充 base>.log`：`open_segment_store` + 名字即索引 + mtime 作为 created_ms）；`apps/cli/store.mbt`
-（建段存储 + **旧单文件一次性迁移**（rename，原子）+ `MOONFLUX_ROLL_BYTES` 可配）；`apps/cli/node.mbt`
+`<20 位零填充 base>.log`：`open_segment_store` + 名字即索引 + mtime 作为 created_ms）；`apps/moonflux/store.mbt`
+（建段存储 + **旧单文件一次性迁移**（rename，原子）+ `MOONFLUX_ROLL_BYTES` 可配）；`apps/moonflux/node.mbt`
 （`local_leo` 改为只读探测 + 打开）。
 
 **不变量**（写进代码注释与 ticket）：段 base 严格递增（重复即 `Storage`）；**中间空段 = 空洞 → 拒绝**；

@@ -20,7 +20,7 @@ literal, type and name rejection stays (`scripts/e2e-p1-rules.sh` holds those).
 | `spec-roundtrip.json` | `toJSON(fromPairs(toPairs(fromJSON(value))))` | parse → pairs → object → serialize is the input **byte for byte** |
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 for s in deserialize projection roundtrip; do
   $EXE pipeline run --data-dir "$(mktemp -d)" --spec "examples/sdf/12-custom-serialization/spec-$s.json"
 done

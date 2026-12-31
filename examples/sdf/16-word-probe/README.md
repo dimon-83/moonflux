@@ -7,7 +7,7 @@
 状态主题，并声明同一个显式 `state.scope`**。计数管道写它，探测管道读它，两边都不需要知道对方存在：
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 DATA=$(mktemp -d)
 # 1. 计数：sentences → 设键(wordkeys) → 计数(counter，ABI v3)   [写 state: count-per-word, scope=word-probe]
 $EXE pipeline run --data-dir "$DATA" --spec examples/sdf/16-word-probe/spec-count.json

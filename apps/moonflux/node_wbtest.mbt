@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Whitebox tests for apps/cli's node table — the control plane's
+// Whitebox tests for apps/moonflux's node table — the control plane's
 // liveness bookkeeping. The E2E gate proves it over real processes;
 // these prove the transitions are exactly right, including the ones
 // that are hard to time reliably in a shell script.

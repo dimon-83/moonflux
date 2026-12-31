@@ -62,7 +62,7 @@ for needle in ["  sc:", "  spu-a:", "  spu-b:", "  runner:", 'profiles: ["cluste
         sys.exit(1)
 PY
 pass "static: compose declares sc/spu-a/spu-b/runner under the cluster profile"
-grep -q '"runner" => cmd_runner' "$ROOT/apps/cli/main.mbt" ||
+grep -q '"runner" => cmd_runner' "$ROOT/apps/moonflux/main.mbt" ||
   fail "the CLI has no runner subcommand, so nothing in the image supervises tasks"
 pass "static: the CLI dispatches runner"
 grep -q "e2e-p49-docker-cluster.sh" "$ROOT/.github/workflows/ci.yml" ||

@@ -47,7 +47,7 @@ fn open_topic_log(
 /// other process writes (P31/T116).
 ///
 /// It deliberately does not use the cache, because the cache's safety rests
-/// on a premise that does not hold here: `apps/cli/logcache.mbt` states it as
+/// on a premise that does not hold here: `apps/moonflux/logcache.mbt` states it as
 /// "one process, one writer … nothing can change a log behind the cache's
 /// back, so nothing needs to invalidate it". A follower's writer IS another
 /// process, so its cached handle would report the end it saw at open and never

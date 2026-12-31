@@ -17,7 +17,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
+EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
 WORK="$(mktemp -d /tmp/moonflux-p55.XXXXXX)"
 SC_PORT="${MOONFLUX_P55_SC_PORT:-19761}"
 METRICS_PORT="${MOONFLUX_P55_METRICS_PORT:-19762}"
@@ -158,9 +158,9 @@ pass "3. 优先级：操作员 stop 过的任务是 **disabled**，不是 crash-
 # The control plane never receives an exit code: the mark is built from runs that
 # ended SILENTLY, quickly and densely. Assert the recipe, so a future change that
 # starts guessing at exit codes has to argue with this line.
-grep -q "CRASH_LOOP_MIN_RUNS" apps/cli/runs.mbt ||
+grep -q "CRASH_LOOP_MIN_RUNS" apps/moonflux/runs.mbt ||
   fail "4: the crash-loop threshold is no longer a named constant"
-grep -q "state is Offline" apps/cli/runs.mbt ||
+grep -q "state is Offline" apps/moonflux/runs.mbt ||
   fail "4: the crash-loop recipe no longer keys on silent deaths"
 pass "4. 标记来自控制面自己看得见的事实（静默而死 + 短命 + 密集），不猜 exit code"
 

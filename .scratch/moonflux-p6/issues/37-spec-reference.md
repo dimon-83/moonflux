@@ -11,7 +11,7 @@
 - [x] `apps/transform`：`compile_with(expr, functions)`（先 `add_expression_functions` 再
       `eval_expr_checked` 再编译）；`compile(expr)` 保持 = 空函数集。mbel 的 JSON→defs 解析入口
       优先复用（playground 有 `eval_with_functions(funcs_json,…)`），不公开则 apps 侧构造
-- [x] `apps/cli/rules.mbt`：`compile_node` 按引用从本地 metadata store 解析；缺失/不可用 →
+- [x] `apps/moonflux/rules.mbt`：`compile_node` 按引用从本地 metadata store 解析；缺失/不可用 →
       apply 失败；函数集版本号随 topology 落盘（运维可见）
 - [x] 语义决策：**函数集更新需 re-apply**（热重载版本戳是 topology.json mtime）——spec 是
       不可变部署，资产独立演进
@@ -20,8 +20,8 @@
 ### 关账（2026-09-17）
 
 落地：`core/spec`（`ExprTransform(expr, functions)`，白名单补 `functions`，空串/非字符串分路径报错）、
-`core/pipeline`（拓扑 brief 带集合名）、`apps/cli/rules.mbt`（`compile_node(store, t)` 解析集合 +
-`resolved_function_sets` 收集去重排序）、`apps/cli/pipeline.mbt` 与 `apps/cli/serve.mbt`（apply 双重校验 +
+`core/pipeline`（拓扑 brief 带集合名）、`apps/moonflux/rules.mbt`（`compile_node(store, t)` 解析集合 +
+`resolved_function_sets` 收集去重排序）、`apps/moonflux/pipeline.mbt` 与 `apps/moonflux/serve.mbt`（apply 双重校验 +
 `persist_applied(..., function_sets)` 把 revision 写进 `topology.json`）。
 
 **与计划的差异（留痕）**：计划写 `$.spec.functions`（spec 级）；落地为

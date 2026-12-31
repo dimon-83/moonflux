@@ -310,7 +310,7 @@ step "moon test --target js apps/editor-kernel" moon test --target js apps/edito
 # The E2E gates below must test *this* build. They default to the debug
 # binary for the same reason, and exporting it here makes that explicit
 # rather than incidental.
-export MOONFLUX_EXE="$ROOT/_build/native/debug/build/apps/cli/cli.exe"
+export MOONFLUX_EXE="$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe"
 
 # 4. gates
 #

@@ -11,7 +11,7 @@ moonflux 是一个用 MoonBit 全栈开发的流式计算平台：分区提交�
 ```mermaid
 flowchart LR
     subgraph clients["客户端"]
-        CLI["apps/cli<br/>produce / consume / 运维"]
+        CLI["apps/moonflux<br/>produce / consume / 运维"]
         WEB["apps/editor-kernel (js)<br/>Web 编辑器"]
         SDK["apps/client<br/>客户端 SDK 内核"]
     end
@@ -114,7 +114,7 @@ sequenceDiagram
 - **泵贯穿所有等待**：任何"等对端"的循环都要在等待中服务自己的连接——**包括复制握手的第一次 WELCOME**。漏掉它，三节点环上同时拨号就互相等死（`sample` 采样显示节点 100% 时间卡在 `SyncLink::connect`，ticket 64）。
 - **写不能杀进程**：net 垫片进程级忽略 SIGPIPE，写向消失的对端得到 `EPIPE`——调用点按"这条连接死了"处理。
 
-代码入口：`apps/cli/hub.mbt` 的 `ConnectionHub::poll_once`（一次 poll / accept 就绪者 / 步进 / 读 / 服务 / 写）、`apps/cli/node.mbt` 的 `dispatch_data_frame` 与 `dispatch_control_frame`、`apps/cli/serve.mbt` 的会话分发。
+代码入口：`apps/moonflux/hub.mbt` 的 `ConnectionHub::poll_once`（一次 poll / accept 就绪者 / 步进 / 读 / 服务 / 写）、`apps/moonflux/node.mbt` 的 `dispatch_data_frame` 与 `dispatch_control_frame`、`apps/moonflux/serve.mbt` 的会话分发。
 
 ## 4. 线协议与会话
 
@@ -154,7 +154,7 @@ sequenceDiagram
 
 **复制即字节搬运**：follower 拉取的是 leader 日志的**原始帧**（不是重编码），所以 follower 的段文件与 leader 逐字节一致（`scripts/e2e-p8-storage.sh` 的逐段 cmp 腿）；**压实之后这条要求每个副本各自压实**（floor 相同 ⇒ 字节相同，`scripts/e2e-p14-compaction.sh` 腿 6），只有 leader 压实会让副本保留已删记录、故障切换后复活旧键。
 
-**打开日志是进程级的缓存，不是每请求的动作**（P16，`apps/cli/logcache.mbt`）：`open_partition_log` 命中即复用，因为"打开"实际要做的是恢复尾部（扫最后一段）并重建活动段的锚点——每请求做一次就是 O(段长)/次，12 MiB 段 + 512 记录/轮的复制会因此把节点拖到错过心跳窗（控制面判离线，P15 实测）。两条不变量让它安全：**缓存是唯一持有者**（没有任何调用点跨调用持有句柄，所以淘汰只是策略），**一个进程一个写入者**（append / roll / truncate / skip_to / 压实 / 保留都经同一句柄，句柄自己维护 `segments`/`next_offset`，故无需失效）。上限由 `MOONFLUX_LOG_CACHE`（默认 128，LRU）控制——客户端可以任意命名主题，没有上限就是 fd 耗尽；每次真实打开往 stderr 记一行 `opened topic[p] (log end N, M segment(s))`，这既是运维可见性也是门禁的结构计数器。
+**打开日志是进程级的缓存，不是每请求的动作**（P16，`apps/moonflux/logcache.mbt`）：`open_partition_log` 命中即复用，因为"打开"实际要做的是恢复尾部（扫最后一段）并重建活动段的锚点——每请求做一次就是 O(段长)/次，12 MiB 段 + 512 记录/轮的复制会因此把节点拖到错过心跳窗（控制面判离线，P15 实测）。两条不变量让它安全：**缓存是唯一持有者**（没有任何调用点跨调用持有句柄，所以淘汰只是策略），**一个进程一个写入者**（append / roll / truncate / skip_to / 压实 / 保留都经同一句柄，句柄自己维护 `segments`/`next_offset`，故无需失效）。上限由 `MOONFLUX_LOG_CACHE`（默认 128，LRU）控制——客户端可以任意命名主题，没有上限就是 fd 耗尽；每次真实打开往 stderr 记一行 `opened topic[p] (log end N, M segment(s))`，这既是运维可见性也是门禁的结构计数器。
 
 ## 6. 复制与控制面
 
@@ -218,7 +218,7 @@ flowchart TB
 
 ## 9. 产品面
 
-- **CLI**（`apps/cli`，单二进制多子命令）：数据面 `produce`/`consume`；集群 `sc`/`spu`/`serve`；运维 `topic`/`cluster`/`group`/`function-set`/`operator`；管道 `pipeline plan/apply/run`。命令面盘点与对标见 [`cli-roadmap.md`](cli-roadmap.md)。
+- **CLI**（`apps/moonflux`，单二进制多子命令）：数据面 `produce`/`consume`；集群 `sc`/`spu`/`serve`；运维 `topic`/`cluster`/`group`/`function-set`/`operator`；管道 `pipeline plan/apply/run`。命令面盘点与对标见 [`cli-roadmap.md`](cli-roadmap.md)。
 - **Web 编辑器**（P4，`apps/editor-kernel` js 目标 + `web/editor/`）：**spec-first**——编辑器只是 `PipelineSpec` 的渲染器，部署动词是 `CMD_APPLY_PIPELINE`；同一端口 WS 升级（`serve --ws`，4 字节嗅探），浏览器与 CLI 走同一协议（决策 22–24）。P27 起编辑器还渲染**函数集资产**：面板/表单/选择器/漂移标记四件套，资产文档构建与 CRUD 帧（命令 22–25）全在内核（ABI 2），表单预检只做形状、校验权威在节点发布期，漂移标记是编辑器侧 advisory（`topology.json` 为服务端真相）（决策 52）。
 - **管线**：spec → `pipeline plan`（差异预览）→ `apply`（发布期静态检查 + 落盘）→ run/serve 消费路径执行；集群口径 `apply --remote <sc>`。
 

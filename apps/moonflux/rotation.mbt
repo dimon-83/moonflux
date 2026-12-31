@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// apps/cli/rotation.mbt (P24): rotation without restart.
+// apps/moonflux/rotation.mbt (P24): rotation without restart.
 //
 // Certificates expire and credentials change; neither should cost a
 // restart of a process that is mid-transaction or mid-election. The

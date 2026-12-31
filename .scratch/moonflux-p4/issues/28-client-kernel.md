@@ -12,7 +12,7 @@ id 校验）从原生传输里剥出来，成为一个**全后端可编译**的�
       `supported_targets` 不声明（= 全后端）
 - [x] `apps/client` 退化为"原生传输 + 转出"的薄层（既有 API 不变，避免全仓连锁修改）
 - [x] 单测在 wasm-gc 与 native 双后端跑通（同一批断言）；socketpair 传输用于无网络单测
-- [x] `apps/cli` 与既有门禁零回归
+- [x] `apps/moonflux` 与既有门禁零回归
 
 ## 落地记录
 
@@ -29,7 +29,7 @@ id 校验）从原生传输里剥出来，成为一个**全后端可编译**的�
   1. `pub using` 是**源码级**结构，不能写在 `moon.pkg` 里（会报解析错误）；
   2. 可以再导出**类型与函数**，但**不能再导出枚举构造器**（`type FirstRead` 不会把 `Got` 带过来，
      写 `Got,` 会被当成类型名找不到）。结论：需要构造器的调用方直接 import 内核包。
-     因此 `apps/cli` 同时 import `core/client`（协议与会话）与 `apps/client`（传输构造器）。
+     因此 `apps/moonflux` 同时 import `core/client`（协议与会话）与 `apps/client`（传输构造器）。
   3. 不能给**外部类型**定义方法（`Conn::tcp` 在别的包里非法）⇒ 传输构造器是**自由函数**
      （`@native.tcp(...)`、`@native.connect_producer(...)`）。这反而更贴切：构造方式是传输的属性，
      不是管道的属性。

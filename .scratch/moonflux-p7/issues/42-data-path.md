@@ -10,7 +10,7 @@
 
 - [x] `dispatch_produce_partition`：先按宿主判角色（非 leader → 拒绝并给出 leader 地址），再追加并 `sync_leader_leo`
 - [x] `dispatch_fetch_partition`：默认 ≤ LEO；`CMD_FETCH_COMMITTED` 在分区上按该分区宿主账本的 HW 钳制
-- [x] `apps/cli/cluster.mbt`：`cluster status` 逐分区列出 `topic[i] leader replicas hw leo`（单分区输出保持兼容）
+- [x] `apps/moonflux/cluster.mbt`：`cluster status` 逐分区列出 `topic[i] leader replicas hw leo`（单分区输出保持兼容）
 - [x] 消费路径（`consume --partition N`）在多分区上照常工作（回归）
 - [x] 单测：非 leader 生产被拒；HW 钳制按分区
 

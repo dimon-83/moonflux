@@ -16,7 +16,7 @@ so no server is needed to install it. (Before that verb existed, this README had
 to start a `serve` just to put an asset in place — that wrinkle is gone.)
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 D=$(mktemp -d)
 $EXE function-set create --file examples/sdf/01-map-mask-ssn/fns.json --data-dir "$D"
 $EXE pipeline apply --data-dir "$D" --file examples/sdf/01-map-mask-ssn/spec.json

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cron expressions for scheduled tasks (the task set's `schedule` field).
 //
-// This is deployment logic and lives in the host (apps/cli), never in core:
+// This is deployment logic and lives in the host (apps/moonflux), never in core:
 // the kernel stays clock-free. The only clock read is the `now_ms` argument
 // the runner passes from @env.now(); parsing and matching are pure functions
 // so they can be tested deterministically.

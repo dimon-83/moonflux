@@ -10,7 +10,7 @@
 **运行**：
 
 ```bash
-_build/native/debug/build/apps/cli/cli.exe pipeline run \
+_build/native/debug/build/apps/moonflux/moonflux.exe pipeline run \
   --spec examples/industrial/03-telemetry-enrichment/spec.json --data-dir "$(mktemp -d)"
 ```
 

@@ -9,7 +9,7 @@ token 可入档案（与 `--token` 同一语义：旗标优先、档案兜底、
 
 **Status:** done (2026-09-25)
 
-- [x] `apps/cli/profile.mbt`：config 读写（原子写、损坏即结构化报错）、四个动词
+- [x] `apps/moonflux/profile.mbt`：config 读写（原子写、损坏即结构化报错）、四个动词
 - [x] `remote_of(flags)` 替换全部 28 处 `flags.require("remote")`/`flags.get("remote")`
       —— 单一解析点，错误文本说明三段优先级
 - [x] wbtest：config 往返、current 语义、显式旗标压过档案

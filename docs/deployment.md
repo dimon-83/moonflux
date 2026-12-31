@@ -72,7 +72,7 @@ scripts/deploy-sdf.sh stop
 `MOONFLUX_DEPLOY_PORT` / `MOONFLUX_DEPLOY_METRICS_PORT`（默认 19801/19802）。
 
 **发布构建**同样是这条路：`moon build --target native --release` 之后
-`MOONFLUX_EXE=_build/native/release/build/apps/cli/cli.exe scripts/deploy-sdf.sh start` ✓
+`MOONFLUX_EXE=_build/native/release/build/apps/moonflux/moonflux.exe scripts/deploy-sdf.sh start` ✓
 （算子模块路径在 spec 里是**相对于仓库根**的，所以部署根不能搬离仓库——这条边界见 §5。）
 
 ## 4. 前置条件与失败的第一现场

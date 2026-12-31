@@ -16,7 +16,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
+EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
 WORK="$(mktemp -d /tmp/moonflux-p119.XXXXXX)"
 PASS=0
 if [ "${MOONFLUX_KEEP_WORK:-0}" = "1" ]; then echo "E2E-P119 work: $WORK"; fi

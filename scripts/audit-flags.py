@@ -35,7 +35,7 @@ def main() -> int:
     main_mbt = (CLI / "main.mbt").read_text(encoding="utf-8")
     block = main_mbt.split("fn flag_is_boolean", 1)
     if len(block) != 2:
-        print("audit-flags: could not find flag_is_boolean in apps/cli/main.mbt")
+        print("audit-flags: could not find flag_is_boolean in apps/moonflux/main.mbt")
         return 1
     body = block[1].split("\n}", 1)[0]
     registered = set(re.findall(r'name == "([a-z0-9-]+)"', body))
@@ -49,7 +49,7 @@ def main() -> int:
         for name in missing:
             print(f"  --{name}")
         print(
-            "add them to flag_is_boolean in apps/cli/main.mbt (or read their "
+            "add them to flag_is_boolean in apps/moonflux/main.mbt (or read their "
             "value, if they are not booleans at all)"
         )
         return 1

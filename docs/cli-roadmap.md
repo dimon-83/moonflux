@@ -6,8 +6,8 @@
 
 ## 1. 现状（已交付，P0–P12 门禁全绿）
 
-单二进制多子命令形态（`apps/cli`，AGENTS.md §1.2 的"单程序多子命令"设计），构建产物
-`_build/native/debug/build/apps/cli/cli.exe`（`moon build --target native` 的产物；门禁脚本默认测它，
+单二进制多子命令形态（`apps/moonflux`，AGENTS.md §1.2 的"单程序多子命令"设计），构建产物
+`_build/native/debug/build/apps/moonflux/moonflux.exe`（`moon build --target native` 的产物；门禁脚本默认测它，
 `MOONFLUX_EXE` 可覆盖——**别**把门禁指向一个恰好存在的 release 二进制，那曾让一次门禁跑在上一轮的构建上）：
 
 | 命令 | 语义 | 门禁证据 |
@@ -20,7 +20,7 @@
 | `pipeline run [--spec P] [--name N]` | 单进程执行编译拓扑（source → topic → transform → sink） | `scripts/e2e-p0p.sh`、`scripts/e2e-p1-connectors.sh` |
 | `flow plan\|apply\|list\|run` | FlowSpec v1（M1）：规则编译为 catalog 算子 + append-only 结果日志 + webhook dispatch | `scripts/e2e-p61-flow-cod.sh` |
 
-- 实现文件：`apps/cli/{main,produce,consume,serve,pipeline,rules,store}.mbt`；数据布局 `<data-dir>/topics/<topic>/partition-0.log`，应用状态 `<data-dir>/topology.json`。
+- 实现文件：`apps/moonflux/{main,produce,consume,serve,pipeline,rules,store}.mbt`；数据布局 `<data-dir>/topics/<topic>/partition-0.log`，应用状态 `<data-dir>/topology.json`。
 - 已知现状缺陷见 §5 勘误（含 `usage()` 帮助文本滞后）。
 
 ### 1.1 安全面 flags（P12，决策 35）
@@ -136,7 +136,7 @@
   consume 抽干至 `scan_end` 且 `--verify` 校验值头序号（= 偏移，负载下完整性检查），latency
   报 produce-ack 与 e2e 两组直方图（`--samples`）。**数字只报告、门禁只断言结构**（README
   决策 41）；门禁 `scripts/e2e-p17-bench.sh`（6 腿）。执行中抓掉 accept 先于 poll 的
-  「每请求一 tick」税（ticket 75，`apps/cli/hub.mbt`）。
+  「每请求一 tick」税（ticket 75，`apps/moonflux/hub.mbt`）。
 
 #### 3.3.2 落地回填（2026-09-18，P14 达成）
 
@@ -410,7 +410,7 @@
 
 | # | 发现 | 位置 | 状态（2026-09-16） |
 | :-- | :--- | :--- | :--- |
-| 1 | `usage()` 帮助文本仍为 P0 版：缺 `pipeline` 命令 | `apps/cli/main.mbt` 的 `usage()` | ✅ 已修（并随 P3 补齐 `spu`/`sc`/`cluster`/`topic`） |
+| 1 | `usage()` 帮助文本仍为 P0 版：缺 `pipeline` 命令 | `apps/moonflux/main.mbt` 的 `usage()` | ✅ 已修（并随 P3 补齐 `spu`/`sc`/`cluster`/`topic`） |
 | 2 | 待办行"P1 启动"未勾选，与路线图"P1 达成"不一致 | `README.md`「待办（下一步）」 | ✅ 已修（待办区随 P1/P2/P3 达成逐步更新） |
 | 3 | 生成接口滞后：工作区 `spec.mbt` 已含 `HttpSource`/`StdinSource`/`HttpSink`，`.mbti` 未随 `moon info` 重生成 | `core/spec/pkg.generated.mbti` | ✅ 已修（`moon info` 已重生成并入库） |
 

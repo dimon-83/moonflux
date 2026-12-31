@@ -269,7 +269,7 @@ test "feed: a schedule reply arrives as rows, reason included" {
 /// A lifecycle flip is acknowledged with a REVISION ALONE, and the kernel says
 /// so. Rendering an empty task set from that acknowledgement would show "there
 /// are no tasks" right after a successful stop — the shape is real (see
-/// CMD_TASK_ENABLED in apps/cli/node.mbt), and this is the fact that keeps the
+/// CMD_TASK_ENABLED in apps/moonflux/node.mbt), and this is the fact that keeps the
 /// page honest about it.
 test "feed: a revision-only task-set ack does not claim to carry tasks" {
   let req = mf_editor_task_enabled("off", false)

@@ -9,10 +9,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # the debug build is what `moon build --target native` produces, so it is
 # the artifact this gate means to test (see the same note in the other
 # gates: preferring a stray release binary once tested a stale session)
-EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
+EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
 
 if [ ! -x "$EXE" ]; then
-  EXE="$ROOT/_build/native/release/build/apps/cli/cli.exe"
+  EXE="$ROOT/_build/native/release/build/apps/moonflux/moonflux.exe"
 fi
 if [ ! -x "$EXE" ]; then
   echo "cli executable not found; run: moon build --target native" >&2

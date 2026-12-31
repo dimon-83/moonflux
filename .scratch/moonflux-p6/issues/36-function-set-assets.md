@@ -8,7 +8,7 @@ function_sets，CLI 命令面（create/list/get/delete），协议加法命令�
 
 **Status:** done (2026-09-17)
 
-- [x] `apps/cli/metadata.mbt`：`FunctionDef{name, params, body, description?}`、
+- [x] `apps/moonflux/metadata.mbt`：`FunctionDef{name, params, body, description?}`、
       `FunctionSet{name, version, functions[]}`；`create/delete/list/get`（版本单调、重名拒绝、
       原子写沿用 MetadataStore）
 - [x] 校验（**分两层，见 §评估校核**）：资产级 = 标识符规则（非关键字/非聚合/非 `$env`、
@@ -46,16 +46,16 @@ function_sets，CLI 命令面（create/list/get/delete），协议加法命令�
 
 ### 关账（2026-09-17）
 
-落地：`apps/cli/metadata.mbt`（`ClusterMetadataFunction`/`ClusterMetadataFunctionSet` + 资产文档
+落地：`apps/moonflux/metadata.mbt`（`ClusterMetadataFunction`/`ClusterMetadataFunctionSet` + 资产文档
 编解码 + `validate_function_set` + create/get/list/delete，create 即 upsert 并报告 deployed/updated）、
 `apps/transform`（`RuleFunction` + `validate_functions` + `compile_with` + `MAX_ERROR_CHARS` 截断）、
-协议 22–25（`core/client/protocol.mbt`）、CLI 四动词（`apps/cli/function_set.mbt`）、
+协议 22–25（`core/client/protocol.mbt`）、CLI 四动词（`apps/moonflux/function_set.mbt`）、
 三个分发点（`serve` hub 路径 / `serve` WS 会话 / `sc`·`spu` 控制连接）、单测 6 条（`metadata_wbtest.mbt`）。
 
 **两处与计划的差异（留痕）**：
 1. 决策编号用 README 实际序号 **27/28**（计划里写的 30/31 是按中途决策数估的，README 现止于 26）。
 2. `apps/transform` 暴露 `RuleFunction` 而非直接吃 mbel 的 `UserFunctionDef`：mbel 类型不出 apps/transform，
-   `apps/cli` 不依赖 mbel（分层纪律）。
+   `apps/moonflux` 不依赖 mbel（分层纪律）。
 
 **顺带修复**：`node.mbt` 三处 HELLO 把*帧*版本号（`PROTOCOL_VERSION=2`）当*协议主版本*发出——
 `sc`/`spu` 不校验所以一直没暴露，`serve` 校验（P4 起）直接拒绝，本票的 CLI 路径撞上后修复为 `encode_hello(1, 0)`。

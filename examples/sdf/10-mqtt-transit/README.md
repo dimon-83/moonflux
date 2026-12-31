@@ -13,7 +13,7 @@ subscription is a **stream, not a pass** — the run stays subscribed until stop
 asserts exactly that (it kills the run only after checking it was still alive).
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 python3 scripts/mqtt_test_broker.py --listen 127.0.0.1:20012 \
   --publish 'transit:{"vehicle":1001,"speed":32.5,"route":"1050","tst":"2026-01-01T08:00:00Z"}' \
   --publish 'transit:{"vehicle":1002,"speed":41.0,"route":"1051","tst":"2026-01-01T08:00:05Z"}' \

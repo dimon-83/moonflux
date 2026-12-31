@@ -21,7 +21,7 @@
 
 落地：协议 5 个加法命令（27–31）+ `WireGroupMember`/`GroupJoin`/`GroupHeartbeat`/`GroupCommit`/`GroupView`/
 `GroupDescription` 编解码 + 新错误码 `ERR_GROUP = 8`（区分"组协议拒绝"与载荷/传输错误）；SC 侧
-`apps/cli/groups.mbt`（`GroupRegistry`：内存成员 + 持久化偏移/世代，`groups.json` 原子写、损坏即 fail——静默
+`apps/moonflux/groups.mbt`（`GroupRegistry`：内存成员 + 持久化偏移/世代，`groups.json` 原子写、损坏即 fail——静默
 重置消费进度不可接受）；控制面 5 个命令臂 + 存活清扫（与节点同一超时，离去只报一次）；CLI
 `consume --group G [--member M] [--follow] [--commit-ms N]` 与 `group list|describe`；`cli_pid()`/`cli_sleep_ms()`
 两个 shim（成员默认 id 用 pid，避免两个 CLI 共用一个 id 被当成一个成员读两遍）。
@@ -34,6 +34,6 @@ m2 加入 → 持 2 分区 → **续读 0 条**（从已提交偏移开始）→
 
 ### 补充关账（2026-09-17）
 
-T49 里标注为"待补"的协调者层单测已补齐（`apps/cli/metadata_wbtest.mbt` 3 条：世代围栏、非成员/非持有分区的拒绝、
+T49 里标注为"待补"的协调者层单测已补齐（`apps/moonflux/metadata_wbtest.mbt` 3 条：世代围栏、非成员/非持有分区的拒绝、
 地板只反映有提交的组）——测试夹具最初共用 `/tmp` 路径，导致前一个用例的提交泄漏进下一个（**由断言当场抓住**），
 现在每个用例独立目录。

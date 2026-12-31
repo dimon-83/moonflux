@@ -25,7 +25,7 @@ INTERVAL="${2:-2}"
 # "workload" = the platform processes this repository starts; "client" = the
 # editor/harness the operator is watching from. Keep them separate: the whole
 # question is which one grows.
-WORKLOAD_PATTERN="${MOONFLUX_WATCH_WORKLOAD:-cli.exe|moon |moonc|wasmtime}"
+WORKLOAD_PATTERN="${MOONFLUX_WATCH_WORKLOAD:-moonflux.exe|moon |moonc|wasmtime}"
 CLIENT_PATTERN="${MOONFLUX_WATCH_CLIENT:-DeepSeek|dsh|Electron|ZCode}"
 
 printf 'epoch\tload1\tmem_free_MB\tswap_used_MB\tprocs\tworkload_procs\tworkload_RSS_MB\tclient_procs\tclient_RSS_MB\ttop_RSS_MB\ttop_command\n' > "$OUT"

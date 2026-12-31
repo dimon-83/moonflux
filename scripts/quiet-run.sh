@@ -8,7 +8,7 @@
 # So the rule for heavy commands is: capture to a file, print only what a human
 # or an agent needs to decide the next step, and leave the rest readable.
 #
-#   scripts/quiet-run.sh /tmp/build.log moon build --target native apps/cli
+#   scripts/quiet-run.sh /tmp/build.log moon build --target native apps/moonflux
 #   scripts/quiet-run.sh /tmp/test.log moon test --target wasm core/codec
 #   MOONFLUX_QUIET_TAIL=80 scripts/quiet-run.sh /tmp/t.log moon test
 #

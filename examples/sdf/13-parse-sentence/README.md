@@ -12,7 +12,7 @@ rule result once it is stringified — `len(value)` alone is rejected at publish
 guest operator for *dropping* records.
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/13-parse-sentence/spec.json
 # This is a test -> 4 2 1 4
 ```

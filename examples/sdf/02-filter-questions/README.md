@@ -13,7 +13,7 @@ batch contract (`Array[Record] -> Array[Record]`) is what makes dropping a
 shorter batch.
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/02-filter-questions/spec.json
 ```
 

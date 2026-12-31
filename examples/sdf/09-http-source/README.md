@@ -16,7 +16,7 @@ all four raw records** (the log keeps what the connector delivered, not what the
 and that the server really logged the `GET`.
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 D=$(mktemp -d); cp examples/sdf/09-http-source/cars.jsonl "$D"/
 (cd "$D" && python3 -m http.server 20011 &)          # serves cars.jsonl for the fixture URL
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/09-http-source/spec.json

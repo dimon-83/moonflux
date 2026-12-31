@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// apps/cli/profile.mbt (P23): named connection profiles.
+// apps/moonflux/profile.mbt (P23): named connection profiles.
 //
 // The roadmap's `profile` promise (cli-roadmap §3.1): stop repeating
 // `--remote host:port` on every command. One local JSON document holds

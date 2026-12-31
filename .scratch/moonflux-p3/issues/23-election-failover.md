@@ -44,7 +44,7 @@
   对标系统明确不做存量再平衡——这条差异记入 README 决策（T26）。
 - 门禁：`scripts/e2e-p3-failover.sh` 8 条断言全绿（初始 leader → 静默 → 提名+自我提升 →
   新 leader 可读写 → 旧 leader 自降 → 字节级追平 → HW 覆盖两副本 → 无人确认则无 leader）。
-- 测试：`apps/cli/node_wbtest.mbt` +4（放置状态、无提名提升被拒、提名不可被他人认领、
+- 测试：`apps/moonflux/node_wbtest.mbt` +4（放置状态、无提名提升被拒、提名不可被他人认领、
   尺子取最靠前副本）。全量：native 144/144、wasm-gc 103/103、18 步门禁全绿。
 - 过程中的一次真实事故（留痕）：用 python 的 `str.index` 做区间替换时，锚点串是嵌套匹配的
   子串（`    @client.CMD_LEADER =>` 命中了缩进更深的同名分支），导致整段区域被**复制**

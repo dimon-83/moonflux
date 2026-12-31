@@ -3,7 +3,7 @@
 **What to build**:
 1. `core/regex`：纯 MoonBit 引擎（无 IO/时钟/依赖，全后端），**Thompson NFA 模拟**（线性、无回溯爆炸）。子集：字面量、`.`、`*`/`+`/`?`/`{n}`/`{n,m}`、字符类（含范围与取反）、`^`/`$`（**字符串锚**，无多行）、分组与 `|`、`\d\w\s\D\W\S` 与转义元字符；**按名拒绝**：`\b`、反向引用、环视、命名组、内联 flag、懒惰/占有量词、Unicode 类。
 2. spec 变换 `{"type":"regex","pattern":P}`（可选 `"invert":true`）——**apply 期编译**，不支持的构造按名拒绝。
-3. 执行面 `apps/cli/rules.mbt` 的链上加 `Regex` 节点（过滤 = 更短的批，与沙箱算子同形状）。
+3. 执行面 `apps/moonflux/rules.mbt` 的链上加 `Regex` 节点（过滤 = 更短的批，与沙箱算子同形状）。
 4. 案例 14（`examples/sdf/14-regex-genz`）：SDF `primitives/regex` 的样例数据与模式，正例/取反/不支持构造三件套。
 5. 门禁：`scripts/e2e-p29-examples.sh` 腿 13–15；引擎自身的 wbtest 表；后端矩阵。
 

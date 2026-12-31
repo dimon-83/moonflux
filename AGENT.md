@@ -77,7 +77,7 @@ count, and the CLIENTS' resident size as well as the workload's),
 background processes without a cleanup trap, any `pkill`/`killall`) and the
 per-step process group plus watchdog in `scripts/gates.sh`. The hygiene audit
 runs in the suite's static section, and both CI and the full run must stay green.
-The runner's positive-pid guard is pinned by `apps/cli/runner_wbtest.mbt` (signal
+The runner's positive-pid guard is pinned by `apps/moonflux/runner_wbtest.mbt` (signal
 0 only).
 
 ## Rule 2: documentation languages

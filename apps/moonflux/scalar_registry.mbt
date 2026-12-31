@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// apps/cli/scalar_registry.mbt (P26): the node's scalar-function
+// apps/moonflux/scalar_registry.mbt (P26): the node's scalar-function
 // registry — which names map to which sandboxed modules.
 //
 // The design (docs/operator-abi-v2-scalar.md, open question 4) left

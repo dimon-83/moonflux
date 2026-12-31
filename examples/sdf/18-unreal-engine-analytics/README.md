@@ -9,7 +9,7 @@
 —— 理由见下面的"如实边界"。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 # 1. 每标签计数（映射表与参考实现一致）
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/18-unreal-engine-analytics/spec-counters.json
 $EXE consume --topic event-counts --from 0 --data-dir "$DATA" | awk -F'\t' '{last[$3]=$4} END {for (k in last) print k"\t"last[k]}'

@@ -14,7 +14,7 @@ unsupported construct is a publish-time rejection with a named reason, never a p
 surprise.
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/14-regex-genz/spec.json
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec examples/sdf/14-regex-genz/spec-invert.json
 # and the negative example: this one must be REFUSED at apply

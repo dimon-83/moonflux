@@ -11,11 +11,11 @@
 
 ```bash
 # 正常聚合（4 条窗口输出）
-_build/native/debug/build/apps/cli/cli.exe pipeline run \
+_build/native/debug/build/apps/moonflux/moonflux.exe pipeline run \
   --spec examples/industrial/04-line-load-aggregate/spec.json --data-dir "$(mktemp -d)"
 
 # 迟到样本：退出非零、stdout 为空，错误含 "late record for L1"
-_build/native/debug/build/apps/cli/cli.exe pipeline run \
+_build/native/debug/build/apps/moonflux/moonflux.exe pipeline run \
   --spec examples/industrial/04-line-load-aggregate/spec-late.json --data-dir "$(mktemp -d)"
 ```
 

@@ -10,7 +10,7 @@ pipelines name the same topic (`sdf-06-licenses`), so the log *is* the merged
 stream, in append order — and the case asserts offsets 0..3 across both inputs.
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 D=$(mktemp -d)
 $EXE pipeline run --data-dir "$D" --spec examples/sdf/06-merge-two-sources/spec-a.json
 $EXE pipeline run --data-dir "$D" --spec examples/sdf/06-merge-two-sources/spec-b.json

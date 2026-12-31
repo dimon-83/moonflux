@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// apps/cli native shim: output flushing.
+// apps/moonflux native shim: output flushing.
 //
 // A node is a long-lived process whose stdout is usually redirected
 // to a log. C stdio block-buffers in that case, so nothing a running

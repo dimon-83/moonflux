@@ -12,7 +12,7 @@ stamped at ingress (`produce --key-separator '>'`) and survives storage, so it
 is visible on the way out (`consume` prints `offset\ttimestamp\tkey\tvalue`).
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 D=$(mktemp -d)
 $EXE produce --topic kv --file examples/sdf/07-key-value-keys/users.txt --key-separator '>' --data-dir "$D"
 $EXE consume --topic kv --from 0 --data-dir "$D" | cut -f3,4   # == expected-keys-values.txt

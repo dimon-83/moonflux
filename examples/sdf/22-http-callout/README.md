@@ -4,7 +4,7 @@
 `maker` 调一个 HTTP 服务取回厂商信息（国家/大洲）并发出。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 O=examples/sdf/22-http-callout
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-replay.json
 # {"maker": "Fiat", "country": "Italy", "continent": "Europe"}

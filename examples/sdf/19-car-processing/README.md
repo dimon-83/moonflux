@@ -10,7 +10,7 @@ Fiat 500 挂着登记在 Toyota Camry 名下的 `0VTI452`）。这一点写在�
 的前几个案例不同。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 O=examples/sdf/19-car-processing
 DATA=$(mktemp -d)
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-speed.json          # mph>60：6 条

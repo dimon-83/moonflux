@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// apps/cli task: the lifecycle command surface (P37-5a, decision 95).
+// apps/moonflux task: the lifecycle command surface (P37-5a, decision 95).
 //
 // These two verbs are READ-ONLY projections of facts the platform already
 // keeps: `task status` is `run list` (the run registry is the truth about what

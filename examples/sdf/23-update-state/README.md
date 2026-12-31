@@ -6,7 +6,7 @@
 夹具就是参考包的 `sample-data/data.txt` **原样**（4 条，其中 `id 0` 出现两次）。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 O=examples/sdf/23-update-state
 D=$(mktemp -d)
 $EXE pipeline run --data-dir "$D" --spec $O/spec-update-state.json

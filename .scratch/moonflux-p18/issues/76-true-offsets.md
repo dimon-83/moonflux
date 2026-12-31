@@ -13,7 +13,7 @@
 
 **Status:** done (2026-09-23)
 
-- [x] `ReplyPacker`（apps/cli/serve.mbt）：`add(offset, record)` 连续则并入当前帧，空洞/扇出
+- [x] `ReplyPacker`（apps/moonflux/serve.mbt）：`add(offset, record)` 连续则并入当前帧，空洞/扇出
       重复则封帧另起；`finish()` 收尾。未过滤未压实的窗口仍打包成单帧（与旧应答逐字节一致）
 - [x] `frame_window` 改返回 `FramedWindow{frames, scan_end, base, records}`；三个分发位
       （fetch / fetch_partition / fetch_committed）接线；committed 的 `SyncResponse.base_offset`

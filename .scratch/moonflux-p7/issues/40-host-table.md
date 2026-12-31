@@ -12,7 +12,7 @@
 
 - [x] `core/client/protocol.mbt`：`AssignmentView{topic, partition, leader, replicas, nominated}` +
       `encode_assignments` / `decode_assignments`（心跳应答载荷；空列表 = 无分配）
-- [x] `apps/cli/node.mbt`：`HostTable`（`Map[label] -> 宿主单元`；`PartitionHost` 增 `partition : Int`，
+- [x] `apps/moonflux/node.mbt`：`HostTable`（`Map[label] -> 宿主单元`；`PartitionHost` 增 `partition : Int`，
       全部 `PartitionRef` 由宿主自己带出，删掉 `partition: 0` 字面量）
 - [x] 宿主生命周期：心跳应答 → 建/更新宿主（`adopt_view`）/ 撤销不再分配的宿主（关日志、清账本，日志保留）
 - [x] spu 家务 tick 改为**逐宿主**：问 leader（`CMD_LEADER` 带该分区 ref）→ `adopt_view` /
@@ -24,10 +24,10 @@
 ### 关账（2026-09-17）
 
 落地：`core/client/protocol.mbt`（`AssignmentView` 编解码 + `encode_node_full`/`decode_node_full` 的每分区段 +
-`PartitionReport`）、`apps/cli/node.mbt`（`HostTable` + `adopt`/`retain`/`ensure`/`reports`/`tick_one` +
+`PartitionReport`）、`apps/moonflux/node.mbt`（`HostTable` + `adopt`/`retain`/`ensure`/`reports`/`tick_one` +
 控制面分配下发 `PlacementState::assignments_for` 随心跳应答 + 数据面按 `(topic,partition)` 路由 +
 `CMD_HELLO` 交给同一分发器 + **spu 数据端口改用 ConnectionHub**）。单测：`core/client` 报告/分配编解码往返与
-截断、`apps/cli` 宿主路由（间接由 E2E 覆盖）。
+截断、`apps/moonflux` 宿主路由（间接由 E2E 覆盖）。
 
 **过程中的三个实测结论**（都写进了 README 决策 29/30）：
 ① 阻塞式 accept 的超时决定了整个节点的响应延迟（500ms × 每次 poll → 客户端看到 1.0–1.5s）；

@@ -13,7 +13,7 @@
       `encode_node_full(record, reports)` / `decode_node_full`（`encode_node`/`decode_node` 保持原语义 = 空段，
       旧行为不变）；`NodeRecord.leo` 语义**写明**：宿主里的 `(applied topic, 0)` 的 LEO，没有则 0（兼容字段，
       每分区真相在段里）
-- [x] `apps/cli/node.mbt`：上报时填每分区 LEO（逐宿主读日志末端）；`NodeTable` 存 `Array[PartitionReport]`
+- [x] `apps/moonflux/node.mbt`：上报时填每分区 LEO（逐宿主读日志末端）；`NodeTable` 存 `Array[PartitionReport]`
 - [x] `elect_fallen_leaders`：progress 从"该分区的 LEO 报告"构造（缺报告 = 0），不再读 `record.leo`
 - [x] `cluster nodes` 输出保持不变（节点级 leo 仍是兼容字段）；`cluster offsets --partition N` 走宿主账本
 - [x] 单测：解码器兼容（无段/有段）、选主读分区 LEO（构造两个分区进度不同的表）

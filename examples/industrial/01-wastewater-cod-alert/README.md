@@ -12,7 +12,7 @@
 **运行**：
 
 ```bash
-_build/native/debug/build/apps/cli/cli.exe pipeline run \
+_build/native/debug/build/apps/moonflux/moonflux.exe pipeline run \
   --spec examples/industrial/01-wastewater-cod-alert/spec.json --data-dir "$(mktemp -d)"
 ```
 

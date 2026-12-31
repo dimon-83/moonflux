@@ -533,7 +533,7 @@ pub fn mf_editor_feed(reply : Bytes) -> String {
       // arrived keeps the page from wiping its task panel with an empty
       // document - "stop succeeded" must not render as "the cluster has no
       // tasks" (measured: the reply really is revision-only, see
-      // CMD_TASK_ENABLED in apps/cli/node.mbt).
+      // CMD_TASK_ENABLED in apps/moonflux/node.mbt).
       let has_document = decoded.document != ""
       root["has_document"] = Json::boolean(has_document)
       if has_document {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// apps/cli/audit.mbt (P21): the security audit log.
+// apps/moonflux/audit.mbt (P21): the security audit log.
 //
 // One JSON line per security-relevant event — authentication outcomes,
 // permission denials, topic lifecycle — appended to

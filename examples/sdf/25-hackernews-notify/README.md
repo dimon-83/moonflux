@@ -5,7 +5,7 @@
 就为**每一位订阅者**产出一条通知事件。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 O=examples/sdf/25-hackernews-notify
 D=$(mktemp -d)
 $EXE pipeline run --data-dir "$D" --spec $O/spec-subscribe.json     # 4 条请求 → 2 个词

@@ -9,7 +9,7 @@ tst 2025-05-29T22:46:04.751Z`）为第一条，另加同一车队的若干条与
 `lat`、`long`）——不完整的正是 `clean-events` 要丢掉的。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 O=examples/sdf/20-helsinki-transit
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-vehicle-stats.json
 # 10 条进，7 条出（3 条不完整被丢）

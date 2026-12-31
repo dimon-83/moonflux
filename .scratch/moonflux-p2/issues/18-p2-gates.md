@@ -41,6 +41,6 @@
 | 宿主适配层 | `adapters/wasmtime-native`（`wasmtime_shim.c` + `wasmtime.mbt` + `ffi.mbt`） |
 | guest SDK | `apps/operator-sdk`（`GuestOperator` 契约、缓冲调用协议、config 解析、identity/uppercase 参考实现） |
 | 示例算子与夹具 | `apps/operator-identity`、`apps/operator-upper`、`apps/operator-fixture`（identity/refuse/trap/spin） |
-| 消费路径接入 | `apps/cli/rules.mbt`（`CompiledNode`：mbel 逐条 + wasm 逐批）、`serve.mbt`、`pipeline.mbt` |
+| 消费路径接入 | `apps/moonflux/rules.mbt`（`CompiledNode`：mbel 逐条 + wasm 逐批）、`serve.mbt`、`pipeline.mbt` |
 | 门禁与工具 | `scripts/crosscheck-operators.sh`、`scripts/build-operators.sh`、`tools/probe_operator_exports.py`、`tools/gen_operator_golden.py`、`tools/moonbit_fmt.py` |
 | 取证文档 | `docs/p2-wasm-host-spike.md`（含 T15 类型尺寸取证） |

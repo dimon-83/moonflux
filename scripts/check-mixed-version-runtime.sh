@@ -19,7 +19,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OLD="${1:?usage: scripts/check-mixed-version-runtime.sh <old-cli> [new-cli]}"
-NEW="${2:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
+NEW="${2:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
 [ -x "$OLD" ] || { echo "old cli not executable: $OLD" >&2; exit 2; }
 [ -x "$NEW" ] || { echo "new cli not executable: $NEW" >&2; exit 2; }
 

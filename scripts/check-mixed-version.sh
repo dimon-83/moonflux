@@ -1,6 +1,6 @@
 #!/bin/bash
 # Probe (needs a previous build, so not in gates.sh): mixed-version
-# replication. Build an older checkout's cli.exe and pass it as <old-cli>:
+# replication. Build an older checkout's moonflux.exe and pass it as <old-cli>:
 #   1. NEW leader + OLD follower: produce until HW/LEO match, files identical
 #   2. OLD leader + NEW follower: same
 # It exercises the additive sync request/response capability negotiation
@@ -16,7 +16,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OLD="${1:?usage: scripts/check-mixed-version.sh <old-cli> [new-cli]}"
-NEW="${2:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
+NEW="${2:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
 [ -x "$OLD" ] || { echo "old cli not executable: $OLD" >&2; exit 2; }
 [ -x "$NEW" ] || { echo "new cli not executable: $NEW" >&2; exit 2; }
 W=$(mktemp -d /tmp/mf-mixed.XXXX)

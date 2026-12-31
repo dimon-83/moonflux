@@ -20,7 +20,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
+EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
 WORK="$(mktemp -d /tmp/moonflux-p54.XXXXXX)"
 SC_PORT="${MOONFLUX_P54_SC_PORT:-19751}"
 METRICS_PORT="${MOONFLUX_P54_METRICS_PORT:-19752}"

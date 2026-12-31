@@ -1,6 +1,6 @@
 # 73 — P17 benchmark 命令面
 
-**What to build:** `cli.exe benchmark produce|consume|latency`（apps/cli/benchmark.mbt），三种模式
+**What to build:** `moonflux.exe benchmark produce|consume|latency`（apps/moonflux/benchmark.mbt），三种模式
 都支持本地（`--data-dir`）与远端（`--remote`）：
 
 - **produce**：合成 N 条 × S 字节记录（值 = 4 字节大端序号 + 点填充，序号 = 记录偏移），按
@@ -22,7 +22,7 @@
 
 **Status:** done (2026-09-22)
 
-- [x] produce/consume/latency 三模式，本地 + 远端（`apps/cli/benchmark.mbt`，约 620 行含注释）
+- [x] produce/consume/latency 三模式，本地 + 远端（`apps/moonflux/benchmark.mbt`，约 620 行含注释）
 - [x] 值 = 4 字节大端偏移头 + 点填充；`--verify` 消费侧校验，不匹配退出非零
 - [x] 一批一帧硬约束（超 `PRODUCE_CHUNK_BYTES` 按名拒绝）；偏移不连续硬失败
 - [x] `mf_cli_now_us`（CLOCK_MONOTONIC）进 `cli_shim.c`；nearest-rank 整数百分位
@@ -30,4 +30,4 @@
 - [x] wbtest 5 条（rank 边界、单调、编解码往返、`bench_entry_ok` 三态）；
       **踩坑一枚**：MoonBit 的 `Bytes` 下标返回 `Byte`（8 位）而非 `Int`——`b << 16` 截回 8 位
       归零，头解析只剩末字节（1234567 解出 135 = 0x87）；先 `.to_int()` 再移位
-- [x] `moon test --target native` 全绿（apps/cli 33/33）
+- [x] `moon test --target native` 全绿（apps/moonflux 33/33）

@@ -6,7 +6,7 @@
 搬进了 `events.jsonl`（按 `timestamp` 排序）。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 D=$(mktemp -d)
 $EXE pipeline run --data-dir "$D" --spec examples/sdf/17-bank-processing/spec-balance.json
 # 10 行：每个受影响账户一条（开户 2 + 存取 4 + 转账 4）

@@ -39,7 +39,7 @@
 - 门禁：`scripts/e2e-p3-metadata.sh` 6 条断言全绿（create 落盘 + 版本 → 重复名拒绝 →
   名字白名单 → list → 声明自动变 placement → **重启后声明与 placement 都不变**
   （同一份 cluster-state.json，重启不是再平衡）→ delete 触发移除）。
-- 测试：`apps/cli/metadata_wbtest.mbt`（4 项：版本与顺序、拒绝与不落脏、删除与 miss、
+- 测试：`apps/moonflux/metadata_wbtest.mbt`（4 项：版本与顺序、拒绝与不落脏、删除与 miss、
   文件后端往返 + 无残留临时文件）。全量：native 148/148、wasm-gc 103/103、19 步门禁全绿。
 - **未做（如实记录）**：客户端侧读钳制（`ReadMode.Committed` 随 FETCH 一起下发）没有做——
   它在 `core/replica` 里已就位并有单测，但接线需要改动 FETCH 应答形态（协议 v3），

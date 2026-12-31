@@ -6,7 +6,8 @@
 //    "window_ms":5000,"late":"reject|drop",
 //    "aggregates":[{"op":"count","as":"count"},
 //                  {"op":"avg","field":"temperature","as":"avg_temp"},
-//                  {"op":"max","field":"humidity","as":"max_hum"}]}
+//                  {"op":"max","field":"humidity","as":"max_hum"},
+//                  {"op":"percentile","field":"temperature","p":95,"as":"p95"}]}
 //
 //   {"window":"hopping","window_ms":5000,"hop_ms":2500, ...}
 //   {"window":"session","gap_ms":2000,"max_ms":6000, ...}
@@ -44,16 +45,22 @@
 //
 // The emitted record's key is `<group>@<window_start>`; its value is
 //   {"window_start":W,"window_end":E,"group":"...", "<as>": ...}
-// with sum/avg/min/max = null when no numeric value was present.
-// Supported aggregates: count, sum, avg, min, max, collect (array of values
-// in arrival order), stddev (population standard deviation, eKuiper stddev)
-// over flat numeric fields (missing/null values are ignored; non-numeric
-// non-null values are refused).
+// with sum/avg/min/max/var/stddev/stddevs/percentile/last_value = null when
+// no usable numeric value was present.
+// Supported aggregates over flat numeric fields (missing/null values are
+// ignored; non-numeric non-null values are refused): count, sum, avg, min,
+// max, collect (array of values in arrival order), stddev (population standard
+// deviation, eKuiper stddev), var (population variance), stddevs (sample
+// standard deviation, null for n < 2), percentile (nearest-rank; requires an
+// integer p in 0..100; p=0 is the minimum and p=100 the maximum), and
+// last_value (last non-null numeric value in arrival order).
 //
 // State is keyed by the record key. It is JSON text carrying a version, the
 // window mode and a configuration signature; state written for a different
 // configuration is refused by name instead of being reinterpreted. The v1
-// text encoding of the previous tumbling-only implementation is still parsed.
+// text encoding of the previous tumbling-only implementation and the v2..v5
+// JSON encodings are still parsed. Percentile and last_value state lives in
+// the existing per-field stats (collected vals and the last numeric value).
 
 ///|
 priv struct AggSpec {
@@ -61,6 +68,7 @@ priv struct AggSpec {
   field : String
   alias : String
   field_idx : Int32
+  p : Int64
 }
 
 ///|
@@ -169,7 +177,7 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
   if items.length() == 0 {
     return Err("aggregates must not be empty")
   }
-  let raw_ops : Array[(String, String, String)] = []
+  let raw_ops : Array[(String, String, String, Int64)] = []
   let fields : Array[String] = []
   for i, item in items {
     let obj = match item {
@@ -177,7 +185,7 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
       _ => return Err("aggregates[\{i}] must be an object")
     }
     for key in obj.keys() {
-      if key != "op" && key != "field" && key != "as" {
+      if key != "op" && key != "field" && key != "as" && key != "p" {
         return Err("aggregates[\{i}]: unknown config key \{key}")
       }
     }
@@ -191,10 +199,37 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
       op != "min" &&
       op != "max" &&
       op != "collect" &&
-      op != "stddev" {
+      op != "stddev" &&
+      op != "var" &&
+      op != "stddevs" &&
+      op != "percentile" &&
+      op != "last_value" {
       return Err(
-        "aggregates[\{i}].op must be count, sum, avg, min, max, collect or stddev",
+        "aggregates[\{i}].op must be count, sum, avg, min, max, collect, stddev, var, stddevs, percentile or last_value",
       )
+    }
+    let mut p = 0L
+    if op == "percentile" {
+      p = match obj.get("p") {
+        Some(Number(n, ..)) => {
+          let pi = n.to_int64()
+          if pi.to_double() != n || pi < 0L || pi > 100L {
+            return Err(
+              "aggregates[\{i}].p must be an integer between 0 and 100",
+            )
+          }
+          pi
+        }
+        Some(_) =>
+          return Err("aggregates[\{i}].p must be an integer between 0 and 100")
+        None => return Err("aggregates[\{i}].p is required for percentile")
+      }
+    } else {
+      match obj.get("p") {
+        Some(_) =>
+          return Err("aggregates[\{i}].p is only allowed for percentile")
+        None => ()
+      }
     }
     let alias = match obj.get("as") {
       Some(String(text)) => text
@@ -215,7 +250,7 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
     if field.length() > 0 && !contains_string(fields, field) {
       fields.push(field)
     }
-    raw_ops.push((op, field, alias))
+    raw_ops.push((op, field, alias, p))
   }
   let aliases : Array[String] = []
   for _, tuple in raw_ops {
@@ -227,16 +262,16 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
   }
   let aggregates : Array[AggSpec] = []
   for _, tuple in raw_ops {
-    let (op, field, alias) = tuple
+    let (op, field, alias, p) = tuple
     let idx = if field.length() == 0 { -1 } else { field_index(fields, field) }
-    aggregates.push(AggSpec::{ op, field, alias, field_idx: idx, })
+    aggregates.push(AggSpec::{ op, field, alias, field_idx: idx, p, })
   }
   let collect_mask : Array[Bool] = []
   for _ in fields {
     collect_mask.push(false)
   }
   for agg in aggregates {
-    if agg.op == "collect" && agg.field_idx >= 0 {
+    if (agg.op == "collect" || agg.op == "percentile") && agg.field_idx >= 0 {
       collect_mask[agg.field_idx.to_int()] = true
     }
   }
@@ -484,6 +519,8 @@ priv struct Stats {
   mut min : Double
   mut max : Double
   mut has : Bool
+  mut last : Double
+  mut has_last : Bool
   mut vals : Array[Double]
 }
 
@@ -496,6 +533,8 @@ fn new_stats() -> Stats {
     min: 0.0,
     max: 0.0,
     has: false,
+    last: 0.0,
+    has_last: false,
     vals: [],
   }
 }
@@ -596,6 +635,7 @@ fn stats_to_json(stats : Array[Stats]) -> Json {
     m["mn"] = Json::number(fs.min)
     m["mx"] = Json::number(fs.max)
     m["h"] = Json::boolean(fs.has)
+    m["last"] = if fs.has_last { Json::number(fs.last) } else { Json::null() }
     let vs : Array[Json] = []
     for v in fs.vals {
       vs.push(Json::number(v))
@@ -623,7 +663,8 @@ fn parse_stats(v : Json, nfields : Int32) -> Result[Array[Stats], String] {
       Object(obj) => obj
       _ => return Err("state stats[\{i}] must be an object")
     }
-    match check_members(obj, ["n", "s", "ss", "mn", "mx", "h", "vals"]) {
+    match
+      check_members(obj, ["n", "s", "ss", "mn", "mx", "h", "last", "vals"]) {
       Ok(_) => ()
       Err(e) => return Err("stats[\{i}]: \{e}")
     }
@@ -694,12 +735,31 @@ fn parse_stats(v : Json, nfields : Int32) -> Result[Array[Stats], String] {
         }
       Some(_) => return Err("stats[\{i}].vals must be an array")
     }
+    let mut has_last = false
+    let mut last_val = 0.0
+    match obj.get("last") {
+      None => ()
+      Some(Null) => ()
+      Some(v) =>
+        match json_f64(v, "last") {
+          Ok(n) => {
+            has_last = true
+            last_val = n
+          }
+          Err(e) => return Err("stats[\{i}]: \{e}")
+        }
+    }
+    if has_last && nv == 0L {
+      return Err("stats[\{i}] has a last value but no numeric values")
+    }
     fs.nv = nv
     fs.sum = sum
     fs.sumsq = sumsq
     fs.min = mn
     fs.max = mx
     fs.has = has
+    fs.last = last_val
+    fs.has_last = has_last
     fs.vals = vals
     out.push(fs)
   }
@@ -832,7 +892,12 @@ fn config_sig(cfg : AggConfig) -> String {
   }
   let mut extended = false
   for agg in cfg.aggregates {
-    if agg.op == "collect" || agg.op == "stddev" {
+    if agg.op == "collect" ||
+      agg.op == "stddev" ||
+      agg.op == "var" ||
+      agg.op == "stddevs" ||
+      agg.op == "percentile" ||
+      agg.op == "last_value" {
       extended = true
     }
   }
@@ -845,6 +910,10 @@ fn config_sig(cfg : AggConfig) -> String {
       sb.write_string(agg.field)
       sb.write_string(":")
       sb.write_string(agg.alias)
+      if agg.op == "percentile" {
+        sb.write_string(":")
+        sb.write_string(agg.p.to_string())
+      }
     }
   }
   sb.to_string()
@@ -869,7 +938,7 @@ fn state_text(cfg : AggConfig, ks : KeyState) -> String {
     ets.push(Json::number(ts.to_double()))
   }
   let m : Map[String, Json] = {}
-  m["v"] = Json::number(4.0)
+  m["v"] = Json::number(5.0)
   m["mode"] = Json::string(cfg.window)
   m["sig"] = Json::string(config_sig(cfg))
   m["wm"] = Json::number(ks.wm.to_double())
@@ -1029,7 +1098,7 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
       }
     None => return Err("state has no version")
   }
-  if version != 2L && version != 3L && version != 4L {
+  if version != 2L && version != 3L && version != 4L && version != 5L {
     return Err("unknown aggregate state version \{version}")
   }
   let mode = match obj.get("mode") {
@@ -1171,6 +1240,8 @@ fn add_value_to_stats(fs : Stats, n : Double, collect : Bool) -> Unit {
   fs.nv += 1L
   fs.sum += n
   fs.sumsq += n * n
+  fs.last = n
+  fs.has_last = true
   if collect {
     fs.vals.push(n)
   }
@@ -1280,7 +1351,61 @@ fn aggregate_value(agg : AggSpec, w : Win) -> String {
         let n = fs.nv.to_double()
         let mean = fs.sum / n
         let variance = fs.sumsq / n - mean * mean
-        sqrt_double(if variance < 0.0 { 0.0 } else { variance }).to_string()
+        let clamped = if variance < 0.0 { 0.0 } else { variance }
+        sqrt_double(clamped).to_string()
+      }
+    }
+    "var" => {
+      let fs = w.stats[agg.field_idx]
+      if fs.nv == 0L {
+        "null"
+      } else {
+        let n = fs.nv.to_double()
+        let mean = fs.sum / n
+        let variance = fs.sumsq / n - mean * mean
+        let clamped = if variance < 0.0 { 0.0 } else { variance }
+        clamped.to_string()
+      }
+    }
+    "stddevs" => {
+      let fs = w.stats[agg.field_idx]
+      if fs.nv < 2L {
+        "null"
+      } else {
+        let n = fs.nv.to_double()
+        let mean = fs.sum / n
+        let variance = fs.sumsq / n - mean * mean
+        let clamped = if variance < 0.0 { 0.0 } else { variance }
+        sqrt_double(clamped * n / (n - 1.0)).to_string()
+      }
+    }
+    "percentile" => {
+      let fs = w.stats[agg.field_idx]
+      if fs.nv == 0L || fs.vals.length() == 0 {
+        "null"
+      } else if agg.p <= 0L {
+        fs.min.to_string()
+      } else if agg.p >= 100L {
+        fs.max.to_string()
+      } else {
+        let sorted = fs.vals.copy()
+        sorted.sort()
+        let mut rank = (agg.p * fs.nv + 99L) / 100L
+        if rank < 1L {
+          rank = 1L
+        }
+        if rank > sorted.length().to_int64() {
+          rank = sorted.length().to_int64()
+        }
+        sorted[rank.to_int() - 1].to_string()
+      }
+    }
+    "last_value" => {
+      let fs = w.stats[agg.field_idx]
+      if fs.has_last {
+        fs.last.to_string()
+      } else {
+        "null"
       }
     }
     _ => {

@@ -16,7 +16,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
+EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
 WORK="$(mktemp -d /tmp/moonflux-p44.XXXXXX)"
 PORT="${MOONFLUX_P44_PORT:-18521}"
 PASS=0
@@ -130,7 +130,7 @@ bad = {
 }
 path = pathlib.Path(work, "spec-evil.json")
 path.write_text(json.dumps(bad), encoding="utf-8")
-exe = f"{root}/_build/native/debug/build/apps/cli/cli.exe"
+exe = f"{root}/_build/native/debug/build/apps/moonflux/moonflux.exe"
 out = subprocess.run([exe, "pipeline", "plan", "-f", str(path)],
                      capture_output=True, text=True)
 if out.returncode == 0:

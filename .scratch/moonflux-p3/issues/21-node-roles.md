@@ -41,8 +41,8 @@
      症状是"节点永远不报到"，因为循环卡死在一个永不超时的 accept 上。
   2. **`@env.now()` 是毫秒**，我按纳秒除了 1e6 ⇒ 3 秒的存活超时变成 3000 秒。
   3. **重定向的 stdout 是块缓冲**：长驻节点（serve/spu/sc）的日志在运行期读不到，
-     被信号杀掉时更是全部丢失 ⇒ 新增 `apps/cli/cli_shim.c` 的 `fflush` 与 `note()`
+     被信号杀掉时更是全部丢失 ⇒ 新增 `apps/moonflux/cli_shim.c` 的 `fflush` 与 `note()`
      （打印即刷新），集群事件从此可观测。
-- 测试：`apps/cli/node_wbtest.mbt`（4 项，节点表转换语义）+ `adapters/net-native`
+- 测试：`apps/moonflux/node_wbtest.mbt`（4 项，节点表转换语义）+ `adapters/net-native`
   新增 2 项（accept/recv 超时，含"超时后仍能正常收发"）；门禁脚本 `scripts/e2e-p3-nodes.sh`
   5 条断言全绿，已纳入 `scripts/gates.sh`。全量：native 133/133、wasm-gc 98/98、16 步门禁全绿。

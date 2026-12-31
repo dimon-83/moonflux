@@ -28,8 +28,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # produce, so it is the artifact every gate here means to test. A release
 # binary is only a fallback: preferring it once meant a gate silently
 # tested a build from an earlier session.
-EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
-[ -x "$EXE" ] || EXE="$ROOT/_build/native/release/build/apps/cli/cli.exe"
+EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
+[ -x "$EXE" ] || EXE="$ROOT/_build/native/release/build/apps/moonflux/moonflux.exe"
 [ -x "$EXE" ] || { echo "cli executable not found; run: moon build --target native" >&2; exit 1; }
 PROBE="$ROOT/scripts/mfs_probe.py"
 

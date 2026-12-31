@@ -4,7 +4,7 @@
 **20 秒 tumbling 窗口**内按词计数 → **窗口关闭时 flush 出前 3 个词**，写进 `most-used-words`。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 O=examples/sdf/15-word-counter
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec.json
 # {"window_start":1700000000000,"top_words":[{"word":"the","count":4},{"word":"on","count":2},{"word":"sat","count":2}]}

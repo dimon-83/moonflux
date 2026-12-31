@@ -4,7 +4,7 @@
 不是移植：它是"SDF 有这个 primitive、我们没有"这条差异的补齐，附可证伪门禁。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 O=examples/sdf/26-dedupe
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-windowed.json   # 7 条进 → 5 条出
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-forever.json    # 7 条进 → 3 条出

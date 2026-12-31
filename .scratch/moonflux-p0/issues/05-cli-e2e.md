@@ -6,7 +6,7 @@
 
 **Status:** done (2026-09-15)
 
-- [x] `apps/cli` 可执行包（native），子命令解析（argparse 或手写薄解析）；`--data-dir` 默认 `./.moonflux-data`
+- [x] `apps/moonflux` 可执行包（native），子命令解析（argparse 或手写薄解析）；`--data-dir` 默认 `./.moonflux-data`
 - [x] 文件持久化 topic 日志：`data/topics/<t>/partition-0.log` + 写入前 CRC 批帧；重启后经恢复逻辑（03）继续追加（offset 续接）
 - [x] framed 会话协议（magic+version+cmd+len）：ProduceBatch / FetchRequest / FetchResponse / Ok / Err；serve 为顺序单连接循环（P1 再做多路复用与并发）
 - [x] consume 输出格式：每记录一行 `offset\ttimestamp\tkey\tvalue`（key 为空输出空串）；`--from` 支持从任意 offset 重放

@@ -1,0 +1,16 @@
+{
+  "id": "std.topn",
+  "version": "1.0.0",
+  "abi": 3,
+  "category": "temporal",
+  "summary": "windowed top-N by numeric score per key (tumbling; deterministic ties)",
+  "package": "apps/operator-topn",
+  "artifact": "operator-topn.wasm",
+  "state": {
+    "keyed": true,
+    "encodingVersion": 1
+  },
+  "emits": "window-close",
+  "deterministic": true,
+  "status": "stable"
+}

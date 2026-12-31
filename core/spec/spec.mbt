@@ -165,7 +165,7 @@ pub(all) enum SourceSpec {
 ///|
 #derive(Debug, Eq, Show)
 /// Incremental-start configuration declared by a source (`source.cursor`).
-/// The cursor VALUE is host runtime state (apps/cli); the spec only declares
+/// The cursor VALUE is host runtime state (apps/moonflux); the spec only declares
 /// how the source interprets it and how a batch advances it. Unknown modes or
 /// fields are refused at parse time.
 pub(all) struct CursorSpec {

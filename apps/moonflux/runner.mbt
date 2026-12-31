@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// apps/cli runner: a resident supervisor that runs a task set as child
+// apps/moonflux runner: a resident supervisor that runs a task set as child
 // processes (P37-5a).
 //
 // The runner is the "kubelet" half of the management plane: it does not decide

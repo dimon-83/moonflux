@@ -11,8 +11,8 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/cli/cli.exe}"
-[ -x "$EXE" ] || EXE="$ROOT/_build/native/release/build/apps/cli/cli.exe"
+EXE="${MOONFLUX_EXE:-$ROOT/_build/native/debug/build/apps/moonflux/moonflux.exe}"
+[ -x "$EXE" ] || EXE="$ROOT/_build/native/release/build/apps/moonflux/moonflux.exe"
 WORK="$(mktemp -d /tmp/moonflux-p170.XXXXXX)"
 SOURCE_PORT="${MOONFLUX_P170_SOURCE_PORT:-20050}"
 SINK_PORT="${MOONFLUX_P170_SINK_PORT:-20051}"

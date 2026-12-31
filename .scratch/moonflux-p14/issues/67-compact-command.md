@@ -18,10 +18,10 @@ serve 与 spu 两条 dispatch 挂同一个 `compact_partition`（floor = min(已
 
 - [x] `core/client/protocol.mbt`：`CMD_COMPACT` 常量 + 报告线格式（`WireCompaction`）编解码
 - [x] `core/auth`：`CMD_COMPACT` 归入 ReadWrite 类（非 Root/ReadOnly 拒绝；节点命令类不得混入）
-- [x] `apps/cli/store.mbt`：`compact_partition(data_dir, topic, partition, floor, now_ms)`（开日志 →
+- [x] `apps/moonflux/store.mbt`：`compact_partition(data_dir, topic, partition, floor, now_ms)`（开日志 →
       压实 → 逐段 note 报告 → 关闭；与 `retain_partition` 同形）
-- [x] `apps/cli/cluster.mbt`：`cluster compact` 动词 + 用法文本；floor 由节点侧算（心跳里的
+- [x] `apps/moonflux/cluster.mbt`：`cluster compact` 动词 + 用法文本；floor 由节点侧算（心跳里的
       组地板与本地已提交前缀），命令不带 floor 参数
 - [x] 跟随者追赶：`replicate_once` 收到「首帧 base > 本地 LEO」的窗口 → `skip_to` 后继续
       （压实只发生在 floor 之下，正常副本不受影响；新副本/落后副本据此跨过空洞）
-- [x] `main.mbt` 用法文本 + `apps/cli/metadata_wbtest.mbt` 风格的白盒测试（权限分类、报告格式）
+- [x] `main.mbt` 用法文本 + `apps/moonflux/metadata_wbtest.mbt` 风格的白盒测试（权限分类、报告格式）

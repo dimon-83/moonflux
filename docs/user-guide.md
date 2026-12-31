@@ -9,7 +9,7 @@
 ```bash
 cd ~/workspace/moonflux
 moon update                         # 首次克隆必须：取 registry 索引（见下）
-moon build --target native          # 产物：_build/native/debug/build/apps/cli/cli.exe
+moon build --target native          # 产物：_build/native/debug/build/apps/moonflux/moonflux.exe
 moon test --target native           # 274 项
 moon test --target wasm-gc          # 174 项（内核全后端）
 scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.sh fast 跳过 E2E
@@ -18,13 +18,13 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
 - **`moon update` 是首次克隆的前置步骤**（CI 首跑实测）：唯一的依赖 `dimon-83/mbel@0.6.1` 的**源码已随仓库 vendored** 在 `.mooncakes/`（随 git 追踪），但 moon 解析依赖仍要过 registry 索引——索引不在时每条 moon 命令都报 `Failed to resolve registry dependency dimon-83/mbel: module was not found in the registry`（`--frozen` 也一样失败）。moon 自己会提示 `you may need to run 'moon update'`。
 - **工具链必须与 CI 同版本**（决策 51）：CI 装 MoonBit 的 `latest`（版本化下载 URL 被 CDN 403，钉不住旧版），仓库的格式以该版本为准——两个格式器方向相反（新版给结构体字面量补尾随逗号、旧版删掉），因此**旧版本地工具链会让 `moon fmt --check` 朝相反方向报红**，`moon info` 也会把这些 `.mbti` 改回去。升级一条命令：`moon upgrade`（升级后重跑 `scripts/gates.sh fast` 确认 12 步绿）。
 
-- CLI 是**单二进制多子命令**：`serve`（单机 all-in-one）、`spu`（数据节点）、`sc`（控制面）加上各运维子命令，都从同一个 `cli.exe` 出。
+- CLI 是**单二进制多子命令**：`serve`（单机 all-in-one）、`spu`（数据节点）、`sc`（控制面）加上各运维子命令，都从同一个 `moonflux.exe` 出。
 - 门禁脚本默认测 **debug** 构建（`moon build --target native` 的产物）；`MOONFLUX_EXE` 可指向任意构建，但别把门禁指向一个碰巧存在的旧 release——它曾让一次门禁跑在上一轮的二进制上。
 
 **版本化产物、安装、升级与回滚（第一步；边界见 `production-readiness.md` §3.2）**：
 
 ```bash
-cli.exe version                               # moonflux 0.1.0（= 仓库 VERSION）
+moonflux.exe version                               # moonflux 0.1.0（= 仓库 VERSION）
 scripts/package-release.sh                    # dist/moonflux-0.1.0-<os>-<arch>.tar.gz + .sha256
 scripts/package-release.sh --sign-key release-key.pem  # 同上 + 分离式 .sig（openssl dgst -sha256 -sign）
 scripts/install-release.sh install --prefix /opt/moonflux \
@@ -61,14 +61,14 @@ EOF
 printf 'hello\nworld\n' > in.txt
 
 # 2) 起一个单机 broker（data-dir 存日志与元数据）
-cli.exe serve --data-dir .moonflux-data --listen 127.0.0.1:19420 &
+moonflux.exe serve --data-dir .moonflux-data --listen 127.0.0.1:19420 &
 
 # 3) 应用管道（发布期静态检查：语法/未知函数/未知变量/类型错误在此拦截）
-cli.exe pipeline apply -f demo.json --data-dir .moonflux-data
+moonflux.exe pipeline apply -f demo.json --data-dir .moonflux-data
 
 # 4) 生产与消费
-cli.exe produce --topic events --file in.txt --remote 127.0.0.1:19420
-cli.exe consume --topic events --remote 127.0.0.1:19420
+moonflux.exe produce --topic events --file in.txt --remote 127.0.0.1:19420
+moonflux.exe consume --topic events --remote 127.0.0.1:19420
 #  0	<ts>		hello
 #  1	<ts>		world
 ```
@@ -180,18 +180,18 @@ JSON
 ## 3. 最小集群：1 控制面 + 2 数据节点
 
 ```bash
-cli.exe sc  --listen 127.0.0.1:19451 --data-dir sc-data &
-cli.exe spu --id spu-a --listen 127.0.0.1:19452 --data-dir a-data --sc 127.0.0.1:19451 &
-cli.exe spu --id spu-b --listen 127.0.0.1:19453 --data-dir b-data --sc 127.0.0.1:19451 &
+moonflux.exe sc  --listen 127.0.0.1:19451 --data-dir sc-data &
+moonflux.exe spu --id spu-a --listen 127.0.0.1:19452 --data-dir a-data --sc 127.0.0.1:19451 &
+moonflux.exe spu --id spu-b --listen 127.0.0.1:19453 --data-dir b-data --sc 127.0.0.1:19451 &
 
 # 集群口径：管道与主题声明发给控制面，数据节点经心跳拉取
-cli.exe pipeline apply -f demo.json --remote 127.0.0.1:19451
-cli.exe topic create --name events --partitions 3 --replication-factor 2 --remote 127.0.0.1:19451
+moonflux.exe pipeline apply -f demo.json --remote 127.0.0.1:19451
+moonflux.exe topic create --name events --partitions 3 --replication-factor 2 --remote 127.0.0.1:19451
 
-cli.exe cluster status --remote 127.0.0.1:19451
+moonflux.exe cluster status --remote 127.0.0.1:19451
 # 逐分区：leader / replicas / hw / leo
-cli.exe cluster leader  --topic events --partition 0 --remote 127.0.0.1:19451
-cli.exe cluster offsets --topic events --partition 0 --remote 127.0.0.1:19452   # 问 leader
+moonflux.exe cluster leader  --topic events --partition 0 --remote 127.0.0.1:19451
+moonflux.exe cluster offsets --topic events --partition 0 --remote 127.0.0.1:19452   # 问 leader
 ```
 
 - **放置与选主都是控制面的决定**：节点只上报、只采纳；写入只认 leader，打错节点会得到带 leader 地址的结构化拒绝。**扩容**：新增数据节点只承接**新声明的分区**（新主题，或 `topic alter` 新增加的分区）；已存在分区的副本集合与 leader 不会因为节点加入而被重排（决策 222——否则哈希重算可能把 RF=1 的存量分区交给空的新节点当 leader，旧数据就不再被服务）。**节点退役（决策 229）**：`cluster retire --node ADDR [--wait|--status|--cancel] --remote SC` 会先把节点上的 leader 通过既有 drain 交权、再把它的每个 follower 槽用 learner 迁移搬到负载最低的合格在线 spu，搬空后标记 retired 并排除出新放置与再均衡目标；RF=1、仍有 leader 的离线节点或无可用替换节点会按名拒绝，`--cancel` 只撤回退役自己启动的迁移与 drain，完成后不可撤销。要把某个分区的 **follower** 换到新节点，用受控迁移（决策 224）：`cluster move-replica --topic T --partition P --from A --to B [--wait|--status|--cancel] --remote SC`。B 先作为 learner 从 leader 追平（不在投票副本集里，不计入 HW），SC 在 B 的 LEO 追上 leader 后才把 replicas 中的 A 换成 B；leader 与复制因子不变；若 `--from` 是 leader 会被拒绝（先用 `cluster drain` 把 leader 移走再迁移 follower）。`--wait` 轮询到完成（20 秒上限），`--status` 查看 pending/leader/replicas，`--cancel` 在切换前撤回。**批量再均衡（决策 226）**：`cluster rebalance --to ADDR [--topic T] [--wait|--status|--cancel] --remote SC` 对一个目标节点（必须已注册且在线）在所有（或指定 topic 的）可替换分区上批量启动 learner follower 迁移：target 不在副本集合、分区有 leader 且 RF≥2 才参与（RF=1 只有 leader 的分区跳过，leader 永不被换出）；leader 保持、HW 不回退，多个分区可并行。`--status` 报 target 的 pending 迁移数，`--cancel` 撤回所有以 target 为 learner 的迁移（投票集合未改，无需回滚），`--wait` 轮询到 pending=0（20 秒上限仅为等待；迁移本身在 SC tick 中继续，被中止的迁移看 SC 日志并用 `cluster status` 核对）。**受控 leader 移交（决策 232）**：`cluster move-leader --topic T [--partition P] --to ADDR [--wait|--status|--cancel] --remote SC` 把一个分区的 leader 换到指定的已追平副本（分区缺省 0）：旧 leader 先被视图隐藏、两次心跳证明已退位后 SC 才提名 target，target 确认后完成；副本集合不变、不搬数据、无 leader epoch。`--status` 看 active/leader/target，`--wait` 轮询到完成并要求最终 leader 是 target（20 秒上限）；`--cancel` 只在提名前可用。target 必须是该分区的在线副本且按 LRS 已追平；当前 leader、未注册节点、非副本、draining/retiring/retired 节点会被拒绝；有副本迁移或 leader move 进行中的分区不能被另一个操作跨入。它只做手动逐分区移交，不承诺零停机（旧 leader 退位到 target 当选之间 leader 视图为空）；自动按 leader 数均衡由决策 233 的 `cluster rebalance --leaders [--topic T] [--max-moves N] [--dry-run] [--wait|--status|--cancel] --remote SC` 提供（规划 leader 负载差额 ≥2 的迁移，只在现有副本间移动 leader，`--dry-run` 只打印计划，`--cancel` 只在没有提名在途时撤回 leader-balance 拥有的自动 move，手动 move-leader 不受影响；`--leaders` 与 `--auto`/`--to` 互斥，`--max-moves` 缺省 8、上限 1024；仍不搬副本/数据，不自动扩缩容，也不承诺零停机）；也可用 `sc --auto-leader-balance-ms N [--auto-leader-balance-max-moves M]`（决策 239，opt-in，缺省关闭；活跃 SC 每 N ms 运行同一 leader 均衡规划，每轮最多 M 个、缺省 8，standby 不运行）。
@@ -202,10 +202,10 @@ cli.exe cluster offsets --topic events --partition 0 --remote 127.0.0.1:19452   
 
 ```bash
 # 每分区一行：谁领导、谁持有、走到哪了（集群与单机 serve 同一命令）
-cli.exe partition list --topic events --remote 127.0.0.1:19451
+moonflux.exe partition list --topic events --remote 127.0.0.1:19451
 
 # 节点与其承载（集群）：注册表 + 逐分区放置视图组合出的承载计数
-cli.exe cluster spu list --remote 127.0.0.1:19451
+moonflux.exe cluster spu list --remote 127.0.0.1:19451
 ```
 
 - `partition list` 是**组合不是第二个权威**：每个分区的 hw/leo 就是该分区 leader 对
@@ -215,11 +215,11 @@ cli.exe cluster spu list --remote 127.0.0.1:19451
 
 ```bash
 # 命名连接档案：不再每次裸传 --remote
-cli.exe profile add local --remote 127.0.0.1:19451   # 首个档案自动成为 current
-cli.exe partition list --topic events                # 无 --remote 时用 current profile
-cli.exe profile list                                 # current 带 * 标记
-cli.exe profile use other                            # 切换
-cli.exe profile remove local                         # 移除
+moonflux.exe profile add local --remote 127.0.0.1:19451   # 首个档案自动成为 current
+moonflux.exe partition list --topic events                # 无 --remote 时用 current profile
+moonflux.exe profile list                                 # current 带 * 标记
+moonflux.exe profile use other                            # 切换
+moonflux.exe profile remove local                         # 移除
 ```
 
 - 解析顺序：**显式 `--remote` 优先 → current profile → 报错**（错误文本会说明三条路）。
@@ -236,11 +236,11 @@ cli.exe profile remove local                         # 移除
 
 ```bash
 # 只读查看：该节点是否在排空，还有几个分区由它领导、几个提名未确认
-cli.exe cluster drain --node 127.0.0.1:19453 --status --remote 127.0.0.1:19451
+moonflux.exe cluster drain --node 127.0.0.1:19453 --status --remote 127.0.0.1:19451
 # 把自己的领导权交给已追上的副本，并等到 led=0 pending=0（Root 凭据）
-cli.exe cluster drain --node 127.0.0.1:19453 --wait --remote 127.0.0.1:19451
+moonflux.exe cluster drain --node 127.0.0.1:19453 --wait --remote 127.0.0.1:19451
 # 此时再停止/升级这个数据节点；升级完成后把它放回候选集合
-cli.exe cluster drain --node 127.0.0.1:19453 --cancel --remote 127.0.0.1:19451
+moonflux.exe cluster drain --node 127.0.0.1:19453 --cancel --remote 127.0.0.1:19451
 ```
 
 - `--node` 是数据节点的监听地址（`cluster nodes` 里 `spu` 行的地址列）。命令是 **Root-only**
@@ -268,12 +268,12 @@ cli.exe cluster drain --node 127.0.0.1:19453 --cancel --remote 127.0.0.1:19451
 
 ```bash
 # 两个成员组队消费 3 个分区（range 分配，世代围栏）
-cli.exe consume --topic events --remote 127.0.0.1:19451 --group g1 --member m1 --follow --commit-ms 500
-cli.exe consume --topic events --remote 127.0.0.1:19451 --group g1 --member m2 --follow --commit-ms 500
+moonflux.exe consume --topic events --remote 127.0.0.1:19451 --group g1 --member m1 --follow --commit-ms 500
+moonflux.exe consume --topic events --remote 127.0.0.1:19451 --group g1 --member m2 --follow --commit-ms 500
 
-cli.exe group list     --remote 127.0.0.1:19451
-cli.exe group describe --name g1 --remote 127.0.0.1:19451      # 滞后为观测值
-cli.exe group commit   --group g1 --member m1 --topic events --partition 0 \
+moonflux.exe group list     --remote 127.0.0.1:19451
+moonflux.exe group describe --name g1 --remote 127.0.0.1:19451      # 滞后为观测值
+moonflux.exe group commit   --group g1 --member m1 --topic events --partition 0 \
                        --offset 7 --remote 127.0.0.1:19451      # 与成员同一围栏，无特权路径
 ```
 
@@ -298,11 +298,11 @@ cat > fns.json <<'EOF'
 {"name":"text-fns","functions":[{"name":"shout","params":["x"],"body":"upper(x) + \"!\""}]}
 EOF
 # 本地口径：资产直接落进这个 data dir 的元数据（不需要先起服务）
-cli.exe function-set create --file fns.json --data-dir .moonflux-data
-cli.exe function-set list   --data-dir .moonflux-data
+moonflux.exe function-set create --file fns.json --data-dir .moonflux-data
+moonflux.exe function-set list   --data-dir .moonflux-data
 # 远端口径：请一个正在运行的节点安装（两者互斥，同时给会按名拒绝）
-cli.exe function-set create --file fns.json --remote 127.0.0.1:19451
-cli.exe function-set list   --remote 127.0.0.1:19451
+moonflux.exe function-set create --file fns.json --remote 127.0.0.1:19451
+moonflux.exe function-set list   --remote 127.0.0.1:19451
 ```
 
 - **两个宿主，同一份话**：本地路径直接复用节点侧的 handler，所以 `--data-dir` 的应答与服务器会发的字节相同；`--remote` 与 `--data-dir` 同时给按名拒绝（那是两句不同的话，P30/T107、决策 56）。
@@ -356,8 +356,8 @@ cli.exe function-set list   --remote 127.0.0.1:19451
 **wasm 算子**（沙箱，guest 无 IO/时钟）：
 
 ```bash
-cli.exe operator verify  --file operator.wasm        # ABI/导入段/空批耗时检查
-cli.exe operator describe --file operator.wasm       # 预算 tier 与墙钟观测（report-only）
+moonflux.exe operator verify  --file operator.wasm        # ABI/导入段/空批耗时检查
+moonflux.exe operator describe --file operator.wasm       # 预算 tier 与墙钟观测（report-only）
 # spec: {"operator": "operator.wasm", "config": {...}}   config 原样透传，宿主不解释语义
 ```
 
@@ -394,11 +394,11 @@ cli.exe operator describe --file operator.wasm       # 预算 tier 与墙钟观�
 
 ```bash
 # 服务端（serve/spu/sc 通用）：证书开 TLS；加 CA + require-client 即双向
-cli.exe serve --listen 127.0.0.1:19420 --data-dir d \
+moonflux.exe serve --listen 127.0.0.1:19420 --data-dir d \
   --tls-cert sc.pem --tls-key sc.key --tls-ca ca.pem --tls-require-client
 
 # 客户端：给了 CA 就是 TLS，且强制校验（VERIFY_PEER + 主机名钉住）
-cli.exe topic list --remote 127.0.0.1:19420 --token root-token-123456 \
+moonflux.exe topic list --remote 127.0.0.1:19420 --token root-token-123456 \
   --tls-ca ca.pem --tls-cert client.pem --tls-key client.key
 ```
 
@@ -412,9 +412,9 @@ cli.exe topic list --remote 127.0.0.1:19420 --token root-token-123456 \
 ## 7. 存储运维
 
 ```bash
-cli.exe cluster segments --topic events --remote 127.0.0.1:19452   # 段视图
-cli.exe cluster compact  --topic events --remote 127.0.0.1:19452   # 一次键控压实（每个副本各做一次）
-cli.exe produce --topic events --file events.txt --key-separator ':' --remote 127.0.0.1:19452
+moonflux.exe cluster segments --topic events --remote 127.0.0.1:19452   # 段视图
+moonflux.exe cluster compact  --topic events --remote 127.0.0.1:19452   # 一次键控压实（每个副本各做一次）
+moonflux.exe produce --topic events --file events.txt --key-separator ':' --remote 127.0.0.1:19452
 ```
 
 | 环境变量 | 作用 | 缺省 |
@@ -498,8 +498,8 @@ cli.exe produce --topic events --file events.txt --key-separator ':' --remote 12
 ### 7.2 控制面备份、恢复与运维边界
 
 ```bash
-cli.exe cluster metadata backup  --data-dir sc-data --out metadata-snapshot.json
-cli.exe cluster metadata restore --data-dir sc-new  --in metadata-snapshot.json   # 空目录；生成新 revision
+moonflux.exe cluster metadata backup  --data-dir sc-data --out metadata-snapshot.json
+moonflux.exe cluster metadata restore --data-dir sc-new  --in metadata-snapshot.json   # 空目录；生成新 revision
 ```
 
 - 快照带 `kind` 与 CRC-32C，篡改/损坏按名拒绝；恢复到空目录是 `revision = max(本地, 快照)+1`，不回退（旧快照覆盖本地需显式 `--force`）。
@@ -510,7 +510,7 @@ cli.exe cluster metadata restore --data-dir sc-new  --in metadata-snapshot.json 
 ## 8. Web 编辑器
 
 ```bash
-cli.exe serve --data-dir d --listen 127.0.0.1:19420 --ws
+moonflux.exe serve --data-dir d --listen 127.0.0.1:19420 --ws
 # 浏览器打开 http://127.0.0.1:<port>/ —— 与 CLI 同端口、同一协议（WS 升级）
 ```
 
@@ -579,10 +579,10 @@ spec（两个表达式阶段：先归一化，再富化）：
 ```bash
 # 在放 access.log 的目录里执行：spec 里的 source.path 与算子 module 一样，
 # 都是**进程工作目录**相对路径
-cli.exe serve --data-dir d --listen 127.0.0.1:19520 &      # 函数集是节点本地资产，先起服务
-cli.exe function-set create --file weblog.json --remote 127.0.0.1:19520
-cli.exe pipeline apply -f weblog-spec.json --data-dir d
-cli.exe pipeline run --data-dir d
+moonflux.exe serve --data-dir d --listen 127.0.0.1:19520 &      # 函数集是节点本地资产，先起服务
+moonflux.exe function-set create --file weblog.json --remote 127.0.0.1:19520
+moonflux.exe pipeline apply -f weblog-spec.json --data-dir d
+moonflux.exe pipeline run --data-dir d
 ```
 
 ```
@@ -622,10 +622,10 @@ INFO ok api | DELETE /api/orders/7 took 95ms
 失败是 **fail-closed** 且**半批不落地**。把 `operator-fixture` 配成拒绝模式（`{"mode":"refuse"}`），先生产再消费：
 
 ```
-$ cli.exe produce --topic guard --file access.log --remote 127.0.0.1:19521
+$ moonflux.exe produce --topic guard --file access.log --remote 127.0.0.1:19521
 produced 5 records to topic guard[0] at offsets 0..5
 
-$ cli.exe consume --topic guard --remote 127.0.0.1:19521
+$ moonflux.exe consume --topic guard --remote 127.0.0.1:19521
 （stdout 为空）
 $ echo $?
 error: fetch: Server(code=5, transform: wasm: GuestTrap(operator fixture-refuse: fixture refused this batch on purpose))
@@ -639,22 +639,22 @@ error: fetch: Server(code=5, transform: wasm: GuestTrap(operator fixture-refuse:
 
 ```bash
 # 3 分区 RF=1 的 orders，两个节点分摊 leader
-cli.exe sc  --listen 127.0.0.1:19601 --data-dir sc-data &
-cli.exe spu --id spu-a --listen 127.0.0.1:19602 --data-dir a-data --sc 127.0.0.1:19601 &
-cli.exe spu --id spu-b --listen 127.0.0.1:19603 --data-dir b-data --sc 127.0.0.1:19601 &
-cli.exe topic create --name orders --partitions 3 --replication-factor 1 --remote 127.0.0.1:19601
+moonflux.exe sc  --listen 127.0.0.1:19601 --data-dir sc-data &
+moonflux.exe spu --id spu-a --listen 127.0.0.1:19602 --data-dir a-data --sc 127.0.0.1:19601 &
+moonflux.exe spu --id spu-b --listen 127.0.0.1:19603 --data-dir b-data --sc 127.0.0.1:19601 &
+moonflux.exe topic create --name orders --partitions 3 --replication-factor 1 --remote 127.0.0.1:19601
 
 # 写入方按分片寻址（先问 leader，再写它）
-L=$(cli.exe cluster leader --topic orders --partition 0 --remote 127.0.0.1:19601)
-cli.exe produce --topic orders --partition 0 --file p0.txt --remote "$L"
+L=$(moonflux.exe cluster leader --topic orders --partition 0 --remote 127.0.0.1:19601)
+moonflux.exe produce --topic orders --partition 0 --file p0.txt --remote "$L"
 ```
 
 两个成员加入同一个组（各自一个终端，`--follow` 会持续心跳与按间隔提交）：
 
 ```bash
-cli.exe consume --topic orders --group billing --member m1 --remote 127.0.0.1:19601 --follow --commit-ms 300
-cli.exe consume --topic orders --group billing --member m2 --remote 127.0.0.1:19601 --follow --commit-ms 300
-cli.exe group describe --name billing --remote 127.0.0.1:19601
+moonflux.exe consume --topic orders --group billing --member m1 --remote 127.0.0.1:19601 --follow --commit-ms 300
+moonflux.exe consume --topic orders --group billing --member m2 --remote 127.0.0.1:19601 --follow --commit-ms 300
+moonflux.exe group describe --name billing --remote 127.0.0.1:19601
 ```
 
 ```
@@ -699,12 +699,12 @@ group billing	epoch=4
 水位塌陷时两种读的差别正好演示语义：
 
 ```bash
-cli.exe consume --topic metrics --partition 0 --remote 127.0.0.1:19704              # 未提交读（默认，≤ LEO）
+moonflux.exe consume --topic metrics --partition 0 --remote 127.0.0.1:19704              # 未提交读（默认，≤ LEO）
 0	1789709606505		p0-m1
 1	1789709606505		p0-m2
 2	1789709606505		p0-m3
 
-cli.exe consume --topic metrics --partition 0 --committed --remote 127.0.0.1:19704  # 提交读（≤ HW）
+moonflux.exe consume --topic metrics --partition 0 --committed --remote 127.0.0.1:19704  # 提交读（≤ HW）
 （没有输出——HW 是 0）
 ```
 
@@ -732,17 +732,17 @@ replicating metrics[0] from 127.0.0.1:19704; caught up to 3
 
 ```bash
 # 服务端：证书开 TLS，配 --tls-require-client 即双向（节点之间也走同一套）
-cli.exe sc  --listen 127.0.0.1:19801 --data-dir sc-data   --tls-cert sc.pem --tls-key sc.key --tls-ca ca.pem --tls-require-client &
-cli.exe spu --id spu-a --listen 127.0.0.1:19802 --data-dir a-data --sc 127.0.0.1:19801   --token spu-a-node-token   --tls-cert spu-a.pem --tls-key spu-a.key --tls-ca ca.pem --tls-require-client &
+moonflux.exe sc  --listen 127.0.0.1:19801 --data-dir sc-data   --tls-cert sc.pem --tls-key sc.key --tls-ca ca.pem --tls-require-client &
+moonflux.exe spu --id spu-a --listen 127.0.0.1:19802 --data-dir a-data --sc 127.0.0.1:19801   --token spu-a-node-token   --tls-cert spu-a.pem --tls-key spu-a.key --tls-ca ca.pem --tls-require-client &
 
 # 管理员：root 凭据 + 客户端证书
-cli.exe topic create --name events --partitions 3 --replication-factor 1   --remote 127.0.0.1:19801 --token root-token-123456   --tls-ca ca.pem --tls-cert admin.pem --tls-key admin.key
+moonflux.exe topic create --name events --partitions 3 --replication-factor 1   --remote 127.0.0.1:19801 --token root-token-123456   --tls-ca ca.pem --tls-cert admin.pem --tls-key admin.key
 
 # 应用：只能写数据面
-cli.exe produce --topic events --file in.txt --remote 127.0.0.1:19802   --token app-secret-123456 --tls-ca ca.pem --tls-cert app.pem --tls-key app.key
+moonflux.exe produce --topic events --file in.txt --remote 127.0.0.1:19802   --token app-secret-123456 --tls-ca ca.pem --tls-cert app.pem --tls-key app.key
 
 # 看板：只能读
-cli.exe consume --topic events --remote 127.0.0.1:19802   --token dash-secret-1234 --tls-ca ca.pem --tls-cert dash.pem --tls-key dash.key
+moonflux.exe consume --topic events --remote 127.0.0.1:19802   --token dash-secret-1234 --tls-ca ca.pem --tls-cert dash.pem --tls-key dash.key
 ```
 
 每个身份的**越权会被结构化拒绝**（`code 10`），改不了数据面语义：
@@ -795,7 +795,7 @@ cli.exe consume --topic events --remote 127.0.0.1:19802   --token dash-secret-12
 | 键语义与键控压实 | `scripts/e2e-p14-compaction.sh` |
 | 大载荷（分批生产 / 有界窗口 / 有界复制 / 超限拒绝） | `scripts/e2e-p15-bulk.sh` |
 | 日志句柄复用（一次打开 / 淘汰安全 / 变更一致 / 复制不误判） | `scripts/e2e-p16-logcache.sh` |
-| 基准（吞吐/延迟报告；门禁只断言结构） | `scripts/e2e-p17-bench.sh`；日常跑 `cli.exe benchmark produce\|consume\|latency` |
+| 基准（吞吐/延迟报告；门禁只断言结构） | `scripts/e2e-p17-bench.sh`；日常跑 `moonflux.exe benchmark produce\|consume\|latency` |
 | 连接器：file/stdin/http | `scripts/e2e-p1-connectors.sh` |
 | MQTT 订阅源 / 发布汇（含最小测试 broker） | `scripts/e2e-p19-mqtt.sh` · `scripts/mqtt_test_broker.py` |
 | Kafka 消费源 / 生产汇（含最小测试 broker） | `scripts/e2e-p20-kafka.sh` · `scripts/kafka_test_broker.py` |

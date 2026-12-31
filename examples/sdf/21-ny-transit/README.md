@@ -5,7 +5,7 @@
 `trips_tbl`，用 SQL 算出**每个载客区的平均小费**，写进 `pu-tips` 供可视化上色。
 
 ```bash
-EXE=_build/native/debug/build/apps/cli/cli.exe
+EXE=_build/native/debug/build/apps/moonflux/moonflux.exe
 O=examples/sdf/21-ny-transit
 $EXE pipeline run --data-dir "$(mktemp -d)" --spec $O/spec-pu-tips.json
 # {"key":"ZoneA@1710432750000","avg_tip":3,"trips":1}
