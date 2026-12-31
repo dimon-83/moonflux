@@ -30,6 +30,10 @@ pub(all) struct NativeOperator {
   /// True when the operator reads/writes keyed state. A stateful native
   /// node requires a state topic exactly like a wasm stateful node.
   has_state : Bool
+  /// True when the operator understands the host-injected reserved
+  /// watermark/finish control record (the wasm side declares this by
+  /// exporting mf_op_watermark_abi_version).
+  has_watermark : Bool
   process : (Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[
     (Array[@operator.StateEntry], Array[@protocol.Record]),
     String,
@@ -43,6 +47,7 @@ pub(all) struct NativeOperator {
 /// coverage is pinned by the match in `native_operator_create`.
 fn native_operator_versions() -> Array[(String, String)] {
   [
+    ("std.aggregate", "1.0.0"),
     ("std.counter", "1.0.0"),
     ("std.dedupe", "1.0.0"),
     ("std.filter", "1.0.0"),
@@ -97,7 +102,13 @@ fn stateless_operator(
       Err(e) => Err(e)
     }
   }
-  NativeOperator::{ id, version, has_state: false, process: wrapped, }
+  NativeOperator::{
+    id,
+    version,
+    has_state: false,
+    has_watermark: false,
+    process: wrapped,
+  }
 }
 
 ///|
@@ -171,6 +182,31 @@ pub fn native_operator_create(
         }
         Err(e) => Err(e)
       }
+    "std.aggregate" => {
+      // Empty config is accepted at construction and refused by the process
+      // ("aggregate is not configured"), the same init contract as wasm.
+      let bare = match @sdk.parse_config(@utf8.encode(config)) {
+        Ok(raw) => raw.length() == 0
+        Err(e) => return Err("config: \{e}")
+      }
+      let aggregate_config = if bare {
+        @agg_logic.aggregate_default_config()
+      } else {
+        match @agg_logic.aggregate_parse_config(@utf8.encode(config)) {
+          Ok(cfg) => cfg
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(NativeOperator::{
+        id,
+        version,
+        has_state: true,
+        has_watermark: true,
+        process: fn(state_in, records) {
+          @agg_logic.aggregate_process(aggregate_config, state_in, records)
+        },
+      })
+    }
     "std.dedupe" => {
       match @logic.require_empty_config(cfg, "dedupe") {
         Err(e) => return Err(e)
@@ -180,6 +216,7 @@ pub fn native_operator_create(
         id,
         version,
         has_state: true,
+        has_watermark: false,
         process: @logic.dedupe_process,
       })
     }
@@ -192,6 +229,7 @@ pub fn native_operator_create(
         id,
         version,
         has_state: true,
+        has_watermark: false,
         process: @logic.counter_process,
       })
     }
@@ -215,6 +253,7 @@ pub fn native_operator_create(
         id,
         version,
         has_state: true,
+        has_watermark: false,
         process: fn(state_in, records) {
           @logic.threshold_process(threshold_config, state_in, records)
         },

@@ -5,6 +5,7 @@
 // wrapper. Config parsing, run-state encoding, alert JSON and the batch
 // decision all live here; no ABI, no globals, no IO.
 //
+
 ///|
 pub struct ThresholdConfig {
   mut value_field : String

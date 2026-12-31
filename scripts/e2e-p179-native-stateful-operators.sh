@@ -225,4 +225,60 @@ state_of "$WORK/dth-w" > "$WORK/th-w.state"
 diff -u "$WORK/th-w.state" "$WORK/th-b.state" || fail "8: builtin threshold-run state differs from wasm"
 pass "8. builtin and wasm threshold-run emit identical FIRING/RESOLVED alerts and state"
 
+# ---- 9. aggregate parity (tumbling windows, extended functions) ---------
+AGG_WASM="$(op_wasm operator-aggregate)"
+AGG_VEC="$ROOT/scripts/testdata/native-aggregate-vectors.jsonl"
+AGG_CFG='{"time_field":"ts","time_format":"epoch_ms","window_ms":5000,"late":"reject","aggregates":[{"op":"count","as":"count"},{"op":"avg","field":"temperature","as":"avg_temp"},{"op":"max","field":"humidity","as":"max_hum"},{"op":"var","field":"temperature","as":"var_temp"},{"op":"percentile","field":"temperature","p":95,"as":"p95"}]}'
+# aggregate_spec <out> <source> <runtime builtin|wasm> <watermark-json-or-empty>
+aggregate_spec() {
+  local out="$1" src="$2" runtime="$3" wm="$4"
+  local kf agg wm_part=""
+  if [ "$runtime" = "builtin" ]; then
+    kf='{"type":"builtin","operator":"std.keyfield@1.0.0","config":{"field":"point"}}'
+    agg="{ \"type\": \"builtin\", \"operator\": \"std.aggregate@1.0.0\", \"config\": $AGG_CFG }"
+  else
+    kf="{ \"type\": \"wasm\", \"module\": \"$KEY_WASM\", \"config\": {\"field\":\"point\"} }"
+    agg="{ \"type\": \"wasm\", \"module\": \"$AGG_WASM\", \"config\": $AGG_CFG }"
+  fi
+  if [ -n "$wm" ]; then wm_part=", \"watermark\": $wm"; fi
+  cat > "$out" <<SPEC
+{
+  "apiVersion": "moonflux.io/v1alpha1",
+  "kind": "Pipeline",
+  "metadata": { "name": "aggregate-parity" },
+  "spec": {
+    "source": { "type": "file", "path": "$src" },
+    "transforms": [ $kf, $agg ],
+    "topic": { "name": "native-aggregate-in" },
+    "state": { "topic": "st" },
+    "sink": { "type": "stdout" }$wm_part
+  }
+}
+SPEC
+}
+aggregate_spec "$WORK/agg-b.json" "$AGG_VEC" builtin ""
+aggregate_spec "$WORK/agg-w.json" "$AGG_VEC" wasm ""
+run_spec "$WORK/agg-b.json" "$WORK/dag-b" "$WORK/agg-b.out" || { cat "$WORK/agg-b.out.err"; fail "9: builtin aggregate failed"; }
+run_spec "$WORK/agg-w.json" "$WORK/dag-w" "$WORK/agg-w.out" || { cat "$WORK/agg-w.out.err"; fail "9: wasm aggregate failed"; }
+[ "$(wc -l < "$WORK/agg-b.out" | tr -d ' ')" = "2" ] || fail "9: aggregate should emit two closed windows"
+diff -u "$WORK/agg-w.out" "$WORK/agg-b.out" || fail "9: builtin aggregate output differs from wasm"
+state_of "$WORK/dag-b" > "$WORK/agg-b.state"
+state_of "$WORK/dag-w" > "$WORK/agg-w.state"
+diff -u "$WORK/agg-w.state" "$WORK/agg-b.state" || fail "9: builtin aggregate state differs from wasm"
+pass "9. builtin and wasm aggregate emit identical windows and state (count/avg/max/var/percentile)"
+
+# ---- 10. native aggregate closes on the host watermark/EOF -----------------
+aggregate_spec "$WORK/agg-b-eof.json" "$AGG_VEC" builtin '{"eof_flush":true}'
+aggregate_spec "$WORK/agg-w-eof.json" "$AGG_VEC" wasm '{"eof_flush":true}'
+run_spec "$WORK/agg-b-eof.json" "$WORK/dag-b-eof" "$WORK/agg-b-eof.out" \
+  || { cat "$WORK/agg-b-eof.out.err"; fail "10: builtin aggregate EOF failed"; }
+run_spec "$WORK/agg-w-eof.json" "$WORK/dag-w-eof" "$WORK/agg-w-eof.out" \
+  || { cat "$WORK/agg-w-eof.out.err"; fail "10: wasm aggregate EOF failed"; }
+[ "$(wc -l < "$WORK/agg-b-eof.out" | tr -d ' ')" = "3" ] || fail "10: eof_flush should close the trailing window and emit three"
+diff -u "$WORK/agg-w-eof.out" "$WORK/agg-b-eof.out" || fail "10: builtin aggregate EOF output differs from wasm"
+state_of "$WORK/dag-b-eof" > "$WORK/agg-b-eof.state"
+state_of "$WORK/dag-w-eof" > "$WORK/agg-w-eof.state"
+diff -u "$WORK/agg-w-eof.state" "$WORK/agg-b-eof.state" || fail "10: builtin aggregate EOF state differs from wasm"
+pass "10. native aggregate receives the host watermark/EOF control record and closes the trailing window like wasm"
+
 echo "E2E-P179-NATIVE-STATEFUL-OPERATORS: $PASS passed"

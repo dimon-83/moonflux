@@ -1,0 +1,45 @@
+// Generated file, DON'T EDIT IT
+package "dimon-83/moonflux/apps/operator-aggregate-logic"
+
+import {
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/protocol",
+}
+
+// Values
+pub fn aggregate_default_config() -> AggConfig
+
+pub fn aggregate_parse_config(Bytes) -> Result[AggConfig, String]
+
+pub fn aggregate_process(AggConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
+
+// Errors
+
+// Types and methods
+pub struct AggConfig {
+  mut window : String
+  mut time_field : String
+  mut time_format : String
+  mut window_ms : Int64
+  mut hop_ms : Int64
+  mut gap_ms : Int64
+  mut max_ms : Int64
+  mut count_size : Int64
+  mut count_interval : Int64
+  mut late : String
+  mut aggregates : Array[AggSpec]
+  mut fields : Array[String]
+  mut collect_mask : Array[Bool]
+}
+
+pub struct AggSpec {
+  op : String
+  field : String
+  alias : String
+  field_idx : Int32
+  p : Int64
+}
+
+// Type aliases
+
+// Traits

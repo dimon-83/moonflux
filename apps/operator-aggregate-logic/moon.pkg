@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// apps/operator-aggregate-logic: the pure logic of std.aggregate, shared
+// by its wasm ABI wrapper and the compiled-in native wrapper. It is a
+// separate package from apps/operator-logic because the aggregate's
+// window/state vocabulary (Row, Stats, Win, KeyState, ...) is large and
+// its own domain; sharing is per operator family, not one global bucket.
+
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "dimon-83/moonflux/core/protocol",
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/apps/operator-sdk" @sdk,
+}

@@ -25,7 +25,7 @@
 
 ## 2. 规则 → 算子编译
 
-编译是纯函数（`core/flow`），结果是确定的算子 `id@version` + config 列表；宿主再用 `apps/operator-*/operator.json` 生成的嵌入式 catalog 解析运行时：catalog 条目声明 `runtime` 为 `native`/`both` 且该 id@version 确实编译进二进制时，生成 `{"type":"builtin","operator":"id@version","config":...}`（不解析 wasm 路径）；其余条目解析到 wasm 并把模块路径记录进生成的运行时任务。目前 `std.keyfield` 与 `std.threshold-run` 已自动走 native（`consecutive` 规则不需要 wasm 产物），`std.aggregate` 仍是 wasm（决策 269–271）。显式写 `type:"wasm"` 的 PipelineSpec 路径不变。
+编译是纯函数（`core/flow`），结果是确定的算子 `id@version` + config 列表；宿主再用 `apps/operator-*/operator.json` 生成的嵌入式 catalog 解析运行时：catalog 条目声明 `runtime` 为 `native`/`both` 且该 id@version 确实编译进二进制时，生成 `{"type":"builtin","operator":"id@version","config":...}`（不解析 wasm 路径）；其余条目解析到 wasm 并把模块路径记录进生成的运行时任务。目前 `std.keyfield`、`std.threshold-run` 与 `std.aggregate` 都已自动走 native：`consecutive` 与 `aggregate` 两种规则都不需要 wasm 产物（决策 269–272）。显式写 `type:"wasm"` 的 PipelineSpec 路径不变。
 
 | rule `kind` | 编译结果（M1） |
 | :--- | :--- |

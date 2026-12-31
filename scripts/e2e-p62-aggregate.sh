@@ -145,8 +145,8 @@ pass "4. row older than the active window refused by name (late=reject); no wind
 
 # ---- 5. catalog/operator surface ----
 "$EXE" operator list > "$WORK/oplist.txt" 2>&1 || fail "5: operator list failed"
-grep -q "operator-aggregate	ok	std.aggregate@1.0.0	stateful" "$WORK/oplist.txt" ||
+grep -q "operator-aggregate	builtin	std.aggregate@1.0.0	stateful	builtin" "$WORK/oplist.txt" ||
   { cat "$WORK/oplist.txt" >&2; fail "5: std.aggregate missing from operator list/catalog"; }
-pass "5. operator list resolves std.aggregate@1.0.0 through the embedded catalog"
+pass "5. operator list resolves std.aggregate@1.0.0 as a builtin"
 
 echo "E2E-P62-AGGREGATE: $PASS passed"

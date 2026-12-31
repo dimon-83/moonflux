@@ -1,0 +1,7 @@
+{"point":"demo","temperature":30,"humidity":80,"ts":0}
+{"point":"demo","temperature":32,"humidity":90,"ts":1000}
+{"point":"demo","temperature":34,"humidity":70,"ts":2000}
+{"point":"demo","temperature":20,"humidity":60,"ts":5000}
+{"point":"demo","temperature":22,"humidity":65,"ts":6000}
+{"point":"demo","temperature":24,"humidity":70,"ts":7000}
+{"point":"demo","temperature":10,"humidity":10,"ts":10000}

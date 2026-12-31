@@ -638,6 +638,41 @@ fn apply_nodes_watermark(
               Err(e) => return Err("builtin \{op.id}: \{e}")
             }
           }
+          // Watermark-capable native operators receive the same reserved
+          // control record the wasm host injects (aggregate closes windows
+          // on it). The record is host-created; the process handles it
+          // inside the operator's own state transaction.
+          if op.has_watermark && (watermark is Some(_) || finish_windows) {
+            let wm_text = if finish_windows {
+              "{\"finish\":true}"
+            } else {
+              match watermark {
+                Some(ts) => "{\"watermark\":" + ts.to_string() + "}"
+                None => ""
+              }
+            }
+            if wm_text.length() > 0 {
+              let wm_rec = @protocol.Record::{
+                timestamp: 0L,
+                key: @utf8.encode(@operator.WATERMARK_KEY),
+                value: @utf8.encode(wm_text),
+                headers: [],
+              }
+              match (op.process)(ctx.watermark_entries_scoped(ns), [wm_rec]) {
+                Ok((updates, out)) => {
+                  let entries = match ctx.stage_scoped(updates, ns) {
+                    Ok(entries) => entries
+                    Err(e) => return Err(e)
+                  }
+                  for e in entries {
+                    staged.push(e)
+                  }
+                  collected = collected + out
+                }
+                Err(e) => return Err("builtin \{op.id}: \{e}")
+              }
+            }
+          }
           current = collected
         } else {
           let mut collected : Array[@protocol.Record] = []
