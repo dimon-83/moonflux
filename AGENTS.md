@@ -185,12 +185,12 @@
 - **QoS/TLS 边界写进文档，不写 TODO**：MQTT 支持 `mqtts://`（显式 CA，校验链与主机名；无系统 CA）、QoS 0/1、will 与 retain；订阅 QoS 1 时入站 PUBLISH 先 PUBACK，出站 QoS 1 用 packet id 并等待 PUBACK。clean session=1，无持久会话/离线队列；源在 pipeline 提交前 PUBACK，崩溃窗口可丢、整体至少一次且重试可重复。QoS 2、MQTT 5、mTLS 仍未做。URL 内嵌凭据会随 spec 落入 `topology.json`——受信网络或 broker 侧 ACL，别把 URL 当保险箱。
 - **门禁的对端是独立实现**：MQTT 门禁用 `scripts/mqtt_test_broker.py`（标准库、按规范说话，支持 QoS 1 推送、TLS 与强制断线）断言**线上字节**（CONNECT 形状/will、SUBSCRIBE topic/QoS、PUBLISH 的 QoS/retain/packet id、PUBACK）——同 `mfs_probe.py` 的精神：断言属于服务端视角，不属于客户端的意愿。
 
-**P20 对接生态纪律（做任何"与外部系统说别人的协议"的客户端前先读；决策依据见 README 决策 44）**
+**P20 对接生态纪律（做任何"与外部系统说别人的协议"的客户端前先读；决策依据见 README 决策 44、255）**
 
 - **对接对象不是对标参考**（AGENTS §7）：Kafka 只在协议客户端这一侧存在——moonflux 自身语义（至少一次、无 leader epoch、默认未提交读）**不被** Kafka 的默认假设改写。新增对接端点时照此定界，别把"大家都这样"带进来。
-- **版本锁定 + 连接期探针**：只用非 flexible 编码的固定版本集合；连上先发 ApiVersions 并断言区间，不兼容在**连接期按名报错**（`broker does not support Produce v3 (advertises v0..v2)`）——不要留到解析期变成看不懂的错位。
+- **版本锁定 + 连接期探针**：只用非 flexible 编码的固定版本集合；非 SASL 连接先发 ApiVersions 并断言区间，SASL 连接先做 SaslHandshake v0 + PLAIN 认证再发 ApiVersions。不兼容在**连接期按名报错**（`broker does not support Produce v3 (advertises v0..v2)`）——不要留到解析期变成看不懂的错位。
 - **两个实现都归你写时，必须有外部锚点**：客户端与门禁对端同源时，"两边自洽"可以冒充正确。锚点 = 规范定义 + 第三方实现（CRC-32C 用已知检验向量 `"123456789"→0xE3069283` 钉住；开发期用 kafka-python 解码**我们产出的字节**并留痕）。任何新协议客户端都要自带这类锚点。
-- **边界写成边界**：无压缩（**按 codec 名**拒绝，如 `compressed batches are not supported (codec gzip)`）、无消费组（偏移是进程内存，重启按 URL 的 `from` 重开）、无幂等/事务（producer_id = −1）、无 TLS/SASL、acks = 1、分区 0（URL 可指）。
+- **边界写成边界**：压缩只支持 gzip（其它 codec 按名拒绝，见 P25）；无消费组（偏移仍是进程内存，重启按 URL 的 `from` 重开）；无幂等/事务（producer_id = −1）；TLS 只通过 `kafkas://` 的显式 CA，SASL 只支持 PLAIN 且必须 TLS（无 SASL_PLAINTEXT/SCRAM/GSSAPI/OAUTHBEARER/mTLS）；acks 可配 0/1/all，默认 1；分区默认 0（URL 可指）；record headers 双向保留但不做过滤，null value 解成空 bytes。
 - **两个容易致命的格式点**：RecordBatch v2 的 **CRC 从 attributes（偏移 21）起覆盖**——baseOffset/batchLength 不在其内，broker 改写偏移正是靠这个（我们自己解析时也必须照此校验）；**请求与应答一样带 4 字节长度前缀**（少了它 broker 把 api_key 当长度读，表现为连接期挂住——门禁抓到过）。
 - **失败即丢会话**：sink/source 任何操作失败都关连接、清状态，下一轮重新解析元数据——"leader 动了就再问一次"，不做静默重连循环（与 P19 的连接器纪律同源）。
 ## 3. 目录与包结构（MoonBit 约定）

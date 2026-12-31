@@ -128,6 +128,58 @@ test "mqtt sources and sinks parse, and their urls are validated at apply time" 
 }
 
 ///|
+test "kafka URLs validate TLS, SASL and acks at apply time" {
+  let template = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in\"},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"kafka\",\"url\":\"URL\"}}}"
+  let good = template.replace(
+    old="URL",
+    new="kafkas://alice:secret@broker:9094/events?ca=/tmp/ca.pem&sasl=plain&acks=all",
+  )
+  match parse_spec(good) {
+    Ok(_) => ()
+    Err(errors) => abort("good kafka spec rejected: \{errors}")
+  }
+  assert_true(
+    parse_spec(
+      template.replace(
+        old="URL",
+        new="kafkas://broker/events?sasl=plain&acks=all",
+      ),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      template.replace(
+        old="URL",
+        new="kafka://alice:secret@broker/events?sasl=plain&acks=all",
+      ),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      template.replace(
+        old="URL",
+        new="kafkas://broker/events?ca=/tmp/ca.pem&sasl=plain",
+      ),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      template.replace(old="URL", new="kafka://broker/events?acks=sometimes"),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      template.replace(old="URL", new="kafka://alice:secret@broker/events"),
+    )
+    is Err(_),
+  )
+}
+
+///|
 test "mbel-record transform parses filter/project/unnest/key/functions" {
   let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":[{\"type\":\"mbel-record\",\"filter\":\"payload.ok == true\",\"project\":{\"id\":\"payload.id\"},\"unnest\":\"payload.items\",\"key\":\"payload.id\",\"functions\":\"fns\"}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
   match parse_spec(text) {

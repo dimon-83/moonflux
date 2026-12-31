@@ -18,17 +18,18 @@
 //
 //   ApiVersions v0 (key 18)   Metadata v1 (key 3)   ListOffsets v1 (key 2)
 //   Produce v3 (key 0)        Fetch v4 (key 1)
+//   SaslHandshake v0 (key 17) only when the URL asks for sasl=plain
 //
 // The client probes ApiVersions first and refuses a broker whose
 // supported range excludes our versions: a clear error at connect beats
 // a mis-parse at 3 a.m.
 //
-// Boundaries, written as boundaries rather than TODOs: no compression
-// (a compressed batch that arrives is a structured error naming the
-// codec), no consumer groups (direct partition assignment; the read
-// offset lives in this process), no idempotence/transactions
-// (producer_id = -1), no TLS/SASL, acks = 1, partition 0 unless the URL
-// says otherwise.
+// Boundaries, written as boundaries rather than TODOs: compression is
+// gzip only (other codecs are refused by name), no consumer groups (the
+// read offset lives in this process), no idempotence/transactions
+// (producer_id = -1), TLS only through `kafkas://` with an explicit CA,
+// SASL only PLAIN and only over TLS, acks 0/1/all (default 1), record
+// headers preserved, partition 0 unless the URL says otherwise.
 
 ///|
 /// Where a kafka source starts reading. `Earliest`/`Latest` resolve
@@ -41,9 +42,9 @@ pub(all) enum KafkaFrom {
 }
 
 ///|
-/// A parsed `kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>]`
-/// URL. The topic is the URL's path; the bootstrap address is host:port
-/// (default 9092).
+/// A parsed `kafka[s]://[user:pass@]host:port/topic` URL with partition/from/
+/// compression, TLS CA, SASL/PLAIN and acks options. The topic is the URL's
+/// path; the bootstrap address is host:port (default 9092 plain, 9093 TLS).
 #derive(Debug)
 pub(all) struct KafkaUrl {
   host : String
@@ -55,17 +56,28 @@ pub(all) struct KafkaUrl {
   /// container, the codec real brokers' producers use. Absent means
   /// uncompressed — the byte-identical default P20's gate pins.
   gzip : Bool
+  /// `kafkas://`: TLS with an explicit trust anchor (`?ca=`). There is no
+  /// implicit system store and no plaintext fallback.
+  tls : Bool
+  ca : String
+  /// `?sasl=plain`, with userinfo credentials (the only supported mechanism).
+  sasl : String?
+  user : String?
+  password : String?
+  /// Produce acks: 0 = fire and forget, 1 = leader (default), -1 = all ISR.
+  acks : Int32
 }
 
 ///|
 pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
-  if !url.has_prefix("kafka://") {
-    return Err("url must start with kafka:// (the P20 client speaks plain TCP)")
+  let (tls, skip) = if url.has_prefix("kafkas://") {
+    (true, 9)
+  } else if url.has_prefix("kafka://") {
+    (false, 8)
+  } else {
+    return Err("url must start with kafka:// or kafkas://")
   }
-  // "kafka://" is eight characters: the mqtt parser's seven is a
-  // different scheme, and copying it leaves a leading slash that makes
-  // the authority empty
-  let rest = url[8:url.length()].to_owned()
+  let rest = url[skip:url.length()].to_owned()
   let (authority_and_topic, query) = match rest.split_once("?") {
     Some((head, query)) => (head.to_owned(), query.to_owned())
     None => (rest, "")
@@ -79,7 +91,21 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
       "kafka url needs both an authority and a topic: kafka://host:port/topic",
     )
   }
-  let (host, port) = match authority.rev_split_once(":") {
+  let (userinfo, hostport) = match authority.split_once("@") {
+    Some((userinfo, hostport)) =>
+      (Some(userinfo.to_owned()), hostport.to_owned())
+    None => (None, authority)
+  }
+  let (user, password) = match userinfo {
+    Some(info) =>
+      match info.split_once(":") {
+        Some((user, password)) =>
+          (Some(user.to_owned()), Some(password.to_owned()))
+        None => (Some(info), None)
+      }
+    None => (None, None)
+  }
+  let (host, port) = match hostport.rev_split_once(":") {
     Some((host, port)) =>
       match (Ok(@string.parse_int(port.to_owned())) catch { e => Err(e) }) {
         Ok(port) =>
@@ -90,7 +116,7 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
           }
         Err(_) => return Err("bad port in kafka url")
       }
-    None => (authority, 9092)
+    None => (hostport, if tls { 9093 } else { 9092 })
   }
   if host.length() == 0 {
     return Err("kafka url needs a host")
@@ -98,6 +124,9 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
   let mut partition = 0
   let mut from = Earliest
   let mut gzip = false
+  let mut ca = ""
+  let mut sasl : String? = None
+  let mut acks = 1
   if query.length() > 0 {
     for pair in query.split("&") {
       let pair = pair.to_owned()
@@ -142,13 +171,76 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
                       )
                   }
               }
+            "ca" =>
+              if value.length() == 0 {
+                return Err("kafka ca must be non-empty")
+              } else {
+                ca = value.to_owned()
+              }
+            "sasl" =>
+              if value == "plain" {
+                sasl = Some("plain")
+              } else {
+                return Err(
+                  "unsupported kafka sasl mechanism '\{value}' (supported: plain)",
+                )
+              }
+            "acks" =>
+              match value.to_owned() {
+                "0" => acks = 0
+                "1" => acks = 1
+                "all" | "-1" => acks = -1
+                other =>
+                  return Err("kafka acks must be 0, 1, or all (got \{other})")
+              }
             other => return Err("unknown kafka url parameter: \{other}")
           }
         None => return Err("kafka url parameters look like key=value")
       }
     }
   }
-  Ok(KafkaUrl::{ host, port, topic, partition, from, gzip, })
+  if tls && ca.length() == 0 {
+    return Err(
+      "kafkas needs a trust anchor: add ?ca=<bundle> (no implicit system store)",
+    )
+  }
+  if !tls && ca.length() > 0 {
+    return Err("kafka ?ca= is only valid with kafkas://")
+  }
+  if sasl is Some(_) {
+    if !tls {
+      return Err(
+        "kafka SASL requires kafkas:// (TLS); SASL_PLAINTEXT would send credentials in the clear",
+      )
+    }
+    let has_user = match user {
+      Some(name) => name.length() > 0
+      None => false
+    }
+    let has_password = match password {
+      Some(secret) => secret.length() > 0
+      None => false
+    }
+    if !has_user || !has_password {
+      return Err("kafka ?sasl=plain needs user:password@ in the URL")
+    }
+  } else if user is Some(_) || password is Some(_) {
+    return Err("kafka url credentials require ?sasl=plain")
+  }
+  Ok(KafkaUrl::{
+    host,
+    port,
+    topic,
+    partition,
+    from,
+    gzip,
+    tls,
+    ca,
+    sasl,
+    user,
+    password,
+    acks,
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -400,7 +492,14 @@ fn build_batch(
     }
     write_zigzag_varint(body, record.value.length().to_int64())
     body.write_bytes(record.value)
-    write_zigzag_varint(body, 0L) // no headers
+    write_zigzag_varint(body, record.headers.length().to_int64())
+    for header in record.headers {
+      let (key, value) = header
+      write_zigzag_varint(body, key.length().to_int64())
+      body.write_bytes(key)
+      write_zigzag_varint(body, value.length().to_int64())
+      body.write_bytes(value)
+    }
     let record_bytes = body.to_bytes()
     write_zigzag_varint(records_bytes, record_bytes.length().to_int64())
     records_bytes.write_bytes(record_bytes)
@@ -613,21 +712,36 @@ fn parse_batches(
         Ok(v) => v
         Err(e) => return Err(e)
       }
+      if header_count < 0 ||
+        header_count > @protocol.MAX_HEADERS_PER_RECORD.to_int64() {
+        return Err("invalid header count \{header_count} in record")
+      }
+      let headers : Array[(Bytes, Bytes)] = []
       for _h in 0..<header_count.to_int() {
         let h_key_len = match read_zigzag_varint(records_reader) {
           Ok(v) => v
           Err(e) => return Err(e)
         }
-        if h_key_len > 0L {
-          let _ = records_reader.read_bytes(h_key_len.to_int())
+        if h_key_len < 0 {
+          return Err("null header key in record")
+        }
+        let h_key = match records_reader.read_bytes(h_key_len.to_int()) {
+          Ok(bytes) => bytes
+          Err(_) => return Err("truncated record header key")
         }
         let h_value_len = match read_zigzag_varint(records_reader) {
           Ok(v) => v
           Err(e) => return Err(e)
         }
-        if h_value_len > 0L {
-          let _ = records_reader.read_bytes(h_value_len.to_int())
+        let h_value = if h_value_len < 0 {
+          b""
+        } else {
+          match records_reader.read_bytes(h_value_len.to_int()) {
+            Ok(bytes) => bytes
+            Err(_) => return Err("truncated record header value")
+          }
         }
+        headers.push((h_key, h_value))
       }
       // the record's own length is authoritative: seek to its end
       // rather than trusting this field list — a parser that trusts
@@ -652,12 +766,305 @@ fn parse_batches(
           },
           key,
           value,
-          headers: [],
+          headers,
         },
       })
     }
   }
   Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Transport: plain TCP or a non-blocking TLS session
+
+///|
+priv enum KafkaTransport {
+  Plain(@net.TcpStream)
+  Tls(@net.TcpStream, @tls.TlsContext, @tls.TlsSession)
+}
+
+///|
+fn kafka_now_ms() -> Int64 {
+  @env.now().reinterpret_as_int64()
+}
+
+///|
+fn kafka_transport_close(transport : KafkaTransport) -> Unit {
+  match transport {
+    Plain(stream) => {
+      let _ = stream.close()
+    }
+    Tls(stream, context, session) => {
+      session.close()
+      let _ = stream.close()
+      context.free()
+    }
+  }
+}
+
+///|
+fn kafka_transport_send_all(
+  transport : KafkaTransport,
+  data : Bytes,
+  timeout_ms : Int32,
+) -> Result[Unit, String] {
+  match transport {
+    Plain(stream) => {
+      match stream.set_send_timeout_ms(timeout_ms) {
+        Ok(_) => ()
+        Err(e) => return Err("set send deadline: \{e}")
+      }
+      match stream.send_all(data) {
+        Ok(_) => Ok(())
+        Err(e) => Err("send: \{e}")
+      }
+    }
+    Tls(_, _, session) => {
+      let deadline = kafka_now_ms() + timeout_ms.to_int64()
+      let mut sent = 0
+      while sent < data.length() {
+        match session.write_some(data[sent:data.length()].to_owned()) {
+          Ok(Some(n)) =>
+            if n <= 0 {
+              return Err("TLS write made no progress")
+            } else {
+              sent += n
+            }
+          Ok(None) => {
+            let left = deadline - kafka_now_ms()
+            if left <= 0L {
+              return Err("TLS write timed out")
+            }
+            let wait = if left > 50L { 50 } else { left.to_int() }
+            let _ = @net.poll_fds([session.fd()], wait, true)
+          }
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+///|
+/// Reads exactly `n` bytes from the transport with a deadline. The caller
+/// decides what an empty fetch response means; a timeout here is an error.
+fn kafka_transport_recv_exact(
+  transport : KafkaTransport,
+  n : Int32,
+  timeout_ms : Int32,
+) -> Result[Bytes, String] {
+  let out = Buffer::Buffer()
+  match transport {
+    Plain(stream) => {
+      let chunk : FixedArray[Byte] = FixedArray::make(65536, b'\x00')
+      let mut need = n
+      match stream.set_recv_timeout_ms(timeout_ms) {
+        Ok(_) => ()
+        Err(e) => return Err("set read deadline: \{e}")
+      }
+      while need > 0 {
+        let want = if need > 65536 { 65536 } else { need }
+        match stream.recv(chunk, want) {
+          Ok(0) => return Err("broker closed mid-response")
+          Ok(got) => {
+            out.write_bytes(Bytes::from_fixedarray(chunk, len=got)[0:got])
+            need -= got
+          }
+          Err(e) => return Err("recv: \{e}")
+        }
+      }
+    }
+    Tls(_, _, session) => {
+      let deadline = kafka_now_ms() + timeout_ms.to_int64()
+      let chunk : FixedArray[Byte] = FixedArray::make(65536, b'\x00')
+      let mut need = n
+      while need > 0 {
+        let left = deadline - kafka_now_ms()
+        if left <= 0L && session.pending() == 0 {
+          return Err("recv: timed out")
+        }
+        let want = if need > 65536 { 65536 } else { need }
+        match session.read_some(chunk, want) {
+          Ok(Some(0)) => return Err("broker closed mid-response")
+          Ok(Some(got)) => {
+            out.write_bytes(Bytes::from_fixedarray(chunk, len=got)[0:got])
+            need -= got
+          }
+          Ok(None) => {
+            if kafka_now_ms() >= deadline {
+              return Err("recv: timed out")
+            }
+            let wait = if left > 50L { 50 } else { 50 }
+            let _ = @net.poll_fds([session.fd()], wait, false)
+          }
+          Err(e) => return Err(e)
+        }
+      }
+    }
+  }
+  Ok(out.to_bytes())
+}
+
+///|
+/// Opens the TCP or TLS transport. TLS verifies the chain against the explicit
+/// CA and the broker host name; no system trust store is used.
+fn kafka_open_transport(
+  target : KafkaUrl,
+  host : String,
+  port : Int32,
+) -> Result[KafkaTransport, String] {
+  let stream = match @net.TcpStream::connect(host, port) {
+    Ok(stream) => stream
+    Err(e) => return Err("connect \{host}:\{port}: \{e}")
+  }
+  if !target.tls {
+    return Ok(Plain(stream))
+  }
+  let context = match @tls.client_context(target.ca, None, None) {
+    Ok(context) => context
+    Err(e) => {
+      let _ = stream.close()
+      return Err(e)
+    }
+  }
+  match stream.set_nonblocking(true) {
+    Ok(_) => ()
+    Err(e) => {
+      context.free()
+      let _ = stream.close()
+      return Err("kafka TLS nonblocking: \{e}")
+    }
+  }
+  let session = match context.attach(stream.raw_fd()) {
+    Ok(session) => session
+    Err(e) => {
+      context.free()
+      let _ = stream.close()
+      return Err(e)
+    }
+  }
+  session.set_host(host)
+  let deadline = kafka_now_ms() + 5000L
+  let mut done = false
+  let mut failure = ""
+  while !done {
+    match session.connect() {
+      Ok(Done) => done = true
+      Ok(Pending(want_write)) => {
+        let _ = @net.poll_fds([session.fd()], 50, want_write)
+        if kafka_now_ms() >= deadline {
+          failure = "TLS handshake timed out"
+          break
+        }
+      }
+      Err(e) => {
+        failure = e
+        break
+      }
+    }
+  }
+  if !done {
+    session.close()
+    let _ = stream.close()
+    context.free()
+    return Err("Kafka TLS to \{host}:\{port}: \{failure}")
+  }
+  Ok(Tls(stream, context, session))
+}
+
+///|
+/// SASL/PLAIN over an already-established transport (which the URL requires to
+/// be TLS). The flow mirrors the pre-KIP-152 handshake: a SaslHandshake v0
+/// request, then the PLAIN token as a raw length-prefixed blob; success is a
+/// zero-length response. No plaintext credential path exists here.
+fn kafka_sasl_plain(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  target : KafkaUrl,
+) -> Result[Unit, String] {
+  let body = Buffer::Buffer()
+  kw_string(body, "PLAIN")
+  let answer = match
+    kafka_request(conn, transport, 17, 0, body.to_bytes(), 3000) {
+    Ok(answer) => answer
+    Err(e) => return Err("SASL handshake: \{e}")
+  }
+  let reader = @codec.Reader::new(answer)
+  let error = match kr_i16(reader) {
+    Ok(v) => v
+    Err(e) => return Err("SASL handshake: \{e}")
+  }
+  if error != 0 {
+    return Err("SASL handshake: broker error code \{error}")
+  }
+  let count = match kr_array_len(reader) {
+    Ok(Some(count)) => count
+    Ok(None) => return Err("SASL handshake: null mechanism list")
+    Err(e) => return Err("SASL handshake: \{e}")
+  }
+  let mut enabled = ""
+  let mut has_plain = false
+  for _i in 0..<count {
+    let name = match kr_string(reader) {
+      Ok(v) => v
+      Err(e) => return Err("SASL handshake: \{e}")
+    }
+    if enabled.length() > 0 {
+      enabled = "\{enabled},\{name}"
+    } else {
+      enabled = name
+    }
+    if name == "PLAIN" {
+      has_plain = true
+    }
+  }
+  if !has_plain {
+    return Err(
+      "broker does not support SASL/PLAIN (enabled mechanisms: \{enabled})",
+    )
+  }
+  let user = match target.user {
+    Some(user) => user
+    None => return Err("SASL/PLAIN requires a username")
+  }
+  let password = match target.password {
+    Some(password) => password
+    None => return Err("SASL/PLAIN requires a password")
+  }
+  let token = Buffer::Buffer()
+  token.write_byte(b'\x00') // empty authzid: authenticate as the given user
+  token.write_bytes(@utf8.encode(user))
+  token.write_byte(b'\x00')
+  token.write_bytes(@utf8.encode(password))
+  let token_bytes = token.to_bytes()
+  let size = Buffer::Buffer()
+  kw_i32(size, token_bytes.length())
+  size.write_bytes(token_bytes)
+  match kafka_transport_send_all(transport, size.to_bytes(), 3000) {
+    Ok(_) => ()
+    Err(e) => return Err("SASL/PLAIN send: \{e}")
+  }
+  let head = match kafka_transport_recv_exact(transport, 4, 3000) {
+    Ok(bytes) => bytes
+    Err(e) => return Err("SASL/PLAIN authentication failed: \{e}")
+  }
+  let response_size = (head[0].to_int() << 24) |
+    (head[1].to_int() << 16) |
+    (head[2].to_int() << 8) |
+    head[3].to_int()
+  if response_size < 0 || response_size > 4096 {
+    return Err("SASL/PLAIN authentication failed: implausible response")
+  }
+  if response_size == 0 {
+    return Ok(())
+  }
+  let detail = match
+    kafka_transport_recv_exact(transport, response_size, 3000) {
+    Ok(bytes) => @utf8.decode_lossy(bytes)
+    Err(e) => return Err("SASL/PLAIN authentication failed: \{e}")
+  }
+  Err("SASL/PLAIN authentication failed: \{detail}")
 }
 
 // ---------------------------------------------------------------------------
@@ -668,7 +1075,6 @@ fn parse_batches(
 /// per request; the connection is kept across calls (a session per
 /// request would pay a metadata round trip per batch).
 priv struct KafkaConn {
-  mut stream : @net.TcpStream?
   mut correlation : Int32
 }
 
@@ -677,13 +1083,14 @@ priv struct KafkaConn {
 /// client id), body, then the framed answer (i32 size, i32
 /// correlation, body). The correlation must echo — a mismatched answer
 /// is a protocol violation, not something to paper over.
-fn kafka_request(
+fn kafka_send_request(
   conn : KafkaConn,
-  stream : @net.TcpStream,
+  transport : KafkaTransport,
   api_key : Int32,
   api_version : Int32,
   body : Bytes,
-) -> Result[Bytes, String] {
+  timeout_ms : Int32,
+) -> Result[Int32, String] {
   conn.correlation += 1
   let correlation = conn.correlation
   let out = Buffer::Buffer()
@@ -699,11 +1106,31 @@ fn kafka_request(
   let framed = Buffer::Buffer()
   kw_i32(framed, payload.length())
   framed.write_bytes(payload)
-  match stream.send_all(framed.to_bytes()) {
-    Ok(_) => ()
-    Err(e) => return Err("send: \{e}")
+  match kafka_transport_send_all(transport, framed.to_bytes(), timeout_ms) {
+    Ok(_) => Ok(correlation)
+    Err(e) => Err(e)
   }
-  let head = match read_exact_stream(stream, 4) {
+}
+
+///|
+/// One request/response round: header (api key, version, correlation,
+/// client id), body, then the framed answer (i32 size, i32
+/// correlation, body). The correlation must echo — a mismatched answer
+/// is a protocol violation, not something to paper over.
+fn kafka_request(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  api_key : Int32,
+  api_version : Int32,
+  body : Bytes,
+  timeout_ms : Int32,
+) -> Result[Bytes, String] {
+  let correlation = match
+    kafka_send_request(conn, transport, api_key, api_version, body, timeout_ms) {
+    Ok(correlation) => correlation
+    Err(e) => return Err(e)
+  }
+  let head = match kafka_transport_recv_exact(transport, 4, timeout_ms) {
     Ok(bytes) => bytes
     Err(e) => return Err(e)
   }
@@ -714,7 +1141,7 @@ fn kafka_request(
   if size < 4 || size > 64 * 1024 * 1024 {
     return Err("implausible response size \{size}")
   }
-  let frame = match read_exact_stream(stream, size) {
+  let frame = match kafka_transport_recv_exact(transport, size, timeout_ms) {
     Ok(bytes) => bytes
     Err(e) => return Err(e)
   }
@@ -731,30 +1158,6 @@ fn kafka_request(
 }
 
 ///|
-/// Reads exactly `n` bytes from a stream; a timeout is an error here —
-/// every caller has already decided what "nothing" means at its own
-/// level (fetch quietness is an *empty response*, not a silent socket).
-fn read_exact_stream(
-  stream : @net.TcpStream,
-  n : Int32,
-) -> Result[Bytes, String] {
-  let out = Buffer::Buffer()
-  let chunk : FixedArray[Byte] = FixedArray::make(n, b'\x00')
-  let mut need = n
-  while need > 0 {
-    match stream.recv(chunk, need) {
-      Ok(0) => return Err("broker closed mid-response")
-      Ok(got) => {
-        out.write_bytes(Bytes::from_fixedarray(chunk, len=got)[0:got])
-        need -= got
-      }
-      Err(e) => return Err("recv: \{e}")
-    }
-  }
-  Ok(out.to_bytes())
-}
-
-///|
 /// Opens a session to `host:port`: TCP, then the ApiVersions probe,
 /// then the version assertion. The probe exists so a broker that only
 /// speaks newer (or much older) protocol versions fails here, with its
@@ -763,25 +1166,26 @@ fn read_exact_stream(
 fn kafka_connect(
   host : String,
   port : Int32,
+  target : KafkaUrl,
   conn : KafkaConn,
-) -> Result[@net.TcpStream, String] {
-  let stream = match @net.TcpStream::connect(host, port) {
-    Ok(stream) => stream
-    Err(e) => return Err("connect \{host}:\{port}: \{e}")
+) -> Result[KafkaTransport, String] {
+  let transport = match kafka_open_transport(target, host, port) {
+    Ok(transport) => transport
+    Err(e) => return Err(e)
   }
-  // fetches wait server-side (max_wait_ms); the socket deadline is the
-  // client's backstop against a broker that answers nothing at all
-  match stream.set_recv_timeout_ms(6000) {
-    Ok(_) => ()
-    Err(e) => {
-      let _ = stream.close()
-      return Err("set read deadline: \{e}")
+  if target.sasl is Some(_) {
+    match kafka_sasl_plain(conn, transport, target) {
+      Ok(_) => ()
+      Err(e) => {
+        kafka_transport_close(transport)
+        return Err(e)
+      }
     }
   }
-  let versions = match kafka_api_versions(conn, stream) {
+  let versions = match kafka_api_versions(conn, transport) {
     Ok(versions) => versions
     Err(e) => {
-      let _ = stream.close()
+      kafka_transport_close(transport)
       return Err(e)
     }
   }
@@ -797,27 +1201,27 @@ fn kafka_connect(
     match versions.get(key) {
       Some(range) =>
         if range.0 > max || range.1 < min {
-          let _ = stream.close()
+          kafka_transport_close(transport)
           return Err(
             "broker does not support \{label} (advertises v\{range.0}..v\{range.1}); this client pins non-flexible versions",
           )
         }
       None => {
-        let _ = stream.close()
+        kafka_transport_close(transport)
         return Err("broker does not advertise \{label}")
       }
     }
   }
-  Ok(stream)
+  Ok(transport)
 }
 
 ///|
 /// ApiVersions v0: an empty body; the answer maps api key → (min, max).
 fn kafka_api_versions(
   conn : KafkaConn,
-  stream : @net.TcpStream,
+  transport : KafkaTransport,
 ) -> Result[Map[Int32, (Int32, Int32)], String] {
-  let body = match kafka_request(conn, stream, 18, 0, b"") {
+  let body = match kafka_request(conn, transport, 18, 0, b"", 3000) {
     Ok(body) => body
     Err(e) => return Err(e)
   }
@@ -857,14 +1261,15 @@ fn kafka_api_versions(
 /// The host:port a topic partition's leader lives on (Metadata v1).
 fn kafka_leader(
   conn : KafkaConn,
-  stream : @net.TcpStream,
+  transport : KafkaTransport,
   topic : String,
   partition : Int32,
 ) -> Result[String, String] {
   let body = Buffer::Buffer()
   kw_i32(body, 1) // topics array: exactly one
   kw_string(body, topic)
-  let answer = match kafka_request(conn, stream, 3, 1, body.to_bytes()) {
+  let answer = match
+    kafka_request(conn, transport, 3, 1, body.to_bytes(), 3000) {
     Ok(answer) => answer
     Err(e) => return Err(e)
   }
@@ -988,7 +1393,7 @@ fn kafka_leader(
 /// ListOffsets v1: timestamp -2 = earliest, -1 = latest.
 fn kafka_resolve_offset(
   conn : KafkaConn,
-  stream : @net.TcpStream,
+  transport : KafkaTransport,
   topic : String,
   partition : Int32,
   timestamp : Int64,
@@ -1000,7 +1405,8 @@ fn kafka_resolve_offset(
   kw_i32(body, 1) // partitions array: exactly one
   kw_i32(body, partition)
   kw_i64(body, timestamp)
-  let answer = match kafka_request(conn, stream, 2, 1, body.to_bytes()) {
+  let answer = match
+    kafka_request(conn, transport, 2, 1, body.to_bytes(), 3000) {
     Ok(answer) => answer
     Err(e) => return Err(e)
   }
@@ -1050,21 +1456,29 @@ fn kafka_resolve_offset(
 /// Produce v3: one partition, one batch, acks=1.
 fn kafka_produce(
   conn : KafkaConn,
-  stream : @net.TcpStream,
+  transport : KafkaTransport,
   topic : String,
   partition : Int32,
   batch : Bytes,
+  acks : Int32,
 ) -> Result[Int64, String] {
   let body = Buffer::Buffer()
   kw_nullable_string(body, None) // transactional_id
-  kw_i16(body, 1) // acks: the leader writes, we wait for its word
+  kw_i16(body, acks) // 0 = no response, 1 = leader, -1 = all ISR
   kw_i32(body, 10000) // timeout_ms
   kw_i32(body, 1) // topic_data: exactly one
   kw_string(body, topic)
   kw_i32(body, 1) // partition_data: exactly one
   kw_i32(body, partition)
   kw_bytes(body, batch)
-  let answer = match kafka_request(conn, stream, 0, 3, body.to_bytes()) {
+  if acks == 0 {
+    match kafka_send_request(conn, transport, 0, 3, body.to_bytes(), 11000) {
+      Ok(_) => return Ok(-1L)
+      Err(e) => return Err(e)
+    }
+  }
+  let answer = match
+    kafka_request(conn, transport, 0, 3, body.to_bytes(), 11000) {
     Ok(answer) => answer
     Err(e) => return Err(e)
   }
@@ -1120,7 +1534,7 @@ fn kafka_produce(
 /// an empty record list rather than a socket timeout.
 fn kafka_fetch(
   conn : KafkaConn,
-  stream : @net.TcpStream,
+  transport : KafkaTransport,
   topic : String,
   partition : Int32,
   fetch_offset : Int64,
@@ -1137,7 +1551,8 @@ fn kafka_fetch(
   kw_i32(body, partition)
   kw_i64(body, fetch_offset)
   kw_i32(body, 4 * 1024 * 1024) // partition_max_bytes
-  let answer = match kafka_request(conn, stream, 1, 4, body.to_bytes()) {
+  let answer = match
+    kafka_request(conn, transport, 1, 4, body.to_bytes(), 6000) {
     Ok(answer) => answer
     Err(e) => return Err(e)
   }
@@ -1222,17 +1637,17 @@ priv struct KafkaSession {
 /// leader for `topic[partition]` (the same broker, in the common case).
 fn kafka_open_session(
   target : KafkaUrl,
-) -> Result[(KafkaSession, @net.TcpStream), String] {
-  let conn = KafkaConn::{ stream: None, correlation: 0, }
-  let bootstrap = match kafka_connect(target.host, target.port, conn) {
-    Ok(stream) => stream
+) -> Result[(KafkaSession, KafkaTransport), String] {
+  let conn = KafkaConn::{ correlation: 0, }
+  let bootstrap = match kafka_connect(target.host, target.port, target, conn) {
+    Ok(transport) => transport
     Err(e) => return Err(e)
   }
   let leader = match
     kafka_leader(conn, bootstrap, target.topic, target.partition) {
     Ok(leader) => leader
     Err(e) => {
-      let _ = bootstrap.close()
+      kafka_transport_close(bootstrap)
       return Err(e)
     }
   }
@@ -1242,40 +1657,40 @@ fn kafka_open_session(
       Some((host, port)) =>
         match (Ok(@string.parse_int(port.to_owned())) catch { e => Err(e) }) {
           Ok(port) => (host.to_owned(), port)
-          Err(_) => (leader, 9092)
+          Err(_) => (leader, if target.tls { 9093 } else { 9092 })
         }
-      None => (leader, 9092)
+      None => (leader, if target.tls { 9093 } else { 9092 })
     }
-    let _ = bootstrap.close()
-    let stream = match kafka_connect(host, port, conn) {
-      Ok(stream) => stream
+    kafka_transport_close(bootstrap)
+    let transport = match kafka_connect(host, port, target, conn) {
+      Ok(transport) => transport
       Err(e) => return Err(e)
     }
-    return Ok((KafkaSession::{ conn, }, stream))
+    return Ok((KafkaSession::{ conn, }, transport))
   }
   Ok((KafkaSession::{ conn, }, bootstrap))
 }
 
 ///|
 /// The sink's session state: the connection plus the socket it owns.
-/// A `None` stream means the next flush opens (or re-opens) everything.
+/// A `None` transport means the next flush opens (or re-opens) everything.
 priv struct KafkaSinkState {
   mut session : KafkaSession?
-  mut stream : @net.TcpStream?
+  mut transport : KafkaTransport?
 }
 
 ///|
 fn open_sink_stream(
   state : KafkaSinkState,
   target : KafkaUrl,
-) -> Result[@net.TcpStream, String] {
-  let (session, stream) = match kafka_open_session(target) {
+) -> Result[KafkaTransport, String] {
+  let (session, transport) = match kafka_open_session(target) {
     Ok(parts) => parts
     Err(e) => return Err(e)
   }
   state.session = Some(session)
-  state.stream = Some(stream)
-  Ok(stream)
+  state.transport = Some(transport)
+  Ok(transport)
 }
 
 ///|
@@ -1284,7 +1699,10 @@ fn open_sink_stream(
 /// preserved; partition 0 unless the URL says otherwise.
 pub fn kafka_sink(url : String) -> Sink {
   let parsed = parse_kafka_url(url)
-  let state : KafkaSinkState = KafkaSinkState::{ session: None, stream: None, }
+  let state : KafkaSinkState = KafkaSinkState::{
+    session: None,
+    transport: None,
+  }
   Sink::{
     name: "kafka-produce:\{url}",
     flush: fn(records) {
@@ -1295,11 +1713,11 @@ pub fn kafka_sink(url : String) -> Sink {
       if records.length() == 0 {
         return Ok(())
       }
-      let stream = match state.stream {
-        Some(stream) => stream
+      let transport = match state.transport {
+        Some(transport) => transport
         None =>
           match open_sink_stream(state, target) {
-            Ok(stream) => stream
+            Ok(transport) => transport
             Err(e) => return Err(e)
           }
       }
@@ -1312,13 +1730,21 @@ pub fn kafka_sink(url : String) -> Sink {
         @env.now().reinterpret_as_int64(),
         target.gzip,
       )
-      match kafka_produce(conn, stream, target.topic, target.partition, batch) {
+      match
+        kafka_produce(
+          conn,
+          transport,
+          target.topic,
+          target.partition,
+          batch,
+          target.acks,
+        ) {
         Ok(_) => Ok(())
         Err(e) => {
           // drop the session: the next flush re-resolves metadata
-          let _ = stream.close()
+          kafka_transport_close(transport)
           state.session = None
-          state.stream = None
+          state.transport = None
           Err(e)
         }
       }
@@ -1332,7 +1758,7 @@ pub fn kafka_sink(url : String) -> Sink {
 /// a restart re-applies the URL's `from`).
 priv struct KafkaSourceState {
   mut session : KafkaSession?
-  mut stream : @net.TcpStream?
+  mut transport : KafkaTransport?
   mut next_offset : Int64
   mut resolved : Bool
 }
@@ -1346,7 +1772,7 @@ pub fn kafka_source(url : String) -> Source {
   let parsed = parse_kafka_url(url)
   let state : KafkaSourceState = KafkaSourceState::{
     session: None,
-    stream: None,
+    transport: None,
     next_offset: 0L,
     resolved: false,
   }
@@ -1358,17 +1784,17 @@ pub fn kafka_source(url : String) -> Source {
         Ok(target) => target
         Err(e) => return Err(e)
       }
-      let stream = match state.stream {
-        Some(stream) => stream
+      let transport = match state.transport {
+        Some(transport) => transport
         None => {
-          let (session, stream) = match kafka_open_session(target) {
+          let (session, transport) = match kafka_open_session(target) {
             Ok(parts) => parts
             Err(e) => return Err(e)
           }
           state.session = Some(session)
-          state.stream = Some(stream)
+          state.transport = Some(transport)
           state.resolved = false
-          stream
+          transport
         }
       }
       let conn = match state.session {
@@ -1383,16 +1809,16 @@ pub fn kafka_source(url : String) -> Source {
             match
               kafka_resolve_offset(
                 conn,
-                stream,
+                transport,
                 target.topic,
                 target.partition,
                 timestamp,
               ) {
               Ok(offset) => state.next_offset = offset
               Err(e) => {
-                let _ = stream.close()
+                kafka_transport_close(transport)
                 state.session = None
-                state.stream = None
+                state.transport = None
                 return Err(e)
               }
             }
@@ -1403,16 +1829,16 @@ pub fn kafka_source(url : String) -> Source {
       let records = match
         kafka_fetch(
           conn,
-          stream,
+          transport,
           target.topic,
           target.partition,
           state.next_offset,
         ) {
         Ok(records) => records
         Err(e) => {
-          let _ = stream.close()
+          kafka_transport_close(transport)
           state.session = None
-          state.stream = None
+          state.transport = None
           state.resolved = false
           return Err(e)
         }

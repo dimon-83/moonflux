@@ -21,6 +21,8 @@ Usage:
 """
 import argparse
 import gzip
+import json
+import ssl
 import zlib
 import socket
 import struct
@@ -32,6 +34,7 @@ API_FETCH = 1
 API_LIST_OFFSETS = 2
 API_METADATA = 3
 API_API_VERSIONS = 18
+API_SASL_HANDSHAKE = 17
 
 NODE_ID = 1
 
@@ -161,12 +164,8 @@ def write_varint(out, value):
             return
 
 
-def build_compressed_batch(records, base):
-    """Rebuilds one batch from parsed records with a GZIP-compressed
-    records section (codec 1) — what a real broker's compaction or a
-    producer with compression.type=gzip would store. The CRC-32C covers
-    attributes..end, i.e. the COMPRESSED bytes, exactly as the protocol
-    says."""
+def build_batch(records, base, compress=False):
+    """Reconstruct one batch from parsed records (headers included)."""
     base_ts = records[0]["timestamp"] if records else 0
     max_ts = max((r["timestamp"] for r in records), default=base_ts)
     raw = bytearray()
@@ -182,11 +181,21 @@ def build_compressed_batch(records, base):
             write_varint(body, zigzag_encode(-1))
         write_varint(body, zigzag_encode(len(rec["value"])))
         body += rec["value"]
-        write_varint(body, zigzag_encode(0))  # headers
+        headers = rec.get("headers", [])
+        write_varint(body, zigzag_encode(len(headers)))
+        for hk, hv in headers:
+            if isinstance(hk, str):
+                hk = hk.encode("utf-8")
+            if isinstance(hv, str):
+                hv = hv.encode("utf-8")
+            write_varint(body, zigzag_encode(len(hk)))
+            body += hk
+            write_varint(body, zigzag_encode(len(hv)))
+            body += hv
         write_varint(raw, zigzag_encode(len(body)))
         raw += body
-    compressed = gzip.compress(bytes(raw))
-    covered = struct.pack(">h", 1)  # attributes: codec 1 (gzip)
+    payload = gzip.compress(bytes(raw)) if compress else bytes(raw)
+    covered = struct.pack(">h", 1 if compress else 0)  # attributes: codec
     covered += struct.pack(">i", len(records) - 1)
     covered += struct.pack(">q", base_ts)
     covered += struct.pack(">q", max_ts)
@@ -194,7 +203,7 @@ def build_compressed_batch(records, base):
     covered += struct.pack(">h", -1)
     covered += struct.pack(">i", -1)
     covered += struct.pack(">i", len(records))
-    covered += compressed
+    covered += payload
     crc = crc32c(covered)
     out = struct.pack(">q", base)
     out += struct.pack(">i", 9 + len(covered))
@@ -203,6 +212,11 @@ def build_compressed_batch(records, base):
     out += struct.pack(">I", crc)
     out += covered
     return out
+
+
+def build_compressed_batch(records, base):
+    """Backwards-compatible wrapper for gzip-stored batches."""
+    return build_batch(records, base, True)
 
 
 def zigzag_decode(value):
@@ -273,18 +287,23 @@ def parse_batch(blob):
         vlen = zigzag_decode(read_varint(r))
         value = b"" if vlen < 0 else r.take(vlen)
         hcount = zigzag_decode(read_varint(r))
+        if hcount < 0 or hcount > 1024:
+            raise ValueError("invalid header count %d" % hcount)
+        headers = []
         for _ in range(hcount):
             hklen = zigzag_decode(read_varint(r))
-            if hklen > 0:
-                r.take(hklen)
+            if hklen < 0:
+                raise ValueError("null header key")
+            hk = r.take(hklen)
             hvlen = zigzag_decode(read_varint(r))
-            if hvlen > 0:
-                r.take(hvlen)
+            hv = b"" if hvlen < 0 else r.take(hvlen)
+            headers.append((hk, hv))
         r.pos = end  # the record's own length is authoritative
         records.append({
             "key": key,
             "value": value,
             "timestamp": first_ts + ts_delta,
+            "headers": headers,
         })
     return base, records, codec
 
@@ -297,7 +316,8 @@ class Partition:
 
 class Broker:
     def __init__(self, host, port, topic, facts_path, received_path,
-                 produce_version_max, dump_path=None, compress_gzip=False):
+                 produce_version_max, dump_path=None, compress_gzip=False,
+                 tls_cert=None, tls_key=None, sasl_plain=None, seed_records=None):
         self.host = host
         self.port = port
         self.topic = topic
@@ -310,8 +330,38 @@ class Broker:
         # receive gzip batches exactly like a real broker storing
         # compressed segments
         self.compress_gzip = compress_gzip
+        self.sasl_plain = sasl_plain
+        self.tls_context = None
+        if tls_cert and tls_key:
+            self.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.tls_context.load_cert_chain(tls_cert, tls_key)
         self.lock = threading.Lock()
         self.partition = Partition()
+        if seed_records:
+            records = []
+            for item in seed_records:
+                headers = []
+                for pair in item.get("headers", []):
+                    hk, hv = pair[0], pair[1]
+                    headers.append((
+                        hk.encode("utf-8") if isinstance(hk, str) else hk,
+                        hv.encode("utf-8") if isinstance(hv, str) else hv,
+                    ))
+                records.append({
+                    "key": item.get("key", "").encode("utf-8")
+                        if isinstance(item.get("key", ""), str)
+                        else item.get("key", b""),
+                    "value": item.get("value", "").encode("utf-8")
+                        if isinstance(item.get("value", ""), str)
+                        else item.get("value", b""),
+                    "timestamp": item.get("timestamp", 0),
+                    "headers": headers,
+                })
+            self.partition.batches.append(
+                (0, build_batch(records, 0, self.compress_gzip))
+            )
+            self.partition.next_offset = len(records)
+            self.fact("seed records=%d" % len(records))
 
     def fact(self, line):
         if self.facts_path:
@@ -402,6 +452,22 @@ class Broker:
                     self.partition.next_offset += len(records)
                 for record in records:
                     self.received(record)
+                    if record.get("headers"):
+                        rendered = ",".join(
+                            "%s=%s" % (
+                                hk.decode("utf-8", "replace"),
+                                hv.decode("utf-8", "replace"),
+                            )
+                            for hk, hv in record["headers"]
+                        )
+                        self.fact(
+                            "headers key=%s value=%s headers=%s"
+                            % (
+                                record["key"].decode("utf-8", "replace"),
+                                record["value"].decode("utf-8", "replace"),
+                                rendered,
+                            )
+                        )
                 self.fact(
                     "produce topic=%s partition=%d acks=%d records=%d base=%d "
                     "crc=ok codec=%s stored=%s"
@@ -410,6 +476,8 @@ class Broker:
                        "gzip" if self.compress_gzip else "none")
                 )
                 responses.append((name, index, 0, assigned))
+        if acks == 0:
+            return None
         # group by topic (there is exactly one in this fixture)
         grouped = {}
         for name, index, error, base in responses:
@@ -455,6 +523,9 @@ class Broker:
 
     def handle(self, conn):
         try:
+            if self.tls_context is not None:
+                self.fact("tls handshake=ok")
+            authenticated = self.sasl_plain is None
             while True:
                 frame = read_frame(conn)
                 if self.dump_path:
@@ -467,6 +538,38 @@ class Broker:
                 api_version = reader.i16()
                 correlation = reader.i32()
                 client_id = reader.string()
+                if not authenticated:
+                    if api_key != API_SASL_HANDSHAKE:
+                        self.fact("sasl required before api_key=%d" % api_key)
+                        return
+                    mechanism = reader.string()
+                    self.fact("sasl_handshake mechanism=%s" % mechanism)
+                    if mechanism != "PLAIN":
+                        body = w_i16(33) + w_i32(1) + w_string("PLAIN")
+                        conn.sendall(
+                            w_i32(4 + len(body)) + w_i32(correlation) + body
+                        )
+                        return
+                    body = w_i16(0) + w_i32(1) + w_string("PLAIN")
+                    conn.sendall(
+                        w_i32(4 + len(body)) + w_i32(correlation) + body
+                    )
+                    token = read_frame(conn)
+                    parts = token.split(b"\x00")
+                    if len(parts) != 3:
+                        self.fact("sasl_auth_failed malformed token")
+                        return
+                    _authzid, authcid, password = parts
+                    user = authcid.decode("utf-8", "replace")
+                    secret = password.decode("utf-8", "replace")
+                    expected_user, expected_password = self.sasl_plain
+                    if user == expected_user and secret == expected_password:
+                        self.fact("sasl_auth user=%s" % user)
+                        conn.sendall(b"\x00\x00\x00\x00")
+                        authenticated = True
+                        continue
+                    self.fact("sasl_auth_failed user=%s" % user)
+                    return
                 if api_key == API_API_VERSIONS:
                     self.fact("apiversions client_id=%s" % client_id)
                     body = self.api_versions(correlation)
@@ -479,14 +582,29 @@ class Broker:
                     body = self.list_offsets(correlation, reader)
                 elif api_key == API_PRODUCE:
                     body = self.produce(correlation, reader)
+                    if body is None:
+                        continue
                 elif api_key == API_FETCH:
                     body = self.fetch(correlation, reader)
                 else:
                     raise ValueError("unexpected api key %d" % api_key)
                 conn.sendall(w_i32(4 + len(body)) + w_i32(correlation) + body)
-        except (ConnectionError, OSError, ValueError) as e:
+        except (ConnectionError, OSError) as e:
+            # A client closing its connection is normal (acks=0 has no
+            # response). Keep only genuine wire errors in the facts.
+            if str(e) not in ("closed", "closed mid-frame"):
+                self.fact("error %s" % e)
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        except ValueError as e:
             self.fact("error %s" % e)
-            conn.close()
+            try:
+                conn.close()
+            except OSError:
+                pass
             return
 
     def serve(self):
@@ -498,6 +616,12 @@ class Broker:
               flush=True)
         while True:
             conn, _ = listener.accept()
+            if self.tls_context is not None:
+                try:
+                    conn = self.tls_context.wrap_socket(conn, server_side=True)
+                except (ssl.SSLError, OSError):
+                    conn.close()
+                    continue
             threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
 
 
@@ -511,11 +635,27 @@ def main():
     ap.add_argument("--dump", default=None, help="append raw request frames here")
     ap.add_argument("--compress-gzip", action="store_true",
                     help="rebuild every stored batch with gzip codec 1")
+    ap.add_argument("--tls-cert", default=None)
+    ap.add_argument("--tls-key", default=None)
+    ap.add_argument("--sasl-plain", default=None,
+                    help="require SASL/PLAIN with USER:PASSWORD")
+    ap.add_argument("--seed-json", default=None,
+                    help="JSON list of records seeded into the partition")
     args = ap.parse_args()
+    sasl_plain = None
+    if args.sasl_plain:
+        sasl_plain = tuple(args.sasl_plain.split(":", 1))
+        if len(sasl_plain) != 2:
+            raise SystemExit("--sasl-plain expects user:password")
+    seed_records = None
+    if args.seed_json:
+        with open(args.seed_json) as fh:
+            seed_records = json.load(fh)
     host, port = args.listen.rsplit(":", 1)
     Broker(host, int(port), args.topic, args.facts, args.received,
            args.produce_version_max, args.dump,
-           args.compress_gzip).serve()
+           args.compress_gzip, args.tls_cert, args.tls_key,
+           sasl_plain, seed_records).serve()
 
 
 if __name__ == "__main__":

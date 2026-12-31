@@ -368,6 +368,10 @@
 
 - MQTT 客户端新增 `mqtts://`（默认 8883，显式 `?ca=`，校验证书链与主机名；无隐式系统 CA）；`?qos=0|1`、`?retain`、`?will_topic/will_payload/will_qos/will_retain`，未知键/非法值与 will 交叉约束在 apply/解析期拒绝；CONNECT 发 will，SUBSCRIBE 请求 QoS 1，入站 QoS 1 PUBACK，出站 QoS 1 packet id+等待 PUBACK，retain 位按配置设置。已建立连接失败时同一 pull/flush 内关闭重连并重试一次（初始连接失败仍结构化错误，三态 pull 不变；源 10s 无 I/O 发 PINGREQ）。门禁 `scripts/e2e-p166-mqtt-hardening.sh`（3 腿：TLS 源 will/QoS1/断线后 beta 到达；TLS 汇 QoS1+retain+packet id 1/2；缺 CA/错 CA fail-closed），p19 回归。**边界**：MQTT 3.1.1、QoS≤1、clean session=1 无离线队列、无 mTLS/MQTT 5/QoS 2；源在 pipeline 提交前 PUBACK（崩溃窗口可丢、重试可重复）；will/retain 无 broker 侧实现；FlowSpec 暂未暴露新 URL 选项。无新协议/ABI；README 决策 254。
 
+#### 3.3.43 落地回填（2026-12-31，Kafka 互操作加固第一段）
+
+- `kafka://` 保留；新增 `kafkas://[user:pass@]host:port/topic?ca=<bundle>`（默认 9093，显式 CA、校验链与主机名）；`?sasl=plain` 仅 TLS + 非空 userinfo（PLAIN，先于 ApiVersions 的 SaslHandshake v0 + 原始 token）；`?acks=0|1|all` 默认 1（acks=0 不等响应）；RecordBatch v2 的 record headers 双向保留（顺序/字节值；null value→空 bytes；负/超 1024 header/null key 拒绝）。门禁 `scripts/e2e-p167-kafka-hardening.sh`（4 腿：TLS+SASL acks=all 往返；acks=0；Kafka→Kafka headers；缺 CA/明文 SASL/缺凭据/错 CA/错密码 fail-closed），p20 回归。**边界**：仍无 consumer group、无幂等/事务、无 SCRAM/OAUTHBEARER/SASL_PLAINTEXT/mTLS、无 CA 热轮换、无 headers 过滤或专项大小上限；未接 FlowSpec。无新协议/ABI；README 决策 255。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

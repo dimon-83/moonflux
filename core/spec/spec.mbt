@@ -712,15 +712,19 @@ fn mqtt_url_ok(url : String) -> Bool {
 }
 
 ///|
-/// The spec-level shape check for a Kafka URL (P20): scheme, authority,
-/// topic, and parameters the connector would accept (`partition` a
-/// non-negative integer, `from` earliest/latest/a non-negative offset,
-/// nothing else).
+/// The spec-level shape check for a Kafka URL (P20 + decision 254 hardening):
+/// kafka:// or kafkas:// (TLS requires ?ca=), topic, and the connector's
+/// parameters: partition, from, compression, ca, sasl=plain and acks. Unknown
+/// keys are refused here, where a typo is still cheap.
 fn kafka_url_ok(url : String) -> Bool {
-  if !url.has_prefix("kafka://") || url.length() <= 8 {
+  let (tls, skip) = if url.has_prefix("kafkas://") && url.length() > 9 {
+    (true, 9)
+  } else if url.has_prefix("kafka://") && url.length() > 8 {
+    (false, 8)
+  } else {
     return false
   }
-  let rest = url[8:url.length()].to_owned()
+  let rest = url[skip:url.length()].to_owned()
   let (head, query) = match rest.split_once("?") {
     Some((head, query)) => (head.to_owned(), query.to_owned())
     None => (rest, "")
@@ -732,6 +736,20 @@ fn kafka_url_ok(url : String) -> Bool {
   if authority.length() == 0 || topic.length() == 0 {
     return false
   }
+  let mut has_credentials = false
+  match authority.split_once("@") {
+    Some((userinfo, _)) =>
+      match userinfo.split_once(":") {
+        Some((user, password)) =>
+          if user.length() > 0 && password.length() > 0 {
+            has_credentials = true
+          }
+        None => ()
+      }
+    None => ()
+  }
+  let mut has_ca = false
+  let mut has_sasl = false
   if query.length() > 0 {
     for pair in query.split("&") {
       let pair = pair.to_owned()
@@ -761,11 +779,43 @@ fn kafka_url_ok(url : String) -> Bool {
                 "gzip" | "none" => ()
                 _ => return false
               }
+            "ca" =>
+              if value.length() == 0 {
+                return false
+              } else {
+                has_ca = true
+              }
+            "sasl" =>
+              if value == "plain" {
+                has_sasl = true
+              } else {
+                return false
+              }
+            "acks" =>
+              match value.to_owned() {
+                "0" | "1" | "all" | "-1" => ()
+                _ => return false
+              }
             _ => return false
           }
         None => return false
       }
     }
+  }
+  if tls && !has_ca {
+    return false
+  }
+  if !tls && has_ca {
+    return false
+  }
+  if has_sasl && !tls {
+    return false
+  }
+  if has_sasl && !has_credentials {
+    return false
+  }
+  if has_credentials && !has_sasl {
+    return false
   }
   true
 }
@@ -2553,7 +2603,7 @@ fn parse_source_object(
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>]",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (and optional ?sasl=plain with userinfo)",
         })
         None
       }
@@ -2738,7 +2788,7 @@ fn parse_sink_object(
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>]",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (and optional ?sasl=plain with userinfo)",
         })
         None
       }

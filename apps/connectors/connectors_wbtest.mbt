@@ -381,6 +381,49 @@ test "kafka urls parse host, port, topic, partition, and from" {
 }
 
 ///|
+test "kafka URLs parse TLS, SASL, acks, and refuse unsafe combinations" {
+  match
+    parse_kafka_url(
+      "kafkas://alice:secret@broker:9094/events?ca=/tmp/ca.pem&sasl=plain&acks=all&compression=gzip&partition=2&from=latest",
+    ) {
+    Ok(target) => {
+      assert_true(target.tls)
+      assert_eq(target.port, 9094)
+      assert_eq(target.ca, "/tmp/ca.pem")
+      assert_eq(target.sasl, Some("plain"))
+      assert_eq(target.user, Some("alice"))
+      assert_eq(target.password, Some("secret"))
+      assert_eq(target.acks, -1)
+      assert_true(target.gzip)
+      assert_eq(target.partition, 2)
+      assert_eq(target.from, Latest)
+    }
+    Err(e) => abort("kafka URL options failed: \{e}")
+  }
+  match parse_kafka_url("kafkas://broker/events?ca=/tmp/ca.pem") {
+    Ok(target) => assert_eq(target.port, 9093)
+    Err(e) => abort("kafkas default port failed: \{e}")
+  }
+  match parse_kafka_url("kafka://broker/events?acks=0") {
+    Ok(target) => assert_eq(target.acks, 0)
+    Err(e) => abort("kafka acks=0 failed: \{e}")
+  }
+  assert_true(parse_kafka_url("kafkas://broker/events") is Err(_))
+  assert_true(parse_kafka_url("kafka://broker/events?ca=/tmp/ca.pem") is Err(_))
+  assert_true(parse_kafka_url("kafka://u:p@broker/events") is Err(_))
+  assert_true(parse_kafka_url("kafka://u:p@broker/events?sasl=plain") is Err(_))
+  assert_true(
+    parse_kafka_url("kafkas://broker/events?ca=/tmp/ca.pem&sasl=plain")
+    is Err(_),
+  )
+  assert_true(
+    parse_kafka_url("kafkas://broker/events?ca=/tmp/ca.pem&sasl=scram")
+    is Err(_),
+  )
+  assert_true(parse_kafka_url("kafka://broker/events?acks=bogus") is Err(_))
+}
+
+///|
 test "zigzag varints round-trip their boundaries" {
   for
     value in [
@@ -436,6 +479,37 @@ test "a built batch parses back with offsets, keys, and timestamps" {
   match parse_batches(build_batch([], 5L, false), empty) {
     Ok(_) => assert_eq(empty.length(), 0)
     Err(e) => abort("empty batch failed: \{e}")
+  }
+}
+
+///|
+test "kafka record headers round-trip uncompressed and gzipped" {
+  let records = [
+    @protocol.Record::{
+      timestamp: 1000L,
+      key: @utf8.encode("k1"),
+      value: @utf8.encode("v1"),
+      headers: [
+        (@utf8.encode("trace-id"), @utf8.encode("abc123")),
+        (@utf8.encode("empty"), b""),
+        (@utf8.encode("bin"), b"\x00\x01"),
+      ],
+    },
+  ]
+  for gzip in [false, true] {
+    let batch = build_batch(records, 1000L, gzip)
+    let parsed : Array[KafkaRecord] = []
+    match parse_batches(batch, parsed) {
+      Ok(_) => ()
+      Err(e) => abort("header batch failed (gzip=\{gzip}): \{e}")
+    }
+    assert_eq(parsed.length(), 1)
+    assert_eq(parsed[0].record.headers.length(), 3)
+    assert_eq(parsed[0].record.headers[0].0, @utf8.encode("trace-id"))
+    assert_eq(parsed[0].record.headers[0].1, @utf8.encode("abc123"))
+    assert_eq(parsed[0].record.headers[1].0, @utf8.encode("empty"))
+    assert_eq(parsed[0].record.headers[1].1.length(), 0)
+    assert_eq(parsed[0].record.headers[2].1, b"\x00\x01")
   }
 }
 
