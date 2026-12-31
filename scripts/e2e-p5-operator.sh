@@ -78,4 +78,25 @@ printf '%s\n' "$OUT" | grep -q "operator-fixture	ok" \
   || { printf '%s\n' "$OUT"; fail "operator-fixture is not listed ok"; }
 pass "list verifies every artifact and reports per-module health"
 
+# ---- 5. embedded operators: mooncakes-installed CLI has no _build next to it --
+# The binary carries the operator wasm modules and extracts them to a cache
+# when no MOONFLUX_OPERATORS_DIR and no repo _build path exists.
+CLEAN="$WORK/clean"; mkdir -p "$CLEAN/home"
+( cd "$CLEAN" && env -u MOONFLUX_OPERATORS_DIR HOME="$CLEAN/home" \
+    MOONFLUX_OPERATORS_CACHE="$CLEAN/opcache" "$EXE" operator list ) > "$WORK/embedded-list.out" 2>&1 \
+  || { cat "$WORK/embedded-list.out"; fail "5: embedded operator list failed"; }
+grep -q "operator-upper	ok" "$WORK/embedded-list.out" \
+  || { cat "$WORK/embedded-list.out"; fail "5: embedded fallback did not list operator-upper ok"; }
+grep -q "operator-threshold-run	ok" "$WORK/embedded-list.out" \
+  || { cat "$WORK/embedded-list.out"; fail "5: embedded fallback did not list operator-threshold-run ok"; }
+( cd "$CLEAN" && env -u MOONFLUX_OPERATORS_DIR HOME="$CLEAN/home" \
+    MOONFLUX_OPERATORS_CACHE="$CLEAN/opcache" "$EXE" operator describe --operator std.threshold-run@1.0.0 ) \
+  > "$WORK/embedded-describe.out" 2>&1 \
+  || { cat "$WORK/embedded-describe.out"; fail "5: embedded operator describe failed"; }
+grep -q "abi_version 1" "$WORK/embedded-describe.out" \
+  || { cat "$WORK/embedded-describe.out"; fail "5: embedded describe did not report the ABI"; }
+find "$CLEAN/opcache" -name 'operator-threshold-run.wasm' | grep -q . \
+  || fail "5: embedded operator was not extracted to the cache"
+pass "embedded operators: a clean cwd with no _build extracts and resolves catalog operators"
+
 echo "E2E-P5-OPERATOR: all green"

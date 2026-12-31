@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / "apps" / "cli" / "operator_catalog.mbt"
+OUT = ROOT / "apps" / "moonflux" / "operator_catalog.mbt"
 REQUIRED = ["id", "version", "abi", "category", "summary", "package", "artifact", "status"]
 VALID_ABI = {1, 2, 3}
 VALID_STATUS = {"stable", "experimental", "example", "test"}

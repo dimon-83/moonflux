@@ -153,7 +153,8 @@ fn operator_wasm_path(entry : Json) -> Result[String, String] {
     Some((_, last)) => last.to_owned()
     None => package_name
   }
-  let dirs : Array[String] = match @env.get_env_var("MOONFLUX_OPERATORS_DIR") {
+  let explicit = @env.get_env_var("MOONFLUX_OPERATORS_DIR")
+  let dirs : Array[String] = match explicit {
     Some(dir) => [dir]
     None => ["_build/wasm/debug/build/apps", "_build/wasm/release/build/apps"]
   }
@@ -164,6 +165,21 @@ fn operator_wasm_path(entry : Json) -> Result[String, String] {
     match @fs.exists(path) {
       Ok(true) => return Ok(path)
       _ => ()
+    }
+  }
+  // No explicit dir and no repository build: the operators embedded in this
+  // binary (mooncakes install) are extracted to the per-version cache.
+  if explicit is None {
+    match embedded_operators_dir() {
+      Ok(dir) => {
+        let path = "\{dir}/\{pkg_dir}/\{artifact}"
+        searched.push(path)
+        match @fs.exists(path) {
+          Ok(true) => return Ok(path)
+          _ => ()
+        }
+      }
+      Err(e) => searched.push("embedded operators: \{e}")
     }
   }
   Err(
@@ -245,7 +261,17 @@ fn operator_list(argv : Array[String]) -> Unit {
     None =>
       match @env.get_env_var("MOONFLUX_OPERATORS_DIR") {
         Some(dir) => dir
-        None => "_build/wasm/debug/build/apps"
+        None => {
+          let repo_dir = "_build/wasm/debug/build/apps"
+          match @fs.exists(repo_dir) {
+            Ok(true) => repo_dir
+            _ =>
+              match embedded_operators_dir() {
+                Ok(d) => d
+                Err(e) => fail("operator list: \{e}")
+              }
+          }
+        }
       }
   }
   let entries = match @fs.list_dir(dir) {
