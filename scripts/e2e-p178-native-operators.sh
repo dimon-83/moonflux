@@ -152,7 +152,7 @@ grep -q "runtime     native" "$WORK/describe.out" \
   || { cat "$WORK/describe.out"; fail "6: describe does not say runtime native"; }
 "$EXE" operator list > "$WORK/list.out" 2>&1 \
   || { cat "$WORK/list.out"; fail "6: operator list failed"; }
-grep -q "operator-upper	ok	std.upper@1.0.0	stateless	builtin" "$WORK/list.out" \
+grep -q "operator-upper	builtin	std.upper@1.0.0	stateless	builtin" "$WORK/list.out" \
   || { cat "$WORK/list.out"; fail "6: operator list does not mark upper as builtin"; }
 pass "6. describe reports module=builtin and list labels the runtime builtin"
 

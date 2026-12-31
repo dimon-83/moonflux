@@ -388,3 +388,132 @@ pub fn KeyFieldConfig::process(
   }
   Ok(out)
 }
+
+///|
+/// A stateful operator with no config today (dedupe/counter): any key in
+/// the object would ask for a behavior the operator does not have.
+pub fn require_empty_config(
+  cfg : Map[String, Json],
+  name : String,
+) -> Result[Unit, String] {
+  if cfg.length() == 0 {
+    Ok(())
+  } else {
+    Err("\{name} takes no config keys (got \{cfg.length()})")
+  }
+}
+
+///|
+/// Dedupe: the first record per key passes, later ones are dropped. State
+/// is one entry per seen key with value "1". A stateful batch sees the
+/// state as it was at batch start, so duplicate keys inside a batch are
+/// still only emitted once (the in-batch `seen` map carries that).
+pub fn dedupe_process(
+  state_in : Array[@operator.StateEntry],
+  records : Array[@protocol.Record],
+) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String] {
+  let seen : Map[String, Bool] = {}
+  for e in state_in {
+    let k = match
+      (Ok(@utf8.decode(e.key[0:e.key.length()])) catch { e => Err(e) }) {
+      Ok(text) => text
+      Err(_) => return Err("state key is not UTF-8 text")
+    }
+    seen[k] = true
+  }
+  let out : Array[@protocol.Record] = []
+  let updates : Array[@operator.StateEntry] = []
+  for r in records {
+    if r.key.length() == 0 {
+      return Err(
+        "dedupe needs a key on every record: the key IS the deduplication dimension (set it with operator-keyfield, or make a window part of it with operator-tumble)",
+      )
+    }
+    let k = match
+      (Ok(@utf8.decode(r.key[0:r.key.length()])) catch { e => Err(e) }) {
+      Ok(text) => text
+      Err(_) => return Err("record key is not UTF-8 text")
+    }
+    match seen.get(k) {
+      Some(_) => ()
+      None => {
+        seen[k] = true
+        updates.push(@operator.StateEntry::{
+          key: @utf8.encode(k),
+          value: @utf8.encode("1"),
+        })
+        out.push(r)
+      }
+    }
+  }
+  Ok((updates, out))
+}
+
+///|
+/// Keyed counter: each record leaves with its key's running total as the
+/// value. State is the numeric total per key as decimal text (an
+/// unparsable/absent value starts at 0, matching the wasm guest). One
+/// state write per key per batch, not per record.
+pub fn counter_process(
+  state_in : Array[@operator.StateEntry],
+  records : Array[@protocol.Record],
+) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String] {
+  let seen : Map[String, Int32] = {}
+  for e in state_in {
+    let k = match
+      (Ok(@utf8.decode(e.key[0:e.key.length()])) catch { e => Err(e) }) {
+      Ok(text) => text
+      Err(_) => return Err("state key is not UTF-8 text")
+    }
+    let v = match
+      (Ok(@utf8.decode(e.value[0:e.value.length()])) catch { e => Err(e) }) {
+      Ok(text) => text
+      Err(_) => return Err("state value is not UTF-8 text")
+    }
+    seen[k] = match (Ok(@string.parse_int(v)) catch { e => Err(e) }) {
+      Ok(n) => n
+      Err(_) => 0
+    }
+  }
+  let out : Array[@protocol.Record] = []
+  let order : Array[String] = []
+  let latest : Map[String, Bytes] = {}
+  for r in records {
+    if r.key.length() == 0 {
+      return Err(
+        "a counter needs a key on every record (produce --key or a key-setting operator)",
+      )
+    }
+    let k = match
+      (Ok(@utf8.decode(r.key[0:r.key.length()])) catch { e => Err(e) }) {
+      Ok(text) => text
+      Err(_) => return Err("record key is not UTF-8 text")
+    }
+    let next = (match seen.get(k) {
+        Some(n) => n
+        None => 0
+      }) +
+      1
+    seen[k] = next
+    let value = @utf8.encode(next.to_string())
+    if !latest.contains(k) {
+      order.push(k)
+    }
+    latest[k] = value
+    out.push(@protocol.Record::{
+      timestamp: r.timestamp,
+      key: r.key,
+      value,
+      headers: r.headers,
+    })
+  }
+  let updates : Array[@operator.StateEntry] = []
+  for k in order {
+    let value = match latest.get(k) {
+      Some(v) => v
+      None => b""
+    }
+    updates.push(@operator.StateEntry::{ key: @utf8.encode(k), value, })
+  }
+  Ok((updates, out))
+}

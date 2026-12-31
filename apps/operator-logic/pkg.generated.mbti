@@ -2,11 +2,17 @@
 package "dimon-83/moonflux/apps/operator-logic"
 
 import {
+  "dimon-83/moonflux/core/operator",
   "dimon-83/moonflux/core/protocol",
   "moonbitlang/core/json",
 }
 
 // Values
+pub fn counter_process(Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
+
+pub fn dedupe_process(Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
+
+pub fn require_empty_config(Map[String, @json.Json], String) -> Result[Unit, String]
 
 // Errors
 

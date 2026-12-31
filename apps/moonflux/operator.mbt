@@ -313,51 +313,88 @@ fn operator_list(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   // --dir wins; otherwise an installed wrapper's MOONFLUX_OPERATORS_DIR is
   // the same directory `operator_wasm_path` resolves catalog entries from,
-  // so `operator list` works outside the repository checkout too.
-  let dir = match flags.get("dir") {
-    Some(dir) => dir
+  // so `operator list` works outside the repository checkout too. A
+  // mooncakes install may have no wasm artifact for a builtin operator at
+  // all: that is reported from the catalog below, not treated as an error.
+  let dir : String? = match flags.get("dir") {
+    Some(dir) => Some(dir)
     None =>
       match @env.get_env_var("MOONFLUX_OPERATORS_DIR") {
-        Some(dir) => dir
+        Some(dir) => Some(dir)
         None => {
           let repo_dir = "_build/wasm/debug/build/apps"
           match @fs.exists(repo_dir) {
-            Ok(true) => repo_dir
+            Ok(true) => Some(repo_dir)
             _ =>
               match embedded_operators_dir() {
-                Ok(d) => d
-                Err(e) => fail("operator list: \{e}")
+                Ok(d) => Some(d)
+                Err(_) => None
               }
           }
         }
       }
   }
-  let entries = match @fs.list_dir(dir) {
-    Ok(entries) => entries
-    Err(e) => fail("operator list: \{e}")
-  }
-  for entry in entries {
-    if !entry.has_prefix("operator-") {
-      continue
-    }
-    let path = "\{dir}/\{entry}/\{entry}.wasm"
-    match @fs.exists(path) {
-      Ok(true) => {
-        let status = match operator_load(path) {
-          Ok(instance) => {
-            (instance.close)()
-            "ok"
+  let printed : Map[String, Bool] = {}
+  match dir {
+    Some(d) =>
+      match @fs.list_dir(d) {
+        Ok(entries) =>
+          for entry in entries {
+            if !entry.has_prefix("operator-") {
+              continue
+            }
+            let path = "\{d}/\{entry}/\{entry}.wasm"
+            match @fs.exists(path) {
+              Ok(true) => {
+                let catalog = operator_catalog_entry_for_package(
+                  "apps/\{entry}",
+                )
+                let builtin = match catalog {
+                  Some(c) => operator_native_available(c)
+                  None => false
+                }
+                let status = if builtin {
+                  "builtin"
+                } else {
+                  match operator_load(path) {
+                    Ok(instance) => {
+                      (instance.close)()
+                      "ok"
+                    }
+                    Err(e) => "unusable: \{e}"
+                  }
+                }
+                let extra = match catalog {
+                  Some(c) =>
+                    "\{operator_catalog_string(c, "id")}@\{operator_catalog_string(c, "version")}\t\{operator_catalog_string(c, "category")}\t\{operator_runtime_label(c)}"
+                  None => "-\t-\t-"
+                }
+                println("\{entry}\t\{status}\t\{extra}")
+                printed[entry] = true
+              }
+              _ => ()
+            }
           }
-          Err(e) => "unusable: \{e}"
-        }
-        let extra = match operator_catalog_entry_for_package("apps/\{entry}") {
-          Some(c) =>
-            "\{operator_catalog_string(c, "id")}@\{operator_catalog_string(c, "version")}\t\{operator_catalog_string(c, "category")}\t\{operator_runtime_label(c)}"
-          None => "-\t-\t-"
-        }
-        println("\{entry}\t\{status}\t\{extra}")
+        Err(_) => ()
       }
-      _ => ()
+    None => ()
+  }
+  // Builtin operators are compiled in: they are listed even when there is
+  // no wasm artifact directory (a fresh mooncakes install) and are never
+  // required to appear in the extracted cache.
+  for c in operator_catalog_entries() {
+    if operator_native_available(c) {
+      let package_name = operator_catalog_string(c, "package")
+      let entry = match package_name.rev_split_once("/") {
+        Some((_, last)) => last.to_owned()
+        None => package_name
+      }
+      if !printed.contains(entry) {
+        printed[entry] = true
+        println(
+          "\{entry}\tbuiltin\t\{operator_catalog_string(c, "id")}@\{operator_catalog_string(c, "version")}\t\{operator_catalog_string(c, "category")}\tbuiltin",
+        )
+      }
     }
   }
   cli_exit(0)

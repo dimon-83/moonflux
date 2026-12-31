@@ -118,3 +118,110 @@ test "native filter, predicate and keyfield apply their declared config" {
     Err(e) => abort("keyfield failed: \{e}")
   }
 }
+
+///|
+fn keyed_record(key : String, value : String) -> @protocol.Record {
+  @protocol.Record::{
+    timestamp: 0L,
+    key: @utf8.encode(key),
+    value: @utf8.encode(value),
+    headers: [],
+  }
+}
+
+///|
+fn state_of(entries : Array[@operator.StateEntry], key : String) -> String? {
+  for entry in entries {
+    if @utf8.decode_lossy(entry.key) == key {
+      return Some(@utf8.decode_lossy(entry.value))
+    }
+  }
+  None
+}
+
+///|
+test "native dedupe is stateful and sees prior state" {
+  let op = match native_operator_create("std.dedupe", "1.0.0", "{}") {
+    Ok(op) => op
+    Err(e) => abort("dedupe create: \{e}")
+  }
+  assert_true(op.has_state)
+  let records = [
+    keyed_record("a", "one"),
+    keyed_record("b", "two"),
+    keyed_record("a", "three"),
+  ]
+  // fresh state: first a and first b pass, the second a is dropped
+  match (op.process)([], records) {
+    Ok((updates, out)) => {
+      assert_eq(out.length(), 2)
+      assert_eq(updates.length(), 2)
+      assert_eq(state_of(updates, "a"), Some("1"))
+    }
+    Err(e) => abort("dedupe fresh state: \{e}")
+  }
+  // prior state for a drops even the first a of the next batch
+  let prior = [
+    @operator.StateEntry::{ key: @utf8.encode("a"), value: @utf8.encode("1"), },
+  ]
+  match (op.process)(prior, records) {
+    Ok((updates, out)) => {
+      assert_eq(out.length(), 1)
+      assert_eq(@utf8.decode_lossy(out[0].key), "b")
+      assert_eq(updates.length(), 1)
+      assert_eq(@utf8.decode_lossy(updates[0].key), "b")
+    }
+    Err(e) => abort("dedupe prior state: \{e}")
+  }
+  // a keyless record is refused by name
+  match (op.process)([], [test_record("no key")]) {
+    Err(e) => assert_true(e.contains("needs a key on every record"))
+    Ok(_) => abort("dedupe accepted a keyless record")
+  }
+}
+
+///|
+test "native counter continues from state and writes one entry per key" {
+  let op = match native_operator_create("std.counter", "1.0.0", "{}") {
+    Ok(op) => op
+    Err(e) => abort("counter create: \{e}")
+  }
+  assert_true(op.has_state)
+  let records = [
+    keyed_record("a", ""),
+    keyed_record("a", ""),
+    keyed_record("b", ""),
+  ]
+  match (op.process)([], records) {
+    Ok((updates, out)) => {
+      assert_eq(out.length(), 3)
+      assert_eq(@utf8.decode_lossy(out[0].value), "1")
+      assert_eq(@utf8.decode_lossy(out[1].value), "2")
+      assert_eq(@utf8.decode_lossy(out[2].value), "1")
+      // one write per key, not per record
+      assert_eq(updates.length(), 2)
+      assert_eq(state_of(updates, "a"), Some("2"))
+      assert_eq(state_of(updates, "b"), Some("1"))
+    }
+    Err(e) => abort("counter fresh state: \{e}")
+  }
+  let prior = [
+    @operator.StateEntry::{ key: @utf8.encode("a"), value: @utf8.encode("5"), },
+  ]
+  match (op.process)(prior, [keyed_record("a", "")]) {
+    Ok((_updates, out)) => assert_eq(@utf8.decode_lossy(out[0].value), "6")
+    Err(e) => abort("counter prior state: \{e}")
+  }
+}
+
+///|
+test "stateful native operators refuse a non-empty config" {
+  match native_operator_create("std.dedupe", "1.0.0", "{\"x\":1}") {
+    Err(e) => assert_true(e.contains("takes no config keys"))
+    Ok(_) => abort("dedupe accepted a config key")
+  }
+  match native_operator_create("std.counter", "1.0.0", "{\"x\":1}") {
+    Err(e) => assert_true(e.contains("takes no config keys"))
+    Ok(_) => abort("counter accepted a config key")
+  }
+}

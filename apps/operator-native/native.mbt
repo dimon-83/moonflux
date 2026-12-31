@@ -43,6 +43,8 @@ pub(all) struct NativeOperator {
 /// coverage is pinned by the match in `native_operator_create`.
 fn native_operator_versions() -> Array[(String, String)] {
   [
+    ("std.counter", "1.0.0"),
+    ("std.dedupe", "1.0.0"),
     ("std.filter", "1.0.0"),
     ("std.identity", "1.0.0"),
     ("std.keyconst", "1.0.0"),
@@ -168,6 +170,30 @@ pub fn native_operator_create(
         }
         Err(e) => Err(e)
       }
+    "std.dedupe" => {
+      match @logic.require_empty_config(cfg, "dedupe") {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+      Ok(NativeOperator::{
+        id,
+        version,
+        has_state: true,
+        process: @logic.dedupe_process,
+      })
+    }
+    "std.counter" => {
+      match @logic.require_empty_config(cfg, "counter") {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+      Ok(NativeOperator::{
+        id,
+        version,
+        has_state: true,
+        process: @logic.counter_process,
+      })
+    }
     _ =>
       Err(
         "no native implementation for '\{id}' in this binary (compiled-in operators: \{native_operator_ids().map(fn(p) { p.0 }).join(", ")})",

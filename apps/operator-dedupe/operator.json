@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 3,
   "category": "stateful",
+  "runtime": "both",
   "summary": "keep first record per key",
   "package": "apps/operator-dedupe",
   "artifact": "operator-dedupe.wasm",

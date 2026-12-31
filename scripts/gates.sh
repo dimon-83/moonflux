@@ -616,6 +616,9 @@ if [ "$MODE" != "fast" ]; then
   # native builtin operators: compiled into the binary, byte-identical to
   # their wasm siblings, no wasm artifact/libwasmtime needed
   step "e2e-p178-native-operators.sh" scripts/e2e-p178-native-operators.sh
+  # native stateful builtins: output/state parity with wasm, cross-runtime
+  # state continuation, and a stateful run without any wasm artifact
+  step "e2e-p179-native-stateful-operators.sh" scripts/e2e-p179-native-stateful-operators.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

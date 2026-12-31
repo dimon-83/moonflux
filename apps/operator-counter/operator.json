@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "abi": 3,
   "category": "stateful",
+  "runtime": "both",
   "summary": "keyed running counter",
   "package": "apps/operator-counter",
   "artifact": "operator-counter.wasm",
