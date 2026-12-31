@@ -68,6 +68,33 @@ pub(all) struct HttpPaginationSpec {
 }
 
 ///|
+/// WebSocket source: a client that connects to ws:// or wss://, optionally
+/// sends one initial text message (`send`), and turns each text/binary
+/// message into a record. It is a data connector, independent of the
+/// `serve --ws` browser MFS transport.
+#derive(Debug, Eq, Show)
+pub(all) struct WsSourceSpec {
+  url : String
+  headers : Array[(String, String)]
+  ca : String
+  send : String?
+}
+
+///|
+/// WebSocket sink: a client that sends each record's value as one WebSocket
+/// message. `frame` is "binary" (default, byte-preserving) or "text".
+#derive(Debug, Eq, Show)
+pub(all) struct WsSinkSpec {
+  url : String
+  headers : Array[(String, String)]
+  ca : String
+  frame : String
+}
+
+///|
+/// The `http_api` source: a JSON API pull with optional token acquisition,
+
+///|
 /// The `http_api` source: a JSON API pull with optional token acquisition,
 /// POST bodies, response item extraction and one-page-at-a-time pagination.
 /// The request is a template over `{url}`-style placeholders `{page}`,
@@ -106,6 +133,8 @@ pub(all) enum SourceSpec {
   /// Flexible JSON HTTP API source (POST/body, token acquisition, JSON items,
   /// pagination). See HttpApiSpec; plain GET `http` above stays unchanged.
   HttpApiSource(HttpApiSpec)
+  /// WebSocket data source (client role): text/binary messages become records.
+  WsSource(WsSourceSpec)
   /// Read newline-delimited text from standard input (P1).
   StdinSource
   /// Subscribe to an MQTT broker topic (P19); messages become records.
@@ -177,6 +206,7 @@ pub fn replay_warnings(spec : PipelineSpec) -> Array[String] {
             Some("an HTTP sink (a webhook or an API call)")
           MqttSink(_) => Some("an MQTT publish")
           KafkaSink(_) => Some("a Kafka produce")
+          WsSink(_) => Some("a WebSocket send")
           FileSink(_) => Some("a file sink (an append to a local file)")
           _ => None
         }
@@ -618,6 +648,8 @@ pub(all) enum SinkSpec {
   /// Symmetric with the source because a real alert webhook is https and
   /// authenticates with a header (WeCom/DingTalk/Feishu all do).
   HttpSink(String, Array[(String, String)], String, Int32, Int32) // url, headers, ca, breaker_failures, breaker_cooldown_ms (0/0 = off)
+  /// WebSocket data sink (client role): each record value is one message.
+  WsSink(WsSinkSpec)
   /// Publish each record's value to an MQTT broker topic (P19).
   MqttSink(String)
   /// Publish each batch to a Kafka topic partition (P20).
@@ -627,6 +659,83 @@ pub(all) enum SinkSpec {
   /// terminal consumer.
   TopicSink(String)
 }
+
+///|
+/// The spec-level shape check for a WebSocket URL: ws:// or wss:// with a
+/// non-empty authority (no embedded credentials; use headers) and optional
+/// path/query. The connector validates the port; wss requires ca at parse.
+fn ws_url_ok(url : String) -> Bool {
+  let (skip, rest) = if url.has_prefix("wss://") && url.length() > 6 {
+    (6, url[6:url.length()].to_owned())
+  } else if url.has_prefix("ws://") && url.length() > 5 {
+    (5, url[5:url.length()].to_owned())
+  } else {
+    return false
+  }
+  let _ = skip
+  let before_query = match rest.split_once("?") {
+    Some((head, _)) => head.to_owned()
+    None => rest
+  }
+  let authority = match before_query.split_once("/") {
+    Some((authority, _)) => authority.to_owned()
+    None => before_query
+  }
+  if authority.length() == 0 {
+    return false
+  }
+  for i in 0..<authority.length() {
+    let ch = authority.unsafe_get(i)
+    if ch == '@' || ch == '\r' || ch == '\n' {
+      return false
+    }
+  }
+  let (host, port_text) = match authority.rev_split_once(":") {
+    Some((host, port)) => (host.to_owned(), Some(port.to_owned()))
+    None => (authority, None)
+  }
+  if host.length() == 0 {
+    return false
+  }
+  match port_text {
+    Some(text) =>
+      match
+        (Ok(@string.parse_int(text[0:text.length()])) catch { e => Err(e) }) {
+        Ok(port) => if port <= 0 || port > 65535 { return false }
+        Err(_) => return false
+      }
+    None => ()
+  }
+  // Path/query CR/LF injection is also refused before the connector builds
+  // the handshake request.
+  for i in 0..<before_query.length() {
+    let ch = before_query.unsafe_get(i)
+    if ch == '\r' || ch == '\n' {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn ws_headers_ok(headers : Array[(String, String)]) -> Bool {
+  for header in headers {
+    let name = header.0.to_lower()
+    if name == "host" ||
+      name == "upgrade" ||
+      name == "connection" ||
+      name == "sec-websocket-key" ||
+      name == "sec-websocket-version" ||
+      name == "sec-websocket-extensions" ||
+      name == "sec-websocket-accept" {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The spec-level shape check for an MQTT URL: mqtt:// plain or mqtts://
 
 ///|
 /// The spec-level shape check for an MQTT URL: mqtt:// plain or mqtts://
@@ -2482,6 +2591,7 @@ fn parse_source_object(
     [
       "type", "path", "url", "interval_ms", "name", "from", "group", "headers", "ca",
       "cursor", "method", "body", "auth", "response", "pagination", "min_request_interval_ms",
+      "send",
     ],
     errors,
   )
@@ -2499,6 +2609,13 @@ fn parse_source_object(
         })
       }
     }
+  }
+  if !(src.get("type") is Some(String("ws"))) && src.get("send") is Some(_) {
+    errors.push(SpecError::{
+      path: "\{path}.send",
+      code: "bad-value",
+      message: "only ws sources use the send field",
+    })
   }
   match (src.get("type"), src.get("path"), src.get("url")) {
     (Some(String("file")), Some(String(path)), _) =>
@@ -2626,6 +2743,73 @@ fn parse_source_object(
           None
         }
       }
+    (Some(String("ws")), _, Some(String(url))) =>
+      if !ws_url_ok(url) {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "ws urls look like ws://host[:port]/path or wss://... with ca",
+        })
+        None
+      } else {
+        let is_tls = url.has_prefix("wss://")
+        let send_ok = match src.get("send") {
+          None | Some(String(_)) => true
+          Some(_) => false
+        }
+        if !send_ok {
+          errors.push(SpecError::{
+            path: "\{path}.send",
+            code: "bad-type",
+            message: "ws send must be a string",
+          })
+        }
+        match
+          (
+            parse_http_headers(src, errors, "\{path}.headers"),
+            parse_http_ca(src, errors, "\{path}.ca"),
+            send_ok,
+          ) {
+          (Some(headers), Some(ca), true) =>
+            if !ws_headers_ok(headers) {
+              errors.push(SpecError::{
+                path: "\{path}.headers",
+                code: "bad-value",
+                message: "ws handshake headers host/upgrade/connection/sec-websocket-* are managed by the connector",
+              })
+              None
+            } else if is_tls && ca.length() == 0 {
+              errors.push(SpecError::{
+                path: "\{path}.ca",
+                code: "bad-value",
+                message: "wss sources need ca: the path to the CA bundle that signs the server",
+              })
+              None
+            } else if !is_tls && ca.length() > 0 {
+              errors.push(SpecError::{
+                path: "\{path}.ca",
+                code: "bad-value",
+                message: "ca is only valid for wss:// websocket URLs",
+              })
+              None
+            } else {
+              let send = match src.get("send") {
+                Some(String(text)) => Some(text)
+                _ => None
+              }
+              Some(WsSource(WsSourceSpec::{ url, headers, ca, send, }))
+            }
+          _ => None
+        }
+      }
+    (Some(String("ws")), _, _) => {
+      errors.push(SpecError::{
+        path: "\{path}.url",
+        code: "missing-field",
+        message: "ws sources require a url",
+      })
+      None
+    }
     (Some(String("mqtt")), _, Some(String(url))) =>
       if mqtt_url_ok(url) {
         Some(MqttSource(url))
@@ -2668,7 +2852,7 @@ fn parse_source_object(
       errors.push(SpecError::{
         path: "\{path}.type",
         code: "bad-value",
-        message: "unknown source type \"\{other}\" (supported: file, http, stdin, mqtt, kafka)",
+        message: "unknown source type \"\{other}\" (supported: file, http, http_api, ws, stdin, mqtt, kafka, topic, group)",
       })
       None
     }
@@ -2676,7 +2860,7 @@ fn parse_source_object(
       errors.push(SpecError::{
         path: "\{path}",
         code: "bad-type",
-        message: "type must be one of file/http/stdin with its required fields",
+        message: "type must be one of file/http/http_api/ws/stdin/mqtt/kafka/topic/group with its required fields",
       })
       None
     }
@@ -2697,10 +2881,17 @@ fn parse_sink_object(
     sk,
     [
       "type", "url", "name", "headers", "ca", "breaker_failures", "breaker_cooldown_ms",
-      "path",
+      "path", "frame",
     ],
     errors,
   )
+  if !(sk.get("type") is Some(String("ws"))) && sk.get("frame") is Some(_) {
+    errors.push(SpecError::{
+      path: "\{path}.frame",
+      code: "bad-value",
+      message: "only ws sinks use the frame field",
+    })
+  }
   if !(sk.get("type") is Some(String("file"))) && sk.get("path") is Some(_) {
     errors.push(SpecError::{
       path: "\{path}.path",
@@ -2811,6 +3002,74 @@ fn parse_sink_object(
       })
       None
     }
+    (Some(String("ws")), Some(String(url))) =>
+      if !ws_url_ok(url) {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "ws urls look like ws://host[:port]/path or wss://... with ca",
+        })
+        None
+      } else {
+        let is_tls = url.has_prefix("wss://")
+        let frame_ok = match sk.get("frame") {
+          None => true
+          Some(String("binary")) | Some(String("text")) => true
+          _ => false
+        }
+        if !frame_ok {
+          errors.push(SpecError::{
+            path: "\{path}.frame",
+            code: "bad-value",
+            message: "ws frame must be binary or text",
+          })
+        }
+        match
+          (
+            parse_http_headers(sk, errors, "\{path}.headers"),
+            parse_http_ca(sk, errors, "\{path}.ca"),
+            frame_ok,
+          ) {
+          (Some(headers), Some(ca), true) =>
+            if !ws_headers_ok(headers) {
+              errors.push(SpecError::{
+                path: "\{path}.headers",
+                code: "bad-value",
+                message: "ws handshake headers host/upgrade/connection/sec-websocket-* are managed by the connector",
+              })
+              None
+            } else if is_tls && ca.length() == 0 {
+              errors.push(SpecError::{
+                path: "\{path}.ca",
+                code: "bad-value",
+                message: "wss sinks need ca: the path to the CA bundle that signs the server",
+              })
+              None
+            } else if !is_tls && ca.length() > 0 {
+              errors.push(SpecError::{
+                path: "\{path}.ca",
+                code: "bad-value",
+                message: "ca is only valid for wss:// websocket URLs",
+              })
+              None
+            } else {
+              let frame = match sk.get("frame") {
+                Some(String(frame)) => frame
+                _ => "binary"
+              }
+              Some(WsSink(WsSinkSpec::{ url, headers, ca, frame, }))
+            }
+          _ => None
+        }
+      }
+    (Some(String("ws")), _) => {
+      errors.push(SpecError::{
+        path: "\{path}.url",
+        code: "missing-field",
+        message: "ws sinks require a url",
+      })
+      None
+    }
     (Some(String("mqtt")), Some(String(url))) =>
       if mqtt_url_ok(url) {
         Some(MqttSink(url))
@@ -2853,7 +3112,7 @@ fn parse_sink_object(
       errors.push(SpecError::{
         path: "\{path}.type",
         code: "bad-value",
-        message: "unknown sink type \"\{other}\" (supported: stdout, http, mqtt, kafka)",
+        message: "unknown sink type \"\{other}\" (supported: stdout, file, http, ws, mqtt, kafka, topic)",
       })
       None
     }
@@ -2861,7 +3120,7 @@ fn parse_sink_object(
       errors.push(SpecError::{
         path: "\{path}",
         code: "bad-type",
-        message: "type must be one of stdout/http with its required fields",
+        message: "type must be one of stdout/file/http/ws/mqtt/kafka/topic with its required fields",
       })
       None
     }

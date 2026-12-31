@@ -546,6 +546,52 @@ test "kafka group assignment is deterministic and only one member owns a partiti
 }
 
 ///|
+test "ws URLs parse ws/wss and frame encoding is RFC-shaped" {
+  match parse_ws_url("wss://broker:8443/feed?x=1") {
+    Ok(ws) => {
+      assert_true(ws.tls)
+      assert_eq(ws.host, "broker")
+      assert_eq(ws.port, 8443)
+      assert_eq(ws.path, "/feed?x=1")
+    }
+    Err(e) => abort("ws URL parse failed: \{e}")
+  }
+  match parse_ws_url("ws://broker") {
+    Ok(ws) => {
+      assert_true(!ws.tls)
+      assert_eq(ws.port, 80)
+      assert_eq(ws.path, "/")
+    }
+    Err(e) => abort("ws default path failed: \{e}")
+  }
+  match parse_ws_url("ws://broker?x=1") {
+    Ok(ws) => assert_eq(ws.path, "/?x=1")
+    Err(e) => abort("ws query path failed: \{e}")
+  }
+  assert_true(parse_ws_url("http://broker/x") is Err(_))
+  assert_true(parse_ws_url("ws://") is Err(_))
+  assert_true(parse_ws_url("ws://user:pass@broker/x") is Err(_))
+  assert_true(parse_ws_url("ws://broker:0/x") is Err(_))
+  assert_true(parse_ws_url("ws://broker/x\r\n") is Err(_))
+  // RFC 6455 §1.3's worked accept-key example.
+  assert_eq(
+    ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+    "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+  )
+  let frame = ws_encode_client_frame(1, b"hi")
+  assert_eq(frame[0], 0x81) // FIN + text
+  assert_eq(frame[1], 0x82) // masked + two-byte payload
+  let mask = frame[2:6]
+  assert_eq(
+    Bytes::from_array([
+      (frame[6].to_uint() ^ mask[0].to_uint()).to_byte(),
+      (frame[7].to_uint() ^ mask[1].to_uint()).to_byte(),
+    ]),
+    b"hi",
+  )
+}
+
+///|
 test "zigzag varints round-trip their boundaries" {
   for
     value in [

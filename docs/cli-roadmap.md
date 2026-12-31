@@ -376,6 +376,10 @@
 
 - `?group=NAME`（1..255）+ `session_timeout_ms`/`rebalance_timeout_ms`/`heartbeat_ms`（默认 10000/10000/3000；无 group 调参拒绝，heartbeat ≤ session/3，rebalance ≥ session）。FindCoordinator v0/JoinGroup v1/SyncGroup v0/Heartbeat v0/OffsetFetch v1/OffsetCommit v2；自用 `moonflux`/`single-partition` 组协议（单源固定 topic/partition，leader 按 member_id 分配，follower 空 assignment）。组内已有提交偏移优先，否则回退 `from`；心跳/世代 fence/有界重加入；下一 pull 开头 OffsetCommit 上一批 next_offset（至少一次，丢 assignment 不回写旧偏移）；组源 retryable=true，无 LeaveGroup。门禁 `scripts/e2e-p168-kafka-consumer-group.sh`（3 腿：单成员提交/重启续读；双成员归属/leader 死后接管；组 URL 校验），p167/p20 回归。**边界**：不是标准 Kafka consumer 组互操作，无 range/sticky、无 static membership/group admin/组 lag 指标、每源固定一分区；提交窗口可重放；无幂等/事务。README 决策 256。
 
+#### 3.3.45 落地回填（2026-12-31，WebSocket 数据 connector 客户端）
+
+- 新增 `source/sink` 类型 `ws`（独立于 `serve --ws` 浏览器 MFS 传输）：`ws://`/`wss://`、headers、显式 CA、source 可选初始 text `send`、sink `frame:"binary"|"text"`（binary 默认）。source 处理握手、掩码帧、ping/pong、分片，每个 text/binary 消息一条 record，retryable/永不 Exhausted；sink 每条 record 一条消息，text 整批 UTF-8 预校验，连接跨 flush 复用。保留握手头和非法 URL/ca/frame/send 在 apply 拒绝，调度任务拒绝 ws 源。SHA-1/Base64 下沉 `core/codec`，`cli/ws.mbt` 保留兼容包装。门禁 `scripts/e2e-p170-ws-connector.sh`（4 腿：plain source headers/订阅/ping/分片/二进制、sink binary+text、wss 显式 CA、apply 拒绝）；p169/p168/p167/p20 回归。**边界**：只有客户端角色；入站 WS server connector 未实现；无 subprotocol/扩展、source 内自动重连、sink 服务端 ping 处理、FlowSpec/编辑器暴露。README 决策 258。
+
 ### 3.4 P4（全平台体验）
 
 - CLI 契约稳定化：与 native + wasm 客户端 SDK 对齐（README 能力对标表"客户端 SDK"行）；

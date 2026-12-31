@@ -605,6 +605,8 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p168-kafka-consumer-group.sh" scripts/e2e-p168-kafka-consumer-group.sh
   # Database route (README 257): REST/PostgREST bridge via http_api
   step "e2e-p169-postgrest-bridge.sh" scripts/e2e-p169-postgrest-bridge.sh
+  # WebSocket data connector (client source/sink; separate from serve --ws)
+  step "e2e-p170-ws-connector.sh" scripts/e2e-p170-ws-connector.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -204,6 +204,73 @@ test "kafka URLs validate TLS, SASL and acks at apply time" {
 }
 
 ///|
+test "ws source/sink parse and validate TLS, headers, send and frame" {
+  let template = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":SRC,\"topic\":{\"name\":\"t\"},\"sink\":SNK}}"
+  let good = template
+    .replace(
+      old="SRC",
+      new="{\"type\":\"ws\",\"url\":\"wss://broker/feed\",\"ca\":\"/tmp/ca.pem\",\"headers\":{\"Accept-Profile\":\"public\"},\"send\":\"subscribe\"}",
+    )
+    .replace(
+      old="SNK",
+      new="{\"type\":\"ws\",\"url\":\"ws://broker/commands\",\"frame\":\"text\"}",
+    )
+  match parse_spec(good) {
+    Ok(spec) => {
+      match spec.source {
+        WsSource(ws) => {
+          assert_eq(ws.url, "wss://broker/feed")
+          assert_eq(ws.send, Some("subscribe"))
+          assert_eq(ws.headers.length(), 1)
+        }
+        _ => abort("expected a ws source")
+      }
+      match spec.sink {
+        WsSink(ws) => assert_eq(ws.frame, "text")
+        _ => abort("expected a ws sink")
+      }
+    }
+    Err(errors) => abort("valid ws spec rejected: \{errors}")
+  }
+  let bad_wss = template
+    .replace(old="SRC", new="{\"type\":\"ws\",\"url\":\"wss://broker/feed\"}")
+    .replace(old="SNK", new="{\"type\":\"stdout\"}")
+  assert_true(parse_spec(bad_wss) is Err(_))
+  let ws_ca = template
+    .replace(
+      old="SRC",
+      new="{\"type\":\"ws\",\"url\":\"ws://broker/feed\",\"ca\":\"/tmp/ca.pem\"}",
+    )
+    .replace(old="SNK", new="{\"type\":\"stdout\"}")
+  assert_true(parse_spec(ws_ca) is Err(_))
+  let reserved = template
+    .replace(
+      old="SRC",
+      new="{\"type\":\"ws\",\"url\":\"ws://broker/feed\",\"headers\":{\"Upgrade\":\"websocket\"}}",
+    )
+    .replace(old="SNK", new="{\"type\":\"stdout\"}")
+  assert_true(parse_spec(reserved) is Err(_))
+  let bad_frame = template
+    .replace(old="SRC", new="{\"type\":\"file\",\"path\":\"in\"}")
+    .replace(
+      old="SNK",
+      new="{\"type\":\"ws\",\"url\":\"ws://broker/commands\",\"frame\":\"json\"}",
+    )
+  assert_true(parse_spec(bad_frame) is Err(_))
+  let send_on_file = template
+    .replace(
+      old="SRC",
+      new="{\"type\":\"file\",\"path\":\"in\",\"send\":\"x\"}",
+    )
+    .replace(old="SNK", new="{\"type\":\"stdout\"}")
+  assert_true(parse_spec(send_on_file) is Err(_))
+  let frame_on_stdout = template
+    .replace(old="SRC", new="{\"type\":\"file\",\"path\":\"in\"}")
+    .replace(old="SNK", new="{\"type\":\"stdout\",\"frame\":\"text\"}")
+  assert_true(parse_spec(frame_on_stdout) is Err(_))
+}
+
+///|
 test "mbel-record transform parses filter/project/unnest/key/functions" {
   let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"transforms\":[{\"type\":\"mbel-record\",\"filter\":\"payload.ok == true\",\"project\":{\"id\":\"payload.id\"},\"unnest\":\"payload.items\",\"key\":\"payload.id\",\"functions\":\"fns\"}],\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
   match parse_spec(text) {

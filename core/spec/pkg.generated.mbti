@@ -131,6 +131,7 @@ pub(all) enum SinkSpec {
   StdoutSink
   FileSink(String)
   HttpSink(String, Array[(String, String)], String, Int32, Int32)
+  WsSink(WsSinkSpec)
   MqttSink(String)
   KafkaSink(String)
   TopicSink(String)
@@ -141,6 +142,7 @@ pub(all) enum SourceSpec {
   FileSource(String)
   HttpSource(String, Int64, Array[(String, String)], String)
   HttpApiSource(HttpApiSpec)
+  WsSource(WsSourceSpec)
   StdinSource
   MqttSource(String)
   KafkaSource(String)
@@ -169,6 +171,22 @@ pub(all) enum TransformSpec {
   CalloutTransform(CalloutSpec)
   RecordTransform(RecordSpec)
   JoinTransform(JoinSpec)
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct WsSinkSpec {
+  url : String
+  headers : Array[(String, String)]
+  ca : String
+  frame : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct WsSourceSpec {
+  url : String
+  headers : Array[(String, String)]
+  ca : String
+  send : String?
 }
 
 // Type aliases

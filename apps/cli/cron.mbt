@@ -309,6 +309,10 @@ fn validate_schedule_source(
           return Err(
             "scheduled task cannot use a kafka source: the kafka client has no consumer-group offsets yet; bridge into a topic and use a group source",
           )
+        @spec.WsSource(_) =>
+          return Err(
+            "scheduled task cannot use a ws source: a WebSocket subscription has no bounded end; bridge into a topic and use a group source",
+          )
         @spec.TopicSource(_, _) =>
           return Err(
             "scheduled task cannot use a fixed topic source (it has no durable progress); use {\"type\":\"group\"} so committed offsets are the marker",
@@ -333,6 +337,7 @@ fn validate_schedule_source(
           @spec.StdinSource
           | @spec.MqttSource(_)
           | @spec.KafkaSource(_)
+          | @spec.WsSource(_)
           | @spec.TopicSource(_, _)
           | @spec.GroupSource(_, _) =>
             return Err(

@@ -8,6 +8,8 @@ import {
 // Values
 pub fn adler32(Bytes) -> Int32
 
+pub fn base64_encode(Bytes) -> String
+
 pub fn crc32(Bytes) -> UInt32
 
 pub fn crc32_extend(UInt32, Bytes) -> UInt32
@@ -37,6 +39,8 @@ pub fn inflate_raw(Bytes, Int32) -> Result[Bytes, String]
 pub fn kafka_compress_gzip(Bytes) -> Bytes
 
 pub fn kafka_decompress(Bytes, Int32) -> Result[Bytes, String]
+
+pub fn sha1(Bytes) -> Bytes
 
 pub fn zlib_wrap(Bytes, Bytes) -> Bytes
 

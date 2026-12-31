@@ -1681,6 +1681,7 @@ fn configured_sink(
           url, headers, ca, breaker_failures, breaker_cooldown_ms,
         ),
       )
+    WsSink(ws) => Ok(@connectors.ws_sink(ws.url, ws.headers, ws.ca, ws.frame))
     MqttSink(url) => Ok(@connectors.mqtt_sink(url))
     KafkaSink(url) => Ok(@connectors.kafka_sink(url))
     TopicSink(name) if cluster_data =>
@@ -1803,11 +1804,13 @@ fn extra_source_of(
       Ok(@connectors.http_source(url, now, interval_ms, headers, ca))
     HttpApiSource(api) => Ok(http_api_source(api))
     StdinSource => Ok(@connectors.stdin_source(now))
+    WsSource(ws) =>
+      Ok(@connectors.ws_source(ws.url, ws.headers, ws.ca, ws.send))
     MqttSource(url) => Ok(@connectors.mqtt_source(url))
     KafkaSource(url) => Ok(@connectors.kafka_source(url))
     TopicSource(_, _) | GroupSource(_, _) =>
       Err(
-        "topic/group sources are only supported as the primary source; use file/http/stdin/mqtt/kafka for a join input",
+        "topic/group sources are only supported as the primary source; use file/http/http_api/ws/stdin/mqtt/kafka for a join input",
       )
   }
 }
@@ -3360,6 +3363,8 @@ fn pipeline_run(argv : Array[String]) -> Unit {
           Some(@connectors.http_source(url, now, interval_ms, headers, ca))
       }
     HttpApiSource(api) => Some(http_api_source(api))
+    WsSource(ws) =>
+      Some(@connectors.ws_source(ws.url, ws.headers, ws.ca, ws.send))
     StdinSource => Some(@connectors.stdin_source(now))
     MqttSource(url) => Some(@connectors.mqtt_source(url))
     KafkaSource(url) => Some(@connectors.kafka_source(url))
@@ -3623,6 +3628,7 @@ fn source_kind_text(source : @spec.SourceSpec) -> String {
     FileSource(_) => "file"
     HttpSource(_, _, _, _) => "http"
     HttpApiSource(_) => "http_api"
+    WsSource(_) => "ws"
     StdinSource => "stdin"
     MqttSource(_) => "mqtt"
     KafkaSource(_) => "kafka"

@@ -202,6 +202,13 @@
 - PostgREST 读取只用 `limit`/`offset` 等既有能力：不解析 `Content-Range`、不自动 keyset、不保证并发写下的快照一致；静态 `Authorization` 会随 spec 落盘，优先 token endpoint 或受信网关。
 - 外部 CDC（Debezium/Kafka Connect→Kafka）是候选而非已实现；当前 Kafka source 每源固定一个分区，多分区 CDC 需按分区部署或补多分区源。outbox→webhook 也是应用级模式，不是数据库事务 CDC。
 - 将来若要原生驱动/CDC，先按 [`docs/database-integration.md`](docs/database-integration.md) §6 立设计与门禁（依赖/平台矩阵、类型、事务/CDC、安全、后端矩阵），不得直接塞进 `http_api` 当原生能力。
+
+**WebSocket 数据 connector 边界（决策 258）**
+
+- `type:"ws"` 是**客户端角色**的独立 RFC 6455 数据 connector：source 消费外部 WS 服务端消息，sink 向外部 WS 服务端发消息；`serve --ws` 仍是浏览器 MFS 传输，不是数据 connector，不得为它增加第二套命令语义。
+- source 处理握手、掩码帧、ping→pong、分片和 close；每个 text/binary 消息一条 record；`send` 只有一条 text 初始消息；源 retryable、无自动重连循环。sink 每条 record 一条消息，`frame:"binary"`（默认）或 `"text"`（整批 UTF-8 预校验）；sink 不消费服务端帧/ping。
+- `wss://` 必须显式 `ca`（无系统信任库）；握手头（Host/Upgrade/Connection/Sec-WebSocket-*）由 connector 管理，用户 headers 不得覆盖；URL 不内嵌凭据。
+- **入站 WebSocket server connector（外部 WS 客户端连入并 append 到 topic，或服务端推送 sink）尚未实现**；没有 subprotocol/扩展、FlowSpec/编辑器暴露；调度任务拒绝 ws source/extra source。
 ## 3. 目录与包结构（MoonBit 约定）
 
 ```

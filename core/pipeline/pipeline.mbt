@@ -80,6 +80,18 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
         }) +
         ")",
       )
+    WsSource(ws) =>
+      (
+        "source-runner",
+        "websocket source: \{ws.url}" +
+        (if ws.ca.length() > 0 { " (TLS, CA \{ws.ca})" } else { "" }) +
+        (if ws.headers.length() > 0 {
+          " (+\{ws.headers.length()} handshake header(s))"
+        } else {
+          ""
+        }) +
+        (if ws.send is Some(_) { " (initial send)" } else { "" }),
+      )
     StdinSource => ("source-runner", "stdin source")
     MqttSource(url) => ("source-runner", "mqtt subscription: \{url}")
     KafkaSource(url) => ("source-runner", "kafka consumer: \{url}")
@@ -156,6 +168,15 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
       } else {
         ""
       })
+    WsSink(ws) =>
+      "websocket sink: \{ws.url}" +
+      (if ws.ca.length() > 0 { " (TLS)" } else { "" }) +
+      (if ws.headers.length() > 0 {
+        " (+\{ws.headers.length()} handshake header(s))"
+      } else {
+        ""
+      }) +
+      " (frame \{ws.frame})"
     MqttSink(url) => "mqtt publish: \{url}"
     KafkaSink(url) => "kafka publish: \{url}"
     TopicSink(name) => "topic sink: \{name} — appends to this node's own log"
