@@ -59,4 +59,6 @@
 - `std.sequence` 事件时间 key TTL（`key_ttl_ms`）与状态 v2（兼容 v1）；
 - FlowSpec `kind:"sequence"` 规则接入（`std.keyfield → std.sequence`，CEP 第一版的 DSL 入口；完整 CEP 特性仍未实现）。
 
+**EOS 邻接已开始**：Kafka sink 的 opt-in idempotent producer（InitProducerId + producerId/epoch/baseSequence + retry 去重）已交付（决策 303，门禁 p197）。它只消除同一 sink 重试的重复写入；Moonflux 内部协议幂等生产、事务协调、read_committed、offset/状态入事务仍未实现，`pipeline plan` 仍声明 `exactly_once=unsupported; transactions=unsupported`。
+
 剩余项每完成一个切片：更新 `docs/feature-matrix.md` 状态与证据、README 决策记录、`docs/user-guide.md`/`docs/flow-spec.md`；运行 `moon fmt --check`、`moon check`、受影响包单测（native/wasm-gc 至少 core）、`scripts/gates.sh fast` 与相关 E2E；不得以设计稿代替实现，也不得修改 p172 声明使其看起来支持未实现能力。

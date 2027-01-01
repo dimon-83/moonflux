@@ -35,6 +35,7 @@ API_FETCH = 1
 API_LIST_OFFSETS = 2
 API_METADATA = 3
 API_API_VERSIONS = 18
+API_INIT_PRODUCER_ID = 22
 API_SASL_HANDSHAKE = 17
 API_OFFSET_COMMIT = 8
 API_OFFSET_FETCH = 9
@@ -342,7 +343,7 @@ class Broker:
     def __init__(self, host, port, topic, facts_path, received_path,
                  produce_version_max, dump_path=None, compress_gzip=False,
                  tls_cert=None, tls_key=None, sasl_plain=None, seed_records=None,
-                 partitions=1):
+                 partitions=1, drop_first_produce=False):
         self.host = host
         self.port = port
         self.topic = topic
@@ -360,13 +361,17 @@ class Broker:
         if tls_cert and tls_key:
             self.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self.tls_context.load_cert_chain(tls_cert, tls_key)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.group_cond = threading.Condition(threading.RLock())
         self.groups = {}
         self.next_member_id = 1
         if partitions < 1 or partitions > 1024:
             raise SystemExit("--partitions must be 1..1024")
         self.partitions = [Partition() for _ in range(partitions)]
+        self.producers = {}
+        self.next_producer_id = 1000
+        self.drop_first_produce = drop_first_produce
+        self.drop_response = False
         if seed_records:
             by_partition = {}
             for item in seed_records:
@@ -420,6 +425,7 @@ class Broker:
             (API_LIST_OFFSETS, 1, 1),
             (API_METADATA, 1, 1),
             (API_API_VERSIONS, 0, 0),
+            (API_INIT_PRODUCER_ID, 0, 0),
             (API_OFFSET_COMMIT, 2, 2),
             (API_OFFSET_FETCH, 1, 1),
             (API_FIND_COORDINATOR, 0, 0),
@@ -473,6 +479,25 @@ class Broker:
                 body += w_i32(index) + w_i16(0) + w_i64(timestamp) + w_i64(offset)
         return body
 
+    def init_producer_id(self, reader):
+        transactional_id = reader.string()
+        _timeout = reader.i32()
+        if transactional_id is not None:
+            return w_i32(0) + w_i16(0) + w_i64(-1) + w_i16(-1)
+        with self.lock:
+            pid = self.next_producer_id
+            self.next_producer_id += 1
+            self.producers[pid] = {"epoch": 0, "parts": {}}
+        self.fact("initproducer id=%d epoch=0" % pid)
+        return w_i32(0) + w_i16(0) + w_i64(pid) + w_i16(0)
+
+    @staticmethod
+    def batch_producer(blob):
+        pid = struct.unpack_from(">q", blob, 43)[0]
+        epoch = struct.unpack_from(">h", blob, 51)[0]
+        base_seq = struct.unpack_from(">i", blob, 53)[0]
+        return pid, epoch, base_seq
+
     def produce(self, correlation, reader):
         transactional_id = reader.string()
         acks = reader.i16()
@@ -489,6 +514,35 @@ class Broker:
                 if index < 0 or index >= len(self.partitions):
                     responses.append((name, index, 3, -1))
                     continue
+                pid, epoch, base_seq = self.batch_producer(blob)
+                if pid >= 0:
+                    with self.lock:
+                        pstate = self.producers.get(pid)
+                        if pstate is None or pstate["epoch"] != epoch:
+                            responses.append((name, index, 47, -1))
+                            self.fact(
+                                "produce rejected producer=%d epoch=%d error=47"
+                                % (pid, epoch)
+                            )
+                            continue
+                        ps = pstate["parts"].setdefault(
+                            index, {"next": 0, "hist": {}}
+                        )
+                        if base_seq in ps["hist"]:
+                            dup_base, _dup_count = ps["hist"][base_seq]
+                            self.fact(
+                                "produce duplicate producer=%d epoch=%d seq=%d base=%d"
+                                % (pid, epoch, base_seq, dup_base)
+                            )
+                            responses.append((name, index, 0, dup_base))
+                            continue
+                        if base_seq != ps["next"]:
+                            responses.append((name, index, 45, -1))
+                            self.fact(
+                                "produce rejected producer=%d seq=%d expected=%d error=45"
+                                % (pid, base_seq, ps["next"])
+                            )
+                            continue
                 part = self.partitions[index]
                 with self.lock:
                     assigned = part.next_offset
@@ -500,6 +554,20 @@ class Broker:
                         stored = struct.pack(">q", assigned) + blob[8:]
                     part.batches.append((assigned, stored))
                     part.next_offset += len(records)
+                    if pid >= 0:
+                        pstate = self.producers[pid]
+                        ps = pstate["parts"].setdefault(
+                            index, {"next": 0, "hist": {}}
+                        )
+                        ps["hist"][base_seq] = (assigned, len(records))
+                        ps["next"] = base_seq + len(records)
+                if self.drop_first_produce and acks != 0 and not self.drop_response:
+                    self.drop_first_produce = False
+                    self.drop_response = True
+                    self.fact(
+                        "produce dropped-response producer=%d seq=%d base=%d"
+                        % (pid, base_seq, assigned)
+                    )
                 for record in records:
                     self.received(record)
                     if record.get("headers"):
@@ -988,10 +1056,19 @@ class Broker:
                     body = self.metadata(correlation)
                 elif api_key == API_LIST_OFFSETS:
                     body = self.list_offsets(correlation, reader)
+                elif api_key == API_INIT_PRODUCER_ID:
+                    body = self.init_producer_id(reader)
                 elif api_key == API_PRODUCE:
                     body = self.produce(correlation, reader)
                     if body is None:
                         continue
+                    if self.drop_response:
+                        self.drop_response = False
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        return
                 elif api_key == API_FETCH:
                     body = self.fetch(correlation, reader)
                 elif api_key == API_FIND_COORDINATOR:
@@ -1065,6 +1142,8 @@ def main():
                     help="JSON list of records seeded into partitions (item.partition, default 0)")
     ap.add_argument("--partitions", type=int, default=1,
                     help="number of partitions the topic advertises (default 1)")
+    ap.add_argument("--drop-first-produce-response", action="store_true",
+                    help="append the first Produce batch then close without replying")
     args = ap.parse_args()
     sasl_plain = None
     if args.sasl_plain:
@@ -1079,7 +1158,8 @@ def main():
     Broker(host, int(port), args.topic, args.facts, args.received,
            args.produce_version_max, args.dump,
            args.compress_gzip, args.tls_cert, args.tls_key,
-           sasl_plain, seed_records, args.partitions).serve()
+           sasl_plain, seed_records, args.partitions,
+           args.drop_first_produce_response).serve()
 
 
 if __name__ == "__main__":

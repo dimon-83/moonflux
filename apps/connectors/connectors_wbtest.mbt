@@ -577,6 +577,7 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         user: None,
         password: None,
         acks: 1,
+        idempotent: false,
         group: Some("g"),
         session_timeout_ms: 10000,
         rebalance_timeout_ms: 10000,
@@ -599,6 +600,7 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         user: None,
         password: None,
         acks: 1,
+        idempotent: false,
         group: Some("g"),
         session_timeout_ms: 10000,
         rebalance_timeout_ms: 10000,
@@ -621,6 +623,7 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         user: None,
         password: None,
         acks: 1,
+        idempotent: false,
         group: Some("g"),
         session_timeout_ms: 10000,
         rebalance_timeout_ms: 10000,
@@ -925,4 +928,25 @@ test "kafka partitions URL param is explicit, sorted, and exclusive" {
     is Err(_),
   )
   assert_true(parse_kafka_url("kafka://broker/events?partitions=all") is Err(_))
+}
+
+///|
+test "kafka idempotent URL requires acks=all and is opt-in" {
+  match parse_kafka_url("kafka://broker/events?acks=all&idempotent=true") {
+    Ok(target) => assert_true(target.idempotent)
+    Err(e) => abort("idempotent URL rejected: \{e}")
+  }
+  match parse_kafka_url("kafka://broker/events?acks=all&idempotent=false") {
+    Ok(target) => assert_true(!target.idempotent)
+    Err(e) => abort("non-idempotent URL rejected: \{e}")
+  }
+  assert_true(
+    parse_kafka_url("kafka://broker/events?idempotent=true") is Err(_),
+  )
+  assert_true(
+    parse_kafka_url("kafka://broker/events?acks=1&idempotent=true") is Err(_),
+  )
+  assert_true(
+    parse_kafka_url("kafka://broker/events?acks=all&idempotent=yes") is Err(_),
+  )
 }

@@ -905,6 +905,8 @@ fn kafka_url_ok(url : String) -> Bool {
   let mut has_group = false
   let mut has_partition = false
   let mut has_partitions = false
+  let mut acks_all = false
+  let mut idempotent = false
   let mut group_tuning = false
   let mut session_timeout_ms = 10000
   let mut rebalance_timeout_ms = 10000
@@ -973,7 +975,14 @@ fn kafka_url_ok(url : String) -> Bool {
               }
             "acks" =>
               match value.to_owned() {
-                "0" | "1" | "all" | "-1" => ()
+                "all" | "-1" => acks_all = true
+                "0" | "1" => acks_all = false
+                _ => return false
+              }
+            "idempotent" =>
+              match value.to_owned() {
+                "true" => idempotent = true
+                "false" => idempotent = false
                 _ => return false
               }
             "group" =>
@@ -1031,6 +1040,9 @@ fn kafka_url_ok(url : String) -> Bool {
     return false
   }
   if has_partition && has_partitions {
+    return false
+  }
+  if idempotent && !acks_all {
     return false
   }
   if group_tuning && !has_group {
