@@ -56,6 +56,7 @@
 - `f4ec244` Kafka 显式多分区源（含组模式逐分区成员）；
 - `3234070` `std.timeout` 事件时间 `key_ttl_ms` 回收；
 - 条件路由第一片：FlowSpec 规则级 `when`（任务级分流，见 `docs/flow-spec.md` §2.6）；通用 DAG 仍未实现；
-- `std.sequence` 事件时间 key TTL（`key_ttl_ms`）与状态 v2（兼容 v1）。
+- `std.sequence` 事件时间 key TTL（`key_ttl_ms`）与状态 v2（兼容 v1）；
+- FlowSpec `kind:"sequence"` 规则接入（`std.keyfield → std.sequence`，CEP 第一版的 DSL 入口；完整 CEP 特性仍未实现）。
 
 剩余项每完成一个切片：更新 `docs/feature-matrix.md` 状态与证据、README 决策记录、`docs/user-guide.md`/`docs/flow-spec.md`；运行 `moon fmt --check`、`moon check`、受影响包单测（native/wasm-gc 至少 core）、`scripts/gates.sh fast` 与相关 E2E；不得以设计稿代替实现，也不得修改 p172 声明使其看起来支持未实现能力。

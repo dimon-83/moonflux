@@ -704,11 +704,14 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     _ => fail_flow("rules.\{rule_name}", "bad-type", "must be an object")
   }
   let kind = req_string(rule, "kind", "rules.\{rule_name}")
-  if kind != "consecutive" && kind != "aggregate" && kind != "absent" {
+  if kind != "consecutive" &&
+    kind != "aggregate" &&
+    kind != "absent" &&
+    kind != "sequence" {
     fail_flow(
       "rules.\{rule_name}.kind",
       "unsupported",
-      "supported rule kinds: consecutive, aggregate, absent",
+      "supported rule kinds: consecutive, aggregate, absent, sequence",
     )
   }
   let when_filter : Json? = match rule.get("when") {
@@ -743,6 +746,15 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       rule,
       [
         "kind", "input", "when", "window", "aggregates", "having", "late", "emits",
+      ],
+      "rules.\{rule_name}",
+    )
+  } else if kind == "sequence" {
+    unknown_keys(
+      rule,
+      [
+        "kind", "input", "when", "within", "late", "maxActive", "maxStateBytes",
+        "steps", "emits",
       ],
       "rules.\{rule_name}",
     )
@@ -894,6 +906,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let mut absent_timeout_ms = 0L
   let mut absent_key_ttl_ms = 0L
   let mut absent_late = ""
+  let mut sequence_config : Json? = None
   if kind == "aggregate" {
     let wpath = "rules.\{rule_name}.window"
     let window = req_object(rule, "window", "rules.\{rule_name}")
@@ -1095,6 +1108,163 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     }
     result_schema_name = schema_name
     result_schema = schema
+  } else if kind == "sequence" {
+    let within_ms = parse_timeout_ms(
+      match rule.get("within") {
+        Some(v) => v
+        None =>
+          fail_flow("rules.\{rule_name}.within", "missing-field", "required")
+      },
+    )
+    let seq_late = match rule.get("late") {
+      None => "reject"
+      Some(String(text)) =>
+        if text == "reject" || text == "drop" {
+          text
+        } else {
+          fail_flow(
+            "rules.\{rule_name}.late",
+            "bad-value",
+            "late must be reject or drop",
+          )
+        }
+      Some(_) =>
+        fail_flow("rules.\{rule_name}.late", "bad-type", "must be a string")
+    }
+    let max_active = match rule.get("maxActive") {
+      None => 8
+      Some(Number(n, ..)) => {
+        let i = n.to_int()
+        if !n.is_finite() || i.to_double() != n || i < 1 || i > 64 {
+          fail_flow(
+            "rules.\{rule_name}.maxActive",
+            "bad-value",
+            "maxActive must be an integer between 1 and 64",
+          )
+        }
+        i
+      }
+      Some(_) =>
+        fail_flow(
+          "rules.\{rule_name}.maxActive",
+          "bad-type",
+          "maxActive must be a number",
+        )
+    }
+    let max_state_bytes = match rule.get("maxStateBytes") {
+      None => 16384
+      Some(Number(n, ..)) => {
+        let i = n.to_int()
+        if !n.is_finite() || i.to_double() != n || i < 16384 || i > 262144 {
+          fail_flow(
+            "rules.\{rule_name}.maxStateBytes",
+            "bad-value",
+            "maxStateBytes must be an integer between 16384 and 262144",
+          )
+        }
+        i
+      }
+      Some(_) =>
+        fail_flow(
+          "rules.\{rule_name}.maxStateBytes",
+          "bad-type",
+          "maxStateBytes must be a number",
+        )
+    }
+    let steps_json = req_array(rule, "steps", "rules.\{rule_name}")
+    if steps_json.length() == 0 || steps_json.length() > 16 {
+      fail_flow(
+        "rules.\{rule_name}.steps",
+        "bad-value",
+        "steps must contain 1..16 steps",
+      )
+    }
+    let valid_ops = [
+      "eq", "ne", "lt", "le", "gt", "ge", "in", "not_in", "exists", "not_exists",
+      "any",
+    ]
+    for i, item in steps_json {
+      let spath = "rules.\{rule_name}.steps[\{i}]"
+      let sobj = match item {
+        Object(obj) => obj
+        _ => fail_flow(spath, "bad-type", "must be an object")
+      }
+      unknown_keys(sobj, ["where", "capture"], spath)
+      let where_json = req_array(sobj, "where", spath)
+      if where_json.length() == 0 || where_json.length() > 8 {
+        fail_flow(
+          "\{spath}.where",
+          "bad-value",
+          "where must contain 1..8 predicates",
+        )
+      }
+      for j, pitem in where_json {
+        let ppath = "\{spath}.where[\{j}]"
+        let pobj = match pitem {
+          Object(obj) => obj
+          _ => fail_flow(ppath, "bad-type", "must be an object")
+        }
+        unknown_keys(pobj, ["field", "op", "value"], ppath)
+        let op = req_string(pobj, "op", ppath)
+        if !valid_ops.contains(op) {
+          fail_flow(
+            "\{ppath}.op",
+            "bad-value",
+            "op must be eq, ne, lt, le, gt, ge, in, not_in, exists, not_exists or any",
+          )
+        }
+        if op != "any" && !pobj.contains("field") {
+          fail_flow("\{ppath}.field", "missing-field", "required")
+        }
+      }
+      match sobj.get("capture") {
+        None => ()
+        Some(Array(caps)) =>
+          if caps.length() > 8 {
+            fail_flow(
+              "\{spath}.capture",
+              "bad-value",
+              "capture accepts at most 8 fields",
+            )
+          } else {
+            for cap in caps {
+              match cap {
+                String(_) => ()
+                _ =>
+                  fail_flow(
+                    "\{spath}.capture",
+                    "bad-type",
+                    "capture must be an array of strings",
+                  )
+              }
+            }
+          }
+        Some(_) => fail_flow("\{spath}.capture", "bad-type", "must be an array")
+      }
+    }
+    let emits = req_object(rule, "emits", "rules.\{rule_name}")
+    unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")
+    let schema_name = req_string(emits, "schema", "rules.\{rule_name}.emits")
+    let schema = match schemas.get(schema_name) {
+      Some(s) => s
+      None =>
+        fail_flow(
+          "rules.\{rule_name}.emits.schema",
+          "bad-value",
+          "unknown schema '\{schema_name}'",
+        )
+    }
+    result_schema_name = schema_name
+    result_schema = schema
+    let scfg : Map[String, Json] = {}
+    scfg["time_field"] = Json::string(event_time)
+    scfg["time_format"] = Json::string(time_format)
+    scfg["within_ms"] = Json::number(within_ms.to_double())
+    scfg["late"] = Json::string(seq_late)
+    scfg["max_active"] = Json::number(max_active.to_double())
+    scfg["max_state_bytes"] = Json::number(max_state_bytes.to_double())
+    scfg["steps"] = Json::array(steps_json)
+    sequence_config = Some(Json::object(scfg))
   } else if kind == "absent" {
     absent_timeout_ms = parse_timeout_ms(
       match rule.get("timeout") {
@@ -1583,7 +1753,21 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     version: "1.0.0",
     config: Json::object(key_config),
   }
-  let transforms : Array[CompiledTransform] = if kind == "absent" {
+  let transforms : Array[CompiledTransform] = if kind == "sequence" {
+    let cfg = match sequence_config {
+      Some(cfg) => cfg
+      None =>
+        fail_flow("rules.\{rule_name}", "bad-type", "missing sequence config")
+    }
+    [
+      key_transform,
+      CompiledTransform::{
+        operator_id: "std.sequence",
+        version: "1.0.0",
+        config: cfg,
+      },
+    ]
+  } else if kind == "absent" {
     let cfg : Map[String, Json] = {}
     cfg["time_field"] = Json::string(event_time)
     cfg["time_format"] = Json::string(time_format)

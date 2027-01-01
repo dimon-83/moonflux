@@ -766,3 +766,80 @@ test "rule-level when rejects an empty expression" {
     Err(_) => ()
   }
 }
+
+///|
+fn sequence_fixture() -> String {
+  (
+    #|{
+    #|  "version": 1,
+    #|  "id": "seq-flow",
+    #|  "mode": "stream",
+    #|  "schemas": {
+    #|    "Event": {"fields": {"g": {"type": "string"}, "ts": {"type": "datetime"}, "event": {"type": "string"}, "v": {"type": "int"}}},
+    #|    "SeqMatch": {"key": "group", "fields": {"group": {"type": "string"}, "seq": {"type": "int"}, "first_ts": {"type": "datetime"}, "last_ts": {"type": "datetime"}}}
+    #|  },
+    #|  "sources": {
+    #|    "events": {
+    #|      "connector": {"type": "file", "path": "events.jsonl"},
+    #|      "schema": "Event", "key": ["g"], "eventTime": "ts", "timeFormat": "epoch_ms"
+    #|    }
+    #|  },
+    #|  "rules": {
+    #|    "seq": {
+    #|      "kind": "sequence", "input": "events", "within": "5s", "late": "drop",
+    #|      "maxActive": 2,
+    #|      "steps": [
+    #|        {"where": [{"field": "event", "op": "eq", "value": "A"}], "capture": ["v"]},
+    #|        {"where": [{"field": "event", "op": "eq", "value": "B"}], "capture": ["v"]}
+    #|      ],
+    #|      "emits": {"schema": "SeqMatch"}
+    #|    }
+    #|  },
+    #|  "steps": [{"id": "matches", "rule": "seq"}],
+    #|  "results": {"matches": {"schema": "SeqMatch", "key": "group", "store": [{"type": "topic", "name": "seq-flow.matches"}]}},
+    #|  "execution": {"state": {"topic": "seq-flow.state"}}
+    #|}
+  )
+}
+
+///|
+test "sequence rule compiles to keyfield plus std.sequence config" {
+  match @flow.compile_flow(sequence_fixture()) {
+    Ok(flow) => {
+      assert_eq(flow.transforms.length(), 2)
+      assert_eq(flow.transforms[1].operator_id, "std.sequence")
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("sequence config must be an object")
+      }
+      assert_true(cfg.get("within_ms") is Some(Number(5000.0, ..)))
+      assert_true(cfg.get("late") is Some(String("drop")))
+      assert_true(cfg.get("max_active") is Some(Number(2.0, ..)))
+      match cfg.get("steps") {
+        Some(Array(steps)) => assert_eq(steps.length(), 2)
+        _ => abort("sequence steps must be an array")
+      }
+    }
+    Err(errors) => abort("sequence flow rejected: \{errors.length()} issue(s)")
+  }
+}
+
+///|
+test "sequence rule rejects empty steps and invalid predicate op" {
+  let empty = sequence_fixture().replace(
+    old="\"steps\": [\n        {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"A\"}], \"capture\": [\"v\"]},\n        {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"B\"}], \"capture\": [\"v\"]}\n      ],",
+    new="\"steps\": [],",
+  )
+  match @flow.compile_flow(empty) {
+    Ok(_) => abort("empty sequence steps must be rejected")
+    Err(_) => ()
+  }
+  let bad_op = sequence_fixture().replace(
+    old="\"op\": \"eq\", \"value\": \"A\"",
+    new="\"op\": \"bogus\", \"value\": \"A\"",
+  )
+  match @flow.compile_flow(bad_op) {
+    Ok(_) => abort("invalid sequence predicate op must be rejected")
+    Err(_) => ()
+  }
+}
