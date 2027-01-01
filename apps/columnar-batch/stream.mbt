@@ -122,9 +122,11 @@ pub fn plan_stream(spec : @spec.PipelineSpec) -> Result[StreamPlan, String] {
   if spec.transforms.length() == 0 {
     return Err("columnar streaming needs at least one transform")
   }
-  if spec.watermark_idle_ms is Some(_) || spec.watermark_eof_flush {
+  if spec.watermark_idle_ms is Some(_) ||
+    spec.watermark_eof_flush ||
+    spec.watermark_event_time is Some(_) {
     return Err(
-      "columnar streaming does not implement the host watermark / EOF control channel (watermark.idle_ms or watermark.eof_flush)",
+      "columnar streaming does not implement the host watermark / EOF / event-time watermark control channel (watermark.idle_ms, watermark.eof_flush or watermark.event_time)",
     )
   }
   let nodes : Array[StreamNode] = []

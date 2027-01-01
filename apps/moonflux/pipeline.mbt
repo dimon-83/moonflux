@@ -2712,6 +2712,14 @@ priv struct BatchDelivery {
   /// none. Report-only telemetry; the kernel and guests still never read a
   /// clock (the host does, as the watermark policy allows).
   mut last_watermark_ms : Int64
+  /// Running maximum event time seen on the primary source (A0). None until
+  /// the first record; the host watermark is this value minus the configured
+  /// out-of-orderness, never a clock reading.
+  mut event_time_max_ms : Int64?
+  /// Highest watermark (event-time or idle) actually committed. None until the
+  /// first watermark. Keeping both channels under one high-water mark makes
+  /// their interleaving monotonic without reading a clock on the event path.
+  mut last_emitted_watermark_ms : Int64?
   /// For a file-offset source: where the last complete line ended in this
   /// pull. Written by the source closure and committed with the cursor after
   /// the sinks flush. None for other sources.
@@ -2772,6 +2780,8 @@ fn BatchDelivery::new(
     records_out_total: 0L,
     dead_letters_total: 0L,
     last_watermark_ms: 0L,
+    event_time_max_ms: None,
+    last_emitted_watermark_ms: None,
     liveness: None,
     source_cursor_end: None,
   }
@@ -3096,6 +3106,42 @@ fn BatchDelivery::try_columnar_batch(
 }
 
 ///|
+/// Computes the next event-time watermark without committing it. The returned
+/// `(new_max, watermark)` is applied only after the batch's sinks flush and
+/// its state commits; a failed delivery must not advance the host's event-time
+/// progress (otherwise a retry would lose the watermark that expires state).
+fn BatchDelivery::event_time_progress(
+  self : BatchDelivery,
+  pulled : Array[@protocol.Record],
+) -> Result[(Int64?, Int64?), String] {
+  let cfg = match self.applied.spec.watermark_event_time {
+    Some(cfg) => cfg
+    None => return Ok((None, None))
+  }
+  let batch_max = match batch_max_event_time(pulled, cfg.field, cfg.format) {
+    Ok(max) => max
+    Err(e) => return Err(e)
+  }
+  let new_max : Int64? = match (self.event_time_max_ms, batch_max) {
+    (None, None) => None
+    (Some(seen), None) => Some(seen)
+    (None, Some(batch)) => Some(batch)
+    (Some(seen), Some(batch)) => Some(if batch > seen { batch } else { seen })
+  }
+  let watermark : Int64? = match new_max {
+    None => None
+    Some(max) => {
+      let candidate = max - cfg.max_out_of_orderness_ms
+      match self.last_emitted_watermark_ms {
+        None => Some(candidate)
+        Some(last) => if candidate > last { Some(candidate) } else { None }
+      }
+    }
+  }
+  Ok((new_max, watermark))
+}
+
+///|
 /// Applies one batch with the run's selected engine. Columnar refusal in auto
 /// mode falls back to the row engine; an explicit columnar run reports the
 /// refusal instead of silently changing the execution path.
@@ -3105,6 +3151,7 @@ fn BatchDelivery::apply_batch(
   rights : Map[String, Array[@protocol.Record]],
   finish : Bool,
   timed : Bool,
+  watermark : Int64?,
 ) -> Result[AppliedBatch, String] {
   match self.try_columnar_batch(pulled, timed) {
     Ok(Some(batch)) => Ok(batch)
@@ -3117,7 +3164,7 @@ fn BatchDelivery::apply_batch(
         finish,
         self.applied.pipeline,
         state_scope_of(self.applied),
-        None,
+        watermark,
         finish && self.applied.spec.watermark_eof_flush,
         timed,
       )
@@ -3151,9 +3198,15 @@ fn BatchDelivery::deliver(
       )
     None => ()
   }
+  let (event_time_max, event_watermark) = match
+    self.event_time_progress(pulled) {
+    Ok(progress) => progress
+    Err(e) => return Err("watermark: \{e}")
+  }
   let timed = self.timed()
   let apply_started = if timed { now_ms() } else { 0L }
-  let batch = match self.apply_batch(pulled, rights, finish, timed) {
+  let batch = match
+    self.apply_batch(pulled, rights, finish, timed, event_watermark) {
     Ok(batch) => batch
     Err(e) => return Err("transform: \{e}")
   }
@@ -3192,6 +3245,14 @@ fn BatchDelivery::deliver(
   self.batch_seq = seq + 1L
   pipeline_metric_state.inflight_batches = 0L
   pipeline_metric_state.inflight_records = 0L
+  self.event_time_max_ms = event_time_max
+  match event_watermark {
+    Some(wm) => {
+      self.last_emitted_watermark_ms = Some(wm)
+      self.last_watermark_ms = wm
+    }
+    None => ()
+  }
   self.record_telemetry(
     pulled.length().to_int64(),
     batch.records.length().to_int64(),
@@ -3230,6 +3291,17 @@ fn BatchDelivery::maybe_idle_watermark(
     return Ok(false)
   }
   self.last_activity_ms = now
+  // Idle and event-time watermarks share one monotonic high-water mark: an
+  // idle tick must never move the host watermark backwards when an event-time
+  // watermark (possibly a future timestamp) was already committed.
+  let watermark = match self.last_emitted_watermark_ms {
+    Some(last) => if now > last { Some(now) } else { None }
+    None => Some(now)
+  }
+  let watermark = match watermark {
+    Some(w) => w
+    None => return Ok(false)
+  }
   let timed = self.timed()
   let apply_started = if timed { now_ms() } else { 0L }
   let batch = match
@@ -3241,7 +3313,7 @@ fn BatchDelivery::maybe_idle_watermark(
       false,
       self.applied.pipeline,
       state_scope_of(self.applied),
-      Some(now),
+      Some(watermark),
       false,
       timed,
     ) {
@@ -3249,7 +3321,6 @@ fn BatchDelivery::maybe_idle_watermark(
     Err(e) => return Err("transform: \{e}")
   }
   let apply_ms = if timed { now_ms() - apply_started } else { 0L }
-  self.last_watermark_ms = now
   if batch.dead_letters.length() > 0 {
     let dlq = match self.applied.spec.dead_letter {
       Some(topic) => topic
@@ -3275,6 +3346,8 @@ fn BatchDelivery::maybe_idle_watermark(
     Err(e) => return Err("state: \{e}")
   }
   self.batch_seq = seq + 1L
+  self.last_emitted_watermark_ms = Some(watermark)
+  self.last_watermark_ms = watermark
   self.record_telemetry(
     0L,
     batch.records.length().to_int64(),

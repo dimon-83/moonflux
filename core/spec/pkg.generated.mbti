@@ -129,6 +129,7 @@ pub(all) struct PipelineSpec {
   state_scope : String?
   watermark_idle_ms : Int64?
   watermark_eof_flush : Bool
+  watermark_event_time : WatermarkEventTime?
   outbox : Bool
 }
 
@@ -191,6 +192,13 @@ pub(all) enum TransformSpec {
   JoinTransform(JoinSpec)
   AsOfTransform(AsOfSpec)
   ResultEventTransform(@result.ResultEventConfig)
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct WatermarkEventTime {
+  field : String
+  format : String
+  max_out_of_orderness_ms : Int64
 }
 
 #derive(Eq, Show, @debug.Debug)

@@ -1,6 +1,8 @@
 # 规则能力路线：DAG / 完整 CEP / Exactly-once 设计稿
 
 > **定位**：本文件是独立 worktree `feature/rules-roadmap` 在已交付的「缺失/超时 + FlowSpec watermark」「Kafka 多分区源」「timeout 键 TTL」之后，对用户追加的高价值能力的**设计与门禁计划**。它是设计稿，不是能力声明：下列尚未实现的项在代码与 `pipeline plan` 中仍保持原有拒绝/声明（`general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`），不得用新字段冒充已实现。实现每个切片前必须先有独立门禁与 README 决策。
+>
+> **2027-01-01 更新**：用户已拍板 `1=C`（重开 DAG 与内部 EOS、分片立项）、`2=A`（EOS 首期窄闭环）、`4=B`（FlowSpec 算子可达性独立立项）、`5=A`（只做状态增分区护栏）；见 README 决策 318–320。**执行顺序与最新范围以 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、拍板说明 [`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)、EOS 说明 [`eos-primer.md`](eos-primer.md) 与 C0 设计 [`eos-c0-design.md`](eos-c0-design.md) 为准**；本文件保留为设计稿，其中未实现项仍不是能力声明。
 
 ## 1. 通用 DAG / 条件路由
 
@@ -45,7 +47,7 @@
 
 **门禁形态**：同一事务提交后崩溃重放不产生重复可见记录；abort 后输出对 `read_committed` 不可见；epoch 提升后旧 producer 写入被拒；事务状态日志崩溃恢复；状态+offset 原子边界；多分区/多 shard 明确非原子或被拒绝；混版拒绝；性能/预算不得回退。**不得以 outbox/幂等键/声明字段作为 EOS 证据。**
 
-## 4. 状态 TTL / key 回收（当前只交付第一片）
+## 4. 状态 TTL / key 回收（现状与剩余项）
 
 本 worktree 已为 `std.timeout` 交付可选 `key_ttl_ms`/FlowSpec `key_ttl`：由 watermark 驱动的事件时间 TTL，写空值 tombstone，宿主视图与状态主题重放都删除该 key；`finish` 不回收；配置进入状态签名。**本 worktree 另已交付 `std.sequence` 的事件时间 `key_ttl_ms` 与状态 v2（兼容 v1）**：组状态在 `last_ts + key_ttl_ms <= wm` 时以 tombstone 删除；FlowSpec 现已通过 `key_ttl` 暴露该 TTL（决策 303）。**本 worktree 另已交付 `std.dedupe`、`std.counter`、`std.timeseries`、`std.threshold-run`、`std.aggregate` 的事件时间 `key_ttl_ms`（watermark 驱动 tombstone；FlowSpec 对 aggregate/consecutive 已暴露 key_ttl，对 dedupe/counter/timeseries 未暴露）**。**本 worktree 已交付 `std.analytic` 的事件时间 `key_ttl_ms`（FlowSpec 未暴露；columnar 回退行引擎）**；**其余键控算子** 仍需逐算子定义「last activity」与「可删除状态」语义，并与状态版本迁移、compaction/retention 的关系写清；**在线键空间再均衡/迁移**仍未做（`state migrate` 是离线）。
 

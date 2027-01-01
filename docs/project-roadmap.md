@@ -2,7 +2,7 @@
 
 > **定位**：项目的**进度管理**单一真相——分阶段路线图、每阶段的交付物与门禁证据、已达成的里程碑清单与后续排期。**规约依据**：AGENTS.md §2（阶段与门禁，工程纪律口径）；**边界声明**：README 只保留路线图**摘要**并链接到这里（2026-09-17 文档重构，决策 37）；阶段推进的门禁必须可证伪、可复现，"看起来能跑"不计数（AGENTS.md §2）。
 >
-> **日期**：2026-12-29 · 状态：P0–P29 全部达成；FlowSpec v1 及其后续、README 决策 160–166 已落地 · 本地 `gates.sh fast` 19/19（native 388 / wasm-gc 267 / js editor-kernel 14；本轮另跑 26 条 E2E 回归）· CI 已接线（`fast` Linux 随推送；`full` macOS 与 `full-linux` ubuntu 手动触发，`full-linux` 跑完整 `gates.sh`；full 步数以脚本为准，已非旧快照的 54 步）
+> **日期**：2027-01-01 · 状态：P0–P29、FlowSpec 后续、v0.1.8（规则/CEP/TTL/Kafka 幂等生产）、Result Bus 与 MCP/Skill 已落地；**规则能力二期（DAG / 完整 CEP / 内部 EOS）已立项**（决策 318–321）；其中 E1 状态护栏与 A0 事件时间水位已落地，DAG/EOS 本体未实现 · 门禁步数以 `scripts/gates.sh` 为准 · CI 已接线（`fast` Linux 随推送；`full` macOS 与 `full-linux` ubuntu 手动触发，`full-linux` 跑完整 `gates.sh`）
 
 ## AI 交互面：MCP 服务器与 Skill 目录（2027-01-01，决策 296）
 
@@ -20,7 +20,15 @@
 
 在 M1/M3 之上已实现（README 决策 149–166）：多规则/多结果并合并为每 rule 一个 compute task（共享多 sink，`sinks` fanout）、规则经结果 topic 串联、dead_letter、join 的 topic/group 附加源；`aggregate` 规则（tumbling/hopping/session/count/sliding；count/sum/avg/min/max/collect/stddev；可选 HAVING；schema `array`）；FlowSpec `group` connector + `flow run --control`。门禁 `e2e-p73`–`p77`、`p83`–`p91`；`core/flow_test` 15 条。
 
-**边界**：完全无本地 `data-dir` 的 cluster-data FlowSpec 未实现；FlowSpec 尚未暴露 `watermark` 与 `delivery.outbox`；`view`/Mesa bridge、多步 DAG、batch 未实现；cron/增量游标仅有设计稿（未实现）。
+**边界**：完全无本地 `data-dir` 的 cluster-data FlowSpec 未实现；FlowSpec 已暴露顶层 `watermark`（决策 293）与 `delivery.outbox`（决策 316）；`view`/Mesa bridge、多步 DAG、batch 未实现；cron/增量游标仅有设计稿（未实现）。
+
+## 规则能力二期：DAG / 完整 CEP / 内部 EOS（2027-01-01 立项，未实现）
+
+用户 2027-01-01 拍板：`1=C`（重开 DAG 与内部 EOS，分片立项）、`2=A`（EOS 首期窄闭环）、`4=B`（FlowSpec 算子可达性独立立项）、`5=A`（只做状态增分区护栏与离线迁移）；Kafka 标准消费组互操作未选择，暂不排期。**正式范围、非目标与门禁见 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)；拍板记录见 README 决策 318–321 与 [`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)。**
+
+- **已落地（E1 + A0）**：状态主题禁止原地扩分区（SC + 单机 serve；`e2e-p209`）；状态编码版本契约 `aggregate v6` / `threshold-run v2` 与生成器校验（`e2e-p210`）；A0 opt-in `watermark.event_time`（忙流 TTL/absent；`e2e-p211`）与 FlowSpec 透传校验。
+- **C0 设计已出；B1 / E2 设计未开工**：EOS 首期窄闭环（group/topic 源 + 状态 + 单个内部 topic sink + offset；单状态分片/单分区）见 [`eos-c0-design.md`](eos-c0-design.md) 与 [`eos-primer.md`](eos-primer.md)；事件时间水位见 [`event-time-watermark-design.md`](event-time-watermark-design.md)；DAG 图 IR/编译器与 FlowSpec operator step 尚未开工。
+- **当前契约不变**：`pipeline plan` 仍声明 `general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`；`p172` 继续拒绝 `nodes`/`edges`/`branches` 等；EOS C1–C3 只是原语，C4 门禁通过后才在支持组合上声明事务能力。默认仍是至少一次。
 
 ## P37 任务控制台（2026-10-11 立项，分两批落地）
 
@@ -126,6 +134,8 @@
 - [x] 生成项目规约 [`AGENTS.md`](../AGENTS.md)（2026-09-15）；随代码结构落地更新（2026-09-16 补 §10 文档规范）
 
 ## 3. 待办与排期
+
+- [ ] **规则能力二期（2027-01-01 立项）**：见上节；已拍板 `1=C / 2=A / 4=B / 5=A`，Kafka 标准消费组互操作待定。E1 立即护栏与 A0 事件时间水位已落地（`e2e-p209`/`p210`/`p211`）；C0 设计已出；下一步是 C0 评审与 C1、B1（DAG IR/编译）、E2（FlowSpec operator step）。
 
 **P34（用户裁定，2026-10-11）**：① 控制面 HA 与备份/恢复 ✅（决策 74，门禁 `e2e-p34-sc-ha.sh` 12 腿）；② Linux 全量门禁 + macOS 真落盘 ✅（决策 75，CI `full-linux` + `F_FULLFSYNC` + `moonflux doctor`）；③ metrics + 健康端点 ✅（决策 76，门禁 `e2e-p35-metrics.sh` 10 腿）；④ 跨节点状态迁移与续算 ✅（决策 77，`docs/state-migration.md` + 门禁 8 腿；**跨节点键空间再均衡仍未立项**）；⑤ 镜像/多区域与恰好一次/事务的显式决策 ✅（决策 78：明确不做，导出替代；见 README）。ticket：`.scratch/moonflux-p34/issues/00-overview.md`。
 

@@ -111,7 +111,7 @@ mf_op_state_apply(input_ptr) -> ptr       // 走 v1 的 alloc/output_len/last_st
 - 控制记录仍走现有 state ABI：host 在正常记录之后，用保留 key `__moonflux_host__/watermark` 发送 `{"watermark":<epoch_ms>}` 或 `{"finish":true}`；只有 `has_watermark` 的 guest 会收到。用户数据使用保留 key 会被 `apply_nodes` 拒绝。
 - `std.aggregate` 对水位关闭固定窗口（end <= wm）、session（min(last+gap,start+max) <= wm）、sliding 淘汰水位之外的行；finish 关闭全部未关闭的时间窗口。count 仍按行数语义，finish 不产出 partial。
 - PipelineSpec `watermark:{idle_ms?,eof_flush?}` 由宿主决定何时发水位：`eof_flush:true` 在有限输入结束时发 finish（默认关闭）；`idle_ms` 在宿主空闲计时后发当前墙钟 watermark。core/算子不读时钟。
-- 边界：idle 水位依赖宿主墙钟与事件时间同一时钟，重放确定性需录制水位；FlowSpec 尚未暴露该配置。
+- 边界：idle 水位依赖宿主墙钟与事件时间同一时钟，重放确定性需录制水位；FlowSpec 已暴露顶层 `watermark`（决策 293）；忙流没有事件时间水位的问题由 A0 的 opt-in `watermark.event_time` 解决（决策 321，已实现；见 [`event-time-watermark-design.md`](event-time-watermark-design.md)）。
 
 ## 维护规则
 

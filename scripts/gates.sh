@@ -671,6 +671,14 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p202-analytic-ttl.sh" scripts/e2e-p202-analytic-ttl.sh
   step "e2e-p203-flow-sequence-repeat.sh" scripts/e2e-p203-flow-sequence-repeat.sh
   step "e2e-p204-flow-outbox.sh" scripts/e2e-p204-flow-outbox.sh
+  # state-topic partition growth is refused in place (shard layout); ordinary
+  # topics still grow; both standalone serve and cluster task set
+  step "e2e-p209-state-partition-guard.sh" scripts/e2e-p209-state-partition-guard.sh
+  # manifest state.encodingVersion matches current state encodings and the
+  # generator enforces the registry (aggregate v6 / threshold-run v2 were stale)
+  step "e2e-p210-state-encoding-contract.sh" scripts/e2e-p210-state-encoding-contract.sh
+  # A0 opt-in event-time watermark: busy-stream TTL + absent + malformed policy
+  step "e2e-p211-event-time-watermark.sh" scripts/e2e-p211-event-time-watermark.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

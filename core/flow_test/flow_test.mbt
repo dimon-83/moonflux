@@ -639,6 +639,40 @@ test "FlowSpec watermark is validated by PipelineSpec" {
 }
 
 ///|
+test "FlowSpec accepts event-time watermark and validates it through PipelineSpec" {
+  let with_event_time = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\",\n  \"watermark\": {\"event_time\": {\"field\": \"ts\", \"format\": \"epoch_ms\", \"max_out_of_orderness_ms\": 1000}},",
+  )
+  match @flow.compile_flow(with_event_time) {
+    Ok(flow) =>
+      match flow.watermark {
+        Some(Object(w)) =>
+          match w["event_time"] {
+            Object(et) => {
+              assert_true(et["field"] is String("ts"))
+              assert_true(et["format"] is String("epoch_ms"))
+              assert_true(et["max_out_of_orderness_ms"] is Number(1000.0, ..))
+            }
+            _ => abort("event_time must survive FlowSpec compilation")
+          }
+        _ => abort("watermark must survive FlowSpec compilation")
+      }
+    Err(errors) =>
+      abort("valid flow with event_time rejected: \{errors.length()} issue(s)")
+  }
+  let bad_format = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\",\n  \"watermark\": {\"event_time\": {\"field\": \"ts\", \"format\": \"seconds\", \"max_out_of_orderness_ms\": 1}},",
+  )
+  match @flow.compile_flow(bad_format) {
+    Ok(_) => abort("bad event_time format must be rejected")
+    Err(errors) =>
+      assert_true(errors.any(fn(e) { e.path == "watermark.event_time.format" }))
+  }
+}
+
+///|
 fn absent_fixture() -> String {
   (
     #|{

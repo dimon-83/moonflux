@@ -1,0 +1,231 @@
+# 规则能力二期：待拍板事项说明书
+
+> 配套计划：[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)。本文只做一件事：把计划里需要用户/维护者拍板的 5 项，按「来龙去脉 → 为什么现在要决定 → 可选方案 → 推荐与收益 → 代价与风险 → 需要确认什么」讲清楚。
+>
+> 基线：`main@ad987c8`（`v0.1.8` + 发布结果记录，包含 `feature/rules-roadmap@f06a894`）。
+>
+> **本轮选择（2027-01-01）**：`1=C`、`2=A`、`4=B`、`5=A`；第 3 项（Kafka 标准消费组互操作）尚未选择，暂按「本期不做、按触发」记录，待确认。选择已写入 README 决策 318–321 并同步 roadmap；EOS 的详细解释见 [`eos-primer.md`](eos-primer.md)。
+>
+> **一句话总览**：这 5 项不是「加不加功能」的偏好题，而是范围、边界与顺序的选择。本轮结果：**1 按真实需求重开 DAG/EOS；2 窄闭环；3 暂缓、按触发；4 已选 B，FlowSpec 可达性单独立项；5 暂缓、只做护栏。**
+
+## 0. 决策速览
+
+| # | 问题 | 技术建议 | 本轮选择 |
+| :--- | :--- | :--- | :--- |
+| 1 | 是否重开决策 78/260、立项 DAG/EOS？ | 若确有真实需求，按计划分期重开；否则只做 CEP/TTL/Kafka | **C**（重开、分片立项） |
+| 2 | EOS 首个闭环做到哪？ | 窄闭环：group/topic 源 + 状态 + 单个内部 topic sink + 消费 offset | **A**（窄闭环） |
+| 3 | 是否本期做 Kafka 标准消费组互操作？ | 本期不做，按真实需求触发 | **未选择**（暂按本期不做） |
+| 4 | FlowSpec 是否暴露四个算子的 TTL？ | 本期先只在 PipelineSpec；若要求 FlowSpec 统一入口，单独立项 | **B**（FlowSpec 可达性独立立项） |
+| 5 | 是否本期做在线键空间再均衡？ | 本期不做，只做状态增分区护栏与离线迁移说明 | **A**（只做护栏） |
+
+---
+
+## 1. 是否重开决策 78/260：立项 DAG 与 EOS（已选 C）
+
+### 来龙去脉
+
+- **决策 78（2026-10-11）**把「恰好一次/事务」列为**不做**，理由不是「做不到」，而是当时没有真实需求，且 EOS 的三件套（事务性 produce、消费偏移同事务、读已提交）都不是顺手补的量级。它同时写了**触发条件**：出现「重复投递不可接受」的真实消费者（如外部计费），第一步应是给协议加 `producer_id`/epoch，而不是在应用层打补丁。
+- **决策 260（2026-12-31）**进一步把 DAG/事务/leader epoch 的边界写成**可执行契约**：`pipeline plan` 声明 `general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`；`p172` 证明相关字段在 apply 期被 `unknown-field` 拒绝。它明确写了 DAG 的重审触发：出现真实的「单 task 多分支/条件路由」需求，且用 topic 接力在延迟、偏移边界或运维复杂度上不可接受。
+- v0.1.8 已交付许多**邻接能力**：FlowSpec 规则级 `when`（任务级分流）、CEP 否定/多模式/有限量词、Kafka 显式多分区源、Kafka sink 幂等 producer、8 个键控算子的 TTL、FlowSpec `delivery.outbox`。但这些没有改变上述三条契约：`p172` 仍然绿，`pipeline plan` 仍声明不支持通用 DAG/EOS。
+- 你这次的清单，实际上宣告了「需要补齐 DAG/EOS」。但按本仓库的纪律，**「不做」的决策不能因为设计稿或实现热情自动失效**；需要新的决策、明确范围和门禁。
+
+### 为什么现在要拍板
+
+- 不先改写 78/260，后续任何 `nodes`/`edges`、事务命令、`pipeline plan` 语义变化都会与现有契约和 `p172` 冲突；容易变成「代码先跑、声明后补」，破坏仓库最强调的「声明与能力一致」。
+- 反之，若只是补齐清单而没有真实下游/业务需求，按 78 的原意应继续维持至少一次 + outbox + 接收端幂等；重开 EOS 的代价很大，会挤占 CEP/DAG/稳定性资源。
+- 还有一个基线事实：`f06a894` 已是 `main` 的祖先并随 v0.1.8 发布；后续工作应从 `main` 新开分支，而不是继续用旧的 rules worktree。请把「以 `main@v0.1.8` 为基线」一并确认。
+
+### 可选方案
+
+| 方案 | 内容 | 好处 | 代价/风险 |
+| :--- | :--- | :--- | :--- |
+| **A 维持原边界** | 只做 CEP/TTL/Kafka 补口，不碰 DAG/EOS | 最省资源；不触碰协议、协调、状态核心；p172 不变 | 单 task 分支、分支汇合、跨分支原子提交继续没有；重复投递仍靠 outbox/接收端幂等 |
+| **B 只重开 DAG，不重开 EOS** | 做单任务分支图与逐分支状态/重试；跨分支原子不承诺 | 能解决「单 task 多分支、按记录路由到不同算子链」；不需要事务协调 | 汇合/多 sink 仍可能部分成功、重放时重复；`pipeline plan` 仍须声明无事务；与用户原清单的「原子提交」仍有差距 |
+| **C 重开 DAG 与内部 EOS（推荐，若需求真实）** | DAG 与 EOS 分片、独立门禁；EOS 先做窄闭环；默认至少一次不变 | 覆盖真正缺口；DAG 非原子部分可先交付；EOS 收口后补原子提交 | 最大投入；EOS 牵涉协议、协调、offset、leader 围栏；必须警惕 leader epoch 与外部系统边界 |
+
+**推荐**：若你确认「单任务多分支 / 无重复内部投递」是真实需求，选 **C**，但严格按计划分片；若只是想能力清单好看，选 **A**。如果只对 DAG 有需求、暂不需要原子提交，选 **B** 并把 `exactly_once` 继续标 unsupported。**不建议**在没有 DAG/EOS 变更决策的情况下先写实现。
+
+### 批准后的收益 / 代价
+
+- **收益**：DAG 可把多分支、分支内状态与重试放进一个 task，减少 topic 接力的偏移边界和运维任务数；EOS 可消除内部 topic/状态/offset 的重复与半批；两者都能按 opt-in 交付，旧路径保持至少一次。
+- **代价**：DAG 要改执行器、列式路径、view/editor；EOS 要决定 producer 状态、事务协调者、offset 归属、read_committed、旧 leader/截断恢复；可能需要单独的 leader epoch/fencing 立项。未过门禁前不能宣称支持。
+- **不做的代价**：多分支只能继续拆多 task + topic；汇合靠接力；内部流水线重复仍靠 outbox 与接收端幂等；跨分支原子提交不可能。
+
+### 需要你确认
+
+> 「同意以 `main@v0.1.8` 为基线，修订决策 78/260；在真实需求成立的前提下，授权 DAG 与内部 EOS 分期立项；默认至少一次不变，未过门禁不声明 supported。」
+
+---
+
+## 2. EOS 首个诚实闭环做到哪（已选 A）
+
+### 来龙去脉
+
+- 当前一批数据的顺序大致是：源读取 → 变换 → DLQ（可选）→ sink flush → 状态提交；消费组的 offset 由另一条路径提交（集群/单机的 `GroupRegistry` → `groups.json`，成员心跳/下一 pull 开头提交）。
+- 这意味着三条现实的「重复窗口」：
+  1. sink 已写成功、状态尚未提交时崩溃：重启后重放，sink 重复、状态可能重算。
+  2. 状态/进度已提交、消费组 offset 尚未提交时崩溃：重启后重放，sink 和 DLQ 重复、状态可能再次应用。
+  3. 多 sink：A 成功、B 失败或崩溃，A 可能随重试再次写；`outbox` 只是每 sink 的进度标记，标记本身也可能丢，仍要求接收端幂等。
+- 现有状态不是「一个全局面」：单分片 state + progress 可以同帧，但远程多分区状态是每 shard 独立追加，**不是跨分区事务**；消费组 offset 在 `groups.json`，Kafka 源的 offset 在 Kafka broker，topic 源用 `--resume` 标记。把「所有源、所有汇、所有状态」一次纳入事务，等于同时处理多套外部事务系统。
+- 因此设计稿建议先选一个**窄闭环**：由一个内部源、内部算子状态、一个内部 topic sink 组成，把这批的 offset、状态、输出提交放进同一事务。这仍需要 C0 先决定 offset 存放/协调者/leader 围栏，但它是一个可以在本地集群内用崩溃注入证伪的范围。
+
+### 为什么现在要拍板
+
+- 如果首期范围定得太大（含 Kafka 源/汇、多 sink、HTTP/DB），EOS 会变成多个异构系统的分布式事务；不仅工作量失控，还容易把「内部原子」说成「端到端恰好一次」。
+- 如果首期只做「幂等生产 + 事务协调」，却没有一个端到端消费/状态/sink 闭环，用户无法使用，也无法证明 EOS；容易停在「协议能力」层面。
+- 反过来说，如果接受窄闭环，C1–C3 的协议/事务原语就有了明确的验收目标，C4 能先交付一个可用的、诚实的 EOS 子集。
+
+### 可选方案
+
+| 方案 | 内容 | 好处 | 代价/风险 |
+| :--- | :--- | :--- | :--- |
+| **A 窄闭环（推荐）** | group/topic 源 → 有/无状态算子 → 单个内部 topic sink；消费 offset + 状态 + 输出同一事务；先单状态分片/单分区；不支持的组合按名拒绝 | 第一个可证伪的端到端 EOS；不接线外部系统；后续可扩展 | 覆盖窄；可能要重构 offset 存储/协调路径；Kafka 源/汇、多 sink、外部 sink 暂不支持 |
+| **B 先做 Kafka 源/汇 EOS** | 以 Kafka 事务 API（InitProducerId transactional_id、AddPartitionsToTxn、EndTxn、TxnOffsetCommit、read_committed）为核心 | 直接服务 Kafka 生态；可用真实 Kafka 作外部锚 | Kafka offset 在 broker、内部 state/offset 在 Moonflux；两套事务不能天然原子；仍需 2PC 或分别承诺；还受 Kafka 版本/客户端协议约束 |
+| **C 全量 EOS** | 所有源、多 sink、Kafka、HTTP/DB/文件都纳入 | 表面一次到位 | 外部系统没有事务/幂等协议时不可能；多套协调者/2PC；复杂度和验证成本爆炸 |
+
+**推荐**：**A**。先交付内部闭环；C5 再扩多 sink、DAG 原子、Kafka 事务 API、外部 sink 契约。Kafka 事务是一项独立能力，不与内部 EOS 混为一个承诺。
+
+### 批准后的收益 / 代价
+
+- **收益**：对受支持的内部流水线，read_committed 下可见输出不重复、状态不被重复折算、offset 不越过未提交输出；为 DAG 多分支原子提交提供基础；用户可在需要时 opt-in，默认至少一次不变。
+- **代价/边界**：首期不能覆盖 Kafka 源/汇、HTTP/MQTT/文件/DB sink 与多状态分片；可能需要把组 offset 从 `groups.json` 迁入事务协调路径；旧 leader/截断恢复可能需要更强 fencing；未在门禁内的组合必须按名拒绝，不能静默退回至少一次。
+- **不做的代价**：内部 topic 流水线仍会重复写/重复折算；只能继续依赖 outbox + 接收端幂等，无法做到跨分支原子提交。
+
+### 需要你确认
+
+> 「EOS 首期接受 A：group/topic 源 + 状态 + 单个内部 topic sink + 消费 offset，先单状态分片/单分区；Kafka 源/汇、多 sink、外部 sink 分阶段，不在首期承诺。」
+
+---
+
+## 3. Kafka 标准 consumer group 互操作是否本期做（未选择；暂按本期不做）
+
+### 来龙去脉
+
+- 当前 Moonflux 的 Kafka 消费组使用**自用协议** `moonflux/single-partition`：每个源固定一个分区；多分区源会把每个分区展开成独立读取器，各自作为独立成员加入同一个组。组 leader 按 `member_id` 排序把每个固定分区分给第一个请求者，follower 得到空 assignment 但继续心跳；offset 用 OffsetFetch/OffsetCommit 管理；目前没有 LeaveGroup、static membership、group admin/lag 指标等。
+- 这套协议是为 Moonflux 自己的源/组协调而写，能支持「源多分区、各自成员、至少一次提交」。它**不是** Kafka 标准 `consumer` 协议，所以 Java range/sticky 消费者不能与 Moonflux 加入同一个组；这是决策 256 明确写下的边界，不是实现遗漏。
+- 要和标准消费者互操作，需要实现 `consumer` 协议类型、ConsumerProtocolMetadata/Assignment、range/sticky 分配、一个成员持有多个分区、标准 member metadata、LeaveGroup/重平衡流程，并与当前组协调逻辑/offset 语义协调；测试还必须用真实 Kafka broker + 独立客户端（Java/kafka-python）做锚，不能只靠自写 broker。
+
+### 为什么现在要拍板
+
+- 这项能力**不被内部 EOS、单任务 DAG、CEP 直接依赖**；把它排进关键路径会显著推迟三条主线的交付。
+- 但它有真实价值：如果有 Java 消费者与 Moonflux 分享同一个消费组、要复用标准监控/运维、或做渐进迁移，自用协议不够用；没有这个需求，做出来也只是多一套协议维护面。
+- 它是「外部互操作」需求，需求是否真实存在只有你能判断；建议显式决定「本期做」或「按触发条件另立项」，避免悬而未决。
+
+### 可选方案
+
+| 方案 | 内容 | 好处 | 代价/风险 |
+| :--- | :--- | :--- | :--- |
+| **A 本期不做，按触发（推荐）** | 保留自用 `moonflux/single-partition`；文档继续明确不互操作；只有出现真实共享组/迁移需求才立项 | 保护 EOS/DAG/CEP 关键路径；不增加协议维护面 | 仍不能与 Java 消费者同组；混合部署需要分属不同组 |
+| **B 本期实现标准互操作** | 新增标准 consumer 组协议、range/sticky、单成员多分区、LeaveGroup 等；可能保留自用协议兼容或迁移 | 与 Kafka 生态共组；迁移/运维更顺 | 大工程；需真实 Kafka 外锚；与现有组协调/offset 逻辑交织；测试和兼容矩阵投入高 |
+| **C 直接替换自用协议** | 只用标准 consumer 协议 | 协议面少 | 破坏已有行为/用户；还需处理旧版本兼容；不建议 |
+
+**推荐**：**A**。当前 `partitions=all`、记录分区列、多分区 sink 是更直接、更依赖内部能力的 Kafka 补口；标准组互操作单独按触发立项。
+
+### 批准后的收益 / 代价
+
+- **收益（若做）**：Moonflux 与 Java/kafka-python 消费者可在同一标准组内协作，复用现有 Kafka 消费组运维与工具；渐进迁移更容易。
+- **代价（本期不做）**：不能和标准消费者同组；需要把 Moonflux 的消费组单独部署/迁移。
+- **若批准本期做**：D3 成为承诺项，从支撑线变成需排期的独立项目；计划中 CEP/DAG/EOS 的关键路径需让出资源，且必须增加真实 Kafka 外部锚。
+
+### 需要你确认
+
+> 「本期不做 Kafka 标准消费组互操作（D3），保持自用协议边界；仅当出现真实共享组/迁移需求时另立项。」或「本期要做 D3，接受其为独立大项并重排关键路径。」
+
+---
+
+## 4. FlowSpec 是否暴露 `dedupe`/`counter`/`timeseries`/`analytic` 的 TTL（已选 B）
+
+### 来龙去脉
+
+- FlowSpec 起初是**规则 DSL**：规则 `kind` 编译为固定的算子链——`consecutive → keyfield + threshold-run`、`aggregate → keyfield + aggregate`、`absent → keyfield + timeout`、`sequence → keyfield + sequence`；`transforms` 只允许 `mbel-record`/`join`。因此 FlowSpec 的 `key_ttl` 已经覆盖它支持的**全部四种规则**。
+- 你清单里的 `dedupe`/`counter`/`timeseries`/`analytic` 是 PipelineSpec 里的**有状态算子**（`builtin`/`wasm` 变换），它们**不是 FlowSpec 规则**，FlowSpec 也没有通用 operator step。因此「FlowSpec 暴露它们的 TTL」不是加四个字段，而是先要有一条把任意算子放进 FlowSpec 的路。
+- 现有 8 个算子的 TTL 在 PipelineSpec 层面是真实可用的；FlowSpec 不足是**DSL 可达性**，不是 TTL 正确性。并且，这四个算子今天无法经 FlowSpec 使用，所以不存在「以前能配、现在缺 TTL」的回归。
+
+### 为什么现在要拍板
+
+- 这决定了 E2 是「小字段片」还是「新 DSL 能力」：前者不存在，后者会扩展 FlowSpec 的配置面、校验面与安全面。
+- 如果 FlowSpec 是团队的主要编写入口，长期应统一；如果 PipelineSpec 才是这些算子的使用面，为 TTL 单独做 FlowSpec 扩展收益有限，不如把资源投向 EOS/DAG。
+- 还有设计顺序问题：如果未来 DAG 的 FlowSpec 接入也要设计「算子/节点」模型，现在临时加一个 operator step 可能与未来模型不一致；最好一次设计，而不是先补四个规则再拆。
+
+### 可选方案
+
+| 方案 | 内容 | 好处 | 代价/风险 |
+| :--- | :--- | :--- | :--- |
+| **A 本期只在 PipelineSpec 使用（推荐默认）** | FlowSpec 的 TTL 继续只覆盖已有四种规则；这四个算子的 TTL 只在 PipelineSpec 配置；文档明确 | 保护关键路径；不扩 FlowSpec 面；没有功能倒退 | FlowSpec 用户无法用这四个算子及 TTL；DSL 一致性不足 |
+| **B 加通用 operator step / 规则** | FlowSpec 支持引用 catalog 算子（id@version、config、key/eventTime/schema），再暴露 `key_ttl` | 统一 DSL；所有算子/TTL 可达；为以后 DAG/算子组合打基础 | 中大型设计：配置校验、schema、密钥/表达式、安全/信任边界、报错路径；可能引入运营商配置面；需独立设计/门禁 |
+| **C 为四个算子各加专门规则 kind** | 为 dedupe/counter/timeseries/analytic 各设计 FlowSpec 规则 | 对用户直观；校验集中 | 规则数量膨胀；复用/扩展较差；TTL 之外还要暴露各自全部语义；不推荐 |
+| **D 只给已有规则加 TTL** | 没有新算子可达性 | 无 | 对这四个算子不可达；不成立 |
+
+**推荐与拍板**：技术默认建议是 **A**（本期不扩 FlowSpec）；如果 FlowSpec 是你们的主入口、必须让这四个算子也进 DSL，则把 **B 升级为独立的 FlowSpec 算子可达性项目**（在 DAG/CEP 设计之后或并行），而不是只为 TTL 加四个字段。C 不推荐。**本轮已拍板选 B**：把 FlowSpec 可达性作为独立里程碑（E2，需处理 config 校验、key/eventTime/schema 与信任边界），再暴露四个算子的 `key_ttl`；A 保留为对比方案。
+
+### 批准后的收益 / 代价
+
+- **收益（选 B）**：FlowSpec 用户可直接使用这些算子并配 TTL；统一声明面；为未来 FlowSpec→DAG 的节点/算子模型提供基础。
+- **代价（选 B）**：增加 FlowSpec 配置/校验/安全面；需要决定 `config` 的信任边界（可信 catalog/算子）、`key`/`eventTime` 如何映射、错误如何暴露；需要端到端门禁。
+- **选 A 的代价**：FlowSpec 继续与 PipelineSpec 在这四个算子上割裂；使用这些算子的用户需写 PipelineSpec；后续若要做，仍需补上 B。
+
+### 已拍板
+
+> 选 B：FlowSpec 算子可达性作为独立里程碑 E2，先处理 config 校验、key/eventTime/schema 与信任边界，再暴露四个算子的 `key_ttl`。
+
+---
+
+## 5. 在线键空间再均衡是否本期做（已选 A）
+
+### 来龙去脉
+
+- 状态是**键控主题**：`spec.state.topic`；远程 cluster-data 状态主题有多分区时，宿主按完整物理键做 FNV-1a 64 哈希 `% P` 选择 shard；P 在打开时固定；普通状态分片各自追加，宿主元数据分片最后追加；`open_remote` 启动时重放全部分区。
+- `state migrate` 是**离线**工具：重放源主题的活键视图，按目标分区数重新哈希，写入一个新建的、全部分区为空的目标主题；调用方必须停止写入，工具不检查/不强制 writer 租约；迁移失败要换新目标，不能重跑已写目标。
+- 现在的缺口：没有运行中 owner/租约/围栏，没有键范围交接，没有按 key range 的进度标记，不能防止两个管道同时写同一状态主题；无在线再均衡/自动迁移。还有一个现实风险：直接 `topic alter --partitions` 增长状态主题，旧分片中的行可能在新布局重启重放时覆盖新分片的值（P 变大，哈希分布改变，旧行仍在旧分区）。
+- 真正的「在线 key 空间再均衡」不只是搬数据：它要把 key 范围的所有权从一个运行实例交给另一个，同时交接状态、输入 offset、在途批次，期间不能双写、丢状态或重复折算；没有 owner 围栏/交接协议，半成品会直接变成数据正确性问题。
+
+### 为什么现在要拍板
+
+- 在线再均衡与 EOS/offset/leader 围栏强相关；如果先于 EOS 做，会缺少事务/围栏基础，容易用临时约定掩盖双写风险。
+- 当前真实的业务触发未必存在：如果管道不频繁扩分区、不做 active/active、单 key 空间没有超过节点/视图容量，离线迁移 + 重启就是可接受的。为它投入 XL 级工程会挤占 DAG/EOS/CEP。
+- 不管是否做在线再均衡，**状态主题增分区护栏**都应立即做：它是今天就能避免数据回退的低成本修复。
+
+### 可选方案
+
+| 方案 | 内容 | 好处 | 代价/风险 |
+| :--- | :--- | :--- | :--- |
+| **A 本期只做护栏与离线迁移（推荐）** | 拒/警告状态主题 `topic alter --partitions`，要求 `state migrate`；保留离线迁移与重启续算；写清触发表 | 低风险；避免当前旧分片覆盖新值的隐患；不阻塞主线 | 不能无停机扩分区；不能 active/active/热备；大 key 空间迁移需停机 |
+| **B 做更强的离线交接** | 加 writer 租约/owner 标记，`state migrate` 拒绝活跃写者，交接/切换手册化 | 降低误操作；仍可在受控窗口迁移 | 仍需停机/切换；不能解决动态再均衡；是中间态 |
+| **C 做完整在线再均衡** | owner 注册/租约/fencing、键范围分配、状态+offset+在途批次交接、失败恢复、与 EOS 联合门禁 | 无停机扩缩容、active/active、热 key 迁移、无重启换主 | XL 级；依赖 EOS/围栏/offset；失败模型复杂；需要新协议与新门禁；容易与当前单写者假设冲突 |
+
+**推荐**：**A**。立即做状态主题增分区护栏与迁移说明；触发条件（见下）出现后，先做 B 的受控交接，再评 C。**不建议本期直接做 C**。
+
+### 批准后的收益 / 代价
+
+- **收益（A）**：避免当前最危险的状态回退；不需要维护新的 owner 协议；离线迁移/重启续算继续可用。
+- **代价（A）**：扩分区需要停写、迁移、重启；不能在不中断的情况下改变状态分片；不支持多实例同时处理同一状态键空间。
+- **若批准 C**：需要单独立项，前置至少包括 EOS 的围栏/事务基础、owner 租约、按 key range 的进度、双写防护、失败恢复与真实故障注入；会明显推迟主线。
+- **触发条件（建议写进计划）**：① 需要在线扩状态分区/更改分片数且不能停机；② active/active 或热备有状态管道；③ 单 key 空间超过节点/视图容量且无法通过重启/迁移解决；④ 无重启迁移成为硬性要求。
+
+### 需要你确认
+
+> 「本期不做在线键空间再均衡（C）：只做状态主题增分区护栏与离线迁移说明；当出现在线扩分区/active-active/无重启迁移的真实需求时另立项，并先做受控交接。」
+
+---
+
+## 6. 本轮拍板结果与后续
+
+| # | 拍板 | 对计划的影响 |
+| :--- | :--- | :--- |
+| 1 | **C**：重开 DAG 与内部 EOS，分片立项 | 修订决策 78/260；DAG 与 EOS 进入正式计划；仍按片过门禁，默认至少一次不变 |
+| 2 | **A**：EOS 窄闭环 | C4 首期只支持 group/topic 源 + 状态 + 单个内部 topic sink + 消费 offset；其余按名拒绝 |
+| 3 | **未选择**（暂按本期不做） | D3 不进关键路径；如确认要做，需独立立项并重排关键路径 |
+| 4 | **B**：FlowSpec 通用 operator step/规则 | E2 升级为已立项的 FlowSpec 可达性里程碑；先处理 config 校验、key/eventTime/schema、信任边界，再暴露 `key_ttl` |
+| 5 | **A**：只做状态主题增分区护栏与离线迁移说明 | E5 在线再均衡本期不做；状态主题增分区拒绝/警告与 `state migrate` 说明立即进入 E1 |
+
+**已执行（2027-01-01）**：
+
+1. 已回填 README 决策 318（DAG 与内部 EOS 立项、窄闭环）、319（FlowSpec 算子可达性）、320（状态主题增分区护栏 + 状态编码版本契约）、321（A0 事件时间水位），并同步 roadmap / feature-matrix / 相关文档对账。
+2. 已写 C0 设计稿 [`eos-c0-design.md`](eos-c0-design.md) 与 A0 设计稿 [`event-time-watermark-design.md`](event-time-watermark-design.md)；C1+/B1/E2 仍待设计/实现；关键文档漂移已对账（flow-spec/feature-matrix/production-readiness/operator guide/state migration/user guide）。
+3. 已实现 E1 立即护栏（`e2e-p209`/`p210`）与 A0 事件时间水位（`e2e-p211`，原忙流复现已转绿提升），均进 `gates.sh`。
+
+**下一步待做**：
+
+1. 对第 3 项（Kafka 标准 consumer group 互操作）给出明确选择：本期做 D3，还是按触发条件另立项。
+2. C0 评审：确认协议版本、协调者位置、offset 方案（T1/T2）、leader fencing 是否需单独立项。
+3. B1（DAG IR/编译）与 E2（FlowSpec operator step）开设计/实现；C1 幂等生产在 C0 评审后开工；A0 的批大小/跨重启/FlowSpec 自动映射等剩余项按设计稿后续处理。

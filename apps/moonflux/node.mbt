@@ -1776,29 +1776,52 @@ fn dispatch_control_frame(
             ) {
             Err(e) => Err(e)
             Ok(_) =>
-              match alter_topic_partitions(store, wire.name, wire.partitions) {
-                Ok((_, updated)) => {
-                  note(
-                    "topic \{updated.name} grown to \{updated.partitions} partition(s), \{updated.replication_factor} replica(s); new partitions are placed on the next reconcile",
+              match
+                state_topic_owner_in_set_text(
+                  asset.document,
+                  "the cluster task set",
+                  wire.name,
+                ) {
+                Err(e) =>
+                  Err(
+                    (
+                      @client.ERR_BAD_PAYLOAD,
+                      "cannot inspect the cluster task set before altering topic \{wire.name}: \{e}",
+                    ),
                   )
-                  audit_topic(
-                    data_dir,
-                    match identity {
-                      Some(identity) => Some(identity.name)
-                      None => None
-                    },
-                    updated.name,
-                    "alter partitions",
+                Ok(Some(task)) =>
+                  Err(
+                    (
+                      @client.ERR_BAD_PAYLOAD,
+                      state_topic_growth_refusal(wire.name, task),
+                    ),
                   )
-                  Ok(
-                    @client.encode_wire_topic(@client.WireTopic::{
-                      name: updated.name,
-                      partitions: updated.partitions,
-                      replication_factor: updated.replication_factor,
-                    }),
-                  )
-                }
-                Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+                Ok(None) =>
+                  match
+                    alter_topic_partitions(store, wire.name, wire.partitions) {
+                    Ok((_, updated)) => {
+                      note(
+                        "topic \{updated.name} grown to \{updated.partitions} partition(s), \{updated.replication_factor} replica(s); new partitions are placed on the next reconcile",
+                      )
+                      audit_topic(
+                        data_dir,
+                        match identity {
+                          Some(identity) => Some(identity.name)
+                          None => None
+                        },
+                        updated.name,
+                        "alter partitions",
+                      )
+                      Ok(
+                        @client.encode_wire_topic(@client.WireTopic::{
+                          name: updated.name,
+                          partitions: updated.partitions,
+                          replication_factor: updated.replication_factor,
+                        }),
+                      )
+                    }
+                    Err(e) => Err((@client.ERR_BAD_PAYLOAD, "\{e}"))
+                  }
               }
           }
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))

@@ -1782,3 +1782,100 @@ test "non-projection sinks reject projection-only fields" {
     Ok(_) => abort("mqtt sink accepted a policy field")
   }
 }
+
+///|
+fn event_time_watermark_spec(watermark : String) -> String {
+  "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"wm\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"},\"watermark\":{" +
+  watermark +
+  "}}}"
+}
+
+///|
+test "event-time watermark policy parses with explicit field, format and out-of-orderness" {
+  let text = event_time_watermark_spec(
+    "\"event_time\":{\"field\":\"ts\",\"format\":\"epoch_ms\",\"max_out_of_orderness_ms\":1000}",
+  )
+  match parse_spec(text) {
+    Ok(spec) =>
+      match spec.watermark_event_time {
+        Some(cfg) => {
+          assert_eq(cfg.field, "ts")
+          assert_eq(cfg.format, "epoch_ms")
+          assert_eq(cfg.max_out_of_orderness_ms, 1000L)
+        }
+        None => abort("event_time policy was dropped")
+      }
+    Err(errors) => abort("valid event-time watermark rejected: \{errors}")
+  }
+  // event_time alone is a complete watermark policy (no idle_ms/eof_flush)
+  let iso = event_time_watermark_spec(
+    "\"event_time\":{\"field\":\"ts\",\"format\":\"iso8601\",\"max_out_of_orderness_ms\":0}",
+  )
+  match parse_spec(iso) {
+    Ok(spec) =>
+      match spec.watermark_event_time {
+        Some(cfg) => {
+          assert_eq(cfg.format, "iso8601")
+          assert_eq(cfg.max_out_of_orderness_ms, 0L)
+        }
+        None => abort("event_time-only policy was dropped")
+      }
+    Err(errors) => abort("event_time-only policy rejected: \{errors}")
+  }
+}
+
+///|
+test "event-time watermark policy refuses missing, malformed and unknown fields by name" {
+  let missing_field = event_time_watermark_spec(
+    "\"event_time\":{\"format\":\"epoch_ms\",\"max_out_of_orderness_ms\":1}",
+  )
+  match parse_spec(missing_field) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) {
+          e.path == "$.spec.watermark.event_time.field" &&
+          e.code == "missing-field"
+        }),
+      )
+    Ok(_) => abort("event_time without field accepted")
+  }
+  let bad_format = event_time_watermark_spec(
+    "\"event_time\":{\"field\":\"ts\",\"format\":\"seconds\",\"max_out_of_orderness_ms\":1}",
+  )
+  match parse_spec(bad_format) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) {
+          e.path == "$.spec.watermark.event_time.format" &&
+          e.code == "bad-value"
+        }),
+      )
+    Ok(_) => abort("unknown event_time format accepted")
+  }
+  let negative = event_time_watermark_spec(
+    "\"event_time\":{\"field\":\"ts\",\"format\":\"epoch_ms\",\"max_out_of_orderness_ms\":-1}",
+  )
+  match parse_spec(negative) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) {
+          e.path == "$.spec.watermark.event_time.max_out_of_orderness_ms" &&
+          e.code == "bad-value"
+        }),
+      )
+    Ok(_) => abort("negative out-of-orderness accepted")
+  }
+  let unknown = event_time_watermark_spec(
+    "\"event_time\":{\"field\":\"ts\",\"format\":\"epoch_ms\",\"max_out_of_orderness_ms\":1,\"policy\":\"x\"}",
+  )
+  match parse_spec(unknown) {
+    Err(errors) => assert_true(!errors.is_empty())
+    Ok(_) => abort("unknown event_time key accepted")
+  }
+}

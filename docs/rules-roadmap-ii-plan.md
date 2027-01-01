@@ -1,0 +1,276 @@
+# 规则能力二期开发计划（DAG / 完整 CEP / 内部 EOS）
+
+> **状态**：执行中（2027-01-01；方向已拍板 `1=C`、`2=A`、`4=B`、`5=A`，第 3 项待确认；README 决策 318–321 与 roadmap 已回填；E1 护栏与 A0 事件时间水位已落地，C0 设计稿已出，DAG/EOS 本体未实现）。本文不改变任何现有契约：`pipeline plan` 仍声明 `general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`，`p172` 仍是契约守门。
+>
+> **基线**：`main@ad987c8`（`v0.1.8` + 发布结果记录），已包含 `feature/rules-roadmap@f06a894` 的全部交付。本文使用 `main` 上顺延后的决策编号（规则能力为 297–321；老的 rules worktree 编号整体前移）。实现从 `main` 新开分支，不继续在 `.worktrees/rules-roadmap` 上堆叠。
+>
+> **EOS 概念说明**：[`eos-primer.md`](eos-primer.md) 解释 EOS 的定义、原语、当前重复窗口与窄闭环 A 的具体边界。
+>
+> **一句话**：先补「可重放的事件时间水位」并完成契约立项，然后 CEP、DAG、内部 EOS 三条线并行；Kafka、TTL/状态与兼容性作为支撑线。EOS 是长杆，DAG 的跨分支原子提交只能建立在 EOS 上。
+
+## 0. 结论与建议节奏
+
+核对后，原清单的大方向成立，但有三个会影响排期的隐含前提：
+
+1. **事件时间水位只有 `idle_ms`（墙钟）和 EOF 两个来源**。持续有数据时没有水位，现有 8 个算子的 key TTL 与 `absent` 超时都不会推进；`eof_flush` 也不回收 TTL。窗口虽然可由后续记录数据驱动关闭，但尾部窗口与超时类语义仍依赖水位。这是 CEP 允许迟到与 TTL 真正可用的共同前置。
+2. **DAG 不是加一个 `route` transform**。当前执行器、`apply_nodes_watermark`、`flush_sinks`、列式路径、`view`/编辑器都按「单个输出数组 / 线性链」写；单任务分支图需要先把执行器改成按分支携带输出，再谈条件路由到不同算子链。`sinks[].when` 只能算终态条件 fanout，不能当作 DAG 交付。
+3. **EOS 不只是协议字段**。核心难点是 producer/事务状态的持久化与恢复、事务协调者位置、消费组 offset 如何进入事务、旧 leader/截断下的围栏，以及 read_committed 与现有 HW/LEO 读模式的关系。事务路径可能需要重新评估 leader epoch/fencing token；若需要，单独立项，不在事务补丁里顺手加入。
+
+建议按 **5 个批次**推进（周数只是资源量级，不是日历承诺；1 迭代 ≈ 1 名熟悉仓库的工程师 1 周）：
+
+| 批次 | 目标 | 主要工作 | 相对量级 |
+| :--- | :--- | :--- | :--- |
+| 0 | 立项与止血 | 改写决策边界；状态主题「增分区」护栏；清单/文档对账；四个设计 spike | S–M |
+| 1 | 事件时间与第一片 | 事件时间水位；相邻 step 约束与 veto/timeout 输出；DAG IR/编译器；内部幂等生产；Kafka `partitions=all` | M–L |
+| 2 | 迟到、分支与协调 | CEP 允许迟到/重排；DAG 分支运行时与逐分支状态；事务协调 + read_committed；Kafka 多分区汇/分区列 | L–XL |
+| 3 | 事务化流水线与汇合 | offset + state + 内部 topic sink 同事务；DAG union 汇合；regex 谓词；第三方 TTL 契约；FlowSpec 算子可达性/TTL 暴露（已选 B） | XL |
+| 4 | 原子收口与外部边界 | 多 sink/分支原子提交；DAG 通用图与暴露；Kafka 事务 API/外部 sink 契约；mbel 谓词、模式互斥；混版/迁移/稳定性收口 | XL |
+
+**关键路径是 EOS（C0–C4）**。若资源受限，保 `M0 + A0/A2 + C0/C1 + B1/B2`：CEP 与 DAG 的非原子部分可以先交付；C2 之后的事务能力未过门禁前，不对外宣称 EOS。D3（Kafka 标准 consume 组互操作）、在线 key 空间再均衡与 DB/HTTP 原子 EOS 不进本期关键路径。
+
+## 1. 基线核对（`f06a894`）
+
+核对位置：`feature/rules-roadmap@f06a894`（worktree 干净）；它在 `main` 的合并点是 `d7e5d1c`，并已随 `f03d887` 发布为 `v0.1.8`（当前 `main@ad987c8` 另含发布结果记录）。主干在 merge 之后还增加了 MCP/Skill、Result Bus、列式数组等独立能力；worktree 不含这些，但规则能力的代码/门禁一致。
+
+抽跑的门禁（worktree 上的旧编号已换算成 `main` 编号）均绿：`p172`（3 腿）、`p197`（3 腿）、`p200`（2 腿）、`p202`（3 腿）、`p203`（2 腿）、`p204`（2 腿）、`p206`（4 腿）、`p207`（3 腿）、`p208`（3 腿）。
+
+| 能力 | 核对结果 | 证据/备注 |
+| :--- | :--- | :--- |
+| FlowSpec 条件路由 | **只有任务级 `when`**：编译为规则任务前置 `mbel-record` filter；多规则仍是独立 task/结果 topic | `p207`；`docs/flow-spec.md` §2.6 |
+| 单任务 DAG/路由/汇合 | **没有**。`nodes`/`edges`/`branches` 在 apply 期按 `unknown-field` 拒绝；`transform` 白名单没有 `route`；没有分支状态、逐分支 retry、汇合、原子提交 | `p172`；`core/spec`；`docs/architecture-semantics.md` §4 |
+| CEP 现有能力 | 终止位 `absent`、多模式 OR（≤8）、有限 `repeat` 展开（1..8，受 8 模式/16 步限制）、状态 v3、key TTL；`p177` 20 腿 | `apps/operator-sequence`；`p177`/`p200`/`p201`/`p203` |
+| CEP 空白 | 无乱序缓冲/allowed lateness，无相邻 step 时间约束，无被否决/超时事件输出，无正则/mbel 谓词，无模式互斥/共享前缀；跨分区全局顺序不存在；key 总数无界但状态本身有 `max_active`/`max_state_bytes` 上限 | `apps/operator-sequence/operator.mbt`；上表门禁 |
+| Moonflux 内部 EOS | **原语全缺**：协议无 producer_id/epoch/sequence、无 begin/commit/abort、无事务标记、无 LSO/read_committed；组 offset 在 `groups.json`，状态追加与 sink flush 分离 | `p172`；`docs/architecture-semantics.md` §2；`apps/moonflux/groups.mbt`/`state.mbt`/`pipeline.mbt` |
+| Kafka 邻接 | 只有 Kafka **sink** 的 opt-in idempotent producer（InitProducerId、in-memory pid/epoch/sequence、丢应答重试去重）；不是重启安全，不跨进程持久化，不是事务 | 决策 307；`p197` |
+| Kafka 多分区源 | 显式 `?partitions=0,1,2` 已支持；`partitions=all`、sink `?partitions=` 被拒；无记录分区列；消费组是自用 `moonflux/single-partition` 协议 | 决策 298；`p206` 4 腿 |
+| TTL | 8 个算子有事件时间 `key_ttl_ms`：`timeout`、`sequence`、`dedupe`、`counter`、`timeseries`、`threshold-run`、`aggregate`、`analytic`；共同语义是 watermark 驱动空值 tombstone、`finish` 不回收 | 决策 299–313；`p194`–`p198`/`p202` 等 |
+| TTL 的实际可达性 | **忙流不触发**：宿主只在 `idle_ms`（墙钟）或 EOF 发送 watermark；没有独立于空闲的事件时间水位。TTL 的 E2E 都依赖 idle；有限输入的 `eof_flush` 不回收 TTL | `apps/moonflux/pipeline.mbt` 的 `maybe_idle_watermark`；`rules.mbt` 的 watermark 调用 |
+| FlowSpec TTL 暴露 | 已暴露的 `key_ttl` 只覆盖四个 FlowSpec 规则 kind：`absent`/`sequence`/`consecutive`/`aggregate`。`dedupe`/`counter`/`timeseries`/`analytic` **根本不是 FlowSpec 规则**（FlowSpec 也没有通用 operator step） | `core/flow/flow.mbt` 规则 kind 只允许四个；`docs/flow-spec.md` |
+| 状态与再均衡 | 远程 state 有按键 FNV-1a 分片与离线 `state migrate`；无在线 owner 转移；`topic alter --partitions` 对状态主题**没有拦截**，改分区后旧分片残留可能在重启重放时覆盖新值 | 决策 245/247；`docs/state-migration.md`；`state.mbt` |
+| 清单版本 | `encodingVersion` 与实际状态版本不一致且只被清单输出消费：`aggregate` 状态 v6/manifest 1，`threshold-run` 状态 v2/manifest 1；没有门禁把二者绑起来 | `apps/operator-*/operator.json`；`operator_catalog.mbt` |
+| 混版/兼容 | 协议/复制/控制面/运行时/安全/滚动有探针；**算子状态格式、FlowSpec 字段、TTL/序列状态版本没有混版/回滚覆盖**；新版本写出新状态版本后旧二进制不可读 | `scripts/check-mixed-version*.sh`；审计 |
+| 文档 | 存在漂移：`docs/flow-spec.md` §2.7 仍写 patterns 未暴露；`docs/production-readiness.md` 仍写 watermark/outbox 未暴露；`docs/cep-dag-transactions-plan.md` 标题仍写 TTL 第一片；`feature-matrix` 的 sequence 行与 300–316 行互相矛盾 | 本次核对 |
+
+### 1.1 对原清单的校正
+
+- **「FlowSpec 暴露 dedupe/counter/timeseries/analytic 的 TTL」不是补四个字段**：这四个算子不是 FlowSpec 规则。要么先有 FlowSpec 的通用 operator step/自定义规则，要么接受先用 PipelineSpec 配置；前者是一个独立的 FlowSpec 可用性里程碑。
+- **「第三方 WASM 的统一 TTL 协议」不是从零造 ABI**：watermark 能力、状态作为数据进出、tombstone 通道都在。缺的是可声明、可探测、可强制的能力契约（例如配对的可选 TTL 导出或 manifest 能力 + 加载期探针），以及无能力时拒绝 TTL 配置。
+- **「CEP 无界状态」部分高估**：`max_active`/`max_state_bytes`/key TTL 已限制状态；真正未解的是 busy-stream 不推进水位导致回收不触发、以及 key 总数没有清单驱动的上限。不要用 LRU 或墙钟驱逐来“自动回收”，那会破坏确定性。
+- **「跨分区全局顺序」不是 CEP 算子缺口**：它与分区并行/逐 key 状态冲突。本期不做全局顺序；把它写成显式边界，并用分区元数据 + 单分区选项满足需要全局顺序的场景。
+- **「Kafka 多分区源剩余」准确**：显式列表已有；`all`、分区列、多分区汇、标准 consumer group 互操作仍缺。
+- **「aggregate count 窗口 TTL」是有意拒绝**（无事件时间）；保留按名拒绝。若未来要让 count 窗口有 TTL，必须先决定时间来源（例如可选 `time_field`），不默认读墙钟。
+- **EOS 的隐含前置**：无 leader epoch 的数据面用租约自围栏；事务协调者/旧 leader/截断恢复可能要求更强的围栏。这是 C0 的决策点，不应在实现中静默补半套 epoch。
+- **DAG 的隐含前置**：执行器必须从「一个输出数组」升级到可携带分支身份的输出；列式路径需要显式回退或按名拒绝；否则分支元数据会从列式、watermark、sink、view、editor 多处泄漏。
+
+## 2. 目标、非目标与纪律
+
+### 2.1 目标（按用户清单）
+
+1. 单任务静态 DAG：节点/边、按记录条件路由到不同算子链、汇合、逐分支进度/状态/重试；在 EOS 落地后支持跨分支原子提交。
+2. 完整 CEP 的剩余关键项：可重放事件时间水位、乱序/allowed lateness、相邻 step 时间约束、被否决/超时事件输出、正则/mbel 谓词、模式共享/互斥。
+3. Moonflux 内部 EOS：协议幂等生产、事务协调/标记、read_committed、消费组 offset + 算子状态 + sink 写同一事务、多 sink 原子提交、Kafka 事务 API、外部 sink 的诚实边界。
+4. Kafka：`partitions=all`、记录分区/偏移元数据、多分区 sink、可持久化的幂等 producer 状态；标准 Java range/sticky 组互操作按真实需求决定。
+5. TTL/状态：FlowSpec 算子可达性与 TTL 暴露（已选 B，独立里程碑）、第三方 WASM TTL 能力契约、忙流水位、状态增分区护栏、清单版本、在线再均衡边界。
+6. 工程收口：混版/回滚矩阵、迁移指南、长稳/属性门禁、文档与契约同步。
+
+### 2.2 明确不做（本期）
+
+- 跨分区全局顺序；分区数减少；重排/重算历史；DAG 环、CBO、任意 join 重排。
+- DB/HTTP 等外部 sink 的原子 EOS 承诺；外部系统只能通过幂等键/outbox/接收端事务做到 effectively-once，且必须由接收端证明。
+- Moonflux 内部事务与 Kafka broker 事务的「天然原子」；跨两套事务系统要么显式 2PC，要么明确只承诺各自边界。
+- 在线 key 空间再均衡/自动 owner 转移；本期只做护栏与离线迁移说明，EOS 之后再评。
+- 无界状态自动回收（LRU/墙钟 TTL）；保持有界参数 + 事件时间 TTL + 水位回收。
+- aggregate count 窗口 TTL；标准 Kafka consumer group 互操作若不进本期，则保持明确边界。
+- 把 `outbox`、Kafka idempotent producer、FlowSpec 任务级 `when` 或 sink 条件 fanout 当作 EOS/DAG 的证据。
+
+### 2.3 纪律
+
+- 默认语义不变：至少一次；新能力 opt-in；不支持时 fail-closed；不新增看似开关的字段来冒充语义。
+- `pipeline plan` 的语义行只在功能门禁通过后改变；`p172` 从「拒绝全部」改写为分能力契约时，必须同时保留默认路径的声明。
+- 每片独立决策、独立门禁、独立文档/feature-matrix 回填；不以设计稿当交付。
+- 先写可证伪的崩溃/边界/回归腿，再写实现；测试不以墙钟通过/失败（报告值除外）。
+- 每片都考虑旧数据、旧状态、旧客户端、旧节点；不能回滚的状态版本必须写进迁移说明。
+
+## 3. 工作流与里程碑
+
+> 下面的门禁名是占位名；立项时按 `gates.sh` 当前最大编号（现在 p208）顺延分配 `scripts/e2e-pNNN-*.sh`。量级：S 1–2 迭代、M 2–4、L 4–6、XL 6–10（单人；并行可压缩日历，不压缩依赖）。
+
+### 3.0 M0 立项、基线与契约（S）
+
+**前置，不做代码功能**：
+
+- 基于 `main@v0.1.8` 建新分支；旧 worktree 只作为只读参照。
+- 写新的 README 决策，显式修订决策 78（EOS「不做」）与决策 260（EOS/DAG 边界）：列出触发条件、阶段范围、每片的默认语义与退出条件。
+- 定义能力词汇表与 `p172` 的演进方式：默认至少一次/线性链的声明保持；只有 opt-in 功能门禁通过才加入新 token，绝不把内部原语（C1/C2）写成 EOS。
+- 建票：本计划拆成独立 ticket；每片含决策、实现、门禁、文档回填。
+- 处理立即的文档漂移（flow-spec、production-readiness、cep-dag plan 标题、feature-matrix 的 sequence/TTL 行）；已存在的历史事实不要“改写成已实现”，只做对账。
+
+**退出条件**：决策获批；现有 `p172`/`p177`/`p200`–`p208` 等回归绿；没有新能力声明。
+
+### 3.1 A：CEP 剩余项
+
+> 目标是把「有界模式匹配器」补成事件时间语义完整、可观察的 CEP 子集。跨分区全局顺序不在内。
+
+| 里程碑 | 交付与边界 | 门禁与退出条件 | 依赖 | 量级 |
+| :--- | :--- | :--- | :--- | :--- |
+| **A0 事件时间水位（已落地 2027-01-01）** | 宿主侧 opt-in `watermark.event_time: {field, format, max_out_of_orderness_ms}`：主源 JSON 字段 → 每批 `W = max_event_ts - out_of_orderness`，经既有 watermark 控制通道下发；与 idle 共享单调高水位；只在 sink/状态提交成功后推进。设计/实现记录见 [`event-time-watermark-design.md`](event-time-watermark-design.md)。 | `e2e-p211-event-time-watermark.sh` 3/3（忙流 TTL/absent、坏配置拒绝）；旧 idle/EOF/TTL/absent/列式回归通过。**剩余边界**：运行期水位不持久化、批大小独立性与 A2 公式待后续。 | M0 | M |
+| **A1 相邻 step 约束 + 终止输出** | 每步可选 `gap_ms`（相对上一步命中时间，总 `within_ms` 保持）；到期按 step 失效。可选输出 `timeout`（正模式到期未完成）、`rejected`（absent 被禁止事件否决/步间超时）、`late`（与 A2 联动）；每次尝试只发一次，带 pattern/step/deadline/已捕获字段/原因；默认不产生新记录。FlowSpec 同步校验/编译。 | `G-CEP-TERMINAL`：边界 `==` 接受、`+1ms` 超时；否决/超时各一次；`finish` 行为；重放不重复；关闭时兼容 p177/p200；开启时 schema/结果正确；非法配置在 plan/apply 拒绝。 | A0（水位）；可与 A0 并行设计 | M |
+| **A2 乱序与允许迟到** | `allowed_lateness_ms` 的有界重排缓冲：按 key 暂存，按 `(event_ts, 到达序)` 处理；仅当水位越过 `ts + lateness` 才释放/判定；迟到超过界限走 `late:"reject"|"drop"`；缓冲计入 `max_state_bytes`，超限按名拒绝；`finish` 排空；状态版本升级并兼容旧版本/旧配置；与 A0 水位、A1 gap/输出、key TTL 的交互写清。 | `G-CEP-LATENESS`：同一批事件的多种到达排列得到逐字节相同输出；迟到边界；超过界限拒绝/丢弃；缓冲上限拒绝而非静默丢；重启恢复；批大小独立；`allowed_lateness=0` 与旧行为回归；不读墙钟。 | A0；A1 可并行 | L |
+| **A3 正则谓词** | 在现有闭集谓词上增加有界 `matches`（复用 `core/regex`，按名字编译/缓存，模式与输入长度设上限）；非法正则/越界配置在 plan 或 init 拒绝；不增加 guest 导入。 | `G-CEP-PREDICATE`：匹配/不匹配/捕获位置；模式/输入超限拒绝；非法正则；确定性；预算/性能不退化（性能只报告）；state/旧配置回归。 | A1/A2 可并行 | M |
+| **A4 mbel 谓词** | 先做设计 spike：guest 无导入、mbel 在宿主侧；评估 (a) FlowSpec/宿主为谓词预计算布尔列、(b) native sequence、(c) ABI 扩展。选定后实现；若不可接受，明确保留边界并只交付 A3。不要把 mbel 源码复制进 guest。 | `G-CEP-MBEL`（若实施）：编译一次、逐记录求值、预算与超时、失败 fail-closed、无 guest 导入；与 FlowSpec 表达式校验同源；旧字段谓词不变。设计门禁不绿则不承诺。 | A3；无 import 约束 | L（条件） |
+| **A5 模式共享/互斥** | 命名模式与互斥组/优先级：同一事件多个模式命中时按声明只保留一个胜者或显式 fanout；`seq`/`max_active`/状态计数定义；共享前缀只作为编译期优化且不改变输出。默认 OR 行为不变。 | `G-CEP-EXCLUSION`：重叠模式只输出胜者；非互斥回归；恢复/重放；`max_active` 与上限；旧 OR 配置字节不变。 | A1/A2 | M |
+
+**明确边界**：不承诺跨分区全局顺序；不引入墙钟定时器；不实现无界状态；key TTL 仍需显式配置。模式共享若只是性能优化，不作为独立功能阻塞发布。
+
+### 3.2 B：单任务 DAG / 条件路由
+
+> **第一个真正的交付是单任务静态有向无环图**。`FlowSpec` 规则级 `when` 保持现状；`p172` 在 B2 之前继续拒绝 `nodes`/`edges`/`branches`。`sinks[].when` 条件 fanout 可作为独立的短期小片，但不计入 DAG 完成度。
+
+| 里程碑 | 交付与边界 | 门禁与退出条件 | 依赖 | 量级 |
+| :--- | :--- | :--- | :--- | :--- |
+| **B1 图 IR 与编译器** | 定 spec 形状（节点/边、节点类型、路由语义、汇合语义、稳定 id）、把传统 `source/transforms/sinks` 编译为同一 IR（旧形状是 sugar）；编译期拒绝环、悬空边、重复 id、不可达节点、未知字段、类型/schema 不匹配、非法路由；`pipeline plan`/`view` 从同一 IR 派生。**未接运行期前沿用旧拒绝**。 | `G-DAG-COMPILE`：线性/分支/汇合/非法图的编译 golden；plan 与 view 同源；旧 spec 逐字节不变；非法图按名拒绝；无第二套拓扑语义。 | M0 | M |
+| **B2 分支运行时与逐分支状态** | 执行器支持分支输出（分支身份随批传递）；路由到不同变换链/sink；仅失败分支重试；分支 outbox/progress；状态命名空间 `<pipeline>/<node>/<branch>/<key>`；恢复/重放；单线程/预算/上限；列式路径显式回退或按名拒绝；`view`/编辑器只渲染模型。**默认仍是至少一次；跨分支不原子**。 | `G-DAG-BRANCH`：路由真值表（无命中/单命中/多命中按声明）；sink A 失败只重试 A；`kill -9` + outbox 重启；分支状态互不串；恢复；列式拒/回退；plan/view；旧线性路径回归。 | B1 | L |
+| **B3 汇合** | 先交付 **union merge**：N 个同 schema 分支汇合，明确输入顺序/重复/背压/失败语义；**keyed/barrier join 另立设计**（窗口、水位、重复顺序）；不把“汇合”含糊地定义成 keyed join。 | `G-DAG-MERGE`：union 汇合输出/顺序/重复边界；失败与恢复；背压；keyed merge 未实现时按名拒绝或明确不接受；无原子承诺。 | B2 | L |
+| **B4 通用静态图与暴露** | 在 B2/B3 之上放开声明的静态无环节点/边图（仍拒绝环）；按需把 FlowSpec/编辑器接到同一 IR；`pipeline plan` 增加图语义声明；**跨分支/多 sink 原子提交只作为 C5 的联动门禁**，不在此伪造。 | `G-DAG-GRAPH`：通用图 golden；无环/非法图拒绝；FlowSpec/编辑器（若纳入）逐字节一致；与 EOS 的原子联动由 `G-EOS-MULTI` 覆盖；默认至少一次不变。 | B2/B3；原子部分依赖 C5 | L |
+
+**建议**：先做 B1/B2（无汇合、无原子）以验证单任务分支、逐分支状态与重试；B3 的 union merge 解决“汇合”最常见形态；keyed/barrier merge 单独立项，避免与 EOS 和 join 语义混在一起。
+
+### 3.3 C：Moonflux 内部 EOS / 事务
+
+> 这一段是长杆，必须拆开。**C1–C3 是内部原语，不是 EOS 交付**；只有 C4 的端到端事务化流水线通过门禁，才可在外层声明事务性投递。**C5 的一部分需要真实 Kafka broker 作为外部锚**。C0 设计稿见 [`eos-c0-design.md`](eos-c0-design.md)；EOS 概念见 [`eos-primer.md`](eos-primer.md)。
+
+| 里程碑 | 交付与边界 | 门禁与退出条件 | 依赖 | 量级 |
+| :--- | :--- | :--- | :--- | :--- |
+| **C0 立项与协议/恢复设计** | 确定：协议版本策略（MFB/MFS 加法还是版本升级）；producer 身份/状态由谁持有、持久化/复制/回收；事务协调者位置（SC/分区 leader/内部日志）；消费组 offset（`groups.json`）如何进入事务；事务标记表示；LSO 与 HW/retention/compaction；旧 leader/截断围栏；外部 sink 边界。**若证明需要 leader epoch/fencing token，单独立项**。 | 设计评审 + 可证伪的 invariants 清单；明确首期闭包（C4 只支持什么源/汇/状态分片）；`p172` 不变；无功能声明。 | M0 | M |
+| **C1 内部幂等生产** | 协议支持 producer_id/epoch/每分区 sequence；重试同 sequence 返回原 base offset；旧 epoch 被拒；producer 状态持久化/复制/恢复；去重窗口与 retention/compaction 的关系；错误码与混版。不宣称跨分区事务。 | `G-EOS-IDEMPOTENT`：丢 Produce 应答后重试去重；追加后应答前 kill；leader 切换/截断恢复；旧 epoch 被拒；乱序/空洞按名拒绝；旧客户端行为；混版。 | C0 | L |
+| **C2 事务协调与标记** | begin/add partitions/commit/abort；控制记录/事务标记写入分区日志并复制；协调者持久状态、超时 abort、重复提交、恢复；提交标记作为可见性点；epoch 围栏；失败路径不复活。 | `G-EOS-TX`：每个数据/标记写入点的崩溃注入；协调者重启/换主；多分区全有/全无可见；abort；超时；重复 commit；截断/旧 leader；旧 producer 拒绝。 | C1 | XL |
+| **C3 read_committed / LSO** | opt-in 读模式；LSO 由最早未决事务决定；对进行中/已中止事务过滤；标记不出现在用户记录；旧 `Uncommitted`/`Committed(HW)` 语义不变；消费者/组读取如何选择该模式；与 retention/compaction 的边界。 | `G-EOS-VISIBILITY`：open 不可见、commit 可见、abort 跳过；LSO 不越界；并发读者；重启/换主；旧读模式回归；标记/事务状态不被当作用户数据。 | C2 | M |
+| **C4 事务化流水线（首个诚实闭环）** | 选一个窄闭包：**group/topic 源 → 有/无状态算子 → 单个内部 topic sink**，把消费进度/offset、算子状态、输出写与 commit 放进同一事务；先单状态分片/单分区，明确拒绝其他形态；重试/再平衡/崩溃窗口；默认至少一次路径不变。**offset 来源必须按源定义**（内部组 offset、Kafka 源 offset、topic `--resume` 标记各不相同）。 | `G-EOS-PIPELINE`：在「sink 后状态前/状态后 commit 前/commit 后应答前」等每个窗口 kill -9；read_committed 下可见输出不重不多；状态与 offset 一致；再平衡/换主；不支持的源/汇/多分片按名拒绝；旧路径回归。 | C1–C3 | XL |
+| **C5 多 sink、DAG 原子与外部边界** | N 个内部 topic sink 同一事务；DAG 跨分支/汇合的原子可见；Kafka 事务 API（InitProducerId transactional_id、AddPartitionsToTxn、EndTxn、TxnOffsetCommit、Kafka Fetch isolation_level=1）及与 Moonflux 事务的 2PC 边界；外部 HTTP/MQTT/WS/file/DB 只承诺 outbox + 接收端幂等/EOS 协议。 | `G-EOS-MULTI`：多 sink 全有/全无；失败/崩溃；DAG 原子联动；Kafka 真实 broker + 独立客户端锚；Kafka abort/fence/read_committed；跨系统失败矩阵写清；外部接收端幂等测试。 | C4；Kafka 侧需 D1/D2 或并行设计 | XL |
+
+**不承诺**：仅 C1/C2 不是 EOS；Moonflux 内部事务与 Kafka 事务在没有 2PC 时不是同一原子边界；DB/HTTP 无接收端协议时没有 EOS。`delivery.outbox` 保持至少一次下的恢复/去重语义，不被事务取代或冒充。
+
+### 3.4 D：Kafka 多分区与互操作
+
+| 里程碑 | 交付与边界 | 门禁与退出条件 | 依赖 | 量级 |
+| :--- | :--- | :--- | :--- | :--- |
+| **D1 `partitions=all` 与分区元数据** | 元数据自动发现（快照/重连策略明确；新分区何时被看到）；组模式仍按分区成员；记录上显式提供 partition/offset 元数据（header 或结构化字段，二选一并版本化）；明确只保证分区内顺序。 | `G-KAFKA-SOURCE`：三/多分区全读；组模式；新分区行为；非法/冲突参数；分区列正确；旧显式列表与单分区回归。 | M0 | S–M |
+| **D2 多分区 sink 与幂等 producer 持久化** | sink 选择器（key hash/显式字段/轮询，需定义）；每分区 sequence；多分区 Produce；把 idempotent producer 的 pid/epoch/sequence 持久化到可恢复状态（或由事务 id 取代）；broker 状态丢失 fail-closed；不宣称跨分区原子（除非 C5 Kafka 事务）。 | `G-KAFKA-SINK`：按分区/键落点；分区内顺序；丢应答/重启后不重复；broker 状态丢失按名失败；sink `?partitions=` 的接受/拒绝语义；单分区回归。 | D1；C1 的 producer 语义可复用 | M |
+| **D3 标准 Kafka consumer group 互操作** | 仅在有真实互操作需求时做：实现 `consumer` 协议类型、range/sticky assignment、一个成员多分区、标准 member metadata、LeaveGroup 等；保留自用协议作为兼容/选区（或明确迁移）；用真实 Kafka + Java/kafka-python 做外部锚。 | `G-KAFKA-GROUP`：与标准消费者同组无重叠覆盖；rebalance/failover；offset 提交语义；组偏移读取；独立客户端锚；旧 `moonflux/single-partition` 回归或明确退役。 | D1；范围大，独立立项 | L（条件） |
+
+**明确不做**：跨分区全局顺序；将 `partitions=all` 与标准组互操作混成一片交付。Kafka 事务 API 归 C5，不在这里重复。
+
+### 3.5 E：TTL / 状态生命周期
+
+| 里程碑 | 交付与边界 | 门禁与退出条件 | 依赖 | 量级 |
+| :--- | :--- | :--- | :--- | :--- |
+| **E1 立即护栏与对账（已落地 2027-01-01）** | ① 状态主题 `topic alter --partitions` 在 SC 与单机 serve 均拒绝并指向离线 `state migrate`；② `encodingVersion` 契约：`aggregate` v6、`threshold-run` v2，生成器强制注册表校验；③ 忙流复现已转绿并提升为 A0 门禁；④ 关键文档漂移已对账。 | `e2e-p209-state-partition-guard.sh` 2/2；`e2e-p210-state-encoding-contract.sh` 2/2；`e2e-p211-event-time-watermark.sh` 3/3；回滚行为表/文档对账。 | M0；A0 联测 | S |
+| **E2 FlowSpec 算子可达性与 TTL 暴露（已选 B）** | 已拍板选 B：做 FlowSpec 的通用 operator step/规则，让 `dedupe`/`counter`/`timeseries`/`analytic` 可达并暴露 `key_ttl`；先处理 config 校验、key/eventTime/schema 与信任边界；为四种算子各加 plan/apply/run 正向门禁，count 窗口拒绝保持。 | `G-FLOW-TTL`：四种算子经 FlowSpec 配置 TTL 并端到端过期；非法值拒绝；count 汇总拒绝；旧 FlowSpec 不变；文档/feature-matrix 同步。 | 不依赖 B1；A0 就绪更佳 | M–L |
+| **E3 第三方 WASM TTL 契约** | 不破坏 guest 无导入/状态即数据；增加可声明的能力（配对的可选导出或 manifest `state.ttl` + 加载期探针）；配置 `key_ttl_ms` 但模块无能力时 fail-closed；SDK/作者指南/探针/混版；不需要一律 ABI v4，若将来做宿主通用过期再单独立项。 | `G-TTL-CAPABILITY`：旧模块无能力且未配 TTL 照常；配 TTL 被拒并指出能力缺失；新模块过期/tombstone；旧状态/旧节点；无导入。 | C0 不阻塞；可与 E1 并行 | M |
+| **E4 水位写放大** | 解决空闲水位把全部 live key 交给算子、算子重写全部状态的问题（如 expire-only pass / 未变化状态抑制/更精确的增量）；确认 tombstone 语义不变；高基数压力只用报告。 | `G-TTL-WRITE`：未过期/未变化 key 不被追加（结构断言）；过期 key 仍写 tombstone；恢复/重放；旧状态兼容；不改变 TTL 语义。 | A0；现有 TTL 算子 | M |
+| **E5 在线键空间再均衡** | **本期不做**。EOS 之后若出现真实触发（运行时扩分区、active/active、单 key 空间超出节点/视图容量、无重启迁移），先设计带围栏的 owner 交接/离线迁移拒绝活跃写者；当前先由 E1 拦住危险的分区增长。 | 无本期门禁；仅记录触发条件与设计入口。 | C4 之后另立项 | XL（延后） |
+
+**边界**：TTL 是事件时间水位驱动的 key 级回收，不是墙钟 TTL；`finish` 不回收；`aggregate count` 无事件时间，保持拒绝；host-owned 状态（join/as-of/outbox/游标）不在 TTL 范围内，需单独审计并写清。
+
+### 3.6 F：兼容、迁移与稳定性
+
+| 里程碑 | 交付与边界 | 门禁与退出条件 | 依赖 | 量级 |
+| :--- | :--- | :--- | :--- | :--- |
+| **F1 混版/回滚/迁移** | 以 `v0.1.8` 为 old 基线扩展混版探针：新 spec 字段旧 CLI 按名拒绝；旧状态/新状态版本；TTL 开启后的状态；DAG 关闭/开启；EOS 关闭/开启不降级；operator 状态格式回滚矩阵。新增迁移指南（部分 TTL 需新状态主题或版本处理、序列 v3、aggregate v6、EOS opt-in 回退等）。 | `G-MIXED`：旧/新 CLI、节点、状态格式组合的明确结果；不可回滚处按名拒绝/文档明示；迁移指南中的命令可复现；不静默丢 TTL/状态。 | 各切片进行中 | M |
+| **F2 稳定性/属性门禁** | 序列 NFA 的到达排列/乱序/late 属性测试；DAG 编译器的图校验 golden/fuzz；状态版本 round-trip；native/wasm 对拍（适用处）；FlowSpec 规则 × TTL/watermark/outbox 组合矩阵；有界状态/长时间运行报告（报告值不上门禁）。 | `G-STABILITY`：属性/模糊回归稳定；组合矩阵无漏测；上限/预算拒绝；无泄漏/无状态增长结构断言；性能只报告。 | A/B/C/E 切片 | M |
+| **F3 文档与契约收口** | `p172` 按能力分阶段演进（默认路径 + opt-in 路径都断言）；同步 `architecture-semantics.md`、`feature-matrix`、`flow-spec`、`user-guide`、`production-readiness`；每片完成即回填，不攒到最后。 | `G-CONTRACT`：`pipeline plan` 词汇与实际一致；p172 不再使用“未实现”拒绝新能力时必须有新功能门禁；文档无相互矛盾；README 决策/roadmap 回填。 | 全周期 | S–M（贯穿） |
+
+## 4. 排期与并行方式
+
+### 4.1 波次安排
+
+| 波次 | 主线 | 支撑/并行 | 出口 |
+| :--- | :--- | :--- | :--- |
+| **0** | M0（决策/基线/票）；C0、A0、B1 设计 spike | E1 护栏/文档对账；D1 设计 | 决策获批；现有回归绿；设计结论可落地 |
+| **1** | A0→A1；B1；C1 | D1；E1；A2 设计 | 忙流水位/终止输出门禁绿；DAG 编译器/plan-view 绿；幂等生产门禁绿 |
+| **2** | A2；B2；C2→C3 | D2；E2 设计；E3 设计 | 允许迟到属性门禁绿；分支运行时/状态隔离绿；事务协调与 read_committed 门禁绿 |
+| **3** | A3；B3（union）；C4 | E3；F1；E2（已选 B） | 正则谓词绿；union 汇合绿；事务化流水线崩溃矩阵绿 |
+| **4** | C5；B4；A4/A5 | D3（若确认）；F2/F3；E4 | 多 sink/分支原子、Kafka 事务/外部边界、通用图与稳定性收口 |
+
+> 三条主线（CEP、DAG、EOS）可并行；Kafka/TTL 可由同一人穿插，但不要让它们阻塞 EOS 关键路径。**批次是依赖顺序，不是所有工作必须串行。**
+
+### 4.2 粗略量级（单人投入）
+
+- CEP 主线（A0–A5）：约 8–14 迭代（mbel 谓词若需架构扩展，按 A4 设计门禁另加）。
+- DAG 非原子（B1–B3）：约 8–13 迭代；B4 通用图另加；原子部分与 C5 绑定。
+- 内部 EOS（C1–C4）：约 18–28 迭代；C5 及其 Kafka 外部锚另加。**这是决定总日历的一路。**
+- Kafka（D1–D2）：约 4–8 迭代；D3 条件项另加 4–6 迭代。
+- TTL/状态（E1–E4）：约 5–8 迭代；E5 不在本期。
+- 兼容/稳定性（F1–F3）：约 3–5 迭代，且贯穿各片。
+
+按 2–3 条并行线，**CEP 主要项 + DAG 非原子**可在约 2–3 个月内收口；**内部 EOS 端到端**是 4–7 个月量级。这个估算按「门禁不降标」计；如果 EOS 设计发现必须新增 leader epoch/fencing 或迁移 offset 存储，需要重估并单独立项。
+
+### 4.3 如果只能保一部分
+
+优先级：`M0 → C0/A0 → C1 → A1/A2 → B1/B2 → C2/C3 → C4 → B3/B4 → C5`，Kafka/TTL 支撑项穿插。
+
+- **不能先做 DAG 原子提交**：它依赖 C4/C5。
+- **不能先宣布 EOS**：C1/C2 只是原语；C4 才有第一个端到端闭环。
+- **不能先做 `route`/sink 条件 fanout 然后说 DAG 完成**：那是终态路由小片，不是单任务图。
+- **不能先做在线再均衡**：会同时撞上 owner 围栏、offset、EOS；先做护栏。
+
+## 5. 门禁与契约设计
+
+每个新门禁至少包含：正向、边界、拒绝/非法、崩溃/恢复（适用时）、回归（旧行为）、混版/文档（适用时）。建议的统一形态：
+
+| 门禁组 | 必须证明的事实（摘要） |
+| :--- | :--- |
+| `G-WATERMARK` | 忙流水位推进；同输入可重放；单调/有界；旧 idle/EOF 不回归；TTL/absent/窗口共用语义。 |
+| `G-CEP-TERMINAL` / `G-CEP-LATENESS` | 终止事件恰好一次；边界 `==`/`+1ms`；到达排列无关；缓冲上限拒绝；重启/`finish`；旧配置字节不变。 |
+| `G-CEP-PREDICATE` / `G-CEP-EXCLUSION` | 正则/表达式求值预算与失败关闭；无 guest 导入；互斥输出唯一；OR 默认不变。 |
+| `G-DAG-COMPILE` / `G-DAG-BRANCH` / `G-DAG-MERGE` / `G-DAG-GRAPH` | 非法图拒绝；plan/view 同源；路由真值表；失败分支隔离；分支状态隔离；union 语义；无原子/有原子边界分别有证据。 |
+| `G-EOS-IDEMPOTENT` | 丢应答/重启/换主后同 sequence 不重复；旧 epoch 被拒；去重状态恢复；旧路径不变。 |
+| `G-EOS-TX` / `G-EOS-VISIBILITY` / `G-EOS-PIPELINE` / `G-EOS-MULTI` | 每个崩溃点全有/全无；abort 不可见；LSO；offset+state+sink 一致；多 sink/多分区；Kafka 真实 broker 外锚；外部边界明确。 |
+| `G-KAFKA-SOURCE` / `G-KAFKA-SINK` / `G-KAFKA-GROUP` | `all`/分区列/多分区汇/顺序边界；幂等重启；标准组互操作（若实施）外部锚。 |
+| `G-TTL-CAPABILITY` / `G-STATE-GUARD` / `G-FLOW-TTL` | 无能力 fail-closed；状态增分区护栏；清单/状态版本；FlowSpec 可达与 TTL；忙流。 |
+| `G-MIXED` / `G-STABILITY` / `G-CONTRACT` | 旧/新组合可预测；属性/组合矩阵；`pipeline plan` 与文档一致；`p172` 默认与 opt-in 两条路径。 |
+
+**契约守门**：`p172` 在功能未落地时继续证明「拒绝 + 声明」；能力落地时改为按能力声明，并新增功能门禁。不得只改 `pipeline plan` 的一行字符串就把 `unsupported` 改成 `supported`。
+
+## 6. 主要风险与需要拍板的决策
+
+### 6.1 风险
+
+1. **EOS 依赖 leader epoch / fencing**：当前无 leader epoch；租约自围栏是本地时钟、不是持久 fence。若事务协调/截断恢复需要它，会引入元数据、复制、客户端混版的大工程；C0 先给结论。
+2. **offset 存储迁移**：内部组 offset 在 `groups.json`；Kafka 源 offset 在 broker；topic 源用 `--resume` 标记。把它们放进同一事务可能需要移动 offset 存储或改协调协议；不能只说“offset 入事务”。
+3. **事务协调者位置**：SC/serve 的组协调是共享目录租约式 HA，不是共识；事务状态要求更强的持久/恢复。C0 需要选 SC、分区 leader 或内部日志，并验证故障切换。
+4. **LSO 与 HW/retention/compaction**：未决事务会阻止可见性，retention floor 与压实可能删掉标记/producer 状态；必须定义边界，否则恢复时“事务消失”。
+5. **水位语义**：A0 若从记录事件时间推导水位，需保证不读墙钟、可重放；现有 `idle_ms` 是墙钟，不能直接用于确定性重放的迟到判断。需要决定新模式的语义与旧模式关系。
+6. **DAG 执行器改造范围**：分支化会触碰 `apply_nodes_watermark`、`flush_sinks`、列式流、view/editor；如果只改一角，会出现同一图在行式/列式/view 三套语义。
+7. **FlowSpec 算子可达性**：为了 TTL 暴露给四个算子而引入通用 operator step，可能扩展 FlowSpec 的 schema/安全/校验面；如果用户接受 PipelineSpec 配置，可省下这块。
+8. **状态版本/回滚**：新二进制即使不启用 TTL 也会写新状态版本（sequence v3、aggregate v6），旧二进制不可读；manifest `encodingVersion` 又不一致。必须给回滚/迁移策略，而不是假设可以降级。
+9. **Kafka 标准组互操作**：成本高、与自用 single-partition 协议、offset 语义、rebalance 交织；没有真实互操作需求就不应排进关键路径。
+10. **外部 sink**：DB/HTTP 没有接收端事务或幂等协议时无法承诺 EOS；Kafka 事务也不能与 Moonflux 事务天然原子。需要产品级边界声明与接收端契约，而非协议补丁。
+
+### 6.2 拍板结果与待确认项
+
+每项的来龙去脉、可选方案、收益/代价见 [`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)；EOS 详细解释见 [`eos-primer.md`](eos-primer.md)。
+
+**本轮拍板（2027-01-01）**：
+
+1. **已选 C**：以 `main@ad987c8` 为基线，修订决策 78/260，重开 DAG 与内部 EOS，分片立项；README 决策 318 与 roadmap 已回填。
+2. **已选 A**：EOS 首期走窄闭环（group/topic 源 + 状态 + 单个内部 topic sink + 消费 offset；先单状态分片/单分区；其余按名拒绝）。
+3. **待确认**：Kafka 标准 consumer group 互操作（D3）尚未选择；暂按本期不做、按真实需求触发处理。
+4. **已选 B**：FlowSpec 通用 operator step/规则作为独立里程碑 E2，先处理 config 校验、key/eventTime/schema、信任边界，再暴露四个算子的 `key_ttl`；README 决策 319 已记录。
+5. **已选 A**：在线 key 空间再均衡本期不做；只做状态主题增分区护栏与离线迁移说明（E1/E5）；README 决策 320 记录 E1 护栏。
+
+## 7. 第一批立即开工（建议两周内）
+
+1. **M0**：建新分支/票；写决策 78/260 的修订稿（已回填 318–321）与 C0/A0/B1 设计 spike；关键文档漂移已对账（flow-spec/feature-matrix/production-readiness/operator guide 等）。
+2. **E1 立即护栏**：已落状态主题增分区拒绝（`p209`）与 `encodingVersion` 契约（`p210`）；`flow-spec` 等过期文案已对账；忙流复现已转绿并提升为 `e2e-p211`（3/3）。
+3. **A0**：已落地并提升为 `scripts/e2e-p211-event-time-watermark.sh`（3/3）；实现/边界见 [`event-time-watermark-design.md`](event-time-watermark-design.md)。
+4. **C1 前置**：C0 设计见 [`eos-c0-design.md`](eos-c0-design.md)；先回答 leader fencing、producer 状态持久化、offset 归属与协调者位置；未回答前不要先写事务命令。
+5. **B1 前置**：先做图 IR/编译 golden 与执行器改造清单；不要先加 `route` transform 或 sink 条件路由并称 DAG。
+
+---
+
+**附：相关文件**
+
+- 设计与边界：[`docs/cep-dag-transactions-plan.md`](cep-dag-transactions-plan.md)、[`docs/architecture-semantics.md`](architecture-semantics.md)、[`docs/eos-primer.md`](eos-primer.md)、[`docs/eos-c0-design.md`](eos-c0-design.md)、[`docs/event-time-watermark-design.md`](event-time-watermark-design.md)、[`docs/flow-spec.md`](flow-spec.md)、[`docs/state-migration.md`](state-migration.md)
+- 能力台账：[`docs/feature-matrix.md`](feature-matrix.md)、[`docs/compatibility-matrix.md`](compatibility-matrix.md)、[`docs/project-roadmap.md`](project-roadmap.md)
+- 当前契约守门：`scripts/e2e-p172-architecture-semantics.sh`；CEP：`e2e-p177`/`p200`/`p201`/`p203`/`p208`；Kafka：`p197`/`p206`；TTL：`p194`–`p198`/`p202`；FlowSpec：`p204`/`p207`；E1/A0：`p209`/`p210`/`p211`

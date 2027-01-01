@@ -1,0 +1,178 @@
+# EOS 详解：恰好一次到底保证什么
+
+> 配套：[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、[`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)、[`eos-c0-design.md`](eos-c0-design.md)。
+>
+> 本文解释 Moonflux 语境下的 **EOS（Exactly-Once Semantics，恰好一次语义）**、当前为什么是至少一次、以及已选定的「窄闭环 A」具体覆盖到哪里。它是解释稿，不是能力声明：在 C4 的功能门禁通过之前，`pipeline plan` 仍保持 `exactly_once=unsupported; transactions=unsupported`。
+
+## 1. 一句话定义
+
+**EOS = 在一个明确定义的处理范围内，每条输入记录对内部状态和最终可见输出的效果，和它只被处理一次相同——即使系统发生了重试、崩溃、换主或事务中止。**
+
+它保证的是**最终可见效果**，不是「网络上只写一次」「算子只执行一次」「外部 HTTP 只调用一次」。
+
+三个容易混淆的点：
+
+- **物理重试可以发生**。事务内的 Produce 可能重发，但靠 producer 身份与序号去重，或者靠未提交记录不可见，最终用户看不到重复效果。
+- **算子可能执行两次**。崩溃后重放时，纯计算可能再算一遍；只要状态与输出在同一事务里回滚/提交，最终效果仍是一次。带外部副作用的算子/调用不能靠回滚消除。
+- **消费者看到的「一次」是有条件的**。事务写入的记录在提交前对 `read_committed` 消费者不可见；中止事务的记录被跳过。继续使用旧读模式的消费者仍可能看到未提交记录——所以 EOS 不仅是写侧，还包含读侧可见性。
+
+## 2. 三种投递语义的对照
+
+| 语义 | 崩溃/重试时 | 典型实现 | 代价 |
+| :--- | :--- | :--- | :--- |
+| **至多一次 at-most-once** | 可能丢，不重复 | 发出后不等确认、不重试 | 丢数据 |
+| **至少一次 at-least-once** | 不丢，可能重复 | 先写后确认、失败重试、offset 延后提交 | 下游要幂等 |
+| **恰好一次 exactly-once** | 不丢，且**最终效果**不重复 | 幂等生产 + 事务/原子提交 + 读已提交 + 进度同事务 | 最贵、范围最窄、最容易说大话 |
+
+Moonflux 当前是**至少一次**：`delivery.outbox`、Kafka sink 的 `?idempotent=true`、接收端幂等键都能减少或吸收重复，但它们都不是 EOS。
+
+- **outbox**（决策 166）：每个 sink 成功后记一笔进度/幂等键；sink 成功但标记尚未提交时崩溃仍会重试，需要接收端按幂等键去重。
+- **Kafka idempotent producer**（决策 307）：只在「同一个 Kafka producer 的同一批重试」上由 broker 去重；不覆盖 Moonflux 状态、消费 offset、多 sink，而且当前 producer id 不跨进程持久化。
+- **effectively-once（效果上的一次）**：物理上可以重复，但接收端按幂等键/唯一约束去重。它是接收端配合的结果，不是 Moonflux 内部事务。
+
+## 3. 现在的 Moonflux 为什么会重复
+
+当前一批数据的路径大致是：
+
+```text
+源读取 → 变换 → DLQ（可选） → sink flush → 状态提交
+                                     消费组 offset 另行提交（心跳/下一轮拉取）
+```
+
+因此有几类真实窗口：
+
+| 崩溃点 | 后果 |
+| :--- | :--- |
+| sink 写成功，状态尚未提交 | 重启后重放：sink 重复，状态可能重算 |
+| 状态/进度已提交，消费组 offset 尚未提交 | 重启后重放：sink/DLQ 重复，状态可能再次应用 |
+| 多 sink 中 A 成功、B 失败 | 重试会再次写 A，除非 A 的 outbox 标记已提交且接收端幂等 |
+| 单分片 state + progress 虽可同帧 | 它仍与 sink 输出、消费组 offset 分离；远程多分区 state 更是每 shard 独立追加 |
+| Kafka 源/汇 | Kafka 源 offset 在 Kafka broker，Kafka 汇是另一套 Kafka 事务域，和 Moonflux 状态/offset 不天然原子 |
+
+所以「状态一帧自洽」「outbox 有标记」「Kafka 幂等生产」都是有用的局部能力，但都不等于「输出 + 状态 + offset 一起提交」。
+
+## 4. 实现 EOS 需要哪些原语
+
+可以把 EOS 拆成五个互相依赖的部分；缺任何一项，都不能对外宣称 EOS：
+
+### 4.1 幂等生产：producer 身份 + epoch + 每分区 sequence
+
+- 生产者有稳定的 `producer_id`；epoch 用来围栏旧生产者；每个分区每批有一个递增 `sequence`。
+- 重试同一个 sequence 时，分区 leader 识别「这是已经写过的批」，返回原 base offset，不追加第二条记录。
+- 旧的 epoch 继续写会被拒绝；这样旧实例/僵尸 producer 不能覆盖新实例。
+- **只做幂等生产，不宣称事务**：它解决「同一 producer 重试导致重复写入」，不解决输出、状态、offset 的原子性。
+
+### 4.2 事务协调者与提交/中止
+
+- 事务有显式生命周期：begin → 写各分区 → commit / abort。
+- **事务标记（commit/abort marker）**写入分区日志；提交标记是可见性点：提交之前，事务内的数据记录都不能被 `read_committed` 读到。
+- 协调者要持久记录事务状态，支持超时 abort、协调者重启、换主、重复提交/中止，以及失败路径不复活已中止事务。
+- 事务可以跨多个分区；跨分区原子性由协调者 + 每个分区的标记共同实现，而不是靠单机锁。
+
+### 4.3 read_committed / LSO（读侧可见性）
+
+- 只有 `read_committed` 消费者能保证不读未提交/已中止记录；旧的 `Uncommitted`/`Committed(HW)` 读模式必须保持原语义，不能静默改变旧读者。
+- **LSO（Last Stable Offset）**是可见性上界：一般取「最早未决事务的起始偏移」；没有未决事务时为 LEO（具体口径由 C0 定义）。`read_committed` 只返回 LSO 以下已提交的记录，并跳过已中止事务的记录。
+- 标记、事务元数据本身不是用户记录；消费者不能把它们当数据读走。
+- 状态主题也要遵守事务可见性：**宿主重放状态时不能读到未提交/已中止的状态**，否则会把回滚掉的状态算进来。C4 必须把这一点写进门禁。
+
+### 4.4 输出 + 状态 + 进度同一事务边界
+
+一条输入批次的三个副作用必须同生同死：
+
+```text
+begin T
+  ├─ 输出记录写 sink topic（带 T 的事务身份）
+  ├─ 状态记录写 state topic（带 T 的事务身份）
+  └─ 消费 offset / 进度标记写入同一事务
+commit T   ← 可见性点：以上三者一起可见
+```
+
+崩溃在 commit 之前：三者都不可见，按已提交的 offset 重放；崩溃在 commit 之后：三者都可见，offset 已前进，不会重做这一批。这样才同时消除「sink 重复」「状态重复折算」「offset 越过未提交输出」三类问题。
+
+### 4.5 恢复与围栏
+
+- producer/事务状态必须持久化、可恢复，并能在 leader 切换/截断后保持一致。
+- 旧 leader 或旧 producer 不能提交一个已被新 leader 视为中止/过时的事务。
+- 当前 Moonflux 没有 leader epoch，只有本地租约自围栏；事务路径可能需要更强的 fencing token。**这是 C0 必须回答的开放问题**：若需要，另立 leader epoch/fencing 项目，不在事务补丁里偷偷加半套。
+
+## 5. 选定的「窄闭环 A」具体是什么
+
+已拍板的首期范围：
+
+> `group/topic 源 → 有/无状态算子 → 单个内部 topic sink`；消费 offset + 状态 + 输出同一事务；先单状态分片/单分区；其余组合按名拒绝。
+
+### 5.1 允许什么
+
+| 维度 | 首期允许 | 说明 |
+| :--- | :--- | :--- |
+| 源 | Moonflux 内部 `group` 或 `topic` 源 | 不使用 Kafka 源（其 offset 在 Kafka broker），不含 MQTT/HTTP 等外部源 |
+| 变换 | 无状态/有状态算子 | 状态写 `spec.state.topic`；不包含外部 callout 副作用（见 §6） |
+| 状态 | 单状态分片/单分区 | 多分区远程 state 的每 shard 独立追加不是跨分区事务，先按名拒绝 |
+| 汇 | **单个内部 topic sink** | 不含 file/stdout/HTTP/MQTT/WS/Kafka sink；不含多 sink |
+| 进度 | 消费 offset / topic 源 `--resume` 进度 | group offset 目前在 `groups.json`；具体如何入事务由 C0 设计，不能假定已解决 |
+| 读侧 | 支持 `read_committed` 的消费者；状态重放也可见性受控 | 默认读模式不变；消费者必须 opt-in |
+| 开启方式 | opt-in 的 transactional 模式 | 默认至少一次不变；不支持的拓扑/源/汇在 apply 或启动时按名拒绝 |
+
+### 5.2 首期会解决什么
+
+以一个「按客户计数、写内部结果 topic」的管道为例：
+
+- 输入一批 `o1, o2`，状态是每客户计数；当前路径写结果、写状态、提交 offset 是分开的。
+- 在窄闭环 EOS 下：begin T → 写结果记录（T）→ 写状态（T）→ 写 offset/进度（T）→ commit T。
+- 崩溃在 commit 前：结果和状态都不可见，offset 未前进；重启重放，最终只出现一份。
+- 崩溃在 commit 后：结果、状态、offset 一起可见；重启从新 offset 继续，不重做。
+- 重试写结果：producer sequence 去重；读侧 `read_committed` 只在提交后读到一份。
+- 中止事务：结果和状态被过滤/不可见；不会出现「结果写了但状态没写」的半批。
+
+**收益**：在这个窄范围内，可对外承诺「每条输入对结果 topic 与状态主题的可见效果一次」；这是后续多 sink、DAG 跨分支原子提交的基础。
+
+### 5.3 首期不解决什么
+
+| 范围 | 为什么不在首期 | 后续怎么做 |
+| :--- | :--- | :--- |
+| Kafka 源/汇的端到端 EOS | Kafka 源 offset 在 broker；Kafka 汇是 Kafka 事务域，和 Moonflux 状态/offset 是两套事务；要联合承诺需要 2PC 或分别限定边界 | C5：Kafka 事务 API + 真实 broker 外锚 + 明确的跨系统失败矩阵 |
+| HTTP/MQTT/WS/file/stdout/DB sink | 外部副作用不能随 Moonflux 事务回滚；DB 目前只有 REST/PostgREST 读取桥接，不是原生事务连接器 | outbox + 接收端幂等键/唯一约束；只能承诺 effectively-once；DB/HTTP 不宣称内部 EOS |
+| 多 sink / DAG 多分支原子 | 需要把多个内部 sink/分支写纳入同一事务，且需要 DAG 运行时 | C5，且依赖 DAG B4 |
+| 多状态分片 / 多分区 state | 现有远程 state 各 shard 独立追加；跨分区事务需协调者与标记覆盖所有 shard | C5 后续；首期按名拒绝 |
+| DLQ、callout 等额外副作用 | 它们是额外写入/外部 I/O，不能默认算进首期事务 | 首期拒绝或单独定义；外部接收端只能幂等 |
+| 不读 `read_committed` 的消费者 | 旧读模式按原语义允许读到未提交内容；不改变旧读者 | 消费者自行 opt-in；文档写清 |
+| 任意非确定性外部副作用 | 回滚不能撤销已经发出的 HTTP/DB 写；纯计算重放可接受 | 接收端幂等/事务；不靠内部事务 |
+
+## 6. 为什么「窄闭环」仍然不是小工程
+
+窄闭环解决的是范围，不是难度。C0 仍需回答：
+
+1. **偏移存哪、谁协调**：内部组 offset 现在在 `groups.json`；topic 源用 `--resume` 标记；Kafka 源在 broker。事务要求 offset 与输出/状态一起提交，通常要挪进事务协调者/内部日志，或定义协调协议。
+2. **producer 与事务状态持久化**：producer_id/epoch/sequence、未决事务、提交/中止状态都要在重启、换主、截断后恢复；去重窗口与 retention/compaction 的关系要定义。
+3. **协调者位置**：SC 的组协调是共享目录租约式 HA，不是共识；事务协调者放 SC、分区 leader 还是内部日志？换主后如何围栏旧协调者？
+4. **读侧**：LSO 与现有 HW/LEO 的 `Uncommitted`/`Committed` 读模式如何并存；状态重放是否要 read_committed；标记/事务元数据不能泄给用户。
+5. **围栏**：旧 leader、旧 producer、截断后的未决事务如何保证不复活；是否需要 leader epoch/fencing token。
+6. **DAG 与多 sink 的接口**：首期只一个 sink；后续多 sink/DAG 的原子性必须复用同一协调者，不然会出现两套事务语义。
+7. **性能与资源**：每个批/事务的额外持久化、marker、协调 RPC、去重状态和读侧过滤；不能用墙钟通过/失败做门禁。
+
+这也解释了为什么计划把 EOS 拆成 C0（设计）→ C1（幂等生产）→ C2（协调者/标记）→ C3（read_committed）→ C4（事务化流水线）→ C5（多 sink/Kafka/外部）。**C1–C3 是原语，C4 才是第一个可用且诚实的端到端 EOS。**
+
+## 7. 对用户和 `pipeline plan` 的影响
+
+- **默认不变**：不开启事务的管道仍是至少一次；`outbox` 仍按原语义工作；旧读模式仍是旧语义。
+- **声明分层**：C4 之前，`pipeline plan` 继续写 `exactly_once=unsupported; transactions=unsupported`。C4 门禁通过后，只在「支持的源/汇/状态/读模式组合且 opt-in」时显示事务能力；不支持的组合按名拒绝，不能悄悄退回至少一次。
+- **用户要做什么**：选择 opt-in 的事务模式；消费者如需要「不读未提交」要使用 `read_committed`；不要把外部 HTTP/DB 的恰好一次写进承诺。
+- **DAG 的关系**：单任务分支图可以先以至少一次交付；**跨分支/多 sink 原子提交必须等 C4/C5**，不能靠 DAG 层伪造。
+
+## 8. 术语表
+
+- **EOS（Exactly-Once Semantics）**：在声明范围内，最终可见效果与每条输入恰好处理一次相同。
+- **effectively-once**：允许物理重复，靠接收端幂等/去重达到效果上的一次；不等于内部 EOS。
+- **幂等生产**：同一 producer + sequence 的重试不产生第二条记录；由 broker/分区去重。
+- **producer_id / epoch / sequence**：生产者身份、围栏代次、每分区单调序号。
+- **事务协调者**：记录事务状态、驱动 commit/abort、恢复未决事务的角色。
+- **事务标记**：写入分区的 commit/abort 控制记录；提交标记是可见性点。
+- **LSO（Last Stable Offset）**：`read_committed` 的可见性上界；未决事务会阻挡它。
+- **read_committed**：只读已提交记录、过滤未提交/已中止事务的读模式。
+- **2PC**：跨两套事务系统的两阶段提交；Moonflux 与 Kafka 事务联合时需要单独设计。
+- **原子提交**：多个写入要么全部可见、要么全部不可见；EOS 的写侧核心。
+
+---
+
+**一句话总结**：EOS 不是「多发几次不会重复」的单点技巧，而是「幂等生产 + 事务原子提交 + 读已提交 + 进度/状态/输出同一事务 + 故障恢复围栏」的组合。你选定的窄闭环先把这条组合在一个可控的内部源/状态/单 sink 范围内做成可证伪的事实；Kafka 源/汇和外部副作用另按各自边界处理，不能混为同一个「恰好一次」承诺。

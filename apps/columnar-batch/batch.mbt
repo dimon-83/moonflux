@@ -147,9 +147,11 @@ fn validate_batch_spec_impl(
       "columnar batch mode has no outbox/delivery state (remove spec.outbox)",
     )
   }
-  if spec.watermark_idle_ms is Some(_) || spec.watermark_eof_flush {
+  if spec.watermark_idle_ms is Some(_) ||
+    spec.watermark_eof_flush ||
+    spec.watermark_event_time is Some(_) {
     return Err(
-      "columnar batch mode has no watermark/EOF control channel; remove spec.watermark",
+      "columnar batch mode has no watermark/EOF/event-time watermark control channel; remove spec.watermark",
     )
   }
   if spec.sinks.length() != 1 {
@@ -315,6 +317,7 @@ pub fn run_stages(
     state_scope: None,
     watermark_idle_ms: None,
     watermark_eof_flush: false,
+    watermark_event_time: None,
     outbox: false,
   }
   match run_batch(merged, options) {

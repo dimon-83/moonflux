@@ -353,6 +353,58 @@ fn load_task_set(data_dir : String) -> TaskSet {
 }
 
 ///|
+/// The task whose spec declares `topic` as its state topic, or None.
+/// State-topic partition growth is not an in-place operation: changing P
+/// rehashes keys while old rows remain in their old partitions.
+fn state_topic_owner(tasks : Array[TaskDoc], topic : String) -> String? {
+  for task in tasks {
+    match task.spec.state {
+      Some(state_topic) => if state_topic == topic { return Some(task.name) }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+/// One refusal text for both hosts (SC and standalone serve). The guard must
+/// tell the operator what to do instead, not only say "no": stop writers,
+/// migrate offline to a new state topic, then point spec.state.topic at it.
+fn state_topic_growth_refusal(topic : String, task : String) -> String {
+  "cannot alter partitions of state topic '\{topic}' used by task '\{task}': existing keys would be rehashed while old rows stay in the old partitions; stop writers and migrate offline to a new state topic (cluster: state migrate --from-topic \{topic} --to-topic <new-topic> --remote <SC>), then point spec.state.topic at it"
+}
+
+///|
+/// State-topic lookup for a standalone serve data dir. A corrupt task set
+/// fails the guard closed instead of pretending the topic is ordinary.
+fn state_topic_owner_in_dir(
+  data_dir : String,
+  topic : String,
+) -> Result[String?, String] {
+  match try_load_task_set(data_dir) {
+    Ok(set) => Ok(state_topic_owner(set.tasks, topic))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// State-topic lookup for the control plane's cluster task-set document.
+/// An empty document means no tasks; a corrupt document fails closed.
+fn state_topic_owner_in_set_text(
+  document : String,
+  label : String,
+  topic : String,
+) -> Result[String?, String] {
+  if document.length() == 0 {
+    return Ok(None)
+  }
+  match parse_task_set_text(document, label) {
+    Ok(set) => Ok(state_topic_owner(set.tasks, topic))
+    Err(e) => Err(e)
+  }
+}
+
+///|
 /// Name order, so every reader of this list sees the same order.
 fn sort_tasks(tasks : Array[TaskDoc]) -> Array[TaskDoc] {
   let sorted = tasks.copy()

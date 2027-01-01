@@ -1092,6 +1092,18 @@ fn kafka_url_has_param(url : String, name : String) -> Bool {
 }
 
 ///|
+/// Opt-in host event-time watermark policy. The host reads `field` from each
+/// primary-source record (epoch milliseconds or ISO-8601 text), tracks the
+/// running maximum, and emits a watermark at `max_event_ts -
+/// max_out_of_orderness_ms`. It never reads a clock for this channel.
+#derive(Debug, Eq, Show)
+pub(all) struct WatermarkEventTime {
+  field : String
+  format : String
+  max_out_of_orderness_ms : Int64
+}
+
+///|
 #derive(Debug, Eq, Show)
 pub(all) struct PipelineSpec {
   metadata_name : String
@@ -1129,6 +1141,8 @@ pub(all) struct PipelineSpec {
   /// inputs are exhausted. Off by default so existing streaming/file semantics
   /// stay unchanged until the spec asks for it.
   watermark_eof_flush : Bool
+  /// Optional opt-in event-time watermark policy (separate from idle/EOF).
+  watermark_event_time : WatermarkEventTime?
   /// Explicit per-sink outbox: batch/sink delivery progress lives in the state
   /// topic so a crash resumes only unfinished sinks, and each batch carries a
   /// stable idempotency key for receivers that deduplicate.
@@ -1943,6 +1957,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             dead_letter,
             watermark_idle_ms,
             watermark_eof_flush,
+            watermark_event_time,
             outbox,
           ),
         ),
@@ -2000,6 +2015,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             dead_letter,
             watermark_idle_ms,
             watermark_eof_flush,
+            watermark_event_time,
             outbox,
           })
         } else {
@@ -3880,6 +3896,7 @@ fn parse_body(
   String?,
   Int64?,
   Bool,
+  WatermarkEventTime?,
   Bool,
 )? {
   let watermark_idle_ms : Int64? = match body.get("watermark") {
@@ -3888,7 +3905,7 @@ fn parse_body(
       reject_unknown_keys(
         "$.spec.watermark",
         w,
-        ["idle_ms", "eof_flush"],
+        ["idle_ms", "eof_flush", "event_time"],
         errors,
       )
       let idle = match w.get("idle_ms") {
@@ -3943,16 +3960,137 @@ fn parse_body(
       }
     _ => false
   }
+  let watermark_event_time : WatermarkEventTime? = match body.get("watermark") {
+    Some(Object(w)) =>
+      match w.get("event_time") {
+        None => None
+        Some(Object(et)) => {
+          reject_unknown_keys(
+            "$.spec.watermark.event_time",
+            et,
+            ["field", "format", "max_out_of_orderness_ms"],
+            errors,
+          )
+          let field_ok : String? = match et.get("field") {
+            Some(String(text)) =>
+              if text.length() == 0 {
+                errors.push(SpecError::{
+                  path: "$.spec.watermark.event_time.field",
+                  code: "bad-value",
+                  message: "event_time.field must not be empty",
+                })
+                None
+              } else {
+                Some(text)
+              }
+            Some(_) => {
+              errors.push(SpecError::{
+                path: "$.spec.watermark.event_time.field",
+                code: "bad-type",
+                message: "event_time.field must be a string",
+              })
+              None
+            }
+            None => {
+              errors.push(SpecError::{
+                path: "$.spec.watermark.event_time.field",
+                code: "missing-field",
+                message: "event_time requires a top-level JSON field name",
+              })
+              None
+            }
+          }
+          let format_ok : String? = match et.get("format") {
+            Some(String("epoch_ms")) => Some("epoch_ms")
+            Some(String("iso8601")) => Some("iso8601")
+            Some(String(other)) => {
+              errors.push(SpecError::{
+                path: "$.spec.watermark.event_time.format",
+                code: "bad-value",
+                message: "event_time.format must be epoch_ms or iso8601 (got '\{other}')",
+              })
+              None
+            }
+            Some(_) => {
+              errors.push(SpecError::{
+                path: "$.spec.watermark.event_time.format",
+                code: "bad-type",
+                message: "event_time.format must be a string",
+              })
+              None
+            }
+            None => {
+              errors.push(SpecError::{
+                path: "$.spec.watermark.event_time.format",
+                code: "missing-field",
+                message: "event_time requires format epoch_ms or iso8601",
+              })
+              None
+            }
+          }
+          let max_ooo_ok : Int64? = match et.get("max_out_of_orderness_ms") {
+            Some(Number(n, ..)) => {
+              let i = n.to_int64()
+              if n < 0.0 || n > 9007199254740991.0 || i.to_double() != n {
+                errors.push(SpecError::{
+                  path: "$.spec.watermark.event_time.max_out_of_orderness_ms",
+                  code: "bad-value",
+                  message: "max_out_of_orderness_ms must be a non-negative safe integer",
+                })
+                None
+              } else {
+                Some(i)
+              }
+            }
+            Some(_) => {
+              errors.push(SpecError::{
+                path: "$.spec.watermark.event_time.max_out_of_orderness_ms",
+                code: "bad-type",
+                message: "max_out_of_orderness_ms must be a number",
+              })
+              None
+            }
+            None => {
+              errors.push(SpecError::{
+                path: "$.spec.watermark.event_time.max_out_of_orderness_ms",
+                code: "missing-field",
+                message: "event_time requires max_out_of_orderness_ms",
+              })
+              None
+            }
+          }
+          match (field_ok, format_ok, max_ooo_ok) {
+            (Some(field), Some(format), Some(max_ooo)) =>
+              Some(WatermarkEventTime::{
+                field,
+                format,
+                max_out_of_orderness_ms: max_ooo,
+              })
+            _ => None
+          }
+        }
+        Some(_) => {
+          errors.push(SpecError::{
+            path: "$.spec.watermark.event_time",
+            code: "bad-type",
+            message: "event_time must be an object {field, format, max_out_of_orderness_ms}",
+          })
+          None
+        }
+      }
+    _ => None
+  }
   match body.get("watermark") {
     Some(Object(w)) =>
       if watermark_idle_ms is None &&
         !watermark_eof_flush &&
-        !w.contains("idle_ms") {
+        !w.contains("idle_ms") &&
+        !w.contains("event_time") {
         // A watermark object with neither key is a typo, not a policy.
         errors.push(SpecError::{
           path: "$.spec.watermark",
           code: "missing-field",
-          message: "watermark requires idle_ms or eof_flush:true",
+          message: "watermark requires idle_ms, eof_flush:true, or event_time",
         })
       }
     _ => ()
@@ -4817,7 +4955,8 @@ fn parse_body(
       Some(
         (
           source, sources, cursors, transforms, topic, sink, sinks, state, state_scope,
-          dead_letter, watermark_idle_ms, watermark_eof_flush, outbox,
+          dead_letter, watermark_idle_ms, watermark_eof_flush, watermark_event_time,
+          outbox,
         ),
       )
     }

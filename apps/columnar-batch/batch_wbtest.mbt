@@ -58,6 +58,12 @@ test "batch spec validation accepts the supported shape and names refusals" {
     minimal_spec(",\"watermark\":{\"eof_flush\":true}"),
   )
   assert_true(with_watermark.contains("no watermark/EOF"))
+  let with_event_time = spec_validation_error(
+    minimal_spec(
+      ",\"watermark\":{\"event_time\":{\"field\":\"ts\",\"format\":\"epoch_ms\",\"max_out_of_orderness_ms\":1}}",
+    ),
+  )
+  assert_true(with_event_time.contains("event-time watermark"))
   let with_stdout = spec_validation_error(
     "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cb-test\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"cb-test-in\"},\"transforms\":[{\"type\":\"mbel-record\",\"unnest\":\"payload.items\",\"project\":{\"x\":\"float(item[0])\"}}],\"sink\":{\"type\":\"stdout\"}}}",
   )

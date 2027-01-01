@@ -1460,6 +1460,24 @@ fn dispatch_topic_command(
       Ok(_) => ()
       Err(e) => return Err(e)
     }
+    // A state topic's partition count is part of its key layout. Growing it
+    // in place leaves old rows in old shards while new writes hash to the new
+    // layout, so a restart can resurrect stale values. Refuse with the offline
+    // migration path named; ordinary topics grow exactly as before.
+    match state_topic_owner_in_dir(data_dir, wire.name) {
+      Err(e) =>
+        return Err(
+          (
+            @client.ERR_BAD_PAYLOAD,
+            "cannot inspect the task set before altering topic \{wire.name}: \{e}",
+          ),
+        )
+      Ok(Some(task)) =>
+        return Err(
+          (@client.ERR_BAD_PAYLOAD, state_topic_growth_refusal(wire.name, task)),
+        )
+      Ok(None) => ()
+    }
     match alter_topic_partitions(store, wire.name, wire.partitions) {
       Ok((_, updated)) => {
         note(

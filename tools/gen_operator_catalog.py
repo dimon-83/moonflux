@@ -22,6 +22,29 @@ VALID_STATUS = {"stable", "experimental", "example", "test"}
 # host's compiled-in registry when the operator is present there; "wasm"
 # and an absent field mean the wasm artifact is the only runtime.
 VALID_RUNTIME = {"wasm", "native", "both"}
+# Stateful operators whose state format is versioned: the manifest's
+# `state.encodingVersion` must name the current state encoding (the state
+# payload's "v" for single-format operators; dedupe/counter count the
+# legacy -> JSON transition as generation 2). This is a contract, not a
+# generated value: adding or bumping a stateful operator requires an explicit
+# decision here, and `--check` fails if the manifest and this table disagree.
+STATE_ENCODING_VERSION = {
+    "std.aggregate": 6,
+    "std.analytic": 2,
+    "std.average": 1,
+    "std.balance": 1,
+    "std.counter": 2,
+    "std.dedupe": 2,
+    "std.loadtable": 1,
+    "std.sequence": 3,
+    "std.state-probe": 1,
+    "std.stuck": 1,
+    "std.threshold-run": 2,
+    "std.timeout": 1,
+    "std.timeseries": 1,
+    "std.topn": 1,
+    "std.topwords": 1,
+}
 
 
 def fail(msg: str) -> None:
@@ -50,6 +73,33 @@ def collect() -> str:
         if data["id"] in ids:
             fail(f"{manifest}: duplicate operator id {data['id']!r}")
         ids.add(data["id"])
+        state = data.get("state")
+        if not isinstance(state, dict) or set(state) != {"keyed", "encodingVersion"}:
+            fail(
+                f"{manifest}: state must be {{'keyed': bool, 'encodingVersion': int}}"
+            )
+        if not isinstance(state["keyed"], bool):
+            fail(f"{manifest}: state.keyed must be a boolean")
+        if type(state["encodingVersion"]) is not int:
+            fail(f"{manifest}: state.encodingVersion must be an integer")
+        if state["keyed"] and state["encodingVersion"] <= 0:
+            fail(f"{manifest}: keyed state needs a positive state.encodingVersion")
+        if not state["keyed"] and state["encodingVersion"] != 0:
+            fail(f"{manifest}: stateless operator must declare encodingVersion 0")
+        expected = STATE_ENCODING_VERSION.get(data["id"])
+        if state["keyed"]:
+            if expected is None:
+                fail(
+                    f"{manifest}: add {data['id']} to STATE_ENCODING_VERSION with its current state version"
+                )
+            if state["encodingVersion"] != expected:
+                fail(
+                    f"{manifest}: state.encodingVersion={state['encodingVersion']} but STATE_ENCODING_VERSION says {expected}"
+                )
+        elif expected is not None:
+            fail(
+                f"{manifest}: STATE_ENCODING_VERSION lists {data['id']} but its manifest is stateless"
+            )
         if not manifest.parent.name == data["package"].split("/")[-1]:
             fail(f"{manifest}: package does not match the containing directory")
         entries.append(data)
