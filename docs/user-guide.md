@@ -98,7 +98,7 @@ moonflux.exe consume --topic events --remote 127.0.0.1:19420
 - 输出是 JSONL，字段顺序与数值文本与同 spec 的 `pipeline run` 逐字节一致；整条链成功后才打开文件汇（计算错误不会新建输出文件；空输出不打开汇，与行引擎 file sink 一致）。
 - `--trace` 把 prelude 与逐 transform 阶段耗时写到 **stderr**；成功摘要固定为一行 stderr；stdout 不承载数据。`--no-fsync` 只显式跳过写盘后的 F_FULLFSYNC/fsync 屏障（默认 durable），不改变数据字节。
 
-**实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB）**：冷启动中位 **17.7ms（默认 fsync）/ 12.8ms（`--no-fsync`）**；内部约 13–16ms / 8–9ms（prelude 1–2ms、其余 16 个 transform 3–4ms、序列化+写 8–9ms/3–4ms）。相比 0.1.6 P1 行式合并流水线 96.9ms 约 **5.5–7.6×**，输出与 0.1.5 参考逐字节一致。门禁 `scripts/e2e-p187-columnar-batch.sh`（6 腿：行式字节对拍、batch=50、`--no-fsync`/`--trace`、空输入、prelude 回退、拒绝项）与 `scripts/e2e-p186-aggregate-rolling.sh`。
+**实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB）**：冷启动中位 **16.5ms（默认 fsync）/ 12.3ms（`--no-fsync`）**；内部中位 12ms / 8ms（prelude 1ms、其余 16 个 transform 3ms、序列化+写 7ms/4ms）。相比 0.1.6 P1 行式合并流水线 96.9ms 约 **5.9–7.9×**，输出与 0.1.5 参考逐字节一致。门禁 `scripts/e2e-p187-columnar-batch.sh`（6 腿：行式字节对拍、batch=50、`--no-fsync`/`--trace`、空输入、prelude 回退、拒绝项）与 `scripts/e2e-p186-aggregate-rolling.sh`。
 
 **当前投递/拓扑语义（决策 260）**：`pipeline plan` 会在进程列表前打印一行 `semantics: ...`，把当前提供的能力写成契约：至少一次、无 exactly-once/事务、无 leader epoch、线性链 + sink fanout（不是通用 DAG）。`delivery.outbox` 可以让崩溃后只续传未完成 sink（需接收端幂等），它不改变“至少一次/无事务”的结论；多 sink fanout 只重试失败 sink。spec 里写 `exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches` 会在 apply 期被当作未知字段拒绝。三项架构级语义的候选设计与重审门槛见 [`architecture-semantics.md`](architecture-semantics.md)（决策 260）；p172 是契约守门，不是这些能力的功能门禁。
 
