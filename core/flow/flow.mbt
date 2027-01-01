@@ -1215,7 +1215,21 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         Object(obj) => obj
         _ => fail_flow(spath, "bad-type", "must be an object")
       }
-      unknown_keys(sobj, ["where", "capture"], spath)
+      unknown_keys(sobj, ["where", "capture", "absent"], spath)
+      let absent = match sobj.get("absent") {
+        None => false
+        Some(True) => true
+        Some(False) => false
+        Some(_) =>
+          fail_flow("\{spath}.absent", "bad-type", "absent must be a boolean")
+      }
+      if absent && i != steps_json.length() - 1 {
+        fail_flow(
+          "\{spath}.absent",
+          "bad-value",
+          "absent is only allowed on the last step",
+        )
+      }
       let where_json = req_array(sobj, "where", spath)
       if where_json.length() == 0 || where_json.length() > 8 {
         fail_flow(
@@ -1267,6 +1281,17 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
           }
         Some(_) => fail_flow("\{spath}.capture", "bad-type", "must be an array")
       }
+    }
+    let last_absent = match steps_json[steps_json.length() - 1] {
+      Object(m) => m.get("absent") is Some(True)
+      _ => false
+    }
+    if last_absent && steps_json.length() < 2 {
+      fail_flow(
+        "rules.\{rule_name}.steps",
+        "bad-value",
+        "an absent step needs at least one positive step before it",
+      )
     }
     let emits = req_object(rule, "emits", "rules.\{rule_name}")
     unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")

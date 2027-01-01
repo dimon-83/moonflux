@@ -18,6 +18,7 @@ fn ttl_cfg(within_ms : Int64, key_ttl_ms : Int64) -> SeqConfig {
         },
       ],
       captures: [],
+      absent: false,
     },
   ]
   c
@@ -72,6 +73,116 @@ test "config rejects key_ttl_ms below within_ms" {
   assert_true(
     parse_config(
       b"{\"time_field\":\"ts\",\"within_ms\":1000,\"key_ttl_ms\":500,\"steps\":[{\"where\":[{\"op\":\"any\"}]}]}",
+    )
+    is Err(_),
+  )
+}
+
+///|
+fn absent_cfg() -> SeqConfig {
+  match
+    parse_config(
+      b"{\"time_field\":\"ts\",\"time_format\":\"epoch_ms\",\"within_ms\":1000,\"steps\":[{\"where\":[{\"field\":\"event\",\"op\":\"eq\",\"value\":\"A\"}],\"capture\":[\"v\"]},{\"where\":[{\"field\":\"event\",\"op\":\"eq\",\"value\":\"B\"}],\"absent\":true}]}",
+    ) {
+    Ok(c) => c
+    Err(e) => abort("absent pattern rejected: \{e}")
+  }
+}
+
+///|
+fn event_obj(event : String, ts : Int64) -> Map[String, Json] {
+  let text = "{\"event\":\"" + event + "\",\"ts\":" + ts.to_string() + "}"
+  let json = @json.parse(text) catch { e => abort("bad test JSON: \{e}") }
+  match json {
+    Object(o) => o
+    _ => abort("event object expected")
+  }
+}
+
+///|
+fn event_rec(event : String, ts : Int64) -> @protocol.Record {
+  @protocol.Record::{
+    timestamp: 0L,
+    key: @utf8.encode("g"),
+    value: @utf8.encode(
+      "{\"event\":\"" + event + "\",\"ts\":" + ts.to_string() + "}",
+    ),
+    headers: [],
+  }
+}
+
+///|
+fn feed_event(
+  c : SeqConfig,
+  ks : KeyState,
+  event : String,
+  ts : Int64,
+  out : Array[@protocol.Record],
+) -> Unit {
+  match
+    process_event(
+      c,
+      "g",
+      ks,
+      event_obj(event, ts),
+      ts,
+      event_rec(event, ts),
+      out,
+    ) {
+    Ok(_) => ()
+    Err(e) => abort("unexpected: \{e}")
+  }
+}
+
+///|
+fn feed_control(
+  c : SeqConfig,
+  ks : KeyState,
+  finish : Bool,
+  wm : Int64,
+  out : Array[@protocol.Record],
+) -> Unit {
+  match apply_control(c, "g", ks, finish, wm, out) {
+    Ok(_) => ()
+    Err(e) => abort("unexpected: \{e}")
+  }
+}
+
+///|
+test "terminal absent step emits only when no forbidden event arrives" {
+  let c = absent_cfg()
+  let ks = new_key_state()
+  let out : Array[@protocol.Record] = []
+  feed_event(c, ks, "A", 1000L, out)
+  assert_eq(ks.attempts.length(), 1)
+  feed_event(c, ks, "B", 1200L, out)
+  assert_eq(ks.attempts.length(), 0)
+  assert_eq(out.length(), 0)
+  feed_event(c, ks, "A", 3000L, out)
+  feed_control(c, ks, false, 4000L, out)
+  assert_eq(out.length(), 1)
+  assert_true(
+    @utf8.decode_lossy(out[0].value[0:out[0].value.length()]).contains(
+      "\"absent\":{\"step\":1",
+    ),
+  )
+  assert_eq(ks.attempts.length(), 0)
+}
+
+///|
+test "absent step also emits at finish and invalid placements are rejected" {
+  let c = absent_cfg()
+  let ks = new_key_state()
+  let out : Array[@protocol.Record] = []
+  feed_event(c, ks, "A", 5000L, out)
+  feed_control(c, ks, true, 0L, out)
+  assert_eq(out.length(), 1)
+  let text = @utf8.decode_lossy(out[0].value[0:out[0].value.length()])
+  assert_true(text.contains("\"absent\":{\"step\":1"))
+  assert_true(text.contains("\"deadline\":6000"))
+  assert_true(
+    parse_config(
+      b"{\"time_field\":\"ts\",\"time_format\":\"epoch_ms\",\"within_ms\":100,\"steps\":[{\"where\":[{\"op\":\"any\"}],\"absent\":true},{\"where\":[{\"op\":\"any\"}]}]}",
     )
     is Err(_),
   )

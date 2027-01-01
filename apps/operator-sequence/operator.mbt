@@ -88,6 +88,10 @@ priv struct Predicate {
 priv struct StepSpec {
   predicates : Array[Predicate]
   captures : Array[String]
+  /// Terminal negative step: matches an event whose presence would break
+  /// the pattern; a completed attempt is emitted only when the watermark
+  /// reaches its deadline without such an event.
+  absent : Bool
 }
 
 ///|
@@ -336,7 +340,7 @@ fn parse_steps(value : Json) -> Result[Array[StepSpec], String] {
       _ => return Err("\{prefix} must be an object")
     }
     for key in obj.keys() {
-      if key != "where" && key != "capture" {
+      if key != "where" && key != "capture" && key != "absent" {
         return Err("\{prefix} has unknown config key \{key}")
       }
     }
@@ -383,7 +387,24 @@ fn parse_steps(value : Json) -> Result[Array[StepSpec], String] {
       }
       Some(_) => return Err("\{prefix}.capture must be an array of strings")
     }
-    steps.push(StepSpec::{ predicates, captures, })
+    let absent = match obj.get("absent") {
+      None => false
+      Some(True) => true
+      Some(False) => false
+      Some(_) => return Err("\{prefix}.absent must be a boolean")
+    }
+    if absent && si != items.length() - 1 {
+      return Err("\{prefix}.absent is only allowed on the last step")
+    }
+    if absent && captures.length() > 0 {
+      return Err("\{prefix}.absent must not declare capture fields")
+    }
+    steps.push(StepSpec::{ predicates, captures, absent, })
+  }
+  if steps.length() >= 1 &&
+    steps[steps.length() - 1].absent &&
+    steps.length() < 2 {
+    return Err("an absent step needs at least one positive step before it")
   }
   Ok(steps)
 }
@@ -560,6 +581,9 @@ fn signature_of(cfg : SeqConfig) -> Json {
     let sm : Map[String, Json] = Map([])
     sm["where"] = Json::array(preds)
     sm["capture"] = Json::array(captures)
+    if step.absent {
+      sm["absent"] = Json::boolean(true)
+    }
     step_json.push(Json::object(sm))
   }
   let m : Map[String, Json] = Map([])
@@ -784,6 +808,9 @@ fn render_match(
   group : String,
   seq : Int64,
   events : Array[AttemptEvent],
+  absent_step : Int32,
+  absent_deadline : Int64,
+  absent_at : Int64,
 ) -> Result[String, String] {
   if events.length() == 0 {
     return Err("internal: a match has no events")
@@ -812,7 +839,17 @@ fn render_match(
     write_capture_fields(sb, cfg.steps[i].captures, ev.fields)
     sb.write_string("}")
   }
-  sb.write_string("]}")
+  sb.write_string("]")
+  if absent_step >= 0 {
+    sb.write_string(",\"absent\":{\"step\":")
+    sb.write_string(absent_step.to_string())
+    sb.write_string(",\"deadline\":")
+    sb.write_string(absent_deadline.to_string())
+    sb.write_string(",\"at\":")
+    sb.write_string(absent_at.to_string())
+    sb.write_string("}")
+  }
+  sb.write_string("}")
   let value = sb.to_string()
   if value.length() > cfg.max_state_bytes.to_int() {
     return Err(
@@ -831,7 +868,7 @@ fn emit_match(
   r : @protocol.Record,
   out : Array[@protocol.Record],
 ) -> Result[Unit, String] {
-  let value = match render_match(cfg, group, seq, events) {
+  let value = match render_match(cfg, group, seq, events, -1, 0L, 0L) {
     Ok(value) => value
     Err(e) => return Err(e)
   }
@@ -841,6 +878,35 @@ fn emit_match(
     key: r.key,
     value: @utf8.encode(value),
     headers: r.headers,
+  })
+  Ok(())
+}
+
+///|
+/// Emits a completed attempt whose terminal step was negative (ABSENT): the
+/// positive events are rendered as usual and an `absent` object records the
+/// forbidden step, its deadline and the watermark (or finish deadline) that
+/// satisfied it. The record key is the group, not the control record's key.
+fn emit_absent_match(
+  cfg : SeqConfig,
+  group : String,
+  seq : Int64,
+  events : Array[AttemptEvent],
+  deadline : Int64,
+  at : Int64,
+  out : Array[@protocol.Record],
+) -> Result[Unit, String] {
+  let absent_step = cfg.steps.length() - 1
+  let value = match
+    render_match(cfg, group, seq, events, absent_step, deadline, at) {
+    Ok(value) => value
+    Err(e) => return Err(e)
+  }
+  out.push(@protocol.Record::{
+    timestamp: deadline,
+    key: @utf8.encode(group),
+    value: @utf8.encode(value),
+    headers: [],
   })
   Ok(())
 }
@@ -872,7 +938,15 @@ fn process_event(
       return Err("internal: stored attempt already has all steps")
     }
     let step = cfg.steps[step_index]
-    if step_matches(step, obj) {
+    if step.absent {
+      // A matching event violates the negative terminal step; a non-matching
+      // event leaves the attempt pending until the watermark closes it.
+      if step_matches(step, obj) {
+        expired_now += 1L
+      } else {
+        survivors.push(a)
+      }
+    } else if step_matches(step, obj) {
       let evs = a.ev.copy()
       evs.push(AttemptEvent::{ t: ts, fields: captures_of(step, obj), })
       if evs.length() == cfg.steps.length() {
@@ -1015,18 +1089,33 @@ fn control_ttl_expired(
 ///|
 fn apply_control(
   cfg : SeqConfig,
+  group : String,
   ks : KeyState,
   finish : Bool,
   watermark : Int64,
+  out : Array[@protocol.Record],
 ) -> Result[Bool, String] {
   if finish {
-    let n = ks.attempts.length().to_int64()
-    if n > 0L {
-      ks.expired += n
-      ks.attempts = []
-      return Ok(true)
+    let mut changed = false
+    for a in ks.attempts {
+      let step_index = a.ev.length()
+      if step_index < cfg.steps.length() && cfg.steps[step_index].absent {
+        let deadline = a.ev[0].t + cfg.within_ms
+        let next_seq = ks.seq + 1L
+        ks.seq = next_seq
+        match
+          emit_absent_match(cfg, group, next_seq, a.ev, deadline, deadline, out) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        changed = true
+      } else {
+        ks.expired += 1L
+        changed = true
+      }
     }
-    return Ok(false)
+    ks.attempts = []
+    return Ok(changed)
   }
   let mut changed = false
   if watermark > ks.wm {
@@ -1036,7 +1125,30 @@ fn apply_control(
   let survivors : Array[Attempt] = []
   let mut expired_now = 0L
   for a in ks.attempts {
-    if watermark > a.ev[0].t && watermark - a.ev[0].t > cfg.within_ms {
+    let step_index = a.ev.length()
+    if step_index < cfg.steps.length() && cfg.steps[step_index].absent {
+      let deadline = a.ev[0].t + cfg.within_ms
+      if watermark >= deadline {
+        let next_seq = ks.seq + 1L
+        ks.seq = next_seq
+        match
+          emit_absent_match(
+            cfg,
+            group,
+            next_seq,
+            a.ev,
+            deadline,
+            watermark,
+            out,
+          ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        changed = true
+      } else {
+        survivors.push(a)
+      }
+    } else if watermark > a.ev[0].t && watermark - a.ev[0].t > cfg.within_ms {
       expired_now += 1L
     } else {
       survivors.push(a)
@@ -1046,6 +1158,8 @@ fn apply_control(
     ks.expired += expired_now
     ks.attempts = survivors
     changed = true
+  } else {
+    ks.attempts = survivors
   }
   Ok(changed)
 }
@@ -1512,7 +1626,8 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
         }
         for key in state_keys {
           let ks = states[key]
-          let changed = match apply_control(cfg, ks, finish, watermark) {
+          let changed = match
+            apply_control(cfg, key, ks, finish, watermark, out) {
             Ok(changed) => changed
             Err(e) => return Err(e)
           }

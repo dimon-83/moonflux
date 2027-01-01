@@ -24,11 +24,11 @@
 
 **建议增量顺序**：
 
-1. **否定事件（ABSENT step）**：在模式尾部允许一个 `absent` 步骤，按 `within_ms`/水位判定「在窗口内没有出现指定事件」，输出 `moonflux.cep.absent.v1`；每次尝试只发一次，key 过期/清理由水位驱动。先复用 `std.timeout` 的静默期状态机，不引入时钟。
+1. **已交付（决策 307）：否定事件（ABSENT step）**——在模式尾部允许一个 `absent` 步骤，按 `within_ms`/watermark 判定「在窗口内没有出现指定事件」；输出 `moonflux.sequence.match.v1` 并带 `absent:{step,deadline,at}`（不单独建新 schema，也不输出被否决记录）；`finish` 输出尚未被否决的尝试；FlowSpec `sequence` 已暴露该字段。每次尝试只发一次，水位驱动，不引入时钟。
 2. **多模式 OR**：每个实例可配置 1..N 个模式，共享状态与 `max_active` 全局/每模式上限；输出带 `pattern_id`。先不做跨模式互斥。
 3. **乱序与允许迟到**：事件时间水位 + `allowed_lateness_ms` 的有界重排缓冲；明确水位推进前不输出、迟到超过界限按 `late:"reject"|"drop"`；状态/输出/配置签名版本化；缓冲上限拒绝而非静默丢弃。
 4. **量词**：每步 `repeat:{min,max}`（或 `min..max`），展开到有界 NFA 循环；仍受 `steps`/活动尝试/状态字节上限约束；重复同一事件不得被多个循环无限消费。
-5. **完整 CEP 剩余不承诺**：时钟定时器、跨分区全局顺序、模式共享/互斥、无界状态、复杂表达式谓词不在本切片。
+5. **完整 CEP 剩余不承诺**：多模式 OR、乱序/allowed lateness、量词、时钟定时器、跨分区全局顺序、模式共享/互斥、无界状态、复杂表达式谓词不在本切片。
 
 每一步都必须 bump `std.sequence` 状态版本并提供旧版本兼容/拒绝路径，新增白盒与 E2E 门禁；`FlowSpec` 暴露前先做 PipelineSpec 与 catalog。现有 `e2e-p177-sequence.sh` 的 20 条腿必须保持绿。
 
