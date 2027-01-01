@@ -158,6 +158,11 @@ pub fn plan_stream(spec : @spec.PipelineSpec) -> Result[StreamPlan, String] {
               Ok(c) => c
               Err(e) => return Err("transforms[\{i}] (builtin): \{e}")
             }
+            if cfg.key_ttl_ms > 0L {
+              return Err(
+                "transforms[\{i}] (builtin): std.analytic key_ttl_ms needs watermark expiry; the row engine owns it",
+              )
+            }
             nodes.push(StreamNode::Analytic(cfg))
             stateful += 1
           }

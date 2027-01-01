@@ -47,7 +47,7 @@
 
 ## 4. 状态 TTL / key 回收（当前只交付第一片）
 
-本 worktree 已为 `std.timeout` 交付可选 `key_ttl_ms`/FlowSpec `key_ttl`：由 watermark 驱动的事件时间 TTL，写空值 tombstone，宿主视图与状态主题重放都删除该 key；`finish` 不回收；配置进入状态签名。**本 worktree 另已交付 `std.sequence` 的事件时间 `key_ttl_ms` 与状态 v2（兼容 v1）**：组状态在 `last_ts + key_ttl_ms <= wm` 时以 tombstone 删除；FlowSpec 现已通过 `key_ttl` 暴露该 TTL（决策 299）。**本 worktree 另已交付 `std.dedupe`、`std.counter`、`std.timeseries`、`std.threshold-run`、`std.aggregate` 的事件时间 `key_ttl_ms`（watermark 驱动 tombstone；FlowSpec 对 aggregate/consecutive 已暴露 key_ttl，对 dedupe/counter/timeseries 未暴露）**。**其余键控算子（analytic）的通用 TTL** 仍需逐算子定义「last activity」与「可删除状态」语义，并与状态版本迁移、compaction/retention 的关系写清；**在线键空间再均衡/迁移**仍未做（`state migrate` 是离线）。
+本 worktree 已为 `std.timeout` 交付可选 `key_ttl_ms`/FlowSpec `key_ttl`：由 watermark 驱动的事件时间 TTL，写空值 tombstone，宿主视图与状态主题重放都删除该 key；`finish` 不回收；配置进入状态签名。**本 worktree 另已交付 `std.sequence` 的事件时间 `key_ttl_ms` 与状态 v2（兼容 v1）**：组状态在 `last_ts + key_ttl_ms <= wm` 时以 tombstone 删除；FlowSpec 现已通过 `key_ttl` 暴露该 TTL（决策 299）。**本 worktree 另已交付 `std.dedupe`、`std.counter`、`std.timeseries`、`std.threshold-run`、`std.aggregate` 的事件时间 `key_ttl_ms`（watermark 驱动 tombstone；FlowSpec 对 aggregate/consecutive 已暴露 key_ttl，对 dedupe/counter/timeseries 未暴露）**。**本 worktree 已交付 `std.analytic` 的事件时间 `key_ttl_ms`（FlowSpec 未暴露；columnar 回退行引擎）**；**其余键控算子** 仍需逐算子定义「last activity」与「可删除状态」语义，并与状态版本迁移、compaction/retention 的关系写清；**在线键空间再均衡/迁移**仍未做（`state migrate` 是离线）。
 
 ## 5. 验证与提交纪律
 

@@ -20,6 +20,8 @@ pub fn mf_op_state_abi_version() -> Int32
 
 pub fn mf_op_state_apply(Bytes) -> Bytes
 
+pub fn mf_op_watermark_abi_version() -> Int32
+
 // Errors
 
 // Types and methods

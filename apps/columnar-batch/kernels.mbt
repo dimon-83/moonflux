@@ -74,6 +74,11 @@ fn validate_builtin(op_id : String, config : String) -> Result[Unit, String] {
         Ok(c) => c
         Err(e) => return Err("std.analytic config: \{e}")
       }
+      if cfg.key_ttl_ms > 0L {
+        return Err(
+          "std.analytic key_ttl_ms is not supported in columnar batch mode; use pipeline run with the row engine",
+        )
+      }
       for spec in cfg.columns {
         if spec.op != "lag" && spec.op != "acc_sum" {
           return Err(

@@ -9,7 +9,7 @@
   "artifact": "operator-analytic.wasm",
   "state": {
     "keyed": true,
-    "encodingVersion": 1
+    "encodingVersion": 2
   },
   "emits": "every-record",
   "deterministic": true,
