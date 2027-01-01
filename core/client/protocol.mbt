@@ -96,6 +96,21 @@ pub const CMD_OFFSET_INFO = 13
 pub const CMD_ACK_INFO = 52
 
 ///|
+/// C1 producer identity: allocate a new producer id (`-1` requested) or
+/// bump the epoch of an existing one. The coordinator is `serve` (for
+/// standalone brokers) or `sc` (for a cluster); a data node does not
+/// allocate identities.
+pub const CMD_INIT_PRODUCER = 53
+
+///|
+/// Additive HELLO/WELCOME capability: this host supports explicit MFB v2
+/// idempotent batches and `CMD_INIT_PRODUCER`. A client requests the
+/// capability and must not send v2 batches to a server that did not
+/// advertise it. Old servers ignore the 4-byte tail; old clients send
+/// none, which means "no capabilities".
+pub const HELLO_CAP_IDEMPOTENT_PRODUCER : Int32 = 1
+
+///|
 /// A candidate telling the control plane it has taken a partition.
 /// Authority still arrives only by nomination — the control plane
 /// advertises the nomination in its leader reply (see `PartitionView`)
@@ -890,6 +905,99 @@ pub fn decode_hello(payload : Bytes) -> Result[(Int32, Int32), String] {
     Err(_) => return Err("bad hello payload")
   }
   Ok((major, minor))
+}
+
+///|
+/// HELLO/WELCOME with the additive capability tail. Old peers decode
+/// only the first 8 bytes and ignore the tail; a new peer sees no tail
+/// as "capabilities = 0" (the old peer supports none). The tail is a
+/// big-endian u32 bitmask. Unknown bits are preserved for the caller to
+/// ignore, so a future capability does not make this parser fail.
+pub fn encode_hello_caps(major : Int32, minor : Int32, caps : Int32) -> Bytes {
+  let out = @buffer.Buffer::Buffer()
+  out.write_uint_be(major.reinterpret_as_uint())
+  out.write_uint_be(minor.reinterpret_as_uint())
+  out.write_uint_be(caps.reinterpret_as_uint())
+  out.to_bytes()
+}
+
+///|
+pub fn decode_hello_caps(
+  payload : Bytes,
+) -> Result[(Int32, Int32, Int32), String] {
+  let reader = @codec.Reader::new(payload)
+  let major = match reader.read_u32_be() {
+    Ok(v) => v.reinterpret_as_int()
+    Err(_) => return Err("bad hello payload")
+  }
+  let minor = match reader.read_u32_be() {
+    Ok(v) => v.reinterpret_as_int()
+    Err(_) => return Err("bad hello payload")
+  }
+  if reader.is_empty() {
+    return Ok((major, minor, 0))
+  }
+  if reader.remaining() != 4 {
+    return Err("malformed hello capability tail")
+  }
+  let caps = match reader.read_u32_be() {
+    Ok(v) => v.reinterpret_as_int()
+    Err(_) => return Err("malformed hello capability tail")
+  }
+  Ok((major, minor, caps))
+}
+
+///|
+/// `CMD_INIT_PRODUCER` request: the producer id to re-initialize, or
+/// `-1` to allocate a new one.
+pub fn encode_init_producer(producer_id : Int64) -> Bytes {
+  let out = @buffer.Buffer::Buffer()
+  out.write_int64_be(producer_id)
+  out.to_bytes()
+}
+
+///|
+pub fn decode_init_producer(payload : Bytes) -> Result[Int64, String] {
+  let reader = @codec.Reader::new(payload)
+  let producer_id = match reader.read_i64_be() {
+    Ok(value) => value
+    Err(_) => return Err("bad init-producer payload")
+  }
+  if !reader.is_empty() {
+    return Err("bad init-producer payload: trailing bytes")
+  }
+  Ok(producer_id)
+}
+
+///|
+/// `CMD_INIT_PRODUCER` reply: the assigned producer id and epoch.
+pub fn encode_producer_identity(
+  producer_id : Int64,
+  producer_epoch : Int32,
+) -> Bytes {
+  let out = @buffer.Buffer::Buffer()
+  out.write_int64_be(producer_id)
+  out.write_uint_be(producer_epoch.reinterpret_as_uint())
+  out.to_bytes()
+}
+
+///|
+pub fn decode_producer_identity(
+  payload : Bytes,
+) -> Result[(Int64, Int32), String] {
+  let reader = @codec.Reader::new(payload)
+  let producer_id = match reader.read_i64_be() {
+    Ok(value) => value
+    Err(_) => return Err("bad producer identity reply")
+  }
+  let producer_epoch = match reader.read_u32_be() {
+    Ok(value) => value.reinterpret_as_int()
+    Err(_) => return Err("bad producer identity reply")
+  }
+  if !reader.is_empty() {
+    return Err("bad producer identity reply: trailing bytes")
+  }
+  Ok((producer_id, producer_epoch))
 }
 
 ///|

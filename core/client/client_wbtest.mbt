@@ -118,6 +118,155 @@ test "producer handshake and send over the in-memory transport" {
 }
 
 ///|
+test "idempotent producer negotiates capability, initializes and sends v2 batches" {
+  let (client_conn, server_conn) = Conn::memory_pair()
+  // WELCOME advertises the C1 capability in its additive tail.
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_WELCOME,
+      rid: 0,
+      payload: encode_hello_caps(1, 0, HELLO_CAP_IDEMPOTENT_PRODUCER),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed welcome: \{e}")
+  }
+  let producer = match Producer::from_conn(client_conn) {
+    Ok(producer) => producer
+    Err(e) => abort("handshake: \{e}")
+  }
+  assert_true(producer.supports_idempotent())
+  let hello = match server_conn.recv_frame() {
+    Ok(Some(frame)) => frame
+    _ => abort("missing hello")
+  }
+  match decode_hello_caps(hello.payload) {
+    Ok((major, minor, caps)) => {
+      assert_eq(major, 1)
+      assert_eq(minor, 0)
+      assert_eq(caps, HELLO_CAP_IDEMPOTENT_PRODUCER)
+    }
+    Err(e) => abort("hello caps: \{e}")
+  }
+  // InitProducerId: server allocates producer 9, epoch 0.
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_OK,
+      rid: 1,
+      payload: encode_producer_identity(9L, 0),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed init reply: \{e}")
+  }
+  assert_eq(producer.init_idempotent(), Ok((9L, 0)))
+  let init_frame = match server_conn.recv_frame() {
+    Ok(Some(frame)) => frame
+    _ => abort("missing init frame")
+  }
+  assert_eq(init_frame.cmd, CMD_INIT_PRODUCER)
+  assert_eq(init_frame.rid, 1)
+  assert_eq(decode_init_producer(init_frame.payload), Ok(-1L))
+  assert_eq(producer.producer_identity(), Some((9L, 0, 0)))
+  // The initialized producer refuses to fall back to the v1 `send`.
+  match producer.send("events", [rec("a")]) {
+    Err(Protocol(msg)) => assert_true(msg.contains("send_idempotent_batch"))
+    other => abort("expected a Protocol refusal, got \{other}")
+  }
+  // First idempotent batch: base_sequence 0, two records.
+  let reply0 = Buffer::Buffer()
+  reply0.write_int64_be(20L)
+  reply0.write_uint_be(2U)
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_OK,
+      rid: 2,
+      payload: reply0.to_bytes(),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed produce reply: \{e}")
+  }
+  assert_eq(
+    producer.send_idempotent_batch("events", [rec("a"), rec("b")]),
+    Ok((20L, 2)),
+  )
+  assert_eq(producer.producer_identity(), Some((9L, 0, 2)))
+  let p0 = match server_conn.recv_frame() {
+    Ok(Some(frame)) => frame
+    _ => abort("missing v2 produce")
+  }
+  assert_eq(p0.cmd, CMD_PRODUCE)
+  let r0 = @codec.Reader::new(p0.payload)
+  let tlen = match r0.read_uleb128_len() {
+    Ok(len) => len
+    Err(_) => abort("bad topic")
+  }
+  let _ = r0.read_bytes(tlen)
+  let frame0 = match r0.read_bytes(r0.remaining()) {
+    Ok(bytes) => bytes
+    Err(_) => abort("bad batch")
+  }
+  match @protocol.decode_frame_strict(frame0) {
+    Ok(batch) => {
+      assert_eq(batch.version, 2)
+      assert_eq(batch.producer_id, 9L)
+      assert_eq(batch.producer_epoch, 0)
+      assert_eq(batch.base_sequence, 0)
+      assert_eq(batch.records.length(), 2)
+    }
+    Err(e) => abort("decode v2 batch: \{e}")
+  }
+  // Second batch continues the sequence after the acknowledged count.
+  let reply1 = Buffer::Buffer()
+  reply1.write_int64_be(22L)
+  reply1.write_uint_be(1U)
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_OK,
+      rid: 3,
+      payload: reply1.to_bytes(),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed second reply: \{e}")
+  }
+  assert_eq(producer.send_idempotent_batch("events", [rec("c")]), Ok((22L, 1)))
+  assert_eq(producer.producer_identity(), Some((9L, 0, 3)))
+  let p1 = match server_conn.recv_frame() {
+    Ok(Some(frame)) => frame
+    _ => abort("missing second v2 produce")
+  }
+  let r1 = @codec.Reader::new(p1.payload)
+  let tlen1 = match r1.read_uleb128_len() {
+    Ok(len) => len
+    Err(_) => abort("bad topic")
+  }
+  let _ = r1.read_bytes(tlen1)
+  let frame1 = match r1.read_bytes(r1.remaining()) {
+    Ok(bytes) => bytes
+    Err(_) => abort("bad batch")
+  }
+  match @protocol.decode_frame_strict(frame1) {
+    Ok(batch) => assert_eq(batch.base_sequence, 2)
+    Err(e) => abort("decode second v2 batch: \{e}")
+  }
+  producer.close()
+}
+
+///|
+test "idempotent init fails closed against a server without the capability" {
+  let (client_conn, server_conn) = Conn::memory_pair()
+  seed_welcome(server_conn) // old server: no capability tail
+  let producer = match Producer::from_conn(client_conn) {
+    Ok(producer) => producer
+    Err(e) => abort("handshake: \{e}")
+  }
+  assert_true(!producer.supports_idempotent())
+  match producer.init_idempotent() {
+    Err(Protocol(msg)) => assert_true(msg.contains("did not advertise"))
+    other => abort("expected a capability refusal, got \{other}")
+  }
+  producer.close()
+}
+
+///|
 test "handshake rejection surfaces the server error code" {
   let (client_conn, server_conn) = Conn::memory_pair()
   // server rejects an old client: major version mismatch

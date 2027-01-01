@@ -4,7 +4,7 @@
 >
 > 基线：`main@ad987c8`（`v0.1.8` + 发布结果记录，包含 `feature/rules-roadmap@f06a894`）。
 >
-> **本轮选择（2027-01-01）**：`1=C`、`2=A`、`4=B`、`5=A`；第 3 项（Kafka 标准消费组互操作）尚未选择，暂按「本期不做、按触发」记录，待确认。选择已写入 README 决策 318–322 并同步 roadmap；C0 推荐项见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)；EOS 的详细解释见 [`eos-primer.md`](eos-primer.md)。
+> **本轮选择（2027-01-01）**：`1=C`、`2=A`、`4=B`、`5=A`；第 3 项（Kafka 标准消费组互操作）尚未选择，暂按「本期不做、按触发」记录，待确认。选择已写入 README 决策 318–323 并同步 roadmap；C0 推荐项见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)，C1 第一片见 README 323；EOS 的详细解释见 [`eos-primer.md`](eos-primer.md)。
 >
 > **一句话总览**：这 5 项不是「加不加功能」的偏好题，而是范围、边界与顺序的选择。本轮结果：**1 按真实需求重开 DAG/EOS；2 窄闭环；3 暂缓、按触发；4 已选 B，FlowSpec 可达性单独立项；5 暂缓、只做护栏。**
 
@@ -224,8 +224,13 @@
 2. 已写 C0 设计稿 [`eos-c0-design.md`](eos-c0-design.md) 与 A0 设计稿 [`event-time-watermark-design.md`](event-time-watermark-design.md)；C1+/B1/E2 仍待设计/实现；关键文档漂移已对账（flow-spec/feature-matrix/production-readiness/operator guide/state migration/user guide）。
 3. 已实现 E1 立即护栏（`e2e-p209`/`p210`）与 A0 事件时间水位（`e2e-p211`，原忙流复现已转绿提升），均进 `gates.sh`。
 
+**已执行（2027-01-02）**：
+
+1. C0 推荐项已成文（README 322）：能力协商 + MFB v2、SC/serve 协调者、offset T1、租约围栏；B1/E2 设计草案已出。
+2. C1 第一片已落地（README 323）：MFB v2 编解码、能力尾段、`CMD_INIT_PRODUCER` + `producers.json`、standalone `serve` 每分区 5 批去重窗口与旧 epoch 立即围栏、重启从 v2 帧恢复、v2 段 compaction/retention 保护；新增 `e2e-p212` 3/3。**C1 集群部分（SC/数据节点）未完成，C2–C4 未实现**。
+
 **下一步待做**：
 
 1. 对第 3 项（Kafka 标准 consumer group 互操作）给出明确选择：本期做 D3，还是按触发条件另立项。
-2. C0 评审：确认协议版本、协调者位置、offset 方案（T1/T2）、leader fencing 是否需单独立项。
-3. B1（DAG IR/编译）与 E2（FlowSpec operator step）开设计/实现；C1 幂等生产在 C0 评审后开工；A0 的批大小/跨重启/FlowSpec 自动映射等剩余项按设计稿后续处理。
+2. C1 第二片：SC 的 `CMD_INIT_PRODUCER`、数据节点 v2 produce 与即时 epoch 围栏、换主/截断/混版节点门禁、producer 状态快照与回收；不得在集群 C1 未过门禁时宣告 C1 完成。
+3. B1（DAG IR/编译）与 E2（FlowSpec operator step）开实现；A0 的批大小/跨重启/FlowSpec 自动映射等剩余项按设计稿后续处理。

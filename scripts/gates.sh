@@ -679,6 +679,9 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p210-state-encoding-contract.sh" scripts/e2e-p210-state-encoding-contract.sh
   # A0 opt-in event-time watermark: busy-stream TTL + absent + malformed policy
   step "e2e-p211-event-time-watermark.sh" scripts/e2e-p211-event-time-watermark.sh
+  # C1 first slice: MFB v2 idempotent produce on standalone serve — dedup
+  # window, epoch fence, restart recovery, mixed old v1 path
+  step "e2e-p212-idempotent-producer.sh" scripts/e2e-p212-idempotent-producer.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

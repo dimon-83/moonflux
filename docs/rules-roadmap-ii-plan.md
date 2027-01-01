@@ -1,6 +1,6 @@
 # 规则能力二期开发计划（DAG / 完整 CEP / 内部 EOS）
 
-> **状态**：执行中（2027-01-02；方向已拍板 `1=C`、`2=A`、`4=B`、`5=A`，第 3 项待确认；README 决策 318–322 与 roadmap 已回填；E1 护栏与 A0 事件时间水位已落地，C0 决策已成文，B1/E2 设计草案已出，C1/B1/E2 代码与 DAG/EOS 本体未实现）。本文不改变任何现有契约：`pipeline plan` 仍声明 `general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`，`p172` 仍是契约守门。
+> **状态**：执行中（2027-01-02；方向已拍板 `1=C`、`2=A`、`4=B`、`5=A`，第 3 项待确认；README 决策 318–323 与 roadmap 已回填；E1 护栏、A0 事件时间水位与 C1 第一片（MFB v2 + 能力协商 + standalone `serve` 幂等生产）已落地，C0 决策已成文，B1/E2 设计草案已出，C1 集群部分、B1/E2 代码与 DAG/EOS 本体未实现）。本文不改变任何现有契约：`pipeline plan` 仍声明 `general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`，`p172` 仍是契约守门。
 >
 > **基线**：`main@abd95f5`（`v0.1.8` + E1/A0 提交），已包含 `feature/rules-roadmap@f06a894` 的全部交付。本文使用 `main` 上顺延后的决策编号（规则能力为 297–322；老的 rules worktree 编号整体前移）。实现从 `main` 新开分支，不继续在 `.worktrees/rules-roadmap` 上堆叠。
 >
@@ -142,7 +142,7 @@
 | 里程碑 | 交付与边界 | 门禁与退出条件 | 依赖 | 量级 |
 | :--- | :--- | :--- | :--- | :--- |
 | **C0 立项与协议/恢复设计（决策已成文 2027-01-02）** | 推荐项已采用并为 README 决策 322：能力协商 + MFB v2；SC/serve 协调者 + 持久事务状态 + 租约/见证与 producer/事务 epoch（首期不引入 leader epoch，门禁失败则另立项）；offset T1（TC 持已提交 offset）；首期配置/范围与 `delivery.transactional` 推荐形状。C1 协议草案见 [`eos-c0-design.md`](eos-c0-design.md) §3.3。 | 设计评审 + invariants/门禁清单；C1/C2 需证明旧协调者/旧 leader 不能提交；`p172` 不变；无功能声明。 | M0 | M |
-| **C1 内部幂等生产** | 协议支持 producer_id/epoch/每分区 sequence；重试同 sequence 返回原 base offset；旧 epoch 被拒；producer 状态持久化/复制/恢复；去重窗口与 retention/compaction 的关系；错误码与混版。不宣称跨分区事务。 | `G-EOS-IDEMPOTENT`：丢 Produce 应答后重试去重；追加后应答前 kill；leader 切换/截断恢复；旧 epoch 被拒；乱序/空洞按名拒绝；旧客户端行为；混版。 | C0 | L |
+| **C1 内部幂等生产（第一片已落地 2027-01-02）** | 已落 MFB v2、`HELLO`/`WELCOME` 能力尾段、`CMD_INIT_PRODUCER` + `producers.json`、`serve` 上每分区去重窗口（5 批）、旧 epoch 立即围栏、重启从日志 v2 帧恢复、v2 段 compaction/retention 保护；v1 路径不变。**未完成**：SC/数据节点集群 C1、换主/截断/混版节点门禁、producer 状态快照/回收、`serve` 每批读注册表的性能优化。详见 [`eos-c0-design.md`](eos-c0-design.md) §3.4。 | 已过：`e2e-p212`（重试去重、窗口/空洞、旧 epoch、v1 回归、重启恢复、注册表 fail-closed）。待过：`G-EOS-IDEMPOTENT` 的集群换主/截断、追加后应答前 kill、混版节点。 | C0 | L |
 | **C2 事务协调与标记** | begin/add partitions/commit/abort；控制记录/事务标记写入分区日志并复制；协调者持久状态、超时 abort、重复提交、恢复；提交标记作为可见性点；epoch 围栏；失败路径不复活。 | `G-EOS-TX`：每个数据/标记写入点的崩溃注入；协调者重启/换主；多分区全有/全无可见；abort；超时；重复 commit；截断/旧 leader；旧 producer 拒绝。 | C1 | XL |
 | **C3 read_committed / LSO** | opt-in 读模式；LSO 由最早未决事务决定；对进行中/已中止事务过滤；标记不出现在用户记录；旧 `Uncommitted`/`Committed(HW)` 语义不变；消费者/组读取如何选择该模式；与 retention/compaction 的边界。 | `G-EOS-VISIBILITY`：open 不可见、commit 可见、abort 跳过；LSO 不越界；并发读者；重启/换主；旧读模式回归；标记/事务状态不被当作用户数据。 | C2 | M |
 | **C4 事务化流水线（首个诚实闭环）** | 选一个窄闭包：**group/topic 源 → 有/无状态算子 → 单个内部 topic sink**，把消费进度/offset、算子状态、输出写与 commit 放进同一事务；先单状态分片/单分区，明确拒绝其他形态；重试/再平衡/崩溃窗口；默认至少一次路径不变。**offset 来源必须按源定义**（内部组 offset、Kafka 源 offset、topic `--resume` 标记各不相同）。 | `G-EOS-PIPELINE`：在「sink 后状态前/状态后 commit 前/commit 后应答前」等每个窗口 kill -9；read_committed 下可见输出不重不多；状态与 offset 一致；再平衡/换主；不支持的源/汇/多分片按名拒绝；旧路径回归。 | C1–C3 | XL |
@@ -265,7 +265,7 @@
 1. **M0**：建新分支/票；写决策 78/260 的修订稿（已回填 318–322）与 C0/A0/B1 设计 spike；关键文档漂移已对账（flow-spec/feature-matrix/production-readiness/operator guide 等）。
 2. **E1 立即护栏**：已落状态主题增分区拒绝（`p209`）与 `encodingVersion` 契约（`p210`）；`flow-spec` 等过期文案已对账；忙流复现已转绿并提升为 `e2e-p211`（3/3）。
 3. **A0**：已落地并提升为 `scripts/e2e-p211-event-time-watermark.sh`（3/3）；实现/边界见 [`event-time-watermark-design.md`](event-time-watermark-design.md)。
-4. **C1 前置**：C0 决策已成文（README 322 / [`eos-c0-design.md`](eos-c0-design.md)），但 C1 实现前仍需把 producer 状态/去重窗口、协调者状态格式与 LSO/retention 落细；先做 C1 协议/状态/故障门禁，不要先写事务命令。
+4. **C1**：第一片已落地（README 323 / [`eos-c0-design.md`](eos-c0-design.md) §3.4、`e2e-p212`）；下一片接 SC/数据节点的 InitProducerId 与 v2 produce、换主/截断/混版节点门禁、producer 状态快照与回收。未完成前不要写 C2 事务命令，也不要对外宣称 EOS。
 5. **B1 / E2 前置**：B1 设计草案见 [`dag-b1-design.md`](dag-b1-design.md)、E2 见 [`flow-operator-step-design.md`](flow-operator-step-design.md)；实现前先确认 spec 形状/授权边界；不要先加 `route` transform 或 sink 条件路由并称 DAG。
 
 ---
@@ -274,4 +274,4 @@
 
 - 设计与边界：[`docs/cep-dag-transactions-plan.md`](cep-dag-transactions-plan.md)、[`docs/architecture-semantics.md`](architecture-semantics.md)、[`docs/eos-primer.md`](eos-primer.md)、[`docs/eos-c0-design.md`](eos-c0-design.md)、[`docs/event-time-watermark-design.md`](event-time-watermark-design.md)、[`docs/dag-b1-design.md`](dag-b1-design.md)、[`docs/flow-operator-step-design.md`](flow-operator-step-design.md)、[`docs/flow-spec.md`](flow-spec.md)、[`docs/state-migration.md`](state-migration.md)
 - 能力台账：[`docs/feature-matrix.md`](feature-matrix.md)、[`docs/compatibility-matrix.md`](compatibility-matrix.md)、[`docs/project-roadmap.md`](project-roadmap.md)
-- 当前契约守门：`scripts/e2e-p172-architecture-semantics.sh`；CEP：`e2e-p177`/`p200`/`p201`/`p203`/`p208`；Kafka：`p197`/`p206`；TTL：`p194`–`p198`/`p202`；FlowSpec：`p204`/`p207`；E1/A0：`p209`/`p210`/`p211`
+- 当前契约守门：`scripts/e2e-p172-architecture-semantics.sh`；CEP：`e2e-p177`/`p200`/`p201`/`p203`/`p208`；Kafka：`p197`/`p206`；TTL：`p194`–`p198`/`p202`；FlowSpec：`p204`/`p207`；E1/A0/C1：`p209`/`p210`/`p211`/`p212`

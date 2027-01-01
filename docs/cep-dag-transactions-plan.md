@@ -2,7 +2,7 @@
 
 > **定位**：本文件是独立 worktree `feature/rules-roadmap` 在已交付的「缺失/超时 + FlowSpec watermark」「Kafka 多分区源」「timeout 键 TTL」之后，对用户追加的高价值能力的**设计与门禁计划**。它是设计稿，不是能力声明：下列尚未实现的项在代码与 `pipeline plan` 中仍保持原有拒绝/声明（`general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`），不得用新字段冒充已实现。实现每个切片前必须先有独立门禁与 README 决策。
 >
-> **2027-01-01 更新，2027-01-02 追加 C0**：用户已拍板 `1=C`（重开 DAG 与内部 EOS、分片立项）、`2=A`（EOS 首期窄闭环）、`4=B`（FlowSpec 算子可达性独立立项）、`5=A`（只做状态增分区护栏），C0 推荐项已成文（README 322）；见 README 决策 318–322。**执行顺序与最新范围以 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、拍板说明 [`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)、EOS 说明 [`eos-primer.md`](eos-primer.md)、C0 设计 [`eos-c0-design.md`](eos-c0-design.md)、B1 设计 [`dag-b1-design.md`](dag-b1-design.md) 与 E2 设计 [`flow-operator-step-design.md`](flow-operator-step-design.md) 为准**；本文件保留为设计稿，其中未实现项仍不是能力声明。
+> **2027-01-01 更新，2027-01-02 追加 C0/C1 第一片**：用户已拍板 `1=C`（重开 DAG 与内部 EOS、分片立项）、`2=A`（EOS 首期窄闭环）、`4=B`（FlowSpec 算子可达性独立立项）、`5=A`（只做状态增分区护栏），C0 推荐项已成文（README 322），C1 第一片（standalone `serve` 幂等生产）已落地（README 323）；见 README 决策 318–323。**执行顺序与最新范围以 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、拍板说明 [`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)、EOS 说明 [`eos-primer.md`](eos-primer.md)、C0/C1 设计 [`eos-c0-design.md`](eos-c0-design.md)、B1 设计 [`dag-b1-design.md`](dag-b1-design.md) 与 E2 设计 [`flow-operator-step-design.md`](flow-operator-step-design.md) 为准**；本文件保留为设计稿，其中未实现项仍不是能力声明。
 
 ## 1. 通用 DAG / 条件路由
 

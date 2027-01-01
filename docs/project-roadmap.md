@@ -2,7 +2,7 @@
 
 > **定位**：项目的**进度管理**单一真相——分阶段路线图、每阶段的交付物与门禁证据、已达成的里程碑清单与后续排期。**规约依据**：AGENTS.md §2（阶段与门禁，工程纪律口径）；**边界声明**：README 只保留路线图**摘要**并链接到这里（2026-09-17 文档重构，决策 37）；阶段推进的门禁必须可证伪、可复现，"看起来能跑"不计数（AGENTS.md §2）。
 >
-> **日期**：2027-01-02 · 状态：P0–P29、FlowSpec 后续、v0.1.8（规则/CEP/TTL/Kafka 幂等生产）、Result Bus 与 MCP/Skill 已落地；**规则能力二期（DAG / 完整 CEP / 内部 EOS）已立项**（决策 318–322）；其中 E1 状态护栏与 A0 事件时间水位已落地（`abd95f5`），C0 决策与 B1/E2 设计已成文，C1/B1/E2 与 DAG/EOS 本体未实现 · 门禁步数以 `scripts/gates.sh` 为准 · CI 已接线（`fast` Linux 随推送；`full` macOS 与 `full-linux` ubuntu 手动触发，`full-linux` 跑完整 `gates.sh`）
+> **日期**：2027-01-02 · 状态：P0–P29、FlowSpec 后续、v0.1.8（规则/CEP/TTL/Kafka 幂等生产）、Result Bus 与 MCP/Skill 已落地；**规则能力二期（DAG / 完整 CEP / 内部 EOS）已立项**（决策 318–323）；其中 E1 状态护栏、A0 事件时间水位与 C1 第一片（standalone `serve` 幂等生产）已落地，C0 决策与 B1/E2 设计已成文，C1 集群部分、B1/E2 与 DAG/EOS 本体未实现 · 门禁步数以 `scripts/gates.sh` 为准 · CI 已接线（`fast` Linux 随推送；`full` macOS 与 `full-linux` ubuntu 手动触发，`full-linux` 跑完整 `gates.sh`）
 
 ## AI 交互面：MCP 服务器与 Skill 目录（2027-01-01，决策 296）
 
@@ -22,12 +22,13 @@
 
 **边界**：完全无本地 `data-dir` 的 cluster-data FlowSpec 未实现；FlowSpec 已暴露顶层 `watermark`（决策 293）与 `delivery.outbox`（决策 316）；`view`/Mesa bridge、多步 DAG、batch 未实现；cron/增量游标仅有设计稿（未实现）。
 
-## 规则能力二期：DAG / 完整 CEP / 内部 EOS（2027-01-01 立项，未实现）
+## 规则能力二期：DAG / 完整 CEP / 内部 EOS（2027-01-01 立项，进行中）
 
-用户 2027-01-01 拍板：`1=C`（重开 DAG 与内部 EOS，分片立项）、`2=A`（EOS 首期窄闭环）、`4=B`（FlowSpec 算子可达性独立立项）、`5=A`（只做状态增分区护栏与离线迁移）；Kafka 标准消费组互操作未选择，暂不排期。**正式范围、非目标与门禁见 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)；拍板记录见 README 决策 318–322 与 [`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)。**
+用户 2027-01-01 拍板：`1=C`（重开 DAG 与内部 EOS，分片立项）、`2=A`（EOS 首期窄闭环）、`4=B`（FlowSpec 算子可达性独立立项）、`5=A`（只做状态增分区护栏与离线迁移）；Kafka 标准消费组互操作未选择，暂不排期。**正式范围、非目标与门禁见 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)；拍板记录见 README 决策 318–323 与 [`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)。**
 
 - **已落地（E1 + A0）**：状态主题禁止原地扩分区（SC + 单机 serve；`e2e-p209`）；状态编码版本契约 `aggregate v6` / `threshold-run v2` 与生成器校验（`e2e-p210`）；A0 opt-in `watermark.event_time`（忙流 TTL/absent；`e2e-p211`）与 FlowSpec 透传校验。
-- **C0 决策已成文；B1 / E2 设计草案已出**：C0 推荐项（能力协商 + MFB v2、SC/serve 协调者、offset T1、租约围栏）见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)（§0/§3.3/§10）；DAG B1 见 [`dag-b1-design.md`](dag-b1-design.md)；FlowSpec E2 见 [`flow-operator-step-design.md`](flow-operator-step-design.md)；事件时间水位见 [`event-time-watermark-design.md`](event-time-watermark-design.md)。C1/B1/E2 代码与 DAG/EOS 本体尚未开工。
+- **C1 第一片已落地（2027-01-02，README 323）**：MFB v2 显式批（producer/epoch/sequence/预留 txn 字段）+ `HELLO`/`WELCOME` 能力尾段 + standalone `serve` 的 `CMD_INIT_PRODUCER`/`producers.json`；分区日志 5 批去重窗口、旧 epoch 立即围栏、重启恢复、v1 旧路径不变；`e2e-p212` 3/3。**未完成**：SC/数据节点集群 C1、换主/截断/混版节点门禁、producer 状态快照/回收、`serve` 注册表读取性能优化；详见 [`eos-c0-design.md`](eos-c0-design.md) §3.4。
+- **C0 决策已成文；B1 / E2 设计草案已出**：C0 推荐项（能力协商 + MFB v2、SC/serve 协调者、offset T1、租约围栏）见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)（§0/§3.3/§3.4/§10）；DAG B1 见 [`dag-b1-design.md`](dag-b1-design.md)；FlowSpec E2 见 [`flow-operator-step-design.md`](flow-operator-step-design.md)；事件时间水位见 [`event-time-watermark-design.md`](event-time-watermark-design.md)。B1/E2 代码与 DAG/EOS 本体尚未开工。
 - **当前契约不变**：`pipeline plan` 仍声明 `general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`；`p172` 继续拒绝 `nodes`/`edges`/`branches` 等；EOS C1–C3 只是原语，C4 门禁通过后才在支持组合上声明事务能力。默认仍是至少一次。
 
 ## P37 任务控制台（2026-10-11 立项，分两批落地）
@@ -135,7 +136,7 @@
 
 ## 3. 待办与排期
 
-- [ ] **规则能力二期（2027-01-01 立项）**：见上节；已拍板 `1=C / 2=A / 4=B / 5=A`，Kafka 标准消费组互操作待定。E1 立即护栏与 A0 事件时间水位已落地（`e2e-p209`/`p210`/`p211`）；C0 决策已成文（README 322），B1/E2 设计草案已出；下一步是 C1（幂等生产）、B1（DAG IR/编译）、E2（FlowSpec operator step）实现。
+- [ ] **规则能力二期（2027-01-01 立项）**：见上节；已拍板 `1=C / 2=A / 4=B / 5=A`，Kafka 标准消费组互操作待定。E1/A0 与 C1 第一片已落地（`e2e-p209`/`p210`/`p211`/`p212`）；C0 决策已成文（README 322），B1/E2 设计草案已出；下一步是 C1 集群第二片（SC/数据节点、换主/截断门禁）、B1（DAG IR/编译）与 E2（FlowSpec operator step）实现。
 
 **P34（用户裁定，2026-10-11）**：① 控制面 HA 与备份/恢复 ✅（决策 74，门禁 `e2e-p34-sc-ha.sh` 12 腿）；② Linux 全量门禁 + macOS 真落盘 ✅（决策 75，CI `full-linux` + `F_FULLFSYNC` + `moonflux doctor`）；③ metrics + 健康端点 ✅（决策 76，门禁 `e2e-p35-metrics.sh` 10 腿）；④ 跨节点状态迁移与续算 ✅（决策 77，`docs/state-migration.md` + 门禁 8 腿；**跨节点键空间再均衡仍未立项**）；⑤ 镜像/多区域与恰好一次/事务的显式决策 ✅（决策 78：明确不做，导出替代；见 README）。ticket：`.scratch/moonflux-p34/issues/00-overview.md`。
 

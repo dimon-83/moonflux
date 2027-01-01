@@ -37,6 +37,83 @@ pub impl Show for LogError with fn output(self, logger) {
 }
 
 ///|
+/// How many recent idempotent batches per producer are retained for
+/// exact-retry deduplication. Fixed for C1; a sequence older than the
+/// window is refused by name rather than silently appended again.
+pub const PRODUCER_DEDUP_WINDOW : Int32 = 5
+
+///|
+/// One accepted idempotent batch in the dedup window.
+#derive(Debug, Eq, Show)
+pub(all) struct ProducerBatchState {
+  producer_id : Int64
+  producer_epoch : Int32
+  base_sequence : Int32
+  base_offset : Int64
+  count : Int32
+}
+
+///|
+/// Result of an idempotent append: a newly assigned base offset, or the
+/// original offset/count for a retry inside the dedup window.
+#derive(Debug, Eq, Show)
+pub(all) enum IdempotentAppend {
+  Appended(Int64)
+  Duplicate(Int64, Int32)
+}
+
+///|
+/// Why an idempotent batch was refused. Every case is named so a
+/// producer learns which identity/sequence rule it violated; none of
+/// these silently rewrite or append.
+#derive(Debug, Eq)
+pub(all) suberror ProducerError {
+  /// The underlying log IO failed.
+  StorageFailure(String)
+  /// The batch fields are not a valid C1 idempotent batch.
+  Invalid(String)
+  /// A newer epoch is already recorded on this partition.
+  OldEpoch(Int64, Int32, Int32)
+  /// The sequence is behind the expected next sequence and not in the
+  /// dedup window.
+  OutOfOrder(Int64, Int32, Int32)
+  /// The sequence skips ahead of the expected next sequence.
+  Gap(Int64, Int32, Int32)
+}
+
+///|
+pub impl Show for ProducerError with fn output(self, logger) {
+  match self {
+    StorageFailure(msg) => logger.write_string("StorageFailure(\{msg})")
+    Invalid(msg) => logger.write_string("Invalid(\{msg})")
+    OldEpoch(producer, sent, current) =>
+      logger.write_string(
+        "OldEpoch(producer=\{producer}, sent=\{sent}, current=\{current})",
+      )
+    OutOfOrder(producer, sent, expected) =>
+      logger.write_string(
+        "OutOfOrder(producer=\{producer}, sent=\{sent}, expected=\{expected})",
+      )
+    Gap(producer, sent, expected) =>
+      logger.write_string(
+        "Gap(producer=\{producer}, sent=\{sent}, expected=\{expected})",
+      )
+  }
+}
+
+///|
+/// Recovered per-producer state: the highest epoch ever seen on the
+/// partition and the recent batches of that epoch. Lower-epoch frames
+/// in the log are ignored (they are evidence of an older producer, not
+/// of the current one).
+#derive(Debug)
+struct ProducerState {
+  producer_id : Int64
+  mut max_epoch : Int32
+  batches : Array[ProducerBatchState]
+}
+
+///|
 /// Host-injected handle for one segment file. Function fields keep
 /// the kernel IO-free while letting the native adapter supply real
 /// files and tests supply memory.
@@ -486,6 +563,12 @@ pub struct SegmentedLog {
   /// how many records may pass between index anchors (size bounds the
   /// scan, record count bounds the index)
   index_every_records : Int32
+  /// C1 idempotent producer state, recovered lazily from v2 frames in
+  /// the log. The log itself is the authority (a leader failover or
+  /// restart recomputes it); these fields are only a cache for this
+  /// handle and are invalidated by transcript-changing operations.
+  mut producer_state : Array[ProducerState]
+  mut producer_loaded : Bool
 }
 
 ///|
@@ -612,6 +695,8 @@ pub fn SegmentedLog::open_store_configured(
       },
       roll_bytes,
       index_every_records: DEFAULT_INDEX_EVERY_RECORDS,
+      producer_state: [],
+      producer_loaded: false,
     })
   }
   // the bases must be strictly increasing: a hole or a repeat means the
@@ -759,6 +844,8 @@ pub fn SegmentedLog::open_store_configured(
     recovery,
     roll_bytes,
     index_every_records: DEFAULT_INDEX_EVERY_RECORDS,
+    producer_state: [],
+    producer_loaded: false,
   })
 }
 
@@ -1091,6 +1178,259 @@ pub fn SegmentedLog::append(
     Err(e) => return Err(e)
   }
   Ok(base)
+}
+
+///|
+fn find_producer_state(
+  states : Array[ProducerState],
+  producer_id : Int64,
+) -> Int32? {
+  for i, state in states {
+    if state.producer_id == producer_id {
+      return Some(i)
+    }
+  }
+  None
+}
+
+///|
+/// Applies one recovered v2 batch to the in-memory producer state.
+/// Only the highest epoch's last `PRODUCER_DEDUP_WINDOW` batches are
+/// retained; lower-epoch frames are historical evidence and do not
+/// re-enter the window.
+fn record_producer_batch(
+  states : Array[ProducerState],
+  entry : ProducerBatchState,
+) -> Unit {
+  match find_producer_state(states, entry.producer_id) {
+    None =>
+      states.push(ProducerState::{
+        producer_id: entry.producer_id,
+        max_epoch: entry.producer_epoch,
+        batches: [entry],
+      })
+    Some(i) => {
+      let state = states[i]
+      if entry.producer_epoch > state.max_epoch {
+        state.max_epoch = entry.producer_epoch
+        state.batches.clear()
+        state.batches.push(entry)
+      } else if entry.producer_epoch == state.max_epoch {
+        state.batches.push(entry)
+        while state.batches.length() > PRODUCER_DEDUP_WINDOW {
+          let _ = state.batches.remove(0)
+        }
+      }
+      states[i] = state
+    }
+  }
+}
+
+///|
+/// Rebuilds the producer window from the surviving log frames. Called
+/// lazily on the first idempotent operation or after the log is
+/// truncated/replaced by replication; a v1-only workload never pays
+/// for this scan.
+fn SegmentedLog::ensure_producer_state(
+  self : SegmentedLog,
+) -> Result[Unit, ProducerError] {
+  if self.producer_loaded {
+    return Ok(())
+  }
+  let states : Array[ProducerState] = []
+  for seg in self.segments {
+    let bytes = match (seg.file.read)(0, seg.size) {
+      Ok(bytes) => bytes
+      Err(e) =>
+        return Err(
+          StorageFailure("producer state recovery could not read segment: \{e}"),
+        )
+    }
+    let reader = @codec.Reader::new(bytes)
+    while reader.remaining() > 0 {
+      let batch = match @protocol.decode_frame(reader) {
+        Ok(batch) => batch
+        Err(e) =>
+          return Err(
+            StorageFailure("producer state recovery met a corrupt frame: \{e}"),
+          )
+      }
+      if batch.version == 2 &&
+        batch.producer_id >= 0L &&
+        batch.producer_epoch >= 0 &&
+        batch.base_sequence >= 0 &&
+        batch.records.length() > 0 {
+        record_producer_batch(states, ProducerBatchState::{
+          producer_id: batch.producer_id,
+          producer_epoch: batch.producer_epoch,
+          base_sequence: batch.base_sequence,
+          base_offset: batch.base_offset,
+          count: batch.records.length(),
+        })
+      }
+    }
+  }
+  self.producer_state = states
+  self.producer_loaded = true
+  Ok(())
+}
+
+///|
+/// Appends one **v2 idempotent** batch, enforcing the per-partition
+/// producer epoch and sequence rules.
+///
+/// - An exact retry of a batch in the window (`base_sequence` and
+///   record count both match) returns the original base offset without
+///   writing anything.
+/// - A sequence at the expected next value appends; a sequence ahead
+///   is a gap; one behind is out of order; one older than the window
+///   is refused rather than re-appended.
+/// - A higher epoch starts a new sequence space at 0; a lower epoch is
+///   refused once the partition has observed the higher one.
+///
+/// The state is recovered from v2 frames on this log, so a restart or
+/// leader change sees the same window as long as the frames survive.
+/// Retention and compaction are guarded to keep that evidence (C1).
+pub fn SegmentedLog::append_idempotent(
+  self : SegmentedLog,
+  records : Array[@protocol.Record],
+  producer_id : Int64,
+  producer_epoch : Int32,
+  base_sequence : Int32,
+) -> Result[IdempotentAppend, ProducerError] {
+  if producer_id <= 0L {
+    return Err(
+      Invalid(
+        "producer_id must be positive; -1 is reserved for non-idempotent batches",
+      ),
+    )
+  }
+  if producer_epoch < 0 {
+    return Err(Invalid("producer_epoch must be a non-negative integer"))
+  }
+  if base_sequence < 0 {
+    return Err(Invalid("base_sequence must be a non-negative integer"))
+  }
+  if records.length() > @protocol.MAX_RECORDS_PER_BATCH {
+    return Err(
+      Invalid(
+        "idempotent batch has \{records.length()} records, over the \{@protocol.MAX_RECORDS_PER_BATCH}-record batch limit",
+      ),
+    )
+  }
+  let base = self.next_offset
+  if records.length() == 0 {
+    // An empty batch has no sequence footprint and no data to dedupe;
+    // it answers the same way a legacy empty append does.
+    return Ok(Appended(base))
+  }
+  match self.ensure_producer_state() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let state_index = find_producer_state(self.producer_state, producer_id)
+  match state_index {
+    None =>
+      if base_sequence != 0 {
+        return Err(Gap(producer_id, base_sequence, 0))
+      }
+    Some(i) => {
+      let state = self.producer_state[i]
+      if producer_epoch < state.max_epoch {
+        return Err(OldEpoch(producer_id, producer_epoch, state.max_epoch))
+      }
+      if producer_epoch > state.max_epoch {
+        if base_sequence != 0 {
+          return Err(Gap(producer_id, base_sequence, 0))
+        }
+      } else {
+        let last = state.batches[state.batches.length() - 1]
+        let expected = last.base_sequence + last.count
+        // Exact retries come first: an older batch in the window is a
+        // duplicate, not an out-of-order new batch.
+        for entry in state.batches {
+          if entry.base_sequence == base_sequence {
+            if entry.count == records.length() {
+              return Ok(Duplicate(entry.base_offset, entry.count))
+            }
+            return Err(
+              Invalid(
+                "producer \{producer_id} epoch \{producer_epoch} base_sequence \{base_sequence} was recorded with \{entry.count} records, not \{records.length()}",
+              ),
+            )
+          }
+        }
+        if base_sequence > expected {
+          return Err(Gap(producer_id, base_sequence, expected))
+        }
+        if base_sequence < expected {
+          return Err(OutOfOrder(producer_id, base_sequence, expected))
+        }
+      }
+    }
+  }
+  let frame = @protocol.encode_idempotent_frame(
+    base, records, producer_id, producer_epoch, base_sequence,
+  )
+  if frame.length() > @protocol.MAX_BATCH_BYTES {
+    return Err(
+      Invalid(
+        "idempotent batch frame is \{frame.length()} bytes, over the \{@protocol.MAX_BATCH_BYTES}-byte batch budget",
+      ),
+    )
+  }
+  match self.roll_if_full() {
+    Ok(_) => ()
+    Err(e) => return Err(StorageFailure("roll: \{e}"))
+  }
+  let seg = self.active()
+  self.maybe_anchor()
+  let new_size = match (seg.file.append)(frame) {
+    Ok(size) => size
+    Err(e) => {
+      // The append may have written a prefix. Do not trust the cached
+      // window until it is rebuilt from what is actually on disk.
+      self.producer_loaded = false
+      return Err(StorageFailure("append: \{e}"))
+    }
+  }
+  seg.size = new_size
+  self.next_offset = base + records.length().to_int64()
+  match (seg.file.flush)() {
+    Ok(_) => ()
+    Err(e) => {
+      self.producer_loaded = false
+      return Err(StorageFailure("flush: \{e}"))
+    }
+  }
+  let entry = ProducerBatchState::{
+    producer_id,
+    producer_epoch,
+    base_sequence,
+    base_offset: base,
+    count: records.length(),
+  }
+  match state_index {
+    None =>
+      self.producer_state.push(ProducerState::{
+        producer_id,
+        max_epoch: producer_epoch,
+        batches: [entry],
+      })
+    Some(i) => {
+      let state = self.producer_state[i]
+      if producer_epoch > state.max_epoch {
+        state.max_epoch = producer_epoch
+        state.batches.clear()
+      }
+      state.batches.push(entry)
+      while state.batches.length() > PRODUCER_DEDUP_WINDOW {
+        let _ = state.batches.remove(0)
+      }
+      self.producer_state[i] = state
+    }
+  }
+  Ok(Appended(base))
 }
 
 ///|
@@ -1452,6 +1792,9 @@ pub fn SegmentedLog::append_raw(
   bytes : Bytes,
   record_count : Int32,
 ) -> Result[Unit, LogError] {
+  // Replication may append v2 frames; the producer window must be
+  // recomputed from the new transcript before the next idempotent write.
+  self.producer_loaded = false
   if record_count <= 0 {
     return Ok(())
   }
@@ -1522,6 +1865,7 @@ pub fn SegmentedLog::skip_to(
   }
   let skipped = offset - self.next_offset
   self.next_offset = offset
+  self.producer_loaded = false
   Ok(skipped)
 }
 
@@ -1577,6 +1921,32 @@ pub(all) struct RetainReport {
 }
 
 ///|
+/// Whether a segment contains any v2 batch. C1 keeps v2 frames as the
+/// durable producer-state evidence: compaction must not rewrite them
+/// into v1 (that would erase producer/epoch/sequence), and retention
+/// must not remove a sealed segment that carries them.
+fn segment_has_v2(seg : LogSegment) -> Result[Bool, LogError] {
+  if seg.size <= 0 {
+    return Ok(false)
+  }
+  let bytes = match (seg.file.read)(0, seg.size) {
+    Ok(bytes) => bytes
+    Err(e) => return Err(e)
+  }
+  let reader = @codec.Reader::new(bytes)
+  while reader.remaining() > 0 {
+    let batch = match @protocol.decode_frame(reader) {
+      Ok(batch) => batch
+      Err(_) => return Err(CorruptFrame)
+    }
+    if batch.version == 2 {
+      return Ok(true)
+    }
+  }
+  Ok(false)
+}
+
+///|
 /// Applies retention: whole segments whose **end offset is at or below
 /// `floor`** may be dropped, oldest first, until the byte bound is met
 /// and/or the age bound excludes them. `floor` is the caller's
@@ -1610,6 +1980,35 @@ pub fn SegmentedLog::apply_retention(
   let mut total = 0
   for seg in self.segments {
     total += seg.size
+  }
+  // Fail before deleting anything if a segment the policy wants to
+  // drop carries idempotent producer state: losing it would turn an
+  // old retry into a new append after a restart.
+  let mut projected_removed_bytes = 0
+  for i = 0; i + 1 < self.segments.length(); i = i + 1 {
+    let seg = self.segments[i]
+    let end = self.segments[i + 1].base
+    if end > floor {
+      break
+    }
+    let over_bytes = policy.max_bytes > 0 &&
+      total - projected_removed_bytes > policy.max_bytes
+    let too_old = policy.max_age_ms > 0 &&
+      now_ms - seg.created_ms >= policy.max_age_ms
+    if !over_bytes && !too_old {
+      break
+    }
+    match segment_has_v2(seg) {
+      Ok(false) => ()
+      Ok(true) =>
+        return Err(
+          Storage(
+            "retention refused: segment \{seg.base} contains idempotent producer state; C1 keeps v2 frames until producer state has a durable snapshot",
+          ),
+        )
+      Err(e) => return Err(e)
+    }
+    projected_removed_bytes += seg.size
   }
   let removed : Array[SegmentSummary] = []
   let mut removed_bytes = 0
@@ -1797,6 +2196,15 @@ pub fn SegmentedLog::apply_compaction(
     let end = self.segments[i + 1].base
     if end > floor {
       break
+    }
+    // C1: a v2 frame carries producer identity/sequence, so a
+    // compaction rewrite cannot preserve it record-by-record. Leave
+    // such a segment untouched; its superseded records cost space
+    // until producer state gets a durable snapshot.
+    match segment_has_v2(seg) {
+      Ok(true) => continue
+      Ok(false) => ()
+      Err(e) => return Err(e)
     }
     let bytes = match (seg.file.read)(0, seg.size) {
       Ok(bytes) => bytes
@@ -2167,6 +2575,7 @@ fn SegmentedLog::drop_segments_after_checked(
       self.segments.push(s)
     }
   }
+  self.producer_loaded = false
   Ok(TruncateReport::{
     dropped_records,
     dropped_bytes: in_segment_bytes + removed_bytes,

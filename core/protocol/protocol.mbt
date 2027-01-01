@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// core/protocol: moonflux wire protocol v1 — Record and RecordBatch
+// core/protocol: moonflux wire protocol — Record and RecordBatch
 // framing. Pure computation only (kernel red lines, AGENTS §5).
 //
 // Frame layout v1 (all integers big-endian):
@@ -22,6 +22,26 @@
 //
 // Segment files are concatenations of frames: a log file IS a valid
 // protocol byte stream. Limits below are checked before allocation.
+//
+// Frame layout v2 (C1 idempotent production) is explicit, not an
+// additive tail on v1:
+//   0   3  magic "MFB"
+//   3   1  version = 0x02
+//   4   4  batch_length: bytes after this field
+//   8   8  base_offset: i64, -1 = unassigned; EXCLUDED from CRC
+//  16   4  crc32: over bytes 20..end
+//  20   4  record_count: u32
+//  24   4  records_len: u32
+//  28   8  producer_id: i64
+//  36   4  producer_epoch: i32
+//  40   4  base_sequence: i32
+//  44   1  txn_flags: u8 (C2 reserves bit 0; C1 only accepts 0)
+//  45   …  txn_id: uleb128 length + bytes (C1 only accepts empty)
+//  …    N  records blob (same record format as v1)
+//
+// A v1 decoder sees version 2 and returns UnsupportedVersion(2); a v2
+// decoder still reads v1 and maps it to a non-idempotent batch. Old
+// nodes never mistake a v2 batch for an ordinary one.
 
 ///|
 /// Upper bound for one batch frame, including all headers (16 MiB).
@@ -150,6 +170,17 @@ pub fn valid_traceparent(text : String) -> Bool {
 pub(all) struct DecodedBatch {
   base_offset : Int64
   records : Array[Record]
+  /// 1 for a legacy batch, 2 for a C1 idempotent/transaction-capable batch.
+  version : Int32
+  /// -1 for a v1 batch (or a v2 batch that is not idempotent).
+  producer_id : Int64
+  producer_epoch : Int32
+  /// -1 for a non-idempotent batch.
+  base_sequence : Int32
+  /// Reserved for C2. C1 only writes and accepts 0.
+  txn_flags : Int32
+  /// Reserved for C2. C1 only writes and accepts empty.
+  txn_id : Bytes
 }
 
 ///|
@@ -226,6 +257,45 @@ pub fn encode_frame(base_offset : Int64, records : Array[Record]) -> Bytes {
 }
 
 ///|
+/// Encodes a **v2** idempotent batch. `txn_flags` and `txn_id` are
+/// reserved for C2; C1 only produces non-transactional batches
+/// (`txn_flags = 0`, empty `txn_id`), so those fields are fixed here.
+/// The producer id/epoch/sequence are explicit on the wire; the broker
+/// assigns `base_offset` later, exactly as for v1.
+pub fn encode_idempotent_frame(
+  base_offset : Int64,
+  records : Array[Record],
+  producer_id : Int64,
+  producer_epoch : Int32,
+  base_sequence : Int32,
+) -> Bytes {
+  let blob = @buffer.Buffer::Buffer()
+  for r in records {
+    encode_record_into(r, blob)
+  }
+  let crc_input = @buffer.Buffer::Buffer()
+  crc_input.write_uint_be(records.length().reinterpret_as_uint())
+  crc_input.write_uint_be(blob.length().reinterpret_as_uint())
+  crc_input.write_int64_be(producer_id)
+  crc_input.write_uint_be(producer_epoch.reinterpret_as_uint())
+  crc_input.write_uint_be(base_sequence.reinterpret_as_uint())
+  crc_input.write_byte(b'\x00')
+  crc_input.write_leb128(0)
+  crc_input.write_bytes(blob.to_bytes()[0:blob.length()])
+  let crc = @codec.crc32(crc_input.to_bytes())
+  let out = @buffer.Buffer::Buffer()
+  out.write_bytes(b"MFB"[0:3])
+  out.write_byte(b'\x02')
+  // 8 (base_offset) + 4 (crc) + fixed v2 body (25 bytes) + empty txn_id
+  let batch_length = 38 + blob.length()
+  out.write_uint_be(batch_length.reinterpret_as_uint())
+  out.write_int64_be(base_offset)
+  out.write_uint_be(crc)
+  out.write_bytes(crc_input.to_bytes()[0:crc_input.length()])
+  out.to_bytes()
+}
+
+///|
 /// The bytes one frame costs regardless of its records: magic +
 /// version (4) + batch_length (4) + the fixed body before the blob
 /// (base offset 8 + crc 4 + count 4 + blob length 4). Public because
@@ -233,6 +303,14 @@ pub fn encode_frame(base_offset : Int64, records : Array[Record]) -> Bytes {
 /// producer sizing a chunk) has to include it, and a second copy of
 /// "28" is a second answer waiting to disagree.
 pub const FRAME_OVERHEAD_BYTES : Int32 = 28
+
+///|
+/// Fixed v2 frame bytes before the records blob with an empty txn_id:
+/// magic/version + batch_length + base_offset + crc + count +
+/// records_len + producer_id + producer_epoch + base_sequence +
+/// txn_flags + txn_id length. A producer budgeting an idempotent frame
+/// must use this, not the v1 constant.
+pub const IDEMPOTENT_FRAME_OVERHEAD_BYTES : Int32 = 46
 
 ///|
 /// The identity of the first frame in `frame`: (base offset, record count,
@@ -468,6 +546,26 @@ fn decode_record(reader : @codec.Reader) -> Result[Record, ProtocolError] {
 pub fn decode_frame(
   reader : @codec.Reader,
 ) -> Result[DecodedBatch, ProtocolError] {
+  decode_frame_impl(reader, true)
+}
+
+///|
+/// The v1-only decoder, kept as the explicit mixed-version probe: a
+/// frame with `version = 2` must be refused with `UnsupportedVersion(2)`
+/// before any v2 field is interpreted. New nodes call `decode_frame`;
+/// this exists so the gate can assert what an old node does instead of
+/// only asserting what the new one accepts.
+pub fn decode_frame_legacy(
+  reader : @codec.Reader,
+) -> Result[DecodedBatch, ProtocolError] {
+  decode_frame_impl(reader, false)
+}
+
+///|
+fn decode_frame_impl(
+  reader : @codec.Reader,
+  allow_v2 : Bool,
+) -> Result[DecodedBatch, ProtocolError] {
   if reader.remaining() < 28 {
     return Err(Incomplete)
   }
@@ -479,14 +577,14 @@ pub fn decode_frame(
     return Err(BadMagic)
   }
   let version = head[3].to_int()
-  if version != 1 {
+  if version != 1 && !(allow_v2 && version == 2) {
     return Err(UnsupportedVersion(version))
   }
   let batch_length = match reader.read_u32_be() {
     Ok(len) => len.reinterpret_as_int()
     Err(_) => return Err(Incomplete)
   }
-  if batch_length < 20 {
+  if batch_length < 20 || (version == 2 && batch_length < 38) {
     return Err(MalformedLength)
   }
   if batch_length > MAX_BATCH_BYTES {
@@ -514,6 +612,33 @@ pub fn decode_frame(
     Ok(len) => len.reinterpret_as_int()
     Err(_) => return Err(Incomplete)
   }
+  let mut producer_id : Int64 = -1L
+  let mut producer_epoch = 0
+  let mut base_sequence = -1
+  let mut txn_flags = 0
+  let mut txn_id : Bytes = b""
+  if version == 2 {
+    producer_id = match br.read_i64_be() {
+      Ok(value) => value
+      Err(_) => return Err(Incomplete)
+    }
+    producer_epoch = match br.read_u32_be() {
+      Ok(value) => value.reinterpret_as_int()
+      Err(_) => return Err(Incomplete)
+    }
+    base_sequence = match br.read_u32_be() {
+      Ok(value) => value.reinterpret_as_int()
+      Err(_) => return Err(Incomplete)
+    }
+    txn_flags = match br.read_byte() {
+      Ok(value) => value.to_int()
+      Err(_) => return Err(Incomplete)
+    }
+    txn_id = match read_len_bytes(br) {
+      Ok(value) => value
+      Err(e) => return Err(e)
+    }
+  }
   if records_len != br.remaining() {
     return Err(MalformedLength)
   }
@@ -536,7 +661,16 @@ pub fn decode_frame(
   if br.remaining() != 0 {
     return Err(MalformedLength)
   }
-  Ok(DecodedBatch::{ base_offset, records, })
+  Ok(DecodedBatch::{
+    base_offset,
+    records,
+    version,
+    producer_id,
+    producer_epoch,
+    base_sequence,
+    txn_flags,
+    txn_id,
+  })
 }
 
 ///|

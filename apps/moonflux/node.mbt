@@ -4921,7 +4921,10 @@ fn dispatch_data_frame(
         Ok(_) => ()
         Err(reply) => return reply
       }
-      let reply = dispatch_produce(frame.payload, data_dir, identity)
+      // Cluster C1 (SC-issued producer ids and v2 produce) is a later
+      // slice; a data node refuses v2 by name instead of appending it
+      // without producer-state validation.
+      let reply = dispatch_produce(frame.payload, data_dir, identity, false)
       // the append just moved this node's log end; the ledger is what
       // the watermark arithmetic reads
       match hosts.get(topic, 0) {
@@ -5016,6 +5019,7 @@ fn dispatch_data_frame(
         frame.payload,
         data_dir,
         identity,
+        false,
       )
       match hosts.get(ref.topic, ref.partition) {
         Some(fresh) => fresh.sync_leader_leo()

@@ -84,6 +84,8 @@ pub const CMD_HEARTBEAT : Int32 = 8
 
 pub const CMD_HELLO : Int32 = 1
 
+pub const CMD_INIT_PRODUCER : Int32 = 53
+
 pub const CMD_LEADER : Int32 = 10
 
 pub const CMD_MOVE_LEADER : Int32 = 51
@@ -162,6 +164,8 @@ pub const ERR_WRONG_ROLE : Int32 = 7
 
 pub const FETCH_WINDOW_BYTES : Int32 = 16777216
 
+pub const HELLO_CAP_IDEMPOTENT_PRODUCER : Int32 = 1
+
 pub const LEADER_MOVE_CANCEL : Int32 = 2
 
 pub const LEADER_MOVE_START : Int32 = 0
@@ -232,6 +236,10 @@ pub fn decode_header(Bytes) -> Result[(Int32, Int32, Int32), String]
 
 pub fn decode_hello(Bytes) -> Result[(Int32, Int32), String]
 
+pub fn decode_hello_caps(Bytes) -> Result[(Int32, Int32, Int32), String]
+
+pub fn decode_init_producer(Bytes) -> Result[Int64, String]
+
 pub fn decode_leader_move_status(Bytes) -> Result[LeaderMoveStatus, String]
 
 pub fn decode_move_leader_request(Bytes) -> Result[MoveLeaderRequest, String]
@@ -261,6 +269,8 @@ pub fn decode_partition_view(Bytes) -> Result[PartitionView, String]
 pub fn decode_partitioned_fetch(Bytes) -> Result[(String, Int32, Int64, Int32), String]
 
 pub fn decode_partitioned_produce(Bytes) -> Result[(String, Int32, Bytes), String]
+
+pub fn decode_producer_identity(Bytes) -> Result[(Int64, Int32), String]
 
 pub fn decode_rebalance_request(Bytes) -> Result[RebalanceRequest, String]
 
@@ -342,6 +352,10 @@ pub fn encode_group_view(GroupView) -> Bytes
 
 pub fn encode_hello(Int32, Int32) -> Bytes
 
+pub fn encode_hello_caps(Int32, Int32, Int32) -> Bytes
+
+pub fn encode_init_producer(Int64) -> Bytes
+
 pub fn encode_leader_move_status(LeaderMoveStatus) -> Bytes
 
 pub fn encode_move_leader_request(MoveLeaderRequest) -> Bytes
@@ -369,6 +383,8 @@ pub fn encode_partition_view(PartitionView) -> Bytes
 pub fn encode_partitioned_fetch(String, Int32, Int64, Int32) -> Bytes
 
 pub fn encode_partitioned_produce(String, Int32, Bytes) -> Bytes
+
+pub fn encode_producer_identity(Int64, Int32) -> Bytes
 
 pub fn encode_rebalance_request(RebalanceRequest) -> Bytes
 
@@ -641,13 +657,23 @@ pub struct Producer {
   conn : Conn
   mut next_rid : Int32
   session : (Int32, Int32)
+  caps : Int32
+  mut producer_id : Int64
+  mut producer_epoch : Int32
+  mut next_sequence : Int32
 }
+pub fn Producer::attach_idempotent(Self, Int64, Int32, Int32) -> Result[Unit, ClientError]
 pub fn Producer::close(Self) -> Unit
 pub fn Producer::from_conn(Conn) -> Result[Self, ClientError]
 pub fn Producer::from_conn_with(Conn, String?) -> Result[Self, ClientError]
+pub fn Producer::init_idempotent(Self) -> Result[(Int64, Int32), ClientError]
+pub fn Producer::producer_identity(Self) -> (Int64, Int32, Int32)?
 pub fn Producer::send(Self, String, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
+pub fn Producer::send_idempotent_batch(Self, String, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
+pub fn Producer::send_idempotent_batch_partition(Self, String, Int32, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
 pub fn Producer::send_partition(Self, String, Int32, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
 pub fn Producer::session_version(Self) -> (Int32, Int32)
+pub fn Producer::supports_idempotent(Self) -> Bool
 
 #derive(Eq, Show, @debug.Debug)
 pub(all) struct RebalanceRequest {

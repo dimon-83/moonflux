@@ -489,6 +489,7 @@ pub fn preregister_server_counters(metrics : Metrics) -> Unit {
       @client.CMD_FETCH_COMMITTED,
       @client.CMD_PRODUCE_PARTITION,
       @client.CMD_FETCH_PARTITION,
+      @client.CMD_INIT_PRODUCER,
       @client.CMD_AUTH,
     ] {
     metrics.inc_by(command_counter(cmd), 0L)

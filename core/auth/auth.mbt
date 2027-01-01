@@ -126,6 +126,9 @@ pub fn permit(role : Role, cmd : Int32) -> Bool {
       is_data_read(cmd) ||
       cmd == @client.CMD_PRODUCE ||
       cmd == @client.CMD_PRODUCE_PARTITION ||
+      // A producer identity is a write-capability resource: read-only
+      // credentials must not allocate epochs.
+      cmd == @client.CMD_INIT_PRODUCER ||
       cmd == @client.CMD_COMPACT ||
       is_group_member_command(cmd)
     ReadOnly => is_data_read(cmd)

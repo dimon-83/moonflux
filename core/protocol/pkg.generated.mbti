@@ -9,6 +9,8 @@ import {
 // Values
 pub const FRAME_OVERHEAD_BYTES : Int32 = 28
 
+pub const IDEMPOTENT_FRAME_OVERHEAD_BYTES : Int32 = 46
+
 pub const MAX_BATCH_BYTES : Int32 = 16777216
 
 pub const MAX_HEADERS_PER_RECORD : Int32 = 1024
@@ -23,9 +25,13 @@ pub fn batch_wire_size(Array[Record]) -> Int32
 
 pub fn decode_frame(@codec.Reader) -> Result[DecodedBatch, ProtocolError]
 
+pub fn decode_frame_legacy(@codec.Reader) -> Result[DecodedBatch, ProtocolError]
+
 pub fn decode_frame_strict(Bytes) -> Result[DecodedBatch, ProtocolError]
 
 pub fn encode_frame(Int64, Array[Record]) -> Bytes
+
+pub fn encode_idempotent_frame(Int64, Array[Record], Int64, Int32, Int32) -> Bytes
 
 pub fn frame_identity(Bytes) -> Result[(Int64, Int64, UInt32), String]
 
@@ -59,6 +65,12 @@ pub impl Show for ProtocolError
 pub(all) struct DecodedBatch {
   base_offset : Int64
   records : Array[Record]
+  version : Int32
+  producer_id : Int64
+  producer_epoch : Int32
+  base_sequence : Int32
+  txn_flags : Int32
+  txn_id : Bytes
 }
 
 #derive(Eq, Show, @debug.Debug)

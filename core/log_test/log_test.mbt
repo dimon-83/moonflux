@@ -1236,3 +1236,136 @@ test "a compacted segment survives truncation and reopens with the end it had" {
   assert_eq(offsets_of(after), [1L])
   assert_eq(after[0].record.value, encode_ascii("z1"))
 }
+
+///|
+test "idempotent append dedupes the window, rejects gaps and recovers from the log" {
+  let mem = @log.MemorySegment::new()
+  let log = match @log.SegmentedLog::open(mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("open: \{e}")
+  }
+  let two = [rec("a"), rec("b")]
+  assert_eq(log.append_idempotent(two, 7L, 0, 0), Ok(Appended(0L)))
+  // an exact retry returns the original offset and writes nothing
+  assert_eq(log.append_idempotent(two, 7L, 0, 0), Ok(Duplicate(0L, 2)))
+  assert_eq(log.high_watermark(), 2L)
+  // the same sequence with a different record count is a conflict
+  match log.append_idempotent([rec("a")], 7L, 0, 0) {
+    Err(Invalid(msg)) =>
+      assert_true(msg.contains("was recorded with 2 records"))
+    other => abort("expected Invalid, got \{other}")
+  }
+  // a gap is refused and names the expected sequence
+  match log.append_idempotent([rec("c")], 7L, 0, 5) {
+    Err(Gap(producer, sent, expected)) => {
+      assert_eq(producer, 7L)
+      assert_eq(sent, 5)
+      assert_eq(expected, 2)
+    }
+    other => abort("expected Gap, got \{other}")
+  }
+  // advance with one-record batches to move the window past sequence 0
+  for seq in [2, 3, 4, 5] {
+    match log.append_idempotent([rec("s\{seq}")], 7L, 0, seq) {
+      Ok(Appended(_)) => ()
+      other => abort("append seq \{seq}: \{other}")
+    }
+  }
+  // sequence 0 is still inside the five-batch window: a retry is a duplicate
+  assert_eq(log.append_idempotent(two, 7L, 0, 0), Ok(Duplicate(0L, 2)))
+  // adding a sixth batch drops sequence 0; a retry is now out of order
+  match log.append_idempotent([rec("s6")], 7L, 0, 6) {
+    Ok(Appended(_)) => ()
+    other => abort("append seq 6: \{other}")
+  }
+  match log.append_idempotent(two, 7L, 0, 0) {
+    Err(OutOfOrder(producer, sent, expected)) => {
+      assert_eq(producer, 7L)
+      assert_eq(sent, 0)
+      assert_eq(expected, 7)
+    }
+    other => abort("expected OutOfOrder, got \{other}")
+  }
+  // a higher epoch starts a fresh sequence space at 0 and fences the old one
+  let epoch_one_base = log.high_watermark()
+  assert_eq(
+    log.append_idempotent([rec("epoch1")], 7L, 1, 0),
+    Ok(Appended(epoch_one_base)),
+  )
+  match log.append_idempotent([rec("old")], 7L, 0, 7) {
+    Err(OldEpoch(producer, sent, current)) => {
+      assert_eq(producer, 7L)
+      assert_eq(sent, 0)
+      assert_eq(current, 1)
+    }
+    other => abort("expected OldEpoch, got \{other}")
+  }
+  // a new epoch must start at sequence 0, not continue the old space
+  match log.append_idempotent([rec("bad")], 7L, 2, 9) {
+    Err(Gap(_, sent, expected)) => {
+      assert_eq(sent, 9)
+      assert_eq(expected, 0)
+    }
+    other => abort("expected Gap for a new epoch, got \{other}")
+  }
+  // restart: the window is rebuilt from the v2 frames on disk
+  let reopened = match @log.SegmentedLog::open(mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("reopen: \{e}")
+  }
+  assert_eq(reopened.high_watermark(), log.high_watermark())
+  assert_eq(
+    reopened.append_idempotent([rec("epoch1")], 7L, 1, 0),
+    Ok(Duplicate(epoch_one_base, 1)),
+  )
+  match reopened.append_idempotent([rec("old")], 7L, 0, 0) {
+    Err(OldEpoch(_, 0, 1)) => ()
+    other => abort("expected OldEpoch after reopen, got \{other}")
+  }
+  // a producer id is required for idempotent batches
+  match reopened.append_idempotent([rec("x")], -1L, 0, 0) {
+    Err(Invalid(_)) => ()
+    other => abort("expected Invalid for producer_id -1, got \{other}")
+  }
+}
+
+///|
+test "retention refuses to drop a segment carrying idempotent state" {
+  let store = @log.MemorySegmentStore::new()
+  let log = match
+    @log.SegmentedLog::open_store_configured(store.store(), 40, 64) {
+    Ok(l) => l
+    Err(e) => abort("open: \{e}")
+  }
+  let _ = log.append_idempotent([rec("idem")], 1L, 0, 0) // seg 0, sealed by the next append
+  let _ = log.append([rec("later")]) // seg 1, active
+  assert_true(store.bases().length() >= 2)
+  match
+    log.apply_retention(log.high_watermark(), 0L, @log.RetentionPolicy::{
+      max_bytes: 1,
+      max_age_ms: 0L,
+    }) {
+    Err(Storage(msg)) => assert_true(msg.contains("retention refused"))
+    other => abort("expected a named retention refusal, got \{other}")
+  }
+  assert_eq(store.bases()[0], 0L)
+}
+
+///|
+test "compaction skips a segment carrying idempotent state" {
+  let store = @log.MemorySegmentStore::new()
+  let log = match
+    @log.SegmentedLog::open_store_configured(store.store(), 40, 64) {
+    Ok(l) => l
+    Err(e) => abort("open: \{e}")
+  }
+  let _ = log.append_idempotent([keyed("a", "a1"), keyed("b", "b1")], 1L, 0, 0) // seg 0
+  let _ = log.append([keyed("a", "a2"), keyed("b", "b2")]) // seg 1, active
+  assert_true(store.bases().length() >= 2)
+  let before = store.contents(0L)
+  let report = compact_now(log, log.high_watermark(), 100L)
+  assert_eq(report.rewritten.length(), 0)
+  assert_eq(store.contents(0L), before)
+  // every record is still readable; nothing was silently dropped
+  assert_eq(offsets_of(read_all(log, 0L)), [0L, 1L, 2L, 3L])
+}

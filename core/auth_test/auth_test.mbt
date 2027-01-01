@@ -78,6 +78,8 @@ test "the permission table is closed: unlisted commands fail closed" {
   let writes = [
     @client.CMD_PRODUCE,
     @client.CMD_PRODUCE_PARTITION,
+    // allocating/advancing producer epochs is a write capability
+    @client.CMD_INIT_PRODUCER,
     // compaction deletes records: it is a write, not a read, and a
     // read-only identity must not be able to shrink a log
     @client.CMD_COMPACT,

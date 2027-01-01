@@ -354,7 +354,8 @@ fn dispatch_session_frame(
   }
   match frame.cmd {
     @client.CMD_HELLO => {
-      let (major, minor) = match @client.decode_hello(frame.payload) {
+      let (major, minor, _caps) = match
+        @client.decode_hello_caps(frame.payload) {
         Ok(parts) => parts
         Err(e) => return err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
       }
@@ -369,7 +370,11 @@ fn dispatch_session_frame(
       @client.Frame::{
         cmd: @client.CMD_WELCOME,
         rid: frame.rid,
-        payload: @client.encode_hello(1, 0),
+        payload: @client.encode_hello_caps(
+          1,
+          0,
+          @client.HELLO_CAP_IDEMPOTENT_PRODUCER,
+        ),
       }
     }
     @client.CMD_RUN_REPORT =>
@@ -409,7 +414,12 @@ fn dispatch_session_frame(
       reply_frame(frame.rid, @client.CMD_OK, @client.encode_runs(visible))
     }
     @client.CMD_PRODUCE => {
-      let (code, payload) = dispatch_produce(frame.payload, data_dir, identity)
+      let (code, payload) = dispatch_produce(
+        frame.payload,
+        data_dir,
+        identity,
+        true,
+      )
       reply_frame(frame.rid, code, payload)
     }
     @client.CMD_FETCH => {
@@ -427,9 +437,28 @@ fn dispatch_session_frame(
         frame.payload,
         data_dir,
         identity,
+        true,
       )
       reply_frame(frame.rid, code, payload)
     }
+    @client.CMD_INIT_PRODUCER =>
+      match @client.decode_init_producer(frame.payload) {
+        Err(e) => err_frame(frame.rid, @client.ERR_BAD_PAYLOAD, e)
+        Ok(requested_id) =>
+          match
+            allocate_producer_identity(data_dir, requested_id, fn() { Ok(()) }) {
+            Err(e) => err_frame(frame.rid, @client.ERR_STORAGE, e)
+            Ok(allocation) =>
+              reply_frame(
+                frame.rid,
+                @client.CMD_OK,
+                @client.encode_producer_identity(
+                  allocation.producer_id,
+                  allocation.producer_epoch,
+                ),
+              )
+          }
+      }
     @client.CMD_FETCH_PARTITION => {
       rules.sync(data_dir)
       let (code, payload) = dispatch_fetch_partition(
@@ -889,6 +918,7 @@ fn dispatch_produce(
   payload : Bytes,
   data_dir : String,
   identity : @auth.Identity?,
+  allow_idempotent : Bool,
 ) -> (Int32, Bytes) {
   let reader = @codec.Reader::new(payload)
   let topic = match read_topic_name(reader) {
@@ -905,21 +935,22 @@ fn dispatch_produce(
     Ok(frame) => frame
     Err(_) => return err_reply(@client.ERR_BAD_PAYLOAD, "bad produce payload")
   }
-  let records = match @protocol.decode_frame_strict(frame) {
-    Ok(batch) => batch.records
+  let batch = match @protocol.decode_frame_strict(frame) {
+    Ok(batch) => batch
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, batch_refusal(e))
   }
   let log = match open_topic_log(data_dir, topic) {
     Ok(log) => log
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, e)
   }
-  let base = match log.append(records) {
-    Ok(base) => base
-    Err(e) => return err_reply(@client.ERR_STORAGE, "append: \{e}")
+  let (base, count) = match
+    append_produced_batch(log, data_dir, batch, allow_idempotent) {
+    Ok(result) => result
+    Err((code, message)) => return err_reply(code, message)
   }
   let out = Buffer::Buffer()
   out.write_int64_be(base)
-  out.write_uint_be(records.length().reinterpret_as_uint())
+  out.write_uint_be(count.reinterpret_as_uint())
   reply(@client.CMD_OK, out.to_bytes())
 }
 
@@ -939,12 +970,117 @@ fn batch_refusal(error : @protocol.ProtocolError) -> String {
 }
 
 ///|
+/// Maps a named C1 producer-state refusal onto the stable wire codes.
+fn producer_refusal(error : @log.ProducerError) -> (Int32, String) {
+  match error {
+    StorageFailure(msg) => (@client.ERR_STORAGE, "idempotent append: \{msg}")
+    Invalid(msg) =>
+      (@client.ERR_BAD_PAYLOAD, "idempotent produce rejected: \{msg}")
+    OldEpoch(producer, sent, current) =>
+      (
+        @client.ERR_SEQUENCE,
+        "producer \{producer} epoch \{sent} is fenced: this partition has already observed epoch \{current}",
+      )
+    OutOfOrder(producer, sent, expected) =>
+      (
+        @client.ERR_SEQUENCE,
+        "producer \{producer} base_sequence \{sent} is behind the expected next sequence \{expected} and outside the dedup window; it was not re-appended",
+      )
+    Gap(producer, sent, expected) =>
+      (
+        @client.ERR_SEQUENCE,
+        "producer \{producer} base_sequence \{sent} skips ahead of the expected next sequence \{expected}; it was not appended",
+      )
+  }
+}
+
+///|
+/// Appends one decoded batch. A v1 batch keeps the original at-least-once
+/// path. A v2 batch is accepted only where C1 idempotent production is
+/// enabled, only with the C1 field set (no transaction bits yet), and
+/// goes through the partition log's producer state machine.
+fn append_produced_batch(
+  log : @log.SegmentedLog,
+  data_dir : String,
+  batch : @protocol.DecodedBatch,
+  allow_idempotent : Bool,
+) -> Result[(Int64, Int32), (Int32, String)] {
+  if batch.version == 1 {
+    return match log.append(batch.records) {
+      Ok(base) => Ok((base, batch.records.length()))
+      Err(e) => Err((@client.ERR_STORAGE, "append: \{e}"))
+    }
+  }
+  if !allow_idempotent {
+    return Err(
+      (
+        @client.ERR_BAD_PAYLOAD,
+        "MFB v2 idempotent produce is not enabled on this host yet; it is currently served only by standalone `serve`",
+      ),
+    )
+  }
+  if batch.txn_flags != 0 || batch.txn_id.length() != 0 {
+    return Err(
+      (
+        @client.ERR_BAD_PAYLOAD,
+        "MFB v2 transactional attributes are reserved for C2 and are not accepted (txn_flags=\{batch.txn_flags}, txn_id_len=\{batch.txn_id.length()})",
+      ),
+    )
+  }
+  // Standalone serve is also the C1 coordinator: reject an epoch the
+  // coordinator has superseded *before* accepting any batch under it.
+  // Without this, an old producer could write until the new epoch's
+  // first batch reached the partition log.
+  if batch.producer_id > 0L {
+    match current_producer_epoch(data_dir, batch.producer_id) {
+      Ok(Some(current)) =>
+        if batch.producer_epoch < current {
+          return Err(
+            (
+              @client.ERR_SEQUENCE,
+              "producer \{batch.producer_id} epoch \{batch.producer_epoch} is fenced by the coordinator's current epoch \{current}",
+            ),
+          )
+        } else if batch.producer_epoch > current {
+          return Err(
+            (
+              @client.ERR_SEQUENCE,
+              "producer \{batch.producer_id} epoch \{batch.producer_epoch} was never issued by the coordinator (current epoch \{current})",
+            ),
+          )
+        }
+      Ok(None) =>
+        return Err(
+          (
+            @client.ERR_BAD_PAYLOAD,
+            "unknown producer_id \{batch.producer_id}; call InitProducerId before sending v2 batches",
+          ),
+        )
+      Err(e) => return Err((@client.ERR_STORAGE, "producer registry: \{e}"))
+    }
+  }
+  match
+    log.append_idempotent(
+      batch.records,
+      batch.producer_id,
+      batch.producer_epoch,
+      batch.base_sequence,
+    ) {
+    Ok(@log.IdempotentAppend::Appended(base)) =>
+      Ok((base, batch.records.length()))
+    Ok(@log.IdempotentAppend::Duplicate(base, count)) => Ok((base, count))
+    Err(e) => Err(producer_refusal(e))
+  }
+}
+
+///|
 /// A partitioned produce: the same append, at an explicit partition.
 /// The reply shape is identical to the unpartitioned one (base + count).
 fn dispatch_produce_partition(
   payload : Bytes,
   data_dir : String,
   identity : @auth.Identity?,
+  allow_idempotent : Bool,
 ) -> (Int32, Bytes) {
   let (topic, partition, frame) = match
     @client.decode_partitioned_produce(payload) {
@@ -962,21 +1098,22 @@ fn dispatch_produce_partition(
     Ok(_) => ()
     Err((code, message)) => return err_reply(code, message)
   }
-  let records = match @protocol.decode_frame_strict(frame) {
-    Ok(batch) => batch.records
+  let batch = match @protocol.decode_frame_strict(frame) {
+    Ok(batch) => batch
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, batch_refusal(e))
   }
   let log = match open_partition_log(data_dir, topic, partition) {
     Ok(log) => log
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, e)
   }
-  let base = match log.append(records) {
-    Ok(base) => base
-    Err(e) => return err_reply(@client.ERR_STORAGE, "append: \{e}")
+  let (base, count) = match
+    append_produced_batch(log, data_dir, batch, allow_idempotent) {
+    Ok(result) => result
+    Err((code, message)) => return err_reply(code, message)
   }
   let out = Buffer::Buffer()
   out.write_int64_be(base)
-  out.write_uint_be(records.length().reinterpret_as_uint())
+  out.write_uint_be(count.reinterpret_as_uint())
   reply(@client.CMD_OK, out.to_bytes())
 }
 

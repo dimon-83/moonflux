@@ -8,6 +8,15 @@ pub struct Producer {
   conn : Conn
   mut next_rid : Int32
   session : (Int32, Int32)
+  /// Capabilities advertised in WELCOME. A capability is only usable
+  /// when both sides advertised it; an old server's WELCOME has no tail
+  /// and therefore yields 0.
+  caps : Int32
+  /// C1 producer identity. `producer_id < 0` means the session is a
+  /// plain at-least-once producer and every send stays on v1.
+  mut producer_id : Int64
+  mut producer_epoch : Int32
+  mut next_sequence : Int32
 }
 
 ///|
@@ -52,12 +61,28 @@ pub fn handshake_with(
   conn : Conn,
   token : String?,
 ) -> Result[(Int32, Int32), ClientError] {
-  let session = match handshake(conn) {
-    Ok(session) => session
+  match handshake_caps_with(conn, token) {
+    Ok((major, minor, _caps)) => Ok((major, minor))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// The capability-aware handshake used by `Producer`. Sends the
+/// idempotent-producer capability request and returns what the server
+/// advertised. The default client API never sends v2 data unless the
+/// caller explicitly initialized idempotent production and the server
+/// advertised the capability.
+fn handshake_caps_with(
+  conn : Conn,
+  token : String?,
+) -> Result[(Int32, Int32, Int32), ClientError] {
+  let (major, minor, caps) = match hello_exchange(conn) {
+    Ok(parts) => parts
     Err(e) => return Err(e)
   }
   match token {
-    None => Ok(session)
+    None => Ok((major, minor, caps))
     Some(token) => {
       match
         conn.send_frame(Frame::{
@@ -74,7 +99,7 @@ pub fn handshake_with(
         Err(e) => return Err(Transport(e))
       }
       match reply.cmd {
-        CMD_OK => Ok(session)
+        CMD_OK => Ok((major, minor, caps))
         CMD_ERR => {
           let (code, message) = decode_error(reply.payload)
           Err(Server(code, message))
@@ -86,13 +111,16 @@ pub fn handshake_with(
 }
 
 ///|
-/// Performs the HELLO/WELCOME handshake on a fresh connection.
-fn handshake(conn : Conn) -> Result[(Int32, Int32), ClientError] {
+/// Performs the HELLO/WELCOME exchange and returns version + server
+/// capabilities. HELLO carries the additive capability tail; a server
+/// that predates it ignores the tail and answers without one, which
+/// decodes as capabilities = 0.
+fn hello_exchange(conn : Conn) -> Result[(Int32, Int32, Int32), ClientError] {
   match
     conn.send_frame(Frame::{
       cmd: CMD_HELLO,
       rid: 0,
-      payload: encode_hello(1, 0),
+      payload: encode_hello_caps(1, 0, HELLO_CAP_IDEMPOTENT_PRODUCER),
     }) {
     Ok(_) => ()
     Err(e) => return Err(Transport(e))
@@ -104,8 +132,8 @@ fn handshake(conn : Conn) -> Result[(Int32, Int32), ClientError] {
   }
   match reply.cmd {
     CMD_WELCOME =>
-      match decode_hello(reply.payload) {
-        Ok((major, minor)) => Ok((major, minor))
+      match decode_hello_caps(reply.payload) {
+        Ok((major, minor, caps)) => Ok((major, minor, caps))
         Err(e) => Err(Protocol(e))
       }
     CMD_ERR => {
@@ -113,6 +141,17 @@ fn handshake(conn : Conn) -> Result[(Int32, Int32), ClientError] {
       Err(Server(code, message))
     }
     _ => Err(Protocol("expected WELCOME, got cmd \{reply.cmd}"))
+  }
+}
+
+///|
+/// Performs the HELLO/WELCOME handshake without advertising
+/// capabilities (the shape old clients used, kept for callers that
+/// only need the public version pair).
+fn handshake(conn : Conn) -> Result[(Int32, Int32), ClientError] {
+  match handshake_caps_with(conn, None) {
+    Ok((major, minor, _caps)) => Ok((major, minor))
+    Err(e) => Err(e)
   }
 }
 
@@ -146,27 +185,257 @@ pub fn Producer::from_conn_with(
   conn : Conn,
   token : String?,
 ) -> Result[Producer, ClientError] {
-  let session = match handshake_with(conn, token) {
-    Ok(session) => session
+  let (major, minor, caps) = match handshake_caps_with(conn, token) {
+    Ok(parts) => parts
     Err(e) => return Err(e)
   }
-  Ok(Producer::{ conn, next_rid: 2, session, })
+  Ok(Producer::{
+    conn,
+    next_rid: 2,
+    session: (major, minor),
+    caps,
+    producer_id: -1L,
+    producer_epoch: 0,
+    next_sequence: 0,
+  })
 }
 
 ///|
 /// Wraps an already-connected pipe (tests, loopback).
 pub fn Producer::from_conn(conn : Conn) -> Result[Producer, ClientError] {
-  let session = match handshake(conn) {
-    Ok(session) => session
+  let (major, minor, caps) = match handshake_caps_with(conn, None) {
+    Ok(parts) => parts
     Err(e) => return Err(e)
   }
-  Ok(Producer::{ conn, next_rid: 1, session, })
+  Ok(Producer::{
+    conn,
+    next_rid: 1,
+    session: (major, minor),
+    caps,
+    producer_id: -1L,
+    producer_epoch: 0,
+    next_sequence: 0,
+  })
 }
 
 ///|
 /// The server's advertised protocol version.
 pub fn Producer::session_version(self : Producer) -> (Int32, Int32) {
   self.session
+}
+
+///|
+/// Whether the server advertised the C1 idempotent-producer
+/// capability in WELCOME. An old server's WELCOME has no capability
+/// tail and this is false.
+pub fn Producer::supports_idempotent(self : Producer) -> Bool {
+  (self.caps & HELLO_CAP_IDEMPOTENT_PRODUCER) != 0
+}
+
+///|
+/// The current C1 identity as `(producer_id, epoch, next_sequence)`, or
+/// `None` while this session is still a plain producer.
+pub fn Producer::producer_identity(self : Producer) -> (Int64, Int32, Int32)? {
+  if self.producer_id < 0L {
+    None
+  } else {
+    Some((self.producer_id, self.producer_epoch, self.next_sequence))
+  }
+}
+
+///|
+/// Initializes C1 idempotent production on this session. On the first
+/// call the server allocates a fresh `producer_id`; calling it again
+/// on the same session re-initializes that id and bumps its epoch,
+/// resetting the sequence space to 0. Fails before any write when the
+/// server did not advertise the capability — there is no silent
+/// downgrade to at-least-once.
+pub fn Producer::init_idempotent(
+  self : Producer,
+) -> Result[(Int64, Int32), ClientError] {
+  if !self.supports_idempotent() {
+    return Err(
+      Protocol(
+        "server did not advertise the idempotent-producer capability; a C1-capable serve/sc is required",
+      ),
+    )
+  }
+  let rid = self.next_rid
+  self.next_rid += 1
+  let reply = match
+    request(
+      self.conn,
+      rid,
+      CMD_INIT_PRODUCER,
+      encode_init_producer(self.producer_id),
+    ) {
+    Ok(reply) => reply
+    Err(e) => return Err(e)
+  }
+  match reply.cmd {
+    CMD_OK =>
+      match decode_producer_identity(reply.payload) {
+        Ok((producer_id, producer_epoch)) => {
+          self.producer_id = producer_id
+          self.producer_epoch = producer_epoch
+          self.next_sequence = 0
+          Ok((producer_id, producer_epoch))
+        }
+        Err(e) => Err(Protocol(e))
+      }
+    CMD_ERR => {
+      let (code, message) = decode_error(reply.payload)
+      Err(Server(code, message))
+    }
+    _ => Err(Protocol("unexpected reply cmd \{reply.cmd}"))
+  }
+}
+
+///|
+/// Attaches an already-issued C1 identity to a (possibly different)
+/// connection. Used when `InitProducerId` is served by the coordinator
+/// (`sc`) and data is produced to a partition leader: the leader accepts
+/// the identity, and the sequence continues from `next_sequence`.
+pub fn Producer::attach_idempotent(
+  self : Producer,
+  producer_id : Int64,
+  producer_epoch : Int32,
+  next_sequence : Int32,
+) -> Result[Unit, ClientError] {
+  if !self.supports_idempotent() {
+    return Err(
+      Protocol(
+        "server did not advertise the idempotent-producer capability; refusing to attach an identity",
+      ),
+    )
+  }
+  if producer_id <= 0L || producer_epoch < 0 || next_sequence < 0 {
+    return Err(
+      Protocol(
+        "invalid producer identity: producer_id must be positive, epoch and sequence non-negative",
+      ),
+    )
+  }
+  self.producer_id = producer_id
+  self.producer_epoch = producer_epoch
+  self.next_sequence = next_sequence
+  Ok(())
+}
+
+///|
+/// Sends exactly one idempotent batch and advances the sequence only
+/// after the server acknowledges it. A lost ack leaves the sequence
+/// unchanged, so retrying the same call is deduplicated by the
+/// partition's producer state. Records that would split into multiple
+/// frames are refused: chunking is the caller's explicit batch loop,
+/// which is what makes each retry's sequence unambiguous.
+pub fn Producer::send_idempotent_batch(
+  self : Producer,
+  topic : String,
+  records : Array[@protocol.Record],
+) -> Result[(Int64, Int32), ClientError] {
+  self.send_idempotent_batch_impl(topic, None, records)
+}
+
+///|
+pub fn Producer::send_idempotent_batch_partition(
+  self : Producer,
+  topic : String,
+  partition : Int32,
+  records : Array[@protocol.Record],
+) -> Result[(Int64, Int32), ClientError] {
+  self.send_idempotent_batch_impl(topic, Some(partition), records)
+}
+
+///|
+fn Producer::send_idempotent_batch_impl(
+  self : Producer,
+  topic : String,
+  partition : Int32?,
+  records : Array[@protocol.Record],
+) -> Result[(Int64, Int32), ClientError] {
+  if self.producer_id < 0L {
+    return Err(
+      Protocol(
+        "idempotent send requires init_idempotent() or attach_idempotent() first",
+      ),
+    )
+  }
+  for record in records {
+    match @protocol.record_size_violation(record) {
+      Some(reason) => return Err(Protocol(reason))
+      None => ()
+    }
+  }
+  if @protocol.split_batches(records, PRODUCE_CHUNK_BYTES).length() > 1 {
+    return Err(
+      Protocol(
+        "idempotent send accepts one batch; split into consecutive batches so each retry keeps one sequence",
+      ),
+    )
+  }
+  self.send_one_idempotent(topic, partition, records)
+}
+
+///|
+fn Producer::send_one_idempotent(
+  self : Producer,
+  topic : String,
+  partition : Int32?,
+  records : Array[@protocol.Record],
+) -> Result[(Int64, Int32), ClientError] {
+  let payload = Buffer::Buffer()
+  let topic_bytes = @utf8.encode(topic[0:topic.length()])
+  payload.write_leb128(topic_bytes.length())
+  payload.write_bytes(topic_bytes[0:topic_bytes.length()])
+  let command = match partition {
+    Some(index) => {
+      payload.write_leb128(index)
+      CMD_PRODUCE_PARTITION
+    }
+    None => CMD_PRODUCE
+  }
+  let batch = @protocol.encode_idempotent_frame(
+    -1L,
+    records,
+    self.producer_id,
+    self.producer_epoch,
+    self.next_sequence,
+  )
+  payload.write_bytes(batch[0:batch.length()])
+  let rid = self.next_rid
+  self.next_rid += 1
+  let reply = match request(self.conn, rid, command, payload.to_bytes()) {
+    Ok(reply) => reply
+    Err(e) => return Err(e)
+  }
+  match reply.cmd {
+    CMD_OK => {
+      let reader = @codec.Reader::new(reply.payload)
+      let base = match reader.read_i64_be() {
+        Ok(base) => base
+        Err(_) => return Err(Protocol("bad produce reply"))
+      }
+      let count = match reader.read_u32_be() {
+        Ok(count) => count.reinterpret_as_int()
+        Err(_) => return Err(Protocol("bad produce reply"))
+      }
+      if count != records.length() {
+        return Err(
+          Protocol(
+            "idempotent produce reply count \{count} does not match the sent batch of \{records.length()} records",
+          ),
+        )
+      }
+      self.next_sequence += count
+      Ok((base, count))
+    }
+    CMD_ERR => {
+      let (code, message) = decode_error(reply.payload)
+      Err(Server(code, message))
+    }
+    _ => Err(Protocol("unexpected reply cmd \{reply.cmd}"))
+  }
 }
 
 ///|
@@ -208,6 +477,13 @@ fn Producer::send_batches(
   partition : Int32?,
   records : Array[@protocol.Record],
 ) -> Result[(Int64, Int32), ClientError] {
+  if self.producer_id >= 0L {
+    return Err(
+      Protocol(
+        "this producer is initialized for idempotent production; call send_idempotent_batch so the sequence is advanced only on acknowledgement",
+      ),
+    )
+  }
   for record in records {
     match @protocol.record_size_violation(record) {
       Some(reason) => return Err(Protocol(reason))

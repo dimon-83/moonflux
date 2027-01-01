@@ -8,10 +8,24 @@ fn rec(timestamp : Int64, key : Bytes, value : Bytes) -> Record {
 }
 
 ///|
+fn legacy(base_offset : Int64, records : Array[Record]) -> DecodedBatch {
+  DecodedBatch::{
+    base_offset,
+    records,
+    version: 1,
+    producer_id: -1L,
+    producer_epoch: 0,
+    base_sequence: -1,
+    txn_flags: 0,
+    txn_id: b"",
+  }
+}
+
+///|
 test "frame round trip empty batch" {
   let frame = encode_frame(0L, [])
   let decoded = decode_frame_strict(frame)
-  assert_eq(decoded, Ok(DecodedBatch::{ base_offset: 0L, records: [], }))
+  assert_eq(decoded, Ok(legacy(0L, [])))
 }
 
 ///|
@@ -27,10 +41,7 @@ test "frame round trip multi record with headers" {
     },
   ]
   let frame = encode_frame(42L, records)
-  assert_eq(
-    decode_frame_strict(frame),
-    Ok(DecodedBatch::{ base_offset: 42L, records, }),
-  )
+  assert_eq(decode_frame_strict(frame), Ok(legacy(42L, records)))
 }
 
 ///|
@@ -41,7 +52,7 @@ test "decode is deterministic and encode is injective here" {
   // it changes bytes and decodes back with the new offset
   assert_eq(
     decode_frame_strict(encode_frame(7L, records)),
-    Ok(DecodedBatch::{ base_offset: 7L, records, }),
+    Ok(legacy(7L, records)),
   )
 }
 
@@ -55,8 +66,8 @@ test "bad magic rejected" {
 ///|
 test "unsupported version rejected" {
   let frame = encode_frame(0L, [rec(0L, b"", b"x")])
-  let corrupted = flip_byte(frame, 3, b'\x02')
-  assert_eq(decode_frame_strict(corrupted), Err(UnsupportedVersion(2)))
+  let corrupted = flip_byte(frame, 3, b'\x03')
+  assert_eq(decode_frame_strict(corrupted), Err(UnsupportedVersion(3)))
 }
 
 ///|
@@ -92,14 +103,8 @@ test "trailing bytes rejected in strict decode but framed decode consumes one" {
   let bytes = joined.to_bytes()
   assert_eq(decode_frame_strict(bytes), Err(MalformedLength))
   let reader = @codec.Reader::new(bytes)
-  assert_eq(
-    decode_frame(reader),
-    Ok(DecodedBatch::{ base_offset: 0L, records: [rec(1L, b"", b"a")], }),
-  )
-  assert_eq(
-    decode_frame(reader),
-    Ok(DecodedBatch::{ base_offset: 0L, records: [rec(2L, b"", b"b")], }),
-  )
+  assert_eq(decode_frame(reader), Ok(legacy(0L, [rec(1L, b"", b"a")])))
+  assert_eq(decode_frame(reader), Ok(legacy(0L, [rec(2L, b"", b"b")])))
   assert_true(reader.is_empty())
 }
 
@@ -120,10 +125,50 @@ test "length field beyond limits rejected without allocation" {
 ///|
 test "base_offset of -1 allowed for unassigned producer frames" {
   let frame = encode_frame(-1L, [rec(0L, b"", b"x")])
+  assert_eq(decode_frame_strict(frame), Ok(legacy(-1L, [rec(0L, b"", b"x")])))
+}
+
+///|
+test "v2 idempotent frame round trip and old decoder refusal" {
+  let records = [rec(1726000000000L, b"k", b"v"), rec(2L, b"", b"payload")]
+  let frame = encode_idempotent_frame(-1L, records, 7L, 2, 11)
   assert_eq(
     decode_frame_strict(frame),
-    Ok(DecodedBatch::{ base_offset: -1L, records: [rec(0L, b"", b"x")], }),
+    Ok(DecodedBatch::{
+      base_offset: -1L,
+      records,
+      version: 2,
+      producer_id: 7L,
+      producer_epoch: 2,
+      base_sequence: 11,
+      txn_flags: 0,
+      txn_id: b"",
+    }),
   )
+  // The explicit mixed-version contract: a v1-only reader refuses the
+  // batch by version before it could treat it as an ordinary append.
+  assert_eq(
+    decode_frame_legacy(@codec.Reader::new(frame)),
+    Err(UnsupportedVersion(2)),
+  )
+  // A v2 reader still reads a v1 batch, mapping it to non-idempotent.
+  let old = encode_frame(3L, [rec(9L, b"", b"old")])
+  assert_eq(decode_frame_strict(old), Ok(legacy(3L, [rec(9L, b"", b"old")])))
+}
+
+///|
+test "v2 producer metadata is covered by the frame CRC" {
+  let frame = encode_idempotent_frame(0L, [rec(0L, b"", b"x")], 9L, 4, 7)
+  // byte 35 is the low byte of producer_id; a changed id must be caught
+  let corrupted = flip_byte(frame, 35, b'\x08')
+  assert_eq(decode_frame_strict(corrupted), Err(CrcMismatch))
+}
+
+///|
+test "idempotent frame overhead matches the empty v2 frame" {
+  let frame = encode_idempotent_frame(0L, [], 1L, 0, 0)
+  assert_eq(frame.length(), IDEMPOTENT_FRAME_OVERHEAD_BYTES)
+  assert_eq(frame.length(), 46)
 }
 
 ///|

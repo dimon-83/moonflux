@@ -1,8 +1,8 @@
 # EOS C0 设计稿：首期内部窄闭环事务
 
-> **状态**：C0 决策已成文（2027-01-02，按推荐采用；未实现）。配套：[`eos-primer.md`](eos-primer.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、[`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)。
+> **状态**：C0 决策已成文；C1 第一片（MFB v2 + 能力协商 + standalone `serve` 幂等生产）已实现（2027-01-02，README 决策 323），C1 集群部分与 C2–C4 未实现。配套：[`eos-primer.md`](eos-primer.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、[`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)。
 >
-> **范围（已拍板 A）**：`group/topic 源 → 有/无状态算子 → 单个内部 topic sink`；消费 offset + 状态 + 输出同一事务；先单状态分片/单分区；其余组合按名拒绝。**当前没有实现任何 EOS 原语**：`pipeline plan` 仍写 `exactly_once=unsupported; transactions=unsupported`，`p172` 不变。
+> **范围（已拍板 A）**：`group/topic 源 → 有/无状态算子 → 单个内部 topic sink`；消费 offset + 状态 + 输出同一事务；先单状态分片/单分区；其余组合按名拒绝。**C1 第一片已落幂等生产原语，但还不是 EOS**：`pipeline plan` 仍写 `exactly_once=unsupported; transactions=unsupported`，`p172` 不变。
 >
 > 本文是 C0 的工作稿：把必须回答的问题、推荐选择与门禁列清楚，供实现前评审；不把设计稿当能力声明。
 
@@ -62,7 +62,7 @@
 
 **C1 门禁**：丢 Produce 应答重试去重；追加后应答前 kill；换主/截断恢复；旧 epoch 拒绝；乱序/空洞按名拒绝；未开启时旧路径回归；混版拒绝。**C1 不是 EOS。**
 
-### 3.3 C1 协议草案（MFB v2；待实现）
+### 3.3 C1 协议（MFB v2；standalone `serve` 已实现，集群部分待接）
 
 采用显式版本升级而不是把新字段塞进 v1 尾段：
 
@@ -88,7 +88,25 @@
 - **事务字段**：v2 预留 `txn_flags`/`txn_id` 供 C2；C1 先只验证非事务幂等批（flags=0、txn_id 为空），C2 再定义标记记录与 LSO。
 - **顺序**：`HELLO`/`WELCOME` 的能力尾段先协商；未协商事务能力的连接不得发送事务批/命令。能力尾段为 additive，旧对端忽略尾部，新端收到无尾段即视为不支持。
 
-这是实现草案，不是已实现协议；C1 开工前需为每一字段/拒绝路径补 golden/混版/崩溃门禁。
+### 3.4 C1 第一片实现状态（2027-01-02，README 决策 323）
+
+**已实现（仅 standalone `serve`）**：
+
+- MFB v2 编解码（`core/protocol`）：v2 的 producer/epoch/sequence 与预留 txn 字段、CRC 覆盖完整 v2 体；`decode_frame_legacy` 明确返回 `UnsupportedVersion(2)`；v1 帧语义不变。
+- 能力协商：`HELLO`/`WELCOME` 可选 4 字节尾段；`serve` 宣告 `HELLO_CAP_IDEMPOTENT_PRODUCER`；客户端无能力时 `init_idempotent` 按名拒绝，不发送 v2、不降级。数据节点/SC 暂不宣告，数据节点对 v2 produce 按名拒绝。
+- 身份分配：`CMD_INIT_PRODUCER` 由 `serve` 处理；`producers.json` 原子写；id 单调、带已有 id 重新 init 提升 epoch；未知 id/损坏文件按名失败；读-写/根凭据可用。
+- 分区状态：`SegmentedLog::append_idempotent` 维护每 `(producer_id, epoch)` 最近 5 个批次；精确重试返回原 base/count，不追加；空洞、窗口外旧序号、旧 epoch 分别按名拒绝；状态从日志 v2 帧惰性重建（重启可恢复）；`serve` 在追加前还校验协调者当前 epoch，旧 epoch 立即围栏。
+- 兼容与保护：v1 生产路径不变；v2 段跳过 compaction、含 v2 段的 retention 按名拒绝，避免抹掉身份/序号证据。
+- 门禁：`scripts/e2e-p212-idempotent-producer.sh` 3/3；`core/protocol` 18/18、`core/log_test` 35/35、`core/client` 33/33。
+
+**本片明确未做 / 下一片**：
+
+- SC 的 `CMD_INIT_PRODUCER` 与数据节点 v2 produce（集群 C1）；数据节点换主/截断、旧 leader 围栏、SC-HA 下的 producer 状态与混版节点门禁。
+- producer 状态快照/回收；当前恢复靠扫描日志、保护靠跳过 compaction/拒绝 retention，长期空间回收待设计。
+- `serve` 每个 v2 批读取 `producers.json`（即时的协调者 epoch 校验）；集群会需要不阻塞主循环的校验/缓存方案。
+- 事务标记、LSO、read_committed、offset 入事务与新配置（C2–C4）。
+
+这是实现状态，不是 EOS 能力声明；C1 的集群完成门禁见 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)。
 
 ## 4. 事务协调者与标记（C2）
 
