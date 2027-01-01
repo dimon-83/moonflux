@@ -33,7 +33,7 @@ Mesa 的 MCP 形态是“平台内建 workflow → 声明参数与描述 → 得
 | HTTP 写权限 | “HTTP：ReadWrite/Root 才能写” | 实现为**显式闭合的 MCP 能力表 × 服务器开关 × 角色**：写工具需 `--allow-write` **且** 角色 ∈ `{read-write, root}`；数据预览需 `--allow-read-data` 且非 Node；Node 无任何 MCP 工具；租户凭据仅可 `topic_list`/`consume_preview`（`topic_list` 按前缀过滤，预览过 `authorize_topic`）。CI 断言。 |
 | 认证 | 复用 `auth.json`/`core/auth` | 复用（静态 Bearer），但**明确边界**：这不是 OAuth 2.1/PRM，官方客户端若强制 OAuth 发现则不适用；非回环且未启用认证**拒绝启动**；明文+认证启动告警。MCP HTTP 暂不内建 TLS，远程部署需置 TLS 终止代理。 |
 | 宿主实现 | 改造 CLI 函数为 Result；此外 `flow/pipeline plan` 同源 | 新文件 `mcp_host*.mbt` 复用同一批纯函数/校验（`@spec.parse_spec`、`@pipeline.compile/diff`、`@flow.compile_flow_tasks`、`@flow` 的 task 构建、`compile_node`/`resolved_function_sets`/`task_json`/`validate_tasks`/`write_task_set`、`operator_catalog_*`、`list_topics`/`disk_partition_end`、`@log` 读取、`doctor_facts`）。CLI 既有文本输出保持不变；`cmd_doctor` 已改调同一 `doctor_facts()`。 |
-| 门禁编号 | p182/p183/p184 | **p182 已被 native-series 占用，p190 已被 collect-array 占用**；落地为 `e2e-p191-mcp-stdio.sh`（7 腿）、`e2e-p192-mcp-skills.sh`（7 腿）、`e2e-p193-mcp-http.sh`（8 腿），均进 `gates.sh` full；fast 增加 `gen_skill_catalog.py --check` 与 `gen_agent_docs.py --check`。 |
+| 门禁编号 | p182/p183/p184 | **p182 已被 native-series 占用，p190 已被 collect-array 占用**；落地为 `e2e-p191-mcp-stdio.sh`（8 腿）、`e2e-p192-mcp-skills.sh`（7 腿）、`e2e-p193-mcp-http.sh`（8 腿），均进 `gates.sh` full；fast 增加 `gen_skill_catalog.py --check` 与 `gen_agent_docs.py --check`。 |
 | 计划/审计哈希 | `plan_id` 用 SHA-256 规范 JSON | `core/codec` 新增纯 SHA-256（NIST 向量锚定）；`core/mcp` 提供 canonical JSON（code-unit 排序）与 `plan_id(kind, spec, state, data_dir)`；`state` 是完整任务集 + flow 记录（排除时间戳）；`spec_sha` 入审计。 |
 | 交付阶段 | S1–S4 约 10–13 人日 | S1/S2/S3 与 S4 的嵌入文档/SKILL.md 导出/配置生成均已落地；远程集群只读工具与 OAuth 明确留作后续（§11）。 |
 
@@ -127,7 +127,7 @@ scripts/e2e-p191/192/193-*.sh    三组门禁
 
 ## 9. 验证与门禁
 
-- **`scripts/e2e-p191-mcp-stdio.sh`（8 腿）**：discover/能力/缓存提示；只读工具集精确且排序；doctor/operator 与 CLI 同值；pipeline plan 与 CLI 语义行一致、不写盘、非法 spec 点名；flow plan 与真实编译器同源、不写盘、非法 flow 点名；未知工具/方法/参数、缺 `_meta`、不支持版本、坏 JSON、通知无响应、会话继续；旧版 2025-11-25 握手/ping/工具；EOF 与 SIGTERM 干净退出；stdout 全是合法 JSON-RPC、stderr 有生命周期行、单行 ≤64 KiB。
+- **`scripts/e2e-p191-mcp-stdio.sh`（8 腿）**：discover/能力/缓存提示；只读工具集精确且排序；doctor/operator 与 CLI 同值；pipeline plan 与 CLI 语义行一致、不写盘、非法 spec 点名；flow plan 与真实编译器同源、不写盘、非法 flow 点名；未知工具/方法/参数、缺 `_meta`、不支持版本、坏 JSON、通知无响应、会话继续；旧版 2025-11-25 握手/ping/工具；资源列表/嵌入文档/Skill/算子资源读取与 Prompt 文本（未知 URI / 缺参数拒绝）；EOF 与 SIGTERM 干净退出；stdout 全是合法 JSON-RPC、stderr 有生命周期行、单行 ≤64 KiB。
 - **`scripts/e2e-p192-mcp-skills.sh`（7 腿）**：五个 Skill 清单/`SKILL.md`/导出；每个模板示例经 `skill render --plan` 由真实 parser 校验；MCP 只读 Skill 工具与 Schema 拒绝；flow 写路径（拒绝/过期/成功/再 apply 过期）与 CLI 任务集/记录逐字段对拍；pipeline 写路径与 CLI 对拍；`consume_preview` 权限门、50 条/64 KiB 截断、越界/缺失 topic 无副作用；审计只记哈希/结果且 `--audit-reads` 只记参数名。
 - **`scripts/e2e-p193-mcp-http.sh`（8 腿）**：回环无认证现代全流程、与 stdio 同值、405/404/Origin 403/202；`400 -32602/-32020/-32022`、`404 -32601`、坏 JSON/batch/Content-Type/Accept；半开慢客户端不阻塞；旧版会话（无会话 400）；非回环无认证拒启；静态 Bearer 401、只读/读写/root/node/租户、认证先于路径/body、token 不入审计/日志；服务器开关与角色交集；`--max-rps` 429 与恢复。
 - **单测**：`core/mcp` wbtest（JSON-RPC/协议/Schema/模板/plan_id/结果封装）native + wasm-gc；`core/codec_test/sha256_test.mbt` NIST 向量与填充边界；`apps/moonflux/skill_catalog_wbtest.mbt` 清单/示例/真实 parser/占位符一致性；既有套件全量回归。
