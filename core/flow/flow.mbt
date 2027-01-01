@@ -737,7 +737,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       rule,
       [
         "kind", "input", "when", "condition", "by", "bucket", "count", "gap", "late",
-        "quality", "emits",
+        "quality", "key_ttl", "emits",
       ],
       "rules.\{rule_name}",
     )
@@ -907,6 +907,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let mut absent_key_ttl_ms = 0L
   let mut absent_late = ""
   let mut sequence_config : Json? = None
+  let mut consecutive_key_ttl_ms = 0L
   if kind == "aggregate" {
     let wpath = "rules.\{rule_name}.window"
     let window = req_object(rule, "window", "rules.\{rule_name}")
@@ -1392,6 +1393,10 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
           fail_flow("rules.\{rule_name}.bucket", "missing-field", "required")
       },
     )
+    consecutive_key_ttl_ms = match rule.get("key_ttl") {
+      None => 0L
+      Some(v) => parse_timeout_ms(v)
+    }
     count = match rule.get("count") {
       Some(v) => req_int(v, "rules.\{rule_name}.count")
       None => fail_flow("rules.\{rule_name}.count", "missing-field", "required")
@@ -1818,6 +1823,9 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     threshold_config["bucket_ms"] = Json::number(bucket_ms.to_double())
     threshold_config["consecutive"] = Json::number(count.to_double())
     threshold_config["late"] = Json::string(late)
+    threshold_config["key_ttl_ms"] = Json::number(
+      consecutive_key_ttl_ms.to_double(),
+    )
     threshold_config["event_firing"] = Json::string(event_firing)
     threshold_config["event_resolved"] = Json::string(event_resolved)
     threshold_config["firing_status"] = Json::string(firing_status)

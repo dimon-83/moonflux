@@ -852,3 +852,33 @@ test "sequence rule rejects empty steps and invalid predicate op" {
     Err(_) => ()
   }
 }
+
+///|
+test "consecutive rule exposes key_ttl as threshold key_ttl_ms" {
+  let text = cod_fixture().replace(
+    old="\"count\": 8,",
+    new="\"count\": 8, \"key_ttl\": \"1h\",",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => {
+      assert_eq(flow.transforms.length(), 2)
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("threshold config must be an object")
+      }
+      assert_true(cfg.get("key_ttl_ms") is Some(Number(3600000.0, ..)))
+    }
+    Err(errors) =>
+      abort(
+        "consecutive flow with key_ttl rejected: \{errors.length()} issue(s)",
+      )
+  }
+  let bad = cod_fixture().replace(
+    old="\"count\": 8,",
+    new="\"count\": 8, \"key_ttl\": \"0s\",",
+  )
+  match @flow.compile_flow(bad) {
+    Ok(_) => abort("zero consecutive key_ttl must be rejected")
+    Err(_) => ()
+  }
+}
