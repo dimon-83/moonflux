@@ -252,16 +252,19 @@ pub fn native_operator_create(
       })
     }
     "std.dedupe" => {
-      match @logic.require_empty_config(cfg, "dedupe") {
+      let dedupe_config = match
+        @logic.dedupe_config_from_bytes(@utf8.encode(config)) {
+        Ok(c) => c
         Err(e) => return Err(e)
-        Ok(_) => ()
       }
       Ok(NativeOperator::{
         id,
         version,
         has_state: true,
-        has_watermark: false,
-        process: @logic.dedupe_process,
+        has_watermark: true,
+        process: fn(state_in, records) {
+          @logic.dedupe_process_with_config(dedupe_config, state_in, records)
+        },
       })
     }
     "std.counter" => {

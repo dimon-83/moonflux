@@ -215,9 +215,9 @@ test "native counter continues from state and writes one entry per key" {
 }
 
 ///|
-test "stateful native operators refuse a non-empty config" {
+test "stateful native operators refuse unknown config keys" {
   match native_operator_create("std.dedupe", "1.0.0", "{\"x\":1}") {
-    Err(e) => assert_true(e.contains("takes no config keys"))
+    Err(e) => assert_true(e.contains("unknown config key"))
     Ok(_) => abort("dedupe accepted a config key")
   }
   match native_operator_create("std.counter", "1.0.0", "{\"x\":1}") {
