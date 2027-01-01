@@ -645,6 +645,7 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p188-columnar-streaming.sh" scripts/e2e-p188-columnar-streaming.sh
   step "e2e-p190-flow-absent.sh" scripts/e2e-p190-flow-absent.sh
   step "e2e-p191-kafka-partitions.sh" scripts/e2e-p191-kafka-partitions.sh
+  step "e2e-p192-flow-when.sh" scripts/e2e-p192-flow-when.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -1,0 +1,60 @@
+# 规则能力路线：DAG / 完整 CEP / Exactly-once 设计稿
+
+> **定位**：本文件是独立 worktree `feature/rules-roadmap` 在已交付的「缺失/超时 + FlowSpec watermark」「Kafka 多分区源」「timeout 键 TTL」之后，对用户追加的高价值能力的**设计与门禁计划**。它是设计稿，不是能力声明：下列尚未实现的项在代码与 `pipeline plan` 中仍保持原有拒绝/声明（`general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`），不得用新字段冒充已实现。实现每个切片前必须先有独立门禁与 README 决策。
+
+## 1. 通用 DAG / 条件路由
+
+**现状**：`PipelineSpec` 是「主源 + join 附加源 → 线性变换链 → sink fanout」；没有条件路由、分支汇合、逐分支进度/状态、环。FlowSpec 多规则是独立任务、经 topic 接力，不是单任务 DAG（决策 260）。**决策 260 的「不做」不会因本设计稿自动改变**——要走 DAG，必须先有新的独立 README 决策和可证伪门禁。
+
+**建议的最小切片（先做，不碰通用 DAG）**：
+
+0. **已交付第一片：FlowSpec 规则级 `when`**——按记录条件过滤进入各规则任务，多规则任务经结果 topic 分流（任务级，不是单任务 DAG）。
+1. **按记录条件分流到多个 sink（`route` transform）**：一个节点表达式返回分支名，宿主按分支把输入记录拷贝到对应 sink；未命中分支按配置丢弃/DLQ。每条记录在每个分支的进度独立，失败只重试失败分支；输出语义仍至少一次。
+2. **显式分支 progress/状态命名空间**：分支状态按 `<pipeline>/<node>/<branch>/<key>` 隔离，冲突/恢复/迁移有门禁。
+3. **汇合节点**：同一 key 的分支结果在后续节点按 key 汇合必须定义窗口/水位与重复顺序；在事务/EOS 之前不承诺原子提交。
+4. **只有以上被验证后才考虑通用节点/边图**：拒绝环、悬空边、重名、不可达、未知字段、schema 不匹配；`pipeline plan/view` 同源。
+
+**明确暂不做**：节点/边通用图、跨分支原子提交、DAG 内 join 重排、CBO。若要做通用 DAG，按决策 260 的候选设计另立决策。
+
+**门禁形态**：`route` 条件真值表（单命中/无命中/多命中）；分支失败重试只重打失败 sink；分支状态隔离与恢复；无环/非法图拒绝；事件顺序与至少一次边界说明；p172 的 `general_dag=unsupported` 声明在未实现前保持。
+
+## 2. 完整 CEP（否定、多模式、乱序、量词）
+
+**现状**：`std.sequence@1.0.0` 每实例单模式、纯正向有序步骤；`steps` 1..16、每步 1..8 个 AND 谓词、`capture` 0..8、`max_active` 1..64、`within_ms`；不检测缺失/否定事件、不输出超时记录、无多模式 OR、不缓冲乱序/无 allowed lateness、无量词、无 TTL/key 回收、不是完整 CEP（决策 268）。本 worktree 已交付的 `std.timeout`/FlowSpec `absent` 覆盖了「已见 key 的静默期超时」，与完整 CEP 的否定事件/缺失检测相邻但不是同一能力。
+
+**建议增量顺序**：
+
+1. **否定事件（ABSENT step）**：在模式尾部允许一个 `absent` 步骤，按 `within_ms`/水位判定「在窗口内没有出现指定事件」，输出 `moonflux.cep.absent.v1`；每次尝试只发一次，key 过期/清理由水位驱动。先复用 `std.timeout` 的静默期状态机，不引入时钟。
+2. **多模式 OR**：每个实例可配置 1..N 个模式，共享状态与 `max_active` 全局/每模式上限；输出带 `pattern_id`。先不做跨模式互斥。
+3. **乱序与允许迟到**：事件时间水位 + `allowed_lateness_ms` 的有界重排缓冲；明确水位推进前不输出、迟到超过界限按 `late:"reject"|"drop"`；状态/输出/配置签名版本化；缓冲上限拒绝而非静默丢弃。
+4. **量词**：每步 `repeat:{min,max}`（或 `min..max`），展开到有界 NFA 循环；仍受 `steps`/活动尝试/状态字节上限约束；重复同一事件不得被多个循环无限消费。
+5. **完整 CEP 剩余不承诺**：时钟定时器、跨分区全局顺序、模式共享/互斥、无界状态、复杂表达式谓词不在本切片。
+
+每一步都必须 bump `std.sequence` 状态版本并提供旧版本兼容/拒绝路径，新增白盒与 E2E 门禁；`FlowSpec` 暴露前先做 PipelineSpec 与 catalog。现有 `e2e-p177-sequence.sh` 的 20 条腿必须保持绿。
+
+## 3. Exactly-once / 事务
+
+**现状**：投递至少一次（重试/崩溃可重复）；无 `producer_id`/epoch/sequence，无事务协调、无 read_committed 事务可见性、无 offset-in-transaction、无 idle/事务状态联动；`delivery.outbox` 只是每 sink 进度 + 幂等键并要求接收端去重（决策 166）；`pipeline plan` 明确 `exactly_once=unsupported; transactions=unsupported`（决策 260）。**不得**在 connector/spec 加 `exactly_once=true` 字段来冒充事务；`core/spec` 的未知字段拒绝必须先保留。
+
+**建议分片（每片独立立项/决策/门禁，不能一次堆成「EOS」）**：
+
+1. **幂等生产（idempotent produce）**：协议新增 producer 身份（`producer_id`、epoch、每分区 sequence）与 broker/日志去重窗口；重试同一 sequence 返回既有结果，epoch 提升围栏旧 producer；状态/帧版本显式升级，混版探针；只保证单分区单 producer 的重复抑制，不宣称多分区事务。
+2. **事务协调与提交**：producer-init/transaction/commit/abort 命令与控制记录（prepare/commit/abort markers）；事务状态持久化到日志；读侧事务可见性默认保持现有未提交读，新增 opt-in `read_committed` 按 last stable offset 过滤；超时/失败 abort 语义与恢复门禁。
+3. **流水线接入**：输入批、算子状态主题写、sink 写与消费组 offset 在同一个事务边界内提交（或明确先只支持单 sink topic + 状态 + offset 的子集）；多 sink fanout 不做跨 sink 原子提交，除非独立定义两阶段；崩溃点注入覆盖「sink 已写/状态未提交」「commit 已写/offset 未写」等窗口。
+4. **外部 Kafka sink**：Moonflux 内部事务不等于 Kafka broker 事务；若要 Kafka sink EOS，需要 Kafka 事务 API/idempotent producer 与 Moonflux 事务的明确协调边界（或独立声明 Kafka sink 至少一次）。DB/HTTP sink 不在首批 EOS 范围。
+
+**门禁形态**：同一事务提交后崩溃重放不产生重复可见记录；abort 后输出对 `read_committed` 不可见；epoch 提升后旧 producer 写入被拒；事务状态日志崩溃恢复；状态+offset 原子边界；多分区/多 shard 明确非原子或被拒绝；混版拒绝；性能/预算不得回退。**不得以 outbox/幂等键/声明字段作为 EOS 证据。**
+
+## 4. 状态 TTL / key 回收（当前只交付第一片）
+
+本 worktree 已为 `std.timeout` 交付可选 `key_ttl_ms`/FlowSpec `key_ttl`：由 watermark 驱动的事件时间 TTL，写空值 tombstone，宿主视图与状态主题重放都删除该 key；`finish` 不回收；配置进入状态签名。**其余键控算子（sequence/aggregate/dedupe/counter/threshold-run/analytic/timeseries）的通用 TTL** 仍需逐算子定义「last activity」与「可删除状态」语义，并与状态版本迁移、compaction/retention 的关系写清；**在线键空间再均衡/迁移**仍未做（`state migrate` 是离线）。
+
+## 5. 验证与提交纪律
+
+本 worktree 已完成：
+- `d012d66` 缺失/超时触发 + FlowSpec watermark；
+- `f4ec244` Kafka 显式多分区源（含组模式逐分区成员）；
+- `3234070` `std.timeout` 事件时间 `key_ttl_ms` 回收；
+- 条件路由第一片：FlowSpec 规则级 `when`（任务级分流，见 `docs/flow-spec.md` §2.6）；通用 DAG 仍未实现。
+
+剩余项每完成一个切片：更新 `docs/feature-matrix.md` 状态与证据、README 决策记录、`docs/user-guide.md`/`docs/flow-spec.md`；运行 `moon fmt --check`、`moon check`、受影响包单测（native/wasm-gc 至少 core）、`scripts/gates.sh fast` 与相关 E2E；不得以设计稿代替实现，也不得修改 p172 声明使其看起来支持未实现能力。

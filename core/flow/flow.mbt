@@ -711,25 +711,45 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       "supported rule kinds: consecutive, aggregate, absent",
     )
   }
+  let when_filter : Json? = match rule.get("when") {
+    None => None
+    Some(String(text)) =>
+      if text.length() == 0 {
+        fail_flow(
+          "rules.\{rule_name}.when",
+          "bad-value",
+          "when must not be empty",
+        )
+      } else {
+        let filter : Map[String, Json] = {}
+        filter["type"] = Json::string("mbel-record")
+        filter["filter"] = Json::string(text)
+        Some(Json::object(filter))
+      }
+    Some(_) =>
+      fail_flow("rules.\{rule_name}.when", "bad-type", "must be a string")
+  }
   if kind == "consecutive" {
     unknown_keys(
       rule,
       [
-        "kind", "input", "condition", "by", "bucket", "count", "gap", "late", "quality",
-        "emits",
+        "kind", "input", "when", "condition", "by", "bucket", "count", "gap", "late",
+        "quality", "emits",
       ],
       "rules.\{rule_name}",
     )
   } else if kind == "aggregate" {
     unknown_keys(
       rule,
-      ["kind", "input", "window", "aggregates", "having", "late", "emits"],
+      [
+        "kind", "input", "when", "window", "aggregates", "having", "late", "emits",
+      ],
       "rules.\{rule_name}",
     )
   } else {
     unknown_keys(
       rule,
-      ["kind", "input", "timeout", "key_ttl", "late", "emits"],
+      ["kind", "input", "when", "timeout", "key_ttl", "late", "emits"],
       "rules.\{rule_name}",
     )
   }
@@ -787,6 +807,10 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       items
     }
     Some(_) => fail_flow("transforms", "bad-type", "must be an array")
+  }
+  match when_filter {
+    Some(filter) => pre_transforms.push(filter)
+    None => ()
   }
   if pre_transforms.length() > 0 ||
     extra_sources.length() > 0 ||

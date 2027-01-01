@@ -733,3 +733,36 @@ test "absent rule rejects bad timeout and unknown field" {
     Err(_) => ()
   }
 }
+
+///|
+test "rule-level when compiles into a pre-rule mbel-record filter" {
+  let text = cod_fixture().replace(
+    old="\"kind\": \"consecutive\",",
+    new="\"kind\": \"consecutive\", \"when\": \"payload.cod > 0\",",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => {
+      assert_true(flow.pre_transforms.length() >= 1)
+      let last = match flow.pre_transforms[flow.pre_transforms.length() - 1] {
+        Object(m) => m
+        _ => abort("when filter must be an object")
+      }
+      assert_true(last.get("type") is Some(String("mbel-record")))
+      assert_true(last.get("filter") is Some(String("payload.cod > 0")))
+    }
+    Err(errors) =>
+      abort("valid when filter rejected: \{errors.length()} issue(s)")
+  }
+}
+
+///|
+test "rule-level when rejects an empty expression" {
+  let text = cod_fixture().replace(
+    old="\"kind\": \"consecutive\",",
+    new="\"kind\": \"consecutive\", \"when\": \"\",",
+  )
+  match @flow.compile_flow(text) {
+    Ok(_) => abort("empty when expression must be rejected")
+    Err(_) => ()
+  }
+}

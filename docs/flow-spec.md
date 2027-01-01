@@ -14,7 +14,7 @@
 | `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic/group`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`group` connector 需 `name`（topic）与 `group`（消费组），主源为 group 时 data topic 同样等于 `name`，且 `flow run` 必须带 `--control <sc>`（group 协调者在控制面）；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
 | `transforms` | 规则前预变换（M3，可选） | 仅 `mbel-record` / `join`，按文档顺序执行；经合成 PipelineSpec 用 `@spec.parse_spec` 同一规则校验；`join.right` 必须指向 `sources` 中声明的源 |
 | `dead_letter` | 死信主题（C，可选） | `{"topic":"..."}`；供预变换 `mbel-record` 的 `on_error:"dead_letter"` 使用；必须区别于 data/result/state topic；多 result 多任务 flow 的每个任务派生 `<base>-r<idx>` DLQ topic |
-| `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive`、`aggregate` 或 `absent`。`absent`：`timeout`（正毫秒数或带 `ms/s/m/h` 的时长串，如 `30s`）、可选 `key_ttl`（事件时间键回收，须 ≥ `timeout`；到达后写 tombstone 删除该 key 状态）、`late:"reject"/"drop"`（默认 `reject`）、`emits.schema`；按源声明的 `eventTime`/`timeFormat` 与主键检测每个 key 的静默期，超时输出 `moonflux.timeout.v1` 的 `TIMEOUT`，恢复输出 `RECOVERED`（见 §2.5）。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"/"drop"`（默认 `reject`）、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3 |
+| `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive`、`aggregate` 或 `absent`；所有 kind 均可选 `when`（mbel 布尔表达式，规则任务前置 filter，未命中的记录不进入该规则任务；见 §2.6）。`absent`：`timeout`（正毫秒数或带 `ms/s/m/h` 的时长串，如 `30s`）、可选 `key_ttl`（事件时间键回收，须 ≥ `timeout`；到达后写 tombstone 删除该 key 状态）、`late:"reject"/"drop"`（默认 `reject`）、`emits.schema`；按源声明的 `eventTime`/`timeFormat` 与主键检测每个 key 的静默期，超时输出 `moonflux.timeout.v1` 的 `TIMEOUT`，恢复输出 `RECOVERED`（见 §2.5）。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"/"drop"`（默认 `reject`）、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3 |
 | `steps` | 计算步骤 | 恰好一个 `{id, rule}`；步骤 id 是结果名 |
 | `results` | 结果结构、保存与事件 | 键必须等于步骤 id；`schema/key`；`store` 恰好一个 `{type:"topic",name}`（**append-only 结果日志**）；`subscriptions[]` 仅 `{on:"transition",to:{type:"webhook",url,headers?,ca?}}` |
 | `execution` | 运行语义 | `state.topic` 必填；必须与数据主题、结果主题不同 |
@@ -110,6 +110,10 @@ flow run --name <flow> --data-dir <local-dir> --control <sc> --cli <moonflux>
 - 不接受从未出现过任何记录的 key —— 「超时」是已见 key 的静默期，不是从清单生成缺失事件。需要发现从未上报的设备时，先用清单/维表产生基准记录或由上游补心跳。
 - `timeout` 接受正毫秒数或带单位的字符串（`ms`/`s`/`m`/`h`）；`key_ttl` 同形（可选，缺省不回收）；`late` 缺省 `reject`；未知字段按 `unknown-field` 拒绝。`key_ttl` 触发时 `std.timeout` 写空值 tombstone 删除该 key 的状态（宿主视图与状态主题重放都移除），之后该 key 再出现按新静默期重新计时。
 - 门禁：`scripts/e2e-p190-flow-absent.sh`（5 腿：plan、`eof_flush` 超时、无水位不伪造超时、非法 timeout、非法 watermark）；纯逻辑白盒测试在 `apps/operator-timeout`（另有 `key_ttl_ms` 回收/tombstone 测试）。
+
+### 2.6 规则级 `when`（条件分流的第一片）
+
+每个规则可选 `when`：一个 mbel 布尔表达式，编译为该规则任务在预变换之后、规则算子之前的 `mbel-record` filter（同一 `@spec.parse_spec` 校验，发布期编译检查仍在 apply 时执行）。`when` 为假/缺失字段的记录被该规则任务丢弃，其他规则任务不受影响；FlowSpec 多规则时每个规则是独立 compute task（不是单任务 DAG、没有分支状态/汇合/原子提交），因此用 `when` 可以把同一源按记录条件分流到不同规则任务与结果 topic。限制：没有跨规则汇合，不能在同一任务内按条件走不同算子链；`when` 的空串在 plan 期拒绝，非法表达式在 apply 期拒绝；结果仍是至少一次。门禁 `scripts/e2e-p192-flow-when.sh`（3 腿：两规则按条件分流到各自结果 topic、空串拒绝、非法表达式拒绝）。
 
 ## 3. 结果保存与事件
 
