@@ -575,6 +575,11 @@ pub(all) enum TransformSpec {
   /// time. Output payload is always
   /// {"probe": <object>, "table": <object|null>, "as_of": {...}}.
   AsOfTransform(AsOfSpec)
+  /// A Result Event v1 envelope builder (Result Bus, R1): wraps each business
+  /// result record into the `moonflux.result.v1` envelope for the result log.
+  /// The config carries the env/tenant/pipeline identity plus the event
+  /// mapping overrides; the per-record build/validation lives in core/result.
+  ResultEventTransform(@result.ResultEventConfig)
 }
 
 ///|
@@ -701,6 +706,12 @@ pub(all) enum SinkSpec {
   /// — what makes a pipeline the first half of a relay rather than a
   /// terminal consumer.
   TopicSink(String)
+  /// Result Bus projection sink (R1): reads result-log records, validates
+  /// Result Event v1 envelopes, applies the Projection Gate, publishes the
+  /// passing events to MQTT (QoS 1, retain=false) and appends one projection
+  /// ledger record per valid event. The config holds the MQTT URL/topic, the
+  /// env/tenant/pipeline boundary and the policy.
+  ResultProjection(@result.ResultProjectionSpec)
 }
 
 ///|
@@ -3311,10 +3322,21 @@ fn parse_sink_object(
     sk,
     [
       "type", "url", "name", "headers", "ca", "breaker_failures", "breaker_cooldown_ms",
-      "path", "frame",
+      "path", "frame", "policy", "ledger_topic", "env", "tenant", "pipeline",
     ],
     errors,
   )
+  if !(sk.get("type") is Some(String("result-projection"))) {
+    for key in ["policy", "ledger_topic", "env", "tenant", "pipeline"] {
+      if sk.get(key) is Some(_) {
+        errors.push(SpecError::{
+          path: "\{path}.\{key}",
+          code: "bad-value",
+          message: "only result-projection sinks use the \{key} field",
+        })
+      }
+    }
+  }
   if !(sk.get("type") is Some(String("ws"))) && sk.get("frame") is Some(_) {
     errors.push(SpecError::{
       path: "\{path}.frame",
@@ -3538,11 +3560,44 @@ fn parse_sink_object(
       })
       None
     }
+    (Some(String("result-projection")), _) =>
+      match @result.parse_result_projection_sink(sk, path) {
+        Ok(projection) => {
+          let mut valid = true
+          match projection.ledger_topic {
+            Some(name) =>
+              if !valid_topic_name(name) {
+                errors.push(SpecError::{
+                  path: "\{path}.ledger_topic",
+                  code: "bad-name",
+                  message: "must be 1..128 of [a-z0-9._-] (ASCII)",
+                })
+                valid = false
+              }
+            None => ()
+          }
+          if valid {
+            Some(ResultProjection(projection))
+          } else {
+            None
+          }
+        }
+        Err(issues) => {
+          for iss in issues {
+            errors.push(SpecError::{
+              path: iss.path,
+              code: iss.code,
+              message: iss.message,
+            })
+          }
+          None
+        }
+      }
     (Some(String(other)), _) => {
       errors.push(SpecError::{
         path: "\{path}.type",
         code: "bad-value",
-        message: "unknown sink type \"\{other}\" (supported: stdout, file, http, ws, mqtt, kafka, topic)",
+        message: "unknown sink type \"\{other}\" (supported: stdout, file, http, ws, mqtt, kafka, topic, result-projection)",
       })
       None
     }
@@ -3550,7 +3605,7 @@ fn parse_sink_object(
       errors.push(SpecError::{
         path: "\{path}",
         code: "bad-type",
-        message: "type must be one of stdout/file/http/ws/mqtt/kafka/topic with its required fields",
+        message: "type must be one of stdout/file/http/ws/mqtt/kafka/topic/result-projection with its required fields",
       })
       None
     }
@@ -3969,6 +4024,13 @@ fn parse_body(
                 "type", "id", "table", "probe_key", "table_key", "probe_time_field",
                 "table_time_field", "time_format", "max_versions", "functions",
               ]
+            Some(String("result-event")) =>
+              [
+                "type", "env", "tenant", "pipeline", "rule_id", "rule_version", "config_version",
+                "kind", "severity", "event_type", "title", "message", "alert_id_field",
+                "entity_type", "entity_field", "status_field", "key_field", "notify",
+                "notify_reason", "labels", "event_time_field", "event_time_format",
+              ]
             _ => known_keys
           }
           reject_unknown_keys(path, t, allowed_keys, errors)
@@ -4359,11 +4421,23 @@ fn parse_body(
                 Some(spec) => out.push(AsOfTransform(spec))
                 None => ()
               }
+            Some(String("result-event")) =>
+              match @result.parse_result_event_config(t, path) {
+                Ok(cfg) => out.push(ResultEventTransform(cfg))
+                Err(issues) =>
+                  for iss in issues {
+                    errors.push(SpecError::{
+                      path: iss.path,
+                      code: iss.code,
+                      message: iss.message,
+                    })
+                  }
+              }
             Some(String(other)) =>
               errors.push(SpecError::{
                 path: "\{path}.type",
                 code: "bad-value",
-                message: "unknown transform type \"\{other}\" (supported: expr, wasm, builtin, scalar, regex, callout, mbel-record, join, as-of)",
+                message: "unknown transform type \"\{other}\" (supported: expr, wasm, builtin, scalar, regex, callout, mbel-record, join, as-of, result-event)",
               })
             _ =>
               errors.push(SpecError::{
@@ -4557,6 +4631,41 @@ fn parse_body(
     (Some(source), Some(topic), Some(sink)) => {
       let state = parse_state(body, topic, errors)
       let state_scope = parse_state_scope(body, errors)
+      // A projection ledger must not write into the pipeline's data topic or
+      // its state topic (a ledger in the state log would corrupt recovery, and
+      // a ledger in the data topic is a ring).
+      for i, s in sinks {
+        if s is ResultProjection(projection) {
+          let sink_path = if sinks_present {
+            "$.spec.sinks[\{i}]"
+          } else {
+            "$.spec.sink"
+          }
+          match projection.ledger_topic {
+            Some(ledger) => {
+              if ledger == topic.name {
+                errors.push(SpecError::{
+                  path: "\{sink_path}.ledger_topic",
+                  code: "bad-value",
+                  message: "ledger topic must differ from the data topic (\{topic.name})",
+                })
+              }
+              match state {
+                Some(state_topic) =>
+                  if ledger == state_topic {
+                    errors.push(SpecError::{
+                      path: "\{sink_path}.ledger_topic",
+                      code: "bad-value",
+                      message: "ledger topic must differ from the state topic (\{state_topic})",
+                    })
+                  }
+                None => ()
+              }
+            }
+            None => ()
+          }
+        }
+      }
       let dead_letter = match body.get("dead_letter") {
         None => None
         Some(Object(o)) => {

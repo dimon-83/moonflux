@@ -44,6 +44,17 @@ pub(all) struct CompiledOutput {
 }
 
 ///|
+/// The rule-level `notify` hint of a FlowSpec rule: a boolean shorthand or
+/// `{"enabled": bool, "reason": string}`. `reason` is "" when absent. It only
+/// affects projection when `result_bus` is declared; it is still validated
+/// (and stored) when it is not.
+#derive(Debug, Eq, Show)
+pub(all) struct NotifyHint {
+  enabled : Bool
+  reason : String
+}
+
+///|
 pub(all) struct CompiledFlow {
   id : String
   /// Task name: the flow id for the legacy single-task shape, or
@@ -70,6 +81,15 @@ pub(all) struct CompiledFlow {
   /// All result outputs of this task (one per result sharing the rule); the
   /// scalar result_* / subscriptions fields mirror the first output.
   outputs : Array[CompiledOutput]
+  /// FlowSpec `result_bus` (None = result log keeps the flat business records).
+  result_bus : @result.ResultBusConfig?
+  /// The rule name of this task (the rule operators were compiled from).
+  rule_name : String
+  /// Optional rule-level `notify` hint.
+  rule_notify : NotifyHint?
+  /// Sorted field names of the result schema this task emits (the host uses
+  /// them to pick a default `event_time_field` for result_bus).
+  result_schema_fields : Array[String]
 }
 
 ///|
@@ -361,6 +381,79 @@ fn parse_bucket(json : Json) -> Int64 raise FlowFailure {
 }
 
 ///|
+/// True code-unit lexicographic order for two field names. MoonBit's built-in
+/// `String::compare` compares lengths first (so "type" would sort before
+/// "alertId"), which is not what "sorted field names" means to a reader.
+fn field_name_compare(a : String, b : String) -> Int32 {
+  let na = a.length()
+  let nb = b.length()
+  let n = if na < nb { na } else { nb }
+  let mut i = 0
+  while i < n {
+    let ca = a.unsafe_charcode_at(i)
+    let cb = b.unsafe_charcode_at(i)
+    if ca < cb {
+      return -1
+    }
+    if ca > cb {
+      return 1
+    }
+    i = i + 1
+  }
+  if na < nb {
+    -1
+  } else if na > nb {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+/// A projection ledger topic must differ from the task's data, state and
+/// result topics: a ledger inside the result/data log is a ring, and a ledger
+/// in the state log would corrupt recovery.
+fn check_result_bus_ledger(
+  bus : @result.ResultBusConfig?,
+  data_topic : String,
+  state_topic : String,
+  result_topics : Array[String],
+) -> Unit raise FlowFailure {
+  match bus {
+    None => ()
+    Some(cfg) =>
+      match cfg.ledger_topic {
+        None => ()
+        Some(ledger) => {
+          if ledger == data_topic {
+            fail_flow(
+              "result_bus.ledger_topic",
+              "bad-value",
+              "ledger topic must differ from the data topic '\{data_topic}'",
+            )
+          }
+          if ledger == state_topic {
+            fail_flow(
+              "result_bus.ledger_topic",
+              "bad-value",
+              "ledger topic must differ from the state topic '\{state_topic}'",
+            )
+          }
+          for result_topic in result_topics {
+            if ledger == result_topic {
+              fail_flow(
+                "result_bus.ledger_topic",
+                "bad-value",
+                "ledger topic must differ from the result topic '\{result_topic}'",
+              )
+            }
+          }
+        }
+      }
+  }
+}
+
+///|
 fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let root = @json.parse(text) catch {
     e => raise FlowFailure::FlowFailure(issue("$", "invalid-json", "\{e}"))
@@ -373,7 +466,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     top,
     [
       "version", "id", "title", "mode", "connection", "schemas", "sources", "rules",
-      "steps", "results", "execution", "transforms", "dead_letter",
+      "steps", "results", "execution", "transforms", "dead_letter", "result_bus",
     ],
     "$",
   )
@@ -420,6 +513,37 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       fail_flow(
         "dead_letter", "bad-type", "must be an object {\"topic\": \"...\"}",
       )
+  }
+  // ---- result_bus (optional): Result Bus projection declared once per flow ----
+  let result_bus : @result.ResultBusConfig? = match top.get("result_bus") {
+    None => None
+    Some(Object(obj)) =>
+      match @result.parse_result_bus(obj, "result_bus") {
+        Ok(cfg) => {
+          match cfg.ledger_topic {
+            Some(topic) =>
+              if !@spec.valid_topic_name(topic) {
+                fail_flow(
+                  "result_bus.ledger_topic", "bad-name", "must be 1..128 of [a-z0-9._-] (ASCII)",
+                )
+              }
+            None => ()
+          }
+          Some(cfg)
+        }
+        Err(issues) => {
+          let mapped : Array[FlowIssue] = []
+          for iss in issues {
+            mapped.push(FlowIssue::{
+              path: iss.path,
+              code: iss.code,
+              message: iss.message,
+            })
+          }
+          raise FlowFailure::FlowFailure(mapped)
+        }
+      }
+    Some(_) => fail_flow("result_bus", "bad-type", "must be an object")
   }
   // ---- sources (the rule's input is the primary/left source; every other
   // source is a join right input named by spec.transforms' join.right) ----
@@ -646,16 +770,62 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       rule,
       [
         "kind", "input", "condition", "by", "bucket", "count", "gap", "late", "quality",
-        "emits",
+        "emits", "notify",
       ],
       "rules.\{rule_name}",
     )
   } else {
     unknown_keys(
       rule,
-      ["kind", "input", "window", "aggregates", "having", "late", "emits"],
+      [
+        "kind", "input", "window", "aggregates", "having", "late", "emits", "notify",
+      ],
       "rules.\{rule_name}",
     )
+  }
+  // Rule-level notify hint: `true`/`false` or {"enabled": bool, "reason": str}.
+  // Validated always, even without result_bus (a malformed hint is a typo, not
+  // a dormant field); it only influences projection when result_bus is set.
+  let rule_notify : NotifyHint? = match rule.get("notify") {
+    None => None
+    Some(True) => Some(NotifyHint::{ enabled: true, reason: "", })
+    Some(False) => Some(NotifyHint::{ enabled: false, reason: "", })
+    Some(Object(obj)) => {
+      unknown_keys(obj, ["enabled", "reason"], "rules.\{rule_name}.notify")
+      let enabled = match obj.get("enabled") {
+        Some(True) => true
+        Some(False) => false
+        Some(_) =>
+          fail_flow(
+            "rules.\{rule_name}.notify.enabled",
+            "bad-type",
+            "must be a boolean",
+          )
+        None =>
+          fail_flow(
+            "rules.\{rule_name}.notify.enabled",
+            "missing-field",
+            "required boolean (a notify object requires enabled)",
+          )
+      }
+      let reason = match obj.get("reason") {
+        None => ""
+        Some(String(text)) => text
+        Some(_) =>
+          fail_flow(
+            "rules.\{rule_name}.notify.reason",
+            "bad-type",
+            "must be a string",
+          )
+      }
+      Some(NotifyHint::{ enabled, reason, })
+    }
+    Some(_) =>
+      fail_flow(
+        "rules.\{rule_name}.notify",
+        "bad-type",
+        "must be a boolean or an object {\"enabled\": bool, \"reason\": string}",
+      )
   }
   let input = req_string(rule, "input", "rules.\{rule_name}")
   let primary = match source_infos.get(input) {
@@ -1204,6 +1374,32 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       )
     }
   }
+  // Sorted field names of the result schema this task emits. The host uses
+  // them to choose a default business event-time field (e.g. lastAt /
+  // window_end) for result_bus.
+  let result_schema_fields : Array[String] = []
+  for field_name, _ in result_schema {
+    result_schema_fields.push(field_name)
+  }
+  result_schema_fields.sort_by(fn(a, b) { field_name_compare(a, b) })
+  // A result_bus event_time_field must name a field of the emitted result
+  // schema: a typo would make every record fail at runtime instead of here.
+  match result_bus {
+    Some(bus) =>
+      match bus.event.event_time_field {
+        Some(field_name) if field_name.length() > 0 =>
+          if !result_schema.contains(field_name) {
+            let fields = result_schema_fields.join(", ")
+            fail_flow(
+              "result_bus.event.event_time_field",
+              "bad-value",
+              "'\{field_name}' is not a field of the result schema '\{result_schema_name}' (fields: \{fields})",
+            )
+          }
+        _ => ()
+      }
+    None => ()
+  }
   // ---- steps (exactly one in M1) ----
   let steps = req_array(top, "steps", "$")
   if steps.length() != 1 {
@@ -1418,6 +1614,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       }
     None => ()
   }
+  check_result_bus_ledger(result_bus, data_topic, state_topic, [result_topic])
   // ---- compile transforms ----
   let key_config : Map[String, Json] = {}
   key_config["field"] = Json::string(key_field)
@@ -1486,6 +1683,10 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     transforms,
     subscriptions,
     outputs,
+    result_bus,
+    rule_name,
+    rule_notify,
+    result_schema_fields,
   }
 }
 
@@ -1728,6 +1929,31 @@ fn compile_flow_tasks_inner(
       }
       None => None
     }
+    // Result Bus requires exactly one result output per compute task: a
+    // rule shared by several results cannot have one projection pipeline
+    // (the result_bus declaration is flow-level and each compute task gets
+    // one projection task). Refuse it by name at compile time.
+    match first.result_bus {
+      Some(_) =>
+        if outputs.length() > 1 {
+          fail_flow(
+            "result_bus",
+            "unsupported",
+            "result_bus supports one result output per rule task; rule '\{rule_name}' has \{outputs.length()} results",
+          )
+        }
+      None => ()
+    }
+    let result_topics : Array[String] = []
+    for out in outputs {
+      result_topics.push(out.topic)
+    }
+    check_result_bus_ledger(
+      first.result_bus,
+      data_topic,
+      derived_state,
+      result_topics,
+    )
     tasks.push(CompiledFlow::{
       id: flow_id,
       task_name,
@@ -1744,7 +1970,28 @@ fn compile_flow_tasks_inner(
       transforms: first.transforms,
       subscriptions: first.subscriptions,
       outputs,
+      result_bus: first.result_bus,
+      rule_name,
+      rule_notify: first.rule_notify,
+      result_schema_fields: first.result_schema_fields,
     })
+  }
+  // A flow-level explicit ledger_topic would make every projector of a
+  // multi-rule flow append to the same local ledger topic — several writers
+  // into one append-only log, which violates the one-writer premise. Each
+  // projector must use its own default (`<result-topic>.projection`).
+  if tasks.length() > 1 {
+    match tasks[0].result_bus {
+      Some(rb) =>
+        match rb.ledger_topic {
+          Some(_) =>
+            fail_flow(
+              "result_bus.ledger_topic", "unsupported", "a multi-rule flow uses one projector per rule; omit ledger_topic so each result gets its own default '<result-topic>.projection' (or split the flow)",
+            )
+          None => ()
+        }
+      None => ()
+    }
   }
   tasks
 }

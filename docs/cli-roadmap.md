@@ -18,7 +18,7 @@
 | `pipeline plan -f spec.json` | spec 编译 + 线上差异预览（不落盘） | `scripts/e2e-p0p.sh` |
 | `pipeline apply -f spec.json` | 发布期静态检查（mbel）+ 落盘 `topology.json` | `scripts/e2e-p0p.sh`、`scripts/e2e-p1-rules.sh` |
 | `pipeline run [--spec P] [--name N]` | 单进程执行编译拓扑（source → topic → transform → sink） | `scripts/e2e-p0p.sh`、`scripts/e2e-p1-connectors.sh` |
-| `flow plan\|apply\|list\|run` | FlowSpec v1（M1）：规则编译为 catalog 算子 + append-only 结果日志 + webhook dispatch | `scripts/e2e-p61-flow-cod.sh` |
+| `flow plan\|apply\|list\|run` | FlowSpec v1：规则编译为 catalog 算子 + append-only 结果日志 + webhook dispatch；`result_bus` 额外生成 Result Event 变换与投影任务（`<flow>-p<i>`） | `scripts/e2e-p61-flow-cod.sh`、`scripts/e2e-p189-result-bus.sh` |
 
 - 实现文件：`apps/moonflux/{main,produce,consume,serve,pipeline,rules,store}.mbt`；数据布局 `<data-dir>/topics/<topic>/partition-0.log`，应用状态 `<data-dir>/topology.json`。
 - 已知现状缺陷见 §5 勘误（含 `usage()` 帮助文本滞后）。

@@ -601,10 +601,14 @@ fn write_task_set(
 ///
 ///  1. names are unique (a name is how a task is addressed: apply, delete,
 ///     run --name);
-///  2. **data topics are unique** — the read path picks the transform chain
-///     BY TOPIC (`RuleState::chain_for_topic`), so two tasks claiming one
-///     topic is not a preference, it is an ambiguity. Refused by name,
-///     naming both tasks.
+///  2. **transform-bearing data topics are unique** — the read path picks the
+///     transform chain BY TOPIC (`RuleState::chain_for_topic`), so two tasks
+///     with transforms claiming one topic is not a preference, it is an
+///     ambiguity. Refused by name, naming both tasks. A task with no
+///     transforms contributes an empty chain for its topic; several such
+///     readers may share a topic (e.g. a webhook dispatch and a Result Bus
+///     projector both reading one result log) because the read path's answer
+///     is the same empty chain either way.
 ///
 /// Transform compilation stays a publish-time check (AGENTS §8) and is done
 /// by the caller, which has the metadata store.
@@ -620,29 +624,35 @@ fn validate_tasks(
       None => seen[task.name] = task.name
     }
   }
-  // topic -> task that claimed it
-  let topics : Map[String, String] = {}
+  // topic -> first task that claimed it, and whether any claimant carries
+  // transforms (the fact the read path's chain selection depends on)
+  let topics : Map[String, (String, Bool)] = {}
   for task in tasks {
     let topic = task.spec.topic.name
+    let has_transforms = task.spec.transforms.length() > 0
     if topic.length() == 0 {
       // the degenerate self-hosting case (P7): a pipeline with no
       // declaration at all. Two of them would both want (topic 0 of "")
       // — refuse rather than guess.
       match topics.get("") {
-        Some(other) =>
-          return Err(
-            "tasks \{other} and \{task.name} both declare no topic; the read path could not tell them apart",
-          )
-        None => topics[""] = task.name
+        Some((other, other_has)) =>
+          if has_transforms || other_has {
+            return Err(
+              "tasks \{other} and \{task.name} both declare no topic; the read path could not tell them apart",
+            )
+          }
+        None => topics[""] = (task.name, has_transforms)
       }
       continue
     }
     match topics.get(topic) {
-      Some(other) =>
-        return Err(
-          "tasks \{other} and \{task.name} both declare topic \{topic}; the read path picks the chain by topic, so a topic belongs to exactly one task",
-        )
-      None => topics[topic] = task.name
+      Some((other, other_has)) =>
+        if has_transforms || other_has {
+          return Err(
+            "tasks \{other} and \{task.name} both declare topic \{topic}; the read path picks the chain by topic, so a topic with transforms belongs to exactly one task",
+          )
+        }
+      None => topics[topic] = (task.name, has_transforms)
     }
   }
   let _ = data_dir

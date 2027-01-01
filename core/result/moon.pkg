@@ -1,0 +1,11 @@
+// core/result: Result Event v1 (result bus) — pure kernel.
+// Builds/validates result envelopes, parses Projection Policy and evaluates
+// the Projection Gate, derives event_id/policy versions, builds MQTT URLs and
+// projection ledger records. Pure computation; no IO, no clock.
+
+import {
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "moonbitlang/core/encoding/utf8",
+  "dimon-83/moonflux/core/codec",
+}

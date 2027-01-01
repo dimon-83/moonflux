@@ -151,6 +151,11 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
           "mbel",
           "as-of: id=\{spec.id} table=\{spec.table} probe_key=\{spec.probe_key} table_key=\{spec.table_key} max_versions=\{spec.max_versions} time_format=\{spec.time_format}",
         )
+      ResultEventTransform(cfg) =>
+        (
+          "native",
+          "result-event: env=\{cfg.env} tenant=\{cfg.tenant} pipeline=\{cfg.pipeline} rule=\{cfg.rule_id}",
+        )
     }
     processes.push(Process::{
       name: "transform-\{i}",
@@ -187,6 +192,13 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
     MqttSink(url) => "mqtt publish: \{url}"
     KafkaSink(url) => "kafka publish: \{url}"
     TopicSink(name) => "topic sink: \{name} — appends to this node's own log"
+    ResultProjection(projection) => {
+      let ledger = match projection.ledger_topic {
+        Some(topic) => topic
+        None => "none"
+      }
+      "result projection: mqtt \{projection.mqtt_topic} (policy \{projection.policy.version}, ledger \{ledger})"
+    }
   }
   processes.push(Process::{
     name: "sink-runner",

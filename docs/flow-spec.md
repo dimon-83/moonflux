@@ -1,6 +1,6 @@
 # FlowSpec v1：声明式流水线（M1）
 
-> **定位**：Mesa/数据平台插件面向作者的高层 Pipeline DSL：一份文档声明数据源、数据结构、规则、规则到算子的编译、步骤、结果、结果保存与结果事件订阅。**规约依据**：AGENTS.md §1（spec-first）、§8.1（算子沙箱）；**边界声明**：M1 已实现单源、`consecutive` 规则、单步、append-only topic 结果、webhook 订阅；M3 在此基础上允许**多个 `sources`**（规则 `input` 选主/左源，其余为 join 右源）与可选顶层 **`transforms`**（仅 `mbel-record`/`join`，按顺序在规则算子之前）。后续已实现多规则/多结果、共享多 sink、topic/group source、`aggregate` 规则（含 sliding/collect/stddev/HAVING）、join topic/group 附加源；仍未实现 `view`/Mesa bridge、多步 DAG、`flow`/`mesa-command` 订阅、batch 模式、完全无本地 `data-dir` 的 cluster-data FlowSpec；FlowSpec 尚未暴露 `watermark` 与 `delivery.outbox`。
+> **定位**：Mesa/数据平台插件面向作者的高层 Pipeline DSL：一份文档声明数据源、数据结构、规则、规则到算子的编译、步骤、结果、结果保存与结果事件订阅。**规约依据**：AGENTS.md §1（spec-first）、§8.1（算子沙箱）；**边界声明**：M1 已实现单源、`consecutive` 规则、单步、append-only topic 结果、webhook 订阅；M3 在此基础上允许**多个 `sources`**（规则 `input` 选主/左源，其余为 join 右源）与可选顶层 **`transforms`**（仅 `mbel-record`/`join`，按顺序在规则算子之前）。后续已实现多规则/多结果、共享多 sink、topic/group source、`aggregate` 规则（含 sliding/collect/stddev/HAVING）、join topic/group 附加源、**Result Bus**（顶层 `result_bus`：结果日志保存全部 Result Event v1，只有通过 Projection Gate 的事件投影到 MQTT，见 [`result-bus.md`](result-bus.md)）；仍未实现 `view`/Mesa bridge、多步 DAG、`flow`/`mesa-command` 订阅、batch 模式、完全无本地 `data-dir` 的 cluster-data FlowSpec；FlowSpec 尚未暴露 `watermark` 与 `delivery.outbox`。
 
 ## 1. 一份文档
 
@@ -14,10 +14,11 @@
 | `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic/group`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`group` connector 需 `name`（topic）与 `group`（消费组），主源为 group 时 data topic 同样等于 `name`，且 `flow run` 必须带 `--control <sc>`（group 协调者在控制面）；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
 | `transforms` | 规则前预变换（M3，可选） | 仅 `mbel-record` / `join`，按文档顺序执行；经合成 PipelineSpec 用 `@spec.parse_spec` 同一规则校验；`join.right` 必须指向 `sources` 中声明的源 |
 | `dead_letter` | 死信主题（C，可选） | `{"topic":"..."}`；供预变换 `mbel-record` 的 `on_error:"dead_letter"` 使用；必须区别于 data/result/state topic；多 result 多任务 flow 的每个任务派生 `<base>-r<idx>` DLQ topic |
-| `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive` 或 `aggregate`。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"/"drop"`（默认 `reject`）、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3 |
+| `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive` 或 `aggregate`。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"/"drop"`（默认 `reject`）、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3。两种规则都可带可选 `notify`（`true`/`false` 或 `{"enabled":bool,"reason":"..."}`），只有 `result_bus` 开启时影响投影；事件级否决仍写进事件与账本 |
 | `steps` | 计算步骤 | 恰好一个 `{id, rule}`；步骤 id 是结果名 |
 | `results` | 结果结构、保存与事件 | 键必须等于步骤 id；`schema/key`；`store` 恰好一个 `{type:"topic",name}`（**append-only 结果日志**）；`subscriptions[]` 仅 `{on:"transition",to:{type:"webhook",url,headers?,ca?}}` |
 | `execution` | 运行语义 | `state.topic` 必填；必须与数据主题、结果主题不同 |
+| `result_bus` | Result Bus 投影（R1，可选） | `env`/`tenant`/`mqtt{url,ca?,topic_prefix?}`/`policy{include,exclude,default,on_policy_change}`/`event{...}`/`ledger_topic?`；开启后计算任务末尾追加 `result-event` 变换（结果日志存 `moonflux.result.v1`），每个计算任务生成一个投影任务 `<flow-id>-p<i>`（`topic` 源 + `result-projection` 汇）+ 账本 topic；要求每个计算任务恰好一个结果输出；完整语义见 [`result-bus.md`](result-bus.md) |
 
 未知字段一律拒绝（`unknown-field`）；错误通过 `flow plan` 以路径 + code + message 报出，非零退出。
 
@@ -96,6 +97,7 @@ flow run --name <flow> --data-dir <local-dir> --control <sc> --cli <moonflux>
 - **结果日志是唯一真相**：计算结果写入 `store.name` 指向的 topic（append-only，不压实），每条是 `FIRING` 或 `RESOLVED` 事件。
 - **订阅是派生投递**：`flow apply` 为每个 webhook 订阅生成一个运行时 dispatch 任务（`<id>-d<i>`）：消费结果 topic（`--resume` 持久进度）、POST 到 URL。投递语义是**至少一次**，接收端按 `alertId` 幂等。
 - **headers 的 `${VAR}` 在 `flow apply` 时从环境展开**；未设置的变量按名拒绝。`https` webhook 必须提供 `ca`。
+- **Result Bus（R1，决策 293）**：顶层 `result_bus` 开启后，计算任务在规则/后变换之后追加 `result-event` 变换，结果日志中的每条记录是 `moonflux.result.v1` 信封（`data` 保留完整原始业务记录，`event_time`/`sequence` 取业务事件时间：告警 `lastAt`、窗口聚合 `window_end`，可由 `event.event_time_field`/`event.event_time_format` 覆盖）。`flow apply` 为每个计算任务生成一个投影任务 `<flow-id>-p<i>`（`topic` 源 + `result-projection` 汇，状态主题 `<name>-state` 持久游标）：逐条校验信封 → Projection Gate（内置 `backtest`/`test` 排除 → 事件 `notify=false` 否决 → `exclude` → `include` → `default`）→ 只把通过的事件原字节以 QoS 1 / `retain=false` 发布到 `moonflux/v1/results/<env>/<tenant>/<pipeline>` → 写投影账本（默认 `<result-topic>.projection`，`moonflux.projection.v1`，记录 `event_id`/`projected`/`reason`/`policy_version`）。**不通知的结果仍完整保留在结果日志**；非 `moonflux.result.v1` 的历史平铺记录被投影任务跳过。策略变更随 re-apply 进入投影任务，游标不重置，因此只影响新事件。投影任务与 webhook dispatch 一样是本地 data-dir 形态，至少一次（重复按 `event_id` 去重）；完整契约、边界与 R2 回放路线见 [`result-bus.md`](result-bus.md)。
 - **不做**：结果日志与 Mesa 业务库双写、`view`、`mesa-command` 订阅、跨 flow 事件链、wall-clock 定时告警（无数据不触发；需要下一批数据到达才知道断档）。
 
 ## 4. 运行
@@ -107,17 +109,19 @@ moonflux flow list --data-dir D
 moonflux flow run --name cod-alert --data-dir D --cli /path/to/moonflux
 ```
 
-`flow run` 是轻量监督者：**复用现有 `pipeline run` 子进程**执行计算与 dispatch，自己不实现第二套执行循环。`flow apply` 的任务与既有 `pipeline` 任务同处 `<data-dir>/topology.json`，因此 `pipeline list`/runner 同样看得见。dispatch 任务带 `--resume`；计算任务的状态从 `state.topic` 重放，跨进程/跨 `flow apply` 续算。
+`flow run` 是轻量监督者：**复用现有 `pipeline run` 子进程**执行计算、webhook dispatch 与 Result Bus 投影，自己不实现第二套执行循环。`flow apply` 的任务与既有 `pipeline` 任务同处 `<data-dir>/topology.json`，因此 `pipeline list`/runner 同样看得见。dispatch 与投影任务带 `--resume`；计算任务的状态从 `state.topic` 重放，跨进程/跨 `flow apply` 续算。`result_bus` 开启时 `flow plan` 额外打印 `event result-event ...` 与 `projection <name> -> mqtt <topic> (policy <version>, ledger <topic>)`。
 
 ## 5. 示例与证据
 
 - 示例：[`examples/flows/cod-alert/flow.json`](../examples/flows/cod-alert/flow.json)（8 次连续 `COD>300` 的 1 小时桶，第 8 次 FIRING，下一条 `<=300` RESOLVED）。
 - 编译单测：`core/flow_test`（valid 编译 + 未知字段/状态与结果主题相同/非 `consecutive`/非 webhook 拒绝）。
 - 端到端门禁：`scripts/e2e-p61-flow-cod.sh`（8 条场景：plan、非法字段、catalog、真实 webhook 两次事件、重启不重发、跨 `apply` 续算、缺桶不报、同桶重复与坏质量不推进）；`scripts/e2e-p68-flow-multi.sh`（4 条：多源 + join/record 预变换 plan、join→record→consecutive 双文件源产出 FIRING、未声明 join 右源拒绝、非 mbel-record/join 预变换拒绝）。
+- Result Bus 端到端门禁：`scripts/e2e-p189-result-bus.sh`（plan/拒绝、日志与 MQTT 逐字节一致、Projection Gate 的 include/exclude/default/notify=false/backtest、账本与 `policy_version`、策略变更只影响新事件、重启不重复、broker 离线补投、独立 MQTT 消费者桩按 `event_id` 去重）。
 - 算子 catalog：`tools/gen_operator_catalog.py`（源 = `apps/operator-*/operator.json`；`--check` 进入 `gates.sh` 生成物步）。
 
 ## 维护规则
 
 - 新增 rule kind / 结果 store / 订阅目标 / 预变换类型时，先更新本文与 `core/flow` 的拒绝路径，再开放 schema 字段；未支持的形态必须继续按名拒绝，不得静默忽略。预变换校验必须继续复用 `@spec.parse_spec`，不得在 FlowSpec 另写一套字段规则。
+- Result Bus 相关改动先更新 [`result-bus.md`](result-bus.md)（事件/门禁/MQTT/账本契约）；FlowSpec `result_bus` 的解析与校验在 `core/result`/`core/flow`，宿主构建在 `apps/moonflux/flow_result_bus.mbt`；结果事件化与投影在 `apps/moonflux/result_runtime.mbt`。
 - 算子 manifest 是 catalog 的唯一来源；改 `apps/operator-*/operator.json` 后必须重跑生成器。
 - 结果日志的 append-only 语义不得改成压实：压实会抹掉 `FIRING` 历史，订阅者将永远看不到中间告警。需要“每键最新”时另建派生视图（M2）。

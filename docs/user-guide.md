@@ -433,6 +433,34 @@ moonflux.exe operator describe --file operator.wasm       # 预算 tier 与墙�
 
 **滚动标量原语（决策 284）**：`std.aggregate` 的 `count`/`sliding` 窗口支持按输出字段的 `span`（取最近 N 行，1..1024；count 时必须 ≤ `count_size`）以及 `mad`（平均绝对偏差）、`mse`（两遍均方偏差）、`slope`（最小二乘每步斜率）、`argmax`/`argmin`（首个极值在数值序列中的下标）、`lag`（`offset` 从最新数值回溯，默认 1）。含 `span` 或新 op 的配置走事件数组滚动发射，旧配置签名、状态与输出保持不变；时间窗口拒绝这些特性；null 跳过，索引/offset 按数值序列计。门禁 `scripts/e2e-p186-aggregate-rolling.sh`（5 腿）；完整边界见 [`feature-matrix.md`](feature-matrix.md)。
 
+### Result Bus：结果日志 → Projection Gate → MQTT（决策 293）
+
+目标链路：**数据源 → 规则/算法 → Result Event → 结果日志（全部结果）→ Projection Gate（通知与否）→ MQTT → 外部通知系统（短信/Mesa/IM）**。moonflux 只到 MQTT 投影为止；收件人/角色/组/群/模板/通道发送全部由外部负责。完整契约见 [`result-bus.md`](result-bus.md)。
+
+- **Result Event v1**：`schema="moonflux.result.v1"`，含稳定 `event_id`（信封内容去掉 `event_id`/`emitted_at` 的 SHA-1 前 32 位，重试/重算稳定）、`event_type`、`event_time`、`emitted_at`、`env`/`tenant`、`source{pipeline,rule_id,rule_version,config_version}`、`entity`、`alert_id`、`kind`、`status`、`severity`、`sequence`（事件时间 epoch ms）、`title`/`message`、`data`（完整原始业务记录）、`labels`、`trace_id`、可选 `notify`/`notify_reason`。**不含收件人/手机号/IM ID/模板/路由**。
+- **FlowSpec 开启**：在流文档顶层加 `result_bus`（最小示例见下；完整字段见 [`result-bus.md`](result-bus.md) §4）：
+
+```json
+"result_bus": {
+  "env": "prod",
+  "tenant": "stock",
+  "mqtt": {"url": "mqtt://127.0.0.1:1884"},
+  "policy": {
+    "include": [{"name": "alerts", "match": {"kind": ["alert"], "status": ["FIRING", "RESOLVED"]}}],
+    "exclude": [{"name": "no-backtest", "match": {"env": ["backtest", "test"]}}],
+    "default": false
+  },
+  "event": {"kind": "alert", "severity": "warning", "title": "COD 预警"}
+}
+```
+
+`result_bus` 开启后：计算任务末尾追加 `result-event` 变换，结果日志每条记录都是事件信封；`flow apply` 额外生成投影任务 `<flow-id>-p<i>`（`topic` 源 + `result-projection` 汇），`flow plan` 打印 `projection <name> -> mqtt <topic> (policy <version>, ledger <topic>)`；`flow run` 自动以 `--resume` 拉起投影任务。`rules.<name>.notify`（bool 或 `{"enabled":false,"reason":"..."}`）可让某条规则的结果只入日志、不发 MQTT。**不通知的结果仍写入结果日志**；`backtest`/`test` 环境内置拒绝投影；策略修改 re-apply 后只影响新事件（游标继续）。
+- **MQTT 约定**：topic `moonflux/v1/results/<env>/<tenant>/<pipeline>`；QoS 1、`retain=false`；payload 与结果日志记录**逐字节一致**；投影游标在 sink 成功后提交，语义至少一次（崩溃/重试可能重复，外部按 `event_id` 去重）。broker 不可用时投影任务指数退避、不推进游标；结果日志持续保留。
+- **投影账本**：默认 `<result-topic>.projection`（`result_bus.ledger_topic` 可改），每条纹 `moonflux.projection.v1`：`event_id`、`projected`、`reason`（`include:<name>`/`default`/`exclude:<name>`/`default-false`/`event:notify-false`/`env:<env>`）、`policy_version`、`mqtt_topic`、`decided_at`。`moonflux consume --topic <ledger> --from 0 --data-dir D` 可查。
+- **通用 PipelineSpec**：`{"type":"result-event", ...}` 变换把任意结果记录事件化；`{"type":"result-projection","url":"mqtt://.../topic?qos=1&retain=0","env":...,"tenant":...,"pipeline":...,"policy":{...},"ledger_topic":...}` 独立投影。配置与边界见 [`result-bus.md`](result-bus.md) §9。
+- **边界（R1）**：不提供通知 Hub/目录/模板/通道；无显式回放/补投命令（R2）、无 exactly-once、无 cluster-data 投影与账本、无 `pipeline batch` 桥接；投影任务与 webhook dispatch 一样是本地 data-dir 形态；旧平铺结果记录被投影任务跳过（不重发历史）；开启 `result_bus` 后 webhook 订阅收到的也是事件信封。
+- 门禁 `scripts/e2e-p189-result-bus.sh`（plan/拒绝、日志↔MQTT 字节一致、门禁 include/exclude/default/notify=false/backtest、账本与策略版本、策略变更只影响新事件、重启不重复、broker 离线补投、独立本地 MQTT 消费者桩按 `event_id` 去重）。
+
 ## 6. 安全面配置
 
 **认证**（默认关闭但启动明示；`auth.json` 放在各进程的 data-dir）：
@@ -870,6 +898,7 @@ moonflux.exe consume --topic events --remote 127.0.0.1:19802   --token dash-secr
 | 基准（吞吐/延迟报告；门禁只断言结构） | `scripts/e2e-p17-bench.sh`；日常跑 `moonflux.exe benchmark produce\|consume\|latency` |
 | 连接器：file/stdin/http | `scripts/e2e-p1-connectors.sh` |
 | MQTT 订阅源 / 发布汇（含最小测试 broker） | `scripts/e2e-p19-mqtt.sh` · `scripts/mqtt_test_broker.py` |
+| Result Bus（结果事件、Projection Gate、MQTT 投影与账本、本地消费者桩） | `scripts/e2e-p189-result-bus.sh` · `scripts/mqtt_result_consumer.py`（broker 加 `--route` 可把实时发布转发给订阅者） |
 | Kafka 消费源 / 生产汇（含最小测试 broker） | `scripts/e2e-p20-kafka.sh` · `scripts/kafka_test_broker.py` |
 | 消费组 | `scripts/e2e-p9-groups.sh` |
 | 安全面 | `scripts/e2e-p12-security.sh` |

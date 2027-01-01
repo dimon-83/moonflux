@@ -2,6 +2,7 @@
 package "dimon-83/moonflux/core/flow"
 
 import {
+  "dimon-83/moonflux/core/result",
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
 }
@@ -31,6 +32,10 @@ pub(all) struct CompiledFlow {
   transforms : Array[CompiledTransform]
   subscriptions : Array[CompiledSubscription]
   outputs : Array[CompiledOutput]
+  result_bus : @result.ResultBusConfig?
+  rule_name : String
+  rule_notify : NotifyHint?
+  result_schema_fields : Array[String]
 }
 
 pub(all) struct CompiledOutput {
@@ -56,6 +61,12 @@ pub(all) struct FlowIssue {
   path : String
   code : String
   message : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct NotifyHint {
+  enabled : Bool
+  reason : String
 }
 
 // Type aliases

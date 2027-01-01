@@ -1,4 +1,5 @@
 // Blackbox tests for moonflux/core/flow (M1 FlowSpec compiler).
 import {
   "dimon-83/moonflux/core/flow",
+  "dimon-83/moonflux/core/result",
 }

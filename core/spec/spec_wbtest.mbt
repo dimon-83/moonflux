@@ -1420,3 +1420,365 @@ test "builtin transform refuses a missing id, a non-string id and a non-object c
     }
   }
 }
+
+// ---- Result Bus (R1): result-event transform and result-projection sink ----
+
+///|
+fn result_pipeline_doc(
+  transforms : String,
+  sink : String,
+  topic : String,
+  state : String,
+) -> String {
+  let st = if state.length() > 0 {
+    ",\"state\":{\"topic\":\"" + state + "\"}"
+  } else {
+    ""
+  }
+  "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"nf-factors\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"transforms\":" +
+  transforms +
+  ",\"topic\":{\"name\":\"" +
+  topic +
+  "\"},\"sink\":" +
+  sink +
+  st +
+  "}}"
+}
+
+///|
+const RESULT_EVENT_TRANSFORM : String = "{\"type\":\"result-event\",\"env\":\"prod\",\"tenant\":\"stock\",\"pipeline\":\"nf-factors-std\",\"rule_id\":\"bias5\",\"rule_version\":\"sha1:1a2b3c4d5e6f\",\"config_version\":\"sha1:1a2b3c4d5e6f\",\"kind\":\"alert\",\"severity\":\"warning\",\"event_type\":\"bias5.threshold\",\"title\":\"bias5 触发阈值\",\"alert_id_field\":\"alertId\",\"entity_field\":\"symbol\",\"entity_type\":\"stock\",\"status_field\":\"status\",\"key_field\":\"symbol\",\"notify\":true,\"notify_reason\":\"bias5-alert\",\"labels\":{\"market\":\"cn\"},\"event_time_field\":\"lastAt\",\"event_time_format\":\"iso8601\"}"
+
+///|
+const RESULT_PROJECTION_SINK : String = "{\"type\":\"result-projection\",\"url\":\"mqtt://127.0.0.1:1884/moonflux/v1/results/prod/stock/nf-factors-std?qos=1&retain=0\",\"env\":\"prod\",\"tenant\":\"stock\",\"pipeline\":\"nf-factors-std\",\"policy\":{\"include\":[{\"name\":\"alerts\",\"match\":{\"kind\":[\"alert\"],\"status\":[\"FIRING\",\"RESOLVED\"]}}],\"default\":false},\"ledger_topic\":\"nf.results.projection\"}"
+
+///|
+test "result-event transform parses into ResultEventTransform" {
+  let text = result_pipeline_doc(
+    "[" + RESULT_EVENT_TRANSFORM + "]",
+    "{\"type\":\"stdout\"}",
+    "nf.results",
+    "",
+  )
+  match parse_spec(text) {
+    Ok(spec) => {
+      assert_eq(spec.transforms.length(), 1)
+      match spec.transforms[0] {
+        ResultEventTransform(cfg) => {
+          assert_eq(cfg.env, "prod")
+          assert_eq(cfg.tenant, "stock")
+          assert_eq(cfg.pipeline, "nf-factors-std")
+          assert_eq(cfg.rule_id, "bias5")
+          assert_eq(cfg.rule_version, "sha1:1a2b3c4d5e6f")
+          assert_eq(cfg.config_version, "sha1:1a2b3c4d5e6f")
+          assert_eq(cfg.mapping.kind, Some("alert"))
+          assert_eq(cfg.mapping.severity, Some("warning"))
+          assert_eq(cfg.mapping.event_type, Some("bias5.threshold"))
+          assert_eq(cfg.mapping.title, Some("bias5 触发阈值"))
+          assert_eq(cfg.mapping.alert_id_field, Some("alertId"))
+          assert_eq(cfg.mapping.entity_field, Some("symbol"))
+          assert_eq(cfg.mapping.entity_type, Some("stock"))
+          assert_eq(cfg.mapping.status_field, Some("status"))
+          assert_eq(cfg.mapping.key_field, "symbol")
+          assert_eq(cfg.mapping.notify, Some(true))
+          assert_eq(cfg.mapping.notify_reason, Some("bias5-alert"))
+          assert_eq(cfg.mapping.labels, [("market", "cn")])
+          assert_eq(cfg.mapping.event_time_field, Some("lastAt"))
+          assert_eq(cfg.mapping.event_time_format, Some("iso8601"))
+        }
+        _ => abort("expected ResultEventTransform")
+      }
+    }
+    Err(errors) => abort("valid result-event transform rejected: \{errors}")
+  }
+}
+
+///|
+test "result-event transform rejects unknown mapping keys and bad values" {
+  let sink = "{\"type\":\"stdout\"}"
+  // unknown key in the transform (strict key set)
+  let unknown = RESULT_EVENT_TRANSFORM.replace(
+    old=",\"notify\":true",
+    new=",\"notify\":true,\"mystery\":1",
+  )
+  match
+    parse_spec(result_pipeline_doc("[" + unknown + "]", sink, "nf.results", "")) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.transforms[0].mystery")
+      assert_eq(errors[0].code, "unknown-field")
+    }
+    Ok(_) => abort("unknown result-event key accepted")
+  }
+  // labels must map to strings
+  let bad_labels = RESULT_EVENT_TRANSFORM.replace(
+    old="\"labels\":{\"market\":\"cn\"}",
+    new="\"labels\":{\"market\":1}",
+  )
+  match
+    parse_spec(
+      result_pipeline_doc("[" + bad_labels + "]", sink, "nf.results", ""),
+    ) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.transforms[0].labels.market")
+      assert_eq(errors[0].code, "bad-type")
+    }
+    Ok(_) => abort("non-string result-event label accepted")
+  }
+  // notify must be a boolean
+  let bad_notify = RESULT_EVENT_TRANSFORM.replace(
+    old="\"notify\":true",
+    new="\"notify\":\"yes\"",
+  )
+  match
+    parse_spec(
+      result_pipeline_doc("[" + bad_notify + "]", sink, "nf.results", ""),
+    ) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.transforms[0].notify")
+      assert_eq(errors[0].code, "bad-type")
+    }
+    Ok(_) => abort("string result-event notify accepted")
+  }
+  // event_time_format is a closed enum
+  let bad_time_format = RESULT_EVENT_TRANSFORM.replace(
+    old="\"event_time_format\":\"iso8601\"",
+    new="\"event_time_format\":\"unix\"",
+  )
+  match
+    parse_spec(
+      result_pipeline_doc("[" + bad_time_format + "]", sink, "nf.results", ""),
+    ) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.transforms[0].event_time_format")
+      assert_eq(errors[0].code, "bad-value")
+    }
+    Ok(_) => abort("bad event_time_format accepted")
+  }
+  // required identity segment
+  let no_env = RESULT_EVENT_TRANSFORM.replace(old="\"env\":\"prod\",", new="")
+  match
+    parse_spec(result_pipeline_doc("[" + no_env + "]", sink, "nf.results", "")) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.transforms[0].env")
+      assert_eq(errors[0].code, "missing-field")
+    }
+    Ok(_) => abort("result-event without env accepted")
+  }
+  // unknown transform types list result-event as supported
+  match
+    parse_spec(
+      result_pipeline_doc("[{\"type\":\"bogus\"}]", sink, "nf.results", ""),
+    ) {
+    Err(errors) => assert_true(errors[0].message.contains("result-event"))
+    Ok(_) => abort("unknown transform type accepted")
+  }
+}
+
+///|
+test "result-projection sink parses with policy and validates the URL" {
+  let text = result_pipeline_doc(
+    "[]",
+    RESULT_PROJECTION_SINK,
+    "nf.results",
+    "nf.state",
+  )
+  match parse_spec(text) {
+    Ok(spec) =>
+      match spec.sink {
+        ResultProjection(projection) => {
+          assert_eq(
+            projection.mqtt_url,
+            "mqtt://127.0.0.1:1884/moonflux/v1/results/prod/stock/nf-factors-std?qos=1&retain=0",
+          )
+          assert_eq(
+            projection.mqtt_topic,
+            "moonflux/v1/results/prod/stock/nf-factors-std",
+          )
+          assert_eq(projection.env, "prod")
+          assert_eq(projection.tenant, "stock")
+          assert_eq(projection.pipeline, "nf-factors-std")
+          assert_eq(projection.ledger_topic, Some("nf.results.projection"))
+          assert_true(projection.policy.version.has_prefix("sha1:"))
+          assert_eq(projection.policy.version.length(), 17)
+          assert_eq(projection.policy.include.length(), 1)
+          assert_eq(projection.policy.include[0].name, "alerts")
+          assert_false(projection.policy.default)
+        }
+        _ => abort("expected ResultProjection sink")
+      }
+    Err(errors) => abort("valid result-projection sink rejected: \{errors}")
+  }
+  // mqtts requires ca= in the URL; with it the sink is accepted
+  let tls_sink = RESULT_PROJECTION_SINK
+    .replace(old="mqtt://127.0.0.1:1884", new="mqtts://broker:8883")
+    .replace(old="?qos=1&retain=0", new="?qos=1&retain=0&ca=/etc/ssl/ca.pem")
+  assert_true(
+    parse_spec(result_pipeline_doc("[]", tls_sink, "nf.results", "nf.state"))
+    is Ok(_),
+  )
+  // without ca, mqtts is refused at the URL
+  let tls_no_ca = RESULT_PROJECTION_SINK.replace(
+    old="mqtt://127.0.0.1:1884",
+    new="mqtts://broker:8883",
+  )
+  match
+    parse_spec(result_pipeline_doc("[]", tls_no_ca, "nf.results", "nf.state")) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.sink.url")
+      assert_true(
+        errors[0].code == "missing-field" || errors[0].code == "bad-value",
+      )
+    }
+    Ok(_) => abort("mqtts projection sink without ca accepted")
+  }
+  // bad qos / retain values are refused
+  for
+    bad_url in [
+      "mqtt://127.0.0.1:1884/moonflux/v1/results/prod/stock/nf-factors-std?qos=0&retain=0",
+      "mqtt://127.0.0.1:1884/moonflux/v1/results/prod/stock/nf-factors-std?qos=1&retain=1",
+      "mqtt://127.0.0.1:1884/moonflux/v1/results/prod/stock/nf-factors-std?retain=0",
+      "mqtt://127.0.0.1:1884/moonflux/v1/results/prod/stock/nf-factors-std?qos=1&retain=0&x=1",
+    ] {
+    let bad_sink = RESULT_PROJECTION_SINK.replace(
+      old="mqtt://127.0.0.1:1884/moonflux/v1/results/prod/stock/nf-factors-std?qos=1&retain=0",
+      new=bad_url,
+    )
+    match
+      parse_spec(result_pipeline_doc("[]", bad_sink, "nf.results", "nf.state")) {
+      Err(errors) => {
+        assert_eq(errors[0].path, "$.spec.sink.url")
+        assert_eq(errors[0].code, "bad-value")
+      }
+      Ok(_) => abort("bad projection URL accepted: \{bad_url}")
+    }
+  }
+  // missing url is a clear error; unknown sink fields are refused
+  let no_url = "{\"type\":\"result-projection\",\"env\":\"prod\",\"tenant\":\"stock\",\"pipeline\":\"nf-factors-std\"}"
+  match
+    parse_spec(result_pipeline_doc("[]", no_url, "nf.results", "nf.state")) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.sink.url")
+      assert_eq(errors[0].code, "missing-field")
+    }
+    Ok(_) => abort("projection sink without url accepted")
+  }
+  let ca_field = RESULT_PROJECTION_SINK.replace(
+    old="\"env\":\"prod\"",
+    new="\"ca\":\"/etc/ssl/ca.pem\",\"env\":\"prod\"",
+  )
+  match
+    parse_spec(result_pipeline_doc("[]", ca_field, "nf.results", "nf.state")) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.sink.ca")
+      assert_eq(errors[0].code, "unknown-field")
+    }
+    Ok(_) => abort("projection sink with top-level ca accepted")
+  }
+}
+
+///|
+test "result-projection ledger topic must differ from data and state topics" {
+  // equal to the data topic
+  let data_ledger = RESULT_PROJECTION_SINK.replace(
+    old="\"ledger_topic\":\"nf.results.projection\"",
+    new="\"ledger_topic\":\"nf.results\"",
+  )
+  match
+    parse_spec(result_pipeline_doc("[]", data_ledger, "nf.results", "nf.state")) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) {
+          e.path == "$.spec.sink.ledger_topic" && e.code == "bad-value"
+        }),
+      )
+    Ok(_) => abort("ledger topic equal to the data topic accepted")
+  }
+  // equal to the state topic
+  let state_ledger = RESULT_PROJECTION_SINK.replace(
+    old="\"ledger_topic\":\"nf.results.projection\"",
+    new="\"ledger_topic\":\"nf.projection-state\"",
+  )
+  match
+    parse_spec(
+      result_pipeline_doc(
+        "[]", state_ledger, "nf.results", "nf.projection-state",
+      ),
+    ) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) {
+          e.path == "$.spec.sink.ledger_topic" &&
+          e.code == "bad-value" &&
+          e.message.contains("state topic")
+        }),
+      )
+    Ok(_) => abort("ledger topic equal to the state topic accepted")
+  }
+  // without a state topic only the data-topic rule applies; a topic that would
+  // have collided with a state topic is fine when no state exists
+  match parse_spec(result_pipeline_doc("[]", state_ledger, "nf.results", "")) {
+    Ok(spec) =>
+      match spec.sink {
+        ResultProjection(projection) =>
+          assert_eq(projection.ledger_topic, Some("nf.projection-state"))
+        _ => abort("expected ResultProjection sink")
+      }
+    Err(errors) => abort("ledger without state topic rejected: \{errors}")
+  }
+}
+
+///|
+test "result-projection ledger topic name is validated by core/spec" {
+  let bad = RESULT_PROJECTION_SINK.replace(
+    old="\"ledger_topic\":\"nf.results.projection\"",
+    new="\"ledger_topic\":\"Nf Results\"",
+  )
+  match parse_spec(result_pipeline_doc("[]", bad, "nf.results", "nf.state")) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.sink.ledger_topic")
+      assert_eq(errors[0].code, "bad-name")
+    }
+    Ok(_) => abort("invalid ledger topic name accepted")
+  }
+  // the same rule applies to a sink in the sinks array, at its own path
+  let sinks_doc = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"nf-factors\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"nf.results\"},\"state\":{\"topic\":\"nf.state\"},\"sinks\":[" +
+    bad +
+    "]}}"
+  match parse_spec(sinks_doc) {
+    Err(errors) => {
+      assert_eq(errors[0].path, "$.spec.sinks[0].ledger_topic")
+      assert_eq(errors[0].code, "bad-name")
+    }
+    Ok(_) => abort("invalid ledger topic name in sinks array accepted")
+  }
+}
+
+///|
+test "non-projection sinks reject projection-only fields" {
+  for key in ["policy", "ledger_topic", "env", "tenant", "pipeline"] {
+    let sink = "{\"type\":\"stdout\",\"" + key + "\":\"x\"}"
+    match parse_spec(result_pipeline_doc("[]", sink, "nf.results", "")) {
+      Err(errors) =>
+        assert_true(
+          errors
+          .iter()
+          .any(fn(e) { e.path == "$.spec.sink." + key && e.code == "bad-value" }),
+        )
+      Ok(_) => abort("stdout sink accepted projection field \{key}")
+    }
+  }
+  // an mqtt sink carrying a result projection field is also refused
+  let mqtt_sink = "{\"type\":\"mqtt\",\"url\":\"mqtt://127.0.0.1:1884/t\",\"policy\":{}}"
+  match parse_spec(result_pipeline_doc("[]", mqtt_sink, "nf.results", "")) {
+    Err(errors) =>
+      assert_true(
+        errors
+        .iter()
+        .any(fn(e) { e.path == "$.spec.sink.policy" && e.code == "bad-value" }),
+      )
+    Ok(_) => abort("mqtt sink accepted a policy field")
+  }
+}

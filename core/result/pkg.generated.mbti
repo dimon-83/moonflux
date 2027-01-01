@@ -1,0 +1,139 @@
+// Generated file, DON'T EDIT IT
+package "dimon-83/moonflux/core/result"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn build_ledger_record(@json.Json, ProjectionDecision, String, String, Int64) -> @json.Json
+
+pub fn build_mqtt_url(String, String, String, String, String, String) -> Result[String, String]
+
+pub fn build_result_event(ResultEventConfig, @json.Json, Int64, Int64, String) -> Result[@json.Json, String]
+
+pub fn canonical_json(@json.Json) -> String
+
+pub fn empty_event_mapping() -> ResultEventMapping
+
+pub fn evaluate_projection(ProjectionPolicy, @json.Json) -> ProjectionDecision
+
+pub fn extract_trace_id(String) -> String
+
+pub fn iso8601_of_ms(Int64) -> String
+
+pub fn ledger_schema() -> String
+
+pub fn mqtt_topic_for(String, String, String, String) -> Result[String, String]
+
+pub fn parse_event_mapping(Map[String, @json.Json], String) -> Result[ResultEventMapping, Array[ResultIssue]]
+
+pub fn parse_iso8601_ms(String) -> Result[Int64, String]
+
+pub fn parse_projection_policy(Map[String, @json.Json], String) -> Result[ProjectionPolicy, Array[ResultIssue]]
+
+pub fn parse_result_bus(Map[String, @json.Json], String) -> Result[ResultBusConfig, Array[ResultIssue]]
+
+pub fn parse_result_event_config(Map[String, @json.Json], String) -> Result[ResultEventConfig, Array[ResultIssue]]
+
+pub fn parse_result_projection_sink(Map[String, @json.Json], String) -> Result[ResultProjectionSpec, Array[ResultIssue]]
+
+pub fn result_schema() -> String
+
+pub fn sha1_hex(String) -> String
+
+pub fn validate_result_event(@json.Json) -> Result[Unit, String]
+
+// Errors
+
+// Types and methods
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct MqttProjectionTarget {
+  base_url : String
+  ca : String
+  topic_prefix : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct ProjectionDecision {
+  projected : Bool
+  reason : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct ProjectionPolicy {
+  include : Array[ProjectionRule]
+  exclude : Array[ProjectionRule]
+  default : Bool
+  on_policy_change : String
+  version : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct ProjectionRule {
+  name : String
+  match_ : Array[(String, Array[@json.Json])]
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct ResultBusConfig {
+  env : String
+  tenant : String
+  mqtt : MqttProjectionTarget
+  policy : ProjectionPolicy
+  event : ResultEventMapping
+  ledger_topic : String?
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct ResultEventConfig {
+  env : String
+  tenant : String
+  pipeline : String
+  rule_id : String
+  rule_version : String
+  config_version : String
+  mapping : ResultEventMapping
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct ResultEventMapping {
+  kind : String?
+  severity : String?
+  event_type : String?
+  title : String?
+  message : String?
+  alert_id_field : String?
+  entity_type : String?
+  entity_field : String?
+  status_field : String?
+  key_field : String
+  notify : Bool?
+  notify_reason : String?
+  labels : Array[(String, String)]
+  event_time_field : String?
+  event_time_format : String?
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct ResultIssue {
+  path : String
+  code : String
+  message : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct ResultProjectionSpec {
+  mqtt_url : String
+  mqtt_topic : String
+  ledger_topic : String?
+  env : String
+  tenant : String
+  pipeline : String
+  policy : ProjectionPolicy
+}
+
+// Type aliases
+
+// Traits

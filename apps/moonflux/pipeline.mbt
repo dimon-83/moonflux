@@ -1699,6 +1699,8 @@ fn configured_sink(
     WsSink(ws) => Ok(@connectors.ws_sink(ws.url, ws.headers, ws.ca, ws.frame))
     MqttSink(url) => Ok(@connectors.mqtt_sink(url))
     KafkaSink(url) => Ok(@connectors.kafka_sink(url))
+    ResultProjection(spec) =>
+      result_projection_sink(spec, data_dir, cluster_data)
     TopicSink(name) if cluster_data =>
       match control {
         Some(sc) =>

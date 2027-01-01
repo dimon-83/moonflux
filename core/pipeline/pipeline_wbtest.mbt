@@ -216,3 +216,69 @@ test "the view model is deterministic and stringifiable" {
   assert_true(a.contains("\"model\": 1"))
   assert_true(a.contains("\"nodes\": ["))
 }
+
+// ---- Result Bus (R1): plan descriptions for the new transform and sink ----
+
+///|
+const SPEC_RESULT_EVENT : String = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"nf-factors\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"a.txt\"},\"transforms\":[{\"type\":\"result-event\",\"env\":\"prod\",\"tenant\":\"stock\",\"pipeline\":\"nf-factors-std\",\"rule_id\":\"bias5\",\"rule_version\":\"sha1:1a2b3c4d5e6f\",\"config_version\":\"sha1:1a2b3c4d5e6f\",\"event_time_field\":\"lastAt\"}],\"topic\":{\"name\":\"events\"},\"sink\":{\"type\":\"stdout\"}}}"
+
+///|
+const SPEC_RESULT_PROJECTION : String = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"nf-projection\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"a.txt\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"proj-state\"},\"sink\":{\"type\":\"result-projection\",\"url\":\"mqtt://127.0.0.1:1884/moonflux/v1/results/prod/stock/pf?qos=1&retain=0\",\"env\":\"prod\",\"tenant\":\"stock\",\"pipeline\":\"pf\",\"policy\":{\"include\":[{\"name\":\"alerts\",\"match\":{\"kind\":[\"alert\"]}}],\"default\":false},\"ledger_topic\":\"events.projection\"}}}"
+
+///|
+const SPEC_RESULT_PROJECTION_NO_LEDGER : String = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"nf-projection\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"a.txt\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"proj-state\"},\"sink\":{\"type\":\"result-projection\",\"url\":\"mqtts://broker:8883/moonflux/v1/results/prod/stock/pf?qos=1&retain=0&ca=/etc/ssl/ca.pem\",\"env\":\"prod\",\"tenant\":\"stock\",\"pipeline\":\"pf\"}}}"
+
+///|
+test "result-event transform compiles to a native process description" {
+  let t = compile(spec(SPEC_RESULT_EVENT))
+  assert_eq(t.processes.length(), 4)
+  assert_eq(t.processes[2].name, "transform-0")
+  assert_eq(t.processes[2].role, "transform-runner")
+  assert_eq(t.processes[2].capability, "native")
+  assert_eq(
+    t.processes[2].detail,
+    "result-event: env=prod tenant=stock pipeline=nf-factors-std rule=bias5",
+  )
+  assert_true(runnable(t))
+}
+
+///|
+test "result-projection sink compiles to a native process description" {
+  let t = compile(spec(SPEC_RESULT_PROJECTION))
+  assert_eq(t.processes.length(), 3)
+  let sink = t.processes[2]
+  assert_eq(sink.name, "sink-runner")
+  assert_eq(sink.capability, "native")
+  assert_true(
+    sink.detail.has_prefix(
+      "result projection: mqtt moonflux/v1/results/prod/stock/pf (policy sha1:",
+    ),
+  )
+  assert_true(sink.detail.has_suffix(", ledger events.projection)"))
+  let projected = spec(SPEC_RESULT_PROJECTION)
+  match projected.sink {
+    ResultProjection(projection) =>
+      // the plan text names exactly the computed policy version
+      assert_true(sink.detail.contains(projection.policy.version))
+    _ => abort("expected ResultProjection sink")
+  }
+  assert_true(runnable(t))
+  // no ledger topic -> "ledger none" and TLS URL still accepted
+  let t2 = compile(spec(SPEC_RESULT_PROJECTION_NO_LEDGER))
+  assert_true(t2.processes[2].detail.has_suffix(", ledger none)"))
+  assert_true(
+    t2.processes[2].detail.contains(
+      "result projection: mqtt moonflux/v1/results/prod/stock/pf",
+    ),
+  )
+  // plan output is deterministic and a policy change changes the detail
+  assert_eq(
+    compile(spec(SPEC_RESULT_PROJECTION)),
+    compile(spec(SPEC_RESULT_PROJECTION)),
+  )
+  let changed = SPEC_RESULT_PROJECTION.replace(
+    old="\"default\":false",
+    new="\"default\":true",
+  )
+  assert_true(compile(spec(changed)).processes[2].detail != sink.detail)
+}

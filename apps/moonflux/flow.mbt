@@ -72,6 +72,7 @@ fn flow_read_tasks(path : String) -> Array[@flow.CompiledFlow] {
 priv struct BuiltFlow {
   computes : Array[(String, String)]
   dispatches : Array[(String, String)]
+  projections : Array[(String, String)]
   operators : Array[Json]
 }
 
@@ -80,6 +81,7 @@ priv struct BuiltTask {
   task_name : String
   compute_json : String
   dispatches : Array[(String, String)]
+  projections : Array[(String, String)]
   operators : Array[Json]
 }
 
@@ -93,6 +95,7 @@ fn flow_build_one(
   flow : @flow.CompiledFlow,
   expand_headers : Bool,
   dispatch_base : Int32,
+  projection_base : Int32,
 ) -> BuiltTask {
   let transforms : Array[Json] = []
   let operators : Array[Json] = []
@@ -136,6 +139,20 @@ fn flow_build_one(
   }
   for t in flow.post_transforms {
     transforms.push(t)
+  }
+  // Result Bus: when result_bus is declared, the compute chain ends with the
+  // result-event transform, so the result log stores Result Event v1
+  // envelopes (all results; the gate runs later, in the projection task).
+  match flow.result_bus {
+    Some(rb) => {
+      if flow.outputs.length() != 1 {
+        fail(
+          "flow: result_bus requires exactly one result output per rule task (rule '\{flow.rule_name}' has \{flow.outputs.length()} result outputs); split the results into separate flows or drop result_bus",
+        )
+      }
+      transforms.push(flow_event_transform_json(flow, rb, flow.task_name))
+    }
+    None => ()
   }
   // ---- the compute task ----
   let spec : Map[String, Json] = {}
@@ -237,7 +254,30 @@ fn flow_build_one(
       dispatches.push((name, Json::object(ddoc).stringify()))
     }
   }
-  BuiltTask::{ task_name: flow.task_name, compute_json, dispatches, operators, }
+  // ---- one projection task per result output when result_bus is declared ----
+  let projections : Array[(String, String)] = []
+  match flow.result_bus {
+    Some(rb) => {
+      // The result_bus single-output rule above guarantees one output.
+      let out = flow.outputs[0]
+      let name = flow_projection_name(
+        flow.id,
+        projection_base + projections.length(),
+      )
+      match flow_build_projection_task(flow, rb, name, out.topic) {
+        Ok(pair) => projections.push(pair)
+        Err(e) => fail("flow: \{e}")
+      }
+    }
+    None => ()
+  }
+  BuiltTask::{
+    task_name: flow.task_name,
+    compute_json,
+    dispatches,
+    projections,
+    operators,
+  }
 }
 
 ///|
@@ -247,20 +287,28 @@ fn flow_build(
 ) -> BuiltFlow {
   let computes : Array[(String, String)] = []
   let dispatches : Array[(String, String)] = []
+  let projections : Array[(String, String)] = []
   let operators : Array[Json] = []
   let mut dispatch_base = 0
+  let mut projection_base = 0
   for flow in tasks {
-    let one = flow_build_one(flow, expand_headers, dispatch_base)
+    let one = flow_build_one(
+      flow, expand_headers, dispatch_base, projection_base,
+    )
     computes.push((one.task_name, one.compute_json))
     for d in one.dispatches {
       dispatches.push(d)
+    }
+    for p in one.projections {
+      projections.push(p)
     }
     for o in one.operators {
       operators.push(o)
     }
     dispatch_base = dispatch_base + one.dispatches.length()
+    projection_base = projection_base + one.projections.length()
   }
-  BuiltFlow::{ computes, dispatches, operators, }
+  BuiltFlow::{ computes, dispatches, projections, operators, }
 }
 
 ///|
@@ -272,6 +320,7 @@ fn flow_plan(argv : Array[String]) -> Unit {
   let first = tasks[0]
   println("flow        \{first.id} (\{first.title})  mode=stream")
   let mut dispatch_base = 0
+  let mut projection_base = 0
   for task in tasks {
     if tasks.length() > 1 {
       println("task        \{task.task_name}")
@@ -317,6 +366,13 @@ fn flow_plan(argv : Array[String]) -> Unit {
         "result      \{out.key} -> topic \{out.topic} (append-only result log)",
       )
     }
+    match task.result_bus {
+      Some(rb) =>
+        println(
+          "event       result-event -> env=\{rb.env} tenant=\{rb.tenant} pipeline=\{task.task_name} (moonflux.result.v1)",
+        )
+      None => ()
+    }
     let mut task_dispatches = 0
     for out in task.outputs {
       for sub in out.subscriptions {
@@ -330,6 +386,22 @@ fn flow_plan(argv : Array[String]) -> Unit {
       println("dispatch    (none)")
     }
     dispatch_base = dispatch_base + task_dispatches
+    match task.result_bus {
+      Some(rb) =>
+        if task.outputs.length() == 1 {
+          let out = task.outputs[0]
+          let name = flow_projection_name(task.id, projection_base)
+          match flow_projection_info(task, rb, name, out.topic) {
+            Ok(info) =>
+              println(
+                "projection  \{info.0} -> mqtt \{info.1} (policy \{info.2}, ledger \{info.3})",
+              )
+            Err(e) => fail("flow: \{e}")
+          }
+          projection_base = projection_base + 1
+        }
+      None => ()
+    }
   }
   for op in built.operators {
     let _ = operator_catalog_string(op, "id")
@@ -443,6 +515,23 @@ fn flow_apply(argv : Array[String]) -> Unit {
         _ => []
       }
   }
+  let old_projections : Array[String] = match old {
+    None => []
+    Some(record) =>
+      match record.value("projections") {
+        Some(Array(items)) => {
+          let names : Array[String] = []
+          for item in items {
+            match item {
+              String(name) => names.push(name)
+              _ => ()
+            }
+          }
+          names
+        }
+        _ => []
+      }
+  }
   let old_computes : Array[String] = match old {
     None => [flow.id]
     Some(record) =>
@@ -475,11 +564,17 @@ fn flow_apply(argv : Array[String]) -> Unit {
   for d in built.dispatches {
     new_names.push(d.0)
   }
+  for p in built.projections {
+    new_names.push(p.0)
+  }
   let removed : Array[String] = []
   for name in old_computes {
     removed.push(name)
   }
   for name in old_dispatches {
+    removed.push(name)
+  }
+  for name in old_projections {
     removed.push(name)
   }
   let merged : Array[TaskDoc] = []
@@ -494,6 +589,9 @@ fn flow_apply(argv : Array[String]) -> Unit {
   }
   for d in built.dispatches {
     merged.push(flow_task_from_json(store, flags_data_dir, d.0, d.1, now))
+  }
+  for p in built.projections {
+    merged.push(flow_task_from_json(store, flags_data_dir, p.0, p.1, now))
   }
   match validate_tasks(merged, flags_data_dir) {
     Ok(_) => ()
@@ -520,6 +618,10 @@ fn flow_apply(argv : Array[String]) -> Unit {
   for d in built.dispatches {
     dispatch_jsons.push(Json::string(d.0))
   }
+  let projection_jsons : Array[Json] = []
+  for p in built.projections {
+    projection_jsons.push(Json::string(p.0))
+  }
   let record : Map[String, Json] = {}
   record["version"] = Json::number(1.0)
   record["id"] = Json::string(flow.id)
@@ -532,6 +634,7 @@ fn flow_apply(argv : Array[String]) -> Unit {
   record["compute"] = Json::string(flow.id)
   record["computes"] = Json::array(compute_names)
   record["dispatches"] = Json::array(dispatch_jsons)
+  record["projections"] = Json::array(projection_jsons)
   record["data_topic"] = Json::string(flow.data_topic)
   record["state_topic"] = Json::string(flow.state_topic)
   record["result_topic"] = Json::string(flow.result_topic)
@@ -543,7 +646,7 @@ fn flow_apply(argv : Array[String]) -> Unit {
     "\{built.computes.length()} compute tasks"
   }
   println(
-    "applied flow \{flow.id} revision \{revision}: compute task \{compute_text}, \{built.dispatches.length()} dispatch task(s), \{merged.length()} task(s) in the set -> \{topology_path(flags_data_dir)}",
+    "applied flow \{flow.id} revision \{revision}: compute task \{compute_text}, \{built.dispatches.length()} dispatch task(s), \{built.projections.length()} projection task(s), \{merged.length()} task(s) in the set -> \{topology_path(flags_data_dir)}",
   )
   cli_exit(0)
 }
@@ -672,6 +775,19 @@ fn flow_run(argv : Array[String]) -> Unit {
     }
     _ => []
   }
+  let projections : Array[String] = match record.value("projections") {
+    Some(Array(items)) => {
+      let names : Array[String] = []
+      for item in items {
+        match item {
+          String(text) => names.push(text)
+          _ => ()
+        }
+      }
+      names
+    }
+    _ => []
+  }
   let cli = match flags.get("cli") {
     Some(path) => path
     None =>
@@ -737,6 +853,10 @@ fn flow_run(argv : Array[String]) -> Unit {
   }
   for d in dispatches {
     pids.push(flow_spawn_task(cli, d, data_dir, true, log_dir, []))
+    live.push(true)
+  }
+  for p in projections {
+    pids.push(flow_spawn_task(cli, p, data_dir, true, log_dir, []))
     live.push(true)
   }
   let mut live_count = pids.length()

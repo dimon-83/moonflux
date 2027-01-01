@@ -32,6 +32,11 @@ priv enum CompiledNode {
   Join(String, @transform.JoinTransform, @transform.JoinState)
   /// A two-input as-of stream-table lookup: table source + transform + state.
   AsOf(@transform.AsofTransform, @transform.AsofState)
+  /// A Result Event v1 envelope builder (Result Bus): wraps each business
+  /// result record into the canonical event before it reaches the result
+  /// log. Pure apart from the host emission timestamp (which is excluded
+  /// from the deterministic event_id); see docs/result-bus.md.
+  ResultEvent(@result.ResultEventConfig)
   /// A trusted operator compiled into this binary (the native runtime).
   /// Unlike Wasm/Stateful there is no guest instance, no artifact path and
   /// no fuel meter; `has_state` decides whether it takes the stateful path.
@@ -97,6 +102,7 @@ fn resolved_function_sets(
       @spec.RecordTransform(spec) => spec.functions
       @spec.JoinTransform(spec) => spec.functions
       @spec.AsOfTransform(spec) => spec.functions
+      @spec.ResultEventTransform(_cfg) => ""
     }
     if name != "" {
       let mut seen = false
@@ -248,6 +254,7 @@ fn compile_node(
         Err(e) => Err("as-of: \{e}")
       }
     }
+    ResultEventTransform(cfg) => Ok(ResultEvent(cfg))
     CalloutTransform(c) =>
       // the callout is compiled here (validation happened in the spec
       // parser; the environment expansion happens now, because a spec that
@@ -523,6 +530,19 @@ fn apply_nodes_watermark(
               } else {
                 return Err("mbel-record: \{e}")
               }
+          }
+        }
+        current = out
+      }
+      ResultEvent(cfg) => {
+        let out : Array[@protocol.Record] = []
+        // One host emission time per batch; emitted_at is excluded from
+        // event_id, so retries/replays keep the same identity.
+        let emitted_at = @env.now().reinterpret_as_int64()
+        for r in current {
+          match apply_result_event_transform(cfg, r, emitted_at) {
+            Ok(next) => out.push(next)
+            Err(e) => return Err("result-event: \{e}")
           }
         }
         current = out

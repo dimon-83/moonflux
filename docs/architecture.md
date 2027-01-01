@@ -59,6 +59,8 @@ core/        内核（不声明 supported_targets ⇒ 全后端）
 ├── protocol     线协议批帧 + CRC（P0 对拍基线）
 ├── log          分区日志：偏移分配、恢复、分段、索引、retention、压实（P14）
 ├── spec         PipelineSpec v1alpha1 解析与校验（主题名白名单的唯一真相）
+├── result       Result Event v1 / Projection Gate / 投影账本（纯计算，决策 293）
+├── flow         FlowSpec v1：声明式规则→算子编译（纯函数）
 ├── pipeline     拓扑编译（spec → 纯函数链）
 ├── operator     算子 ABI v1 语义 + 预算 tier（记录数上限）
 ├── replica      复制语义：HW = min(LEO)、LRS、提名/自降
@@ -221,6 +223,7 @@ flowchart TB
 - **CLI**（`apps/moonflux`，单二进制多子命令）：数据面 `produce`/`consume`；集群 `sc`/`spu`/`serve`；运维 `topic`/`cluster`/`group`/`function-set`/`operator`；管道 `pipeline plan/apply/run`。命令面盘点与对标见 [`cli-roadmap.md`](cli-roadmap.md)。
 - **Web 编辑器**（P4，`apps/editor-kernel` js 目标 + `web/editor/`）：**spec-first**——编辑器只是 `PipelineSpec` 的渲染器，部署动词是 `CMD_APPLY_PIPELINE`；同一端口 WS 升级（`serve --ws`，4 字节嗅探），浏览器与 CLI 走同一协议（决策 22–24）。P27 起编辑器还渲染**函数集资产**：面板/表单/选择器/漂移标记四件套，资产文档构建与 CRUD 帧（命令 22–25）全在内核（ABI 2），表单预检只做形状、校验权威在节点发布期，漂移标记是编辑器侧 advisory（`topology.json` 为服务端真相）（决策 52）。
 - **管线**：spec → `pipeline plan`（差异预览）→ `apply`（发布期静态检查 + 落盘）→ run/serve 消费路径执行；集群口径 `apply --remote <sc>`。
+- **Result Bus（R1，决策 293）**：FlowSpec 顶层 `result_bus` 或通用 PipelineSpec 的 `result-event` 变换 + `result-projection` 汇。结果日志保存全部 `moonflux.result.v1` 事件；Projection Gate 决定「是否通知」（内置 `backtest`/`test` 排除、事件 `notify=false` 否决、`exclude`/`include`/`default`）；只有通过门禁的事件原字节以 QoS 1 / `retain=false` 发布到 `moonflux/v1/results/<env>/<tenant>/<pipeline>`，判定写入投影账本（`event_id`/`projected`/`reason`/`policy_version`）。外部通知系统负责订阅、去重、收件人/角色/组/群、模板与短信/Mesa/IM 通道；完整契约与边界见 [`result-bus.md`](result-bus.md)。
 
 ## 10. 验证体系（架构的执行者）
 

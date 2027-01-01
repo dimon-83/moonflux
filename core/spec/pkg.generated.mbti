@@ -2,6 +2,7 @@
 package "dimon-83/moonflux/core/spec"
 
 import {
+  "dimon-83/moonflux/core/result",
   "moonbitlang/core/debug",
 }
 
@@ -150,6 +151,7 @@ pub(all) enum SinkSpec {
   MqttSink(String)
   KafkaSink(String)
   TopicSink(String)
+  ResultProjection(@result.ResultProjectionSpec)
 }
 
 #derive(Eq, Show, @debug.Debug)
@@ -188,6 +190,7 @@ pub(all) enum TransformSpec {
   RecordTransform(RecordSpec)
   JoinTransform(JoinSpec)
   AsOfTransform(AsOfSpec)
+  ResultEventTransform(@result.ResultEventConfig)
 }
 
 #derive(Eq, Show, @debug.Debug)
