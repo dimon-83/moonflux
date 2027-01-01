@@ -22,6 +22,7 @@ import {
   "dimon-83/moonflux/apps/client" @native,
   "dimon-83/moonflux/apps/connectors",
   "dimon-83/moonflux/apps/transform",
+  "dimon-83/moonflux/apps/columnar-batch" @columnar_batch,
   "dimon-83/moonflux/apps/operator-native" @native_op,
   "dimon-83/moonflux/adapters/fs-native" @fs,
   "dimon-83/moonflux/adapters/net-native" @net,

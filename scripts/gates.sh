@@ -637,6 +637,9 @@ if [ "$MODE" != "fast" ]; then
   # aggregate rolling scalar primitives: span + mad/mse/slope/argmax/argmin/lag,
   # native-vs-wasm parity, split-run state, sliding, config rejections
   step "e2e-p186-aggregate-rolling.sh" scripts/e2e-p186-aggregate-rolling.sh
+  # explicit offline columnar batch mode: byte parity with the row engine on
+  # rolling scalar chains, prelude fallback, refusals, --no-fsync/--trace
+  step "e2e-p187-columnar-batch.sh" scripts/e2e-p187-columnar-batch.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -84,6 +84,22 @@ moonflux.exe consume --topic events --remote 127.0.0.1:19420
 
 规则热重载：改完 spec 再 `apply` 即可，`serve` 按 `topology.json` 的纳秒 mtime 自动换入，**无需重启**；带表达式的变换作用于消费/回放路径，所以**历史数据按当前规则重现**。
 
+### 离线列式批处理（`pipeline batch`，决策 287）
+
+`pipeline batch --spec spec.json [--trace] [--no-fsync]`（`-f` 等价于 `--spec`）是**显式**离线列式执行模式：一次读入文件源、在类型化列上执行受支持的原生子集、一次写出文件汇；没有 broker、data-dir、状态主题、watermark、DLQ、wasm 或 outbox。它不会自动替换 `pipeline run`，FlowSpec/runner 也不会调用它。
+
+**支持子集与边界**
+
+- 源只能是 `file`，汇只能是单个 `file`；`sources`/`cursors`/`state`/`state_scope`/`dead_letter`/`outbox`/`watermark` 及 `--data-dir`/`--control`/`--remote` 等流式参数一律按名拒绝。
+- 第一个 transform 必须是带 `unnest` 的 `mbel-record`（行引擎 prelude 语义权威；直接的 `payload.<path>` unnest 与常见 `item[i]`/`item.<field>`/`float`/`int`/`replace` 标量投影走列式快路径，其他形状自动回退行引擎）。
+- 后续 `mbel-record` 仅标量表达式：`payload.<数值字段>`、数值字面量、`+ - * /`、比较、`?:`、一元 `-`、`abs/sqrt/max/min`；字符串字段仅直接透传或字符串字面量；`filter` 必须是布尔比较/三元；project 不支持布尔/数组/对象；不支持 `let`、数组切片和高阶谓词。
+- 内置算子仅 `std.analytic@1.0.0` 的 `lag`（`ignore_null=false`）/`acc_sum`、`std.timeseries@1.0.0` 的 alpha `ewma`、`std.aggregate@1.0.0` 的 `count` 窗口标量滚动聚合（`span` + `count/sum/avg/min/max/last_value/mad/mse/slope/argmax/argmin/lag/var/stddev/stddevs/percentile`；不支持 `collect`、`late:drop` 或非 count 窗口）。其余算子/transform 按名拒绝。
+- 输入行序即事件顺序；不校验 timeseries 时间字段/乱序（需要流式迟到、状态续算或 watermark 语义时用 `pipeline run`）。数值列是 IEEE-754 double（整数需在 ±2^53 内保持精确）；不读/不写状态主题，跨运行无状态。
+- 输出是 JSONL，字段顺序与数值文本与同 spec 的 `pipeline run` 逐字节一致；整条链成功后才打开文件汇（计算错误不会新建输出文件；空输出不打开汇，与行引擎 file sink 一致）。
+- `--trace` 把 prelude 与逐 transform 阶段耗时写到 **stderr**；成功摘要固定为一行 stderr；stdout 不承载数据。`--no-fsync` 只显式跳过写盘后的 F_FULLFSYNC/fsync 屏障（默认 durable），不改变数据字节。
+
+**实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB）**：冷启动中位 **17.7ms（默认 fsync）/ 12.8ms（`--no-fsync`）**；内部约 13–16ms / 8–9ms（prelude 1–2ms、其余 16 个 transform 3–4ms、序列化+写 8–9ms/3–4ms）。相比 0.1.6 P1 行式合并流水线 96.9ms 约 **5.5–7.6×**，输出与 0.1.5 参考逐字节一致。门禁 `scripts/e2e-p187-columnar-batch.sh`（6 腿：行式字节对拍、batch=50、`--no-fsync`/`--trace`、空输入、prelude 回退、拒绝项）与 `scripts/e2e-p186-aggregate-rolling.sh`。
+
 **当前投递/拓扑语义（决策 260）**：`pipeline plan` 会在进程列表前打印一行 `semantics: ...`，把当前提供的能力写成契约：至少一次、无 exactly-once/事务、无 leader epoch、线性链 + sink fanout（不是通用 DAG）。`delivery.outbox` 可以让崩溃后只续传未完成 sink（需接收端幂等），它不改变“至少一次/无事务”的结论；多 sink fanout 只重试失败 sink。spec 里写 `exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches` 会在 apply 期被当作未知字段拒绝。三项架构级语义的候选设计与重审门槛见 [`architecture-semantics.md`](architecture-semantics.md)（决策 260）；p172 是契约守门，不是这些能力的功能门禁。
 
 **生产应答的持久性等级（acks）**：`produce` 的默认应答是 **leader 本地落盘**（fsync）之后返回的，等同 Kafka 的 `acks=1`——它保证"记录在 leader 的日志里"，**不保证**"已经在每个副本上"。leader 在副本拉取之前死亡、且一个落后的副本被提升时，这段已应答但未复制的尾部会被截断（截断量会被报告）。需要更强保证的调用方有三种显式选择：`produce --wait-committed [--wait-ms N]`（默认 5000 ms）等待**水位**（`hw`，所有副本）覆盖本批；`--acks all` 是它的同义写法；`--acks quorum [--wait-ms N]`（决策 246）只要求**声明副本集合的严格多数**（`replicas/2+1`，leader 计入，离线副本仍计入分母）持久化本批，因此 3 副本中 1 个 follower 停机时仍可按 2/3 成功，而 `--acks all` 会被离线副本压低的水位卡住并超时。quorum 等待向 leader 查询副本进度，超时以结构化错误给出 `acked/replicas/quorum/leader_leo/target`。`--acks leader` 显式选择默认语义（与 `--wait-committed` 同时出现按名拒绝）；`--acks quorum` 与 `--wait-committed` 同时出现也按名拒绝（想等全部副本用 `--acks all`）。本地单副本模式两类等待都立即满足并打印说明。边界：quorum 是多数派持久化应答，不是线性一致保证，也不改默认 ack、复制方向或选举；仍无 leader epoch，等待期间不自动跟随新 leader，超时后需重试并重查 leader。

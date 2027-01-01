@@ -13,6 +13,10 @@ pub fn aggregate_parse_config(Bytes) -> Result[AggConfig, String]
 
 pub fn aggregate_process(AggConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
 
+pub fn rolling_collect_text(Array[Double], Int32, Int32) -> String
+
+pub fn rolling_scalar_value(String, Array[Double], Int32, Int32, Int64, Int64) -> (Double, Bool)
+
 // Errors
 
 // Types and methods

@@ -127,7 +127,7 @@ fn usage() -> Unit {
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
   println(
-    "  pipeline apply|plan|run|list|delete -f spec.json ... (run: --metrics-listen host:port, --alert-rules FILE, --otlp-endpoint URL [--trace-sample 0..100] [--otlp-timeout-ms N])",
+    "  pipeline apply|plan|run|list|delete|batch -f spec.json ... (run: --metrics-listen host:port, --alert-rules FILE, --otlp-endpoint URL [--trace-sample 0..100] [--otlp-timeout-ms N]; batch --spec spec.json [--trace] [--no-fsync])",
   )
   println(
     "  observe  serve|sc|spu|runner|pipeline run accept --log-otlp-endpoint URL [--log-otlp-timeout-ms N] (OTLP/HTTP JSON diagnostics)",
@@ -211,7 +211,11 @@ fn flag_is_boolean(name : String) -> Bool {
   // wide run listing: placement columns are a switch, not a value
   name == "wide" ||
   // inbound ws receiver: --ack asks it to answer every accepted message
-  name == "ack"
+  name == "ack" ||
+  // offline columnar batch mode: trace prints phase timings; --no-fsync is
+  // an explicit opt-out of the durable write barrier (default remains durable)
+  name == "trace" ||
+  name == "no-fsync"
 }
 
 ///|

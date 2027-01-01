@@ -20,6 +20,7 @@ fn cmd_pipeline(argv : Array[String]) -> Unit {
     "delete" => pipeline_delete(argv[1:argv.length()].to_owned())
     "list" => pipeline_list(argv[1:argv.length()].to_owned())
     "run" => pipeline_run(argv[1:argv.length()].to_owned())
+    "batch" => pipeline_batch(argv[1:argv.length()].to_owned())
     _ => usage()
   }
 }

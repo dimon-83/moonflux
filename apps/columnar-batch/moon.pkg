@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// apps/columnar-batch: offline columnar batch execution for a validated
+// PipelineSpec subset. Native-only; no network/broker/state; imported by
+// apps/moonflux's explicit `pipeline batch` command.
+
+supported_targets = "native"
+
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "dimon-83/mbel/ast",
+  "dimon-83/mbel/evaluator",
+  "dimon-83/mbel/expr" @mexpr,
+  "dimon-83/moonflux/adapters/fs-native" @fs,
+  "dimon-83/moonflux/apps/operator-aggregate-logic" @agg_logic,
+  "dimon-83/moonflux/apps/operator-analytic-logic" @an_logic,
+  "dimon-83/moonflux/apps/operator-timeseries-logic" @ts_logic,
+  "dimon-83/moonflux/apps/transform",
+  "dimon-83/moonflux/core/protocol",
+  "dimon-83/moonflux/core/spec",
+}
