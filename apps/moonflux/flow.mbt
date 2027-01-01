@@ -163,6 +163,10 @@ fn flow_build_one(
   let state : Map[String, Json] = {}
   state["topic"] = Json::string(flow.state_topic)
   spec["state"] = Json::object(state)
+  match flow.watermark {
+    Some(w) => spec["watermark"] = w
+    None => ()
+  }
   match flow.dead_letter {
     Some(topic) => {
       let dead : Map[String, Json] = {}

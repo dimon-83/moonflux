@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// apps/operator-timeout: pure logic of the keyed absence/timeout detector
+// (std.timeout). Compiled into the host as a native builtin; no IO, no clock.
+
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "dimon-83/moonflux/core/protocol",
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/apps/operator-sdk" @sdk,
+}

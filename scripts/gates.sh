@@ -643,6 +643,7 @@ if [ "$MODE" != "fast" ]; then
   # streaming columnar fast path: auto/row/columnar parity, batch sizes,
   # restart state, fallback shapes, out-of-order refusal, telemetry shape
   step "e2e-p188-columnar-streaming.sh" scripts/e2e-p188-columnar-streaming.sh
+  step "e2e-p190-flow-absent.sh" scripts/e2e-p190-flow-absent.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

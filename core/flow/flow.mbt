@@ -61,6 +61,9 @@ pub(all) struct CompiledFlow {
   post_transforms : Array[Json]
   /// Optional dead-letter topic for mbel-record on_error="dead_letter".
   dead_letter : String?
+  /// Optional host watermark policy (`{"idle_ms":N,"eof_flush":bool}`),
+  /// validated by PipelineSpec and passed through to every compiled task.
+  watermark : Json?
   data_topic : String
   state_topic : String
   result_topic : String
@@ -361,6 +364,72 @@ fn parse_bucket(json : Json) -> Int64 raise FlowFailure {
 }
 
 ///|
+/// Parses a rule timeout duration: a positive millisecond number or a string
+/// with an explicit unit (`ms`, `s`, `m`, `h`). Used by the absence rule,
+/// whose semantics need arbitrary durations rather than the bucket's
+/// historical three spellings. The result is multiplied in Int64 and refused
+/// on overflow or non-positive values.
+fn parse_timeout_ms(json : Json) -> Int64 raise FlowFailure {
+  match json {
+    Number(n, ..) => {
+      let i = n.to_int64()
+      if i.to_double() == n && i > 0L && i <= 9007199254740991L {
+        i
+      } else {
+        fail_flow(
+          "rules.timeout", "bad-value", "must be a positive millisecond count",
+        )
+      }
+    }
+    String(text) => {
+      let n = text.length()
+      if n < 2 {
+        fail_flow(
+          "rules.timeout", "bad-value", "must be a positive duration such as 30s, 5m, 1h or 5000ms",
+        )
+      }
+      let (digits, mult) = if text.has_suffix("ms") {
+        (text[0:n - 2].to_owned(), 1L)
+      } else if text.has_suffix("s") {
+        (text[0:n - 1].to_owned(), 1000L)
+      } else if text.has_suffix("m") {
+        (text[0:n - 1].to_owned(), 60000L)
+      } else if text.has_suffix("h") {
+        (text[0:n - 1].to_owned(), 3600000L)
+      } else {
+        fail_flow("rules.timeout", "bad-value", "must end with ms, s, m or h")
+      }
+      if digits.length() == 0 {
+        fail_flow("rules.timeout", "bad-value", "must be a positive duration")
+      }
+      let mut value = 0L
+      for i = 0; i < digits.length(); i = i + 1 {
+        let c = digits[i]
+        if c < '0' || c > '9' {
+          fail_flow(
+            "rules.timeout", "bad-value", "duration must be digits followed by a unit",
+          )
+        }
+        let d = (c.to_int() - '0'.to_int()).to_int64()
+        // Keep well below Int64 overflow before multiplying by the unit.
+        if value > 9007199254740991L / 10L {
+          fail_flow("rules.timeout", "bad-value", "duration is too large")
+        }
+        value = value * 10L + d
+      }
+      if value <= 0L || value > 9007199254740991L / mult {
+        fail_flow("rules.timeout", "bad-value", "duration is too large or zero")
+      }
+      value * mult
+    }
+    _ =>
+      fail_flow(
+        "rules.timeout", "bad-type", "must be a number or a duration string",
+      )
+  }
+}
+
+///|
 fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let root = @json.parse(text) catch {
     e => raise FlowFailure::FlowFailure(issue("$", "invalid-json", "\{e}"))
@@ -373,7 +442,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     top,
     [
       "version", "id", "title", "mode", "connection", "schemas", "sources", "rules",
-      "steps", "results", "execution", "transforms", "dead_letter",
+      "steps", "results", "execution", "transforms", "dead_letter", "watermark",
     ],
     "$",
   )
@@ -421,6 +490,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         "dead_letter", "bad-type", "must be an object {\"topic\": \"...\"}",
       )
   }
+  let watermark : Json? = top.get("watermark")
   // ---- sources (the rule's input is the primary/left source; every other
   // source is a join right input named by spec.transforms' join.right) ----
   let sources = req_object(top, "sources", "$")
@@ -634,11 +704,11 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     _ => fail_flow("rules.\{rule_name}", "bad-type", "must be an object")
   }
   let kind = req_string(rule, "kind", "rules.\{rule_name}")
-  if kind != "consecutive" && kind != "aggregate" {
+  if kind != "consecutive" && kind != "aggregate" && kind != "absent" {
     fail_flow(
       "rules.\{rule_name}.kind",
       "unsupported",
-      "supported rule kinds: consecutive, aggregate",
+      "supported rule kinds: consecutive, aggregate, absent",
     )
   }
   if kind == "consecutive" {
@@ -650,10 +720,16 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       ],
       "rules.\{rule_name}",
     )
-  } else {
+  } else if kind == "aggregate" {
     unknown_keys(
       rule,
       ["kind", "input", "window", "aggregates", "having", "late", "emits"],
+      "rules.\{rule_name}",
+    )
+  } else {
+    unknown_keys(
+      rule,
+      ["kind", "input", "timeout", "late", "emits"],
       "rules.\{rule_name}",
     )
   }
@@ -712,7 +788,9 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     }
     Some(_) => fail_flow("transforms", "bad-type", "must be an array")
   }
-  if pre_transforms.length() > 0 || extra_sources.length() > 0 {
+  if pre_transforms.length() > 0 ||
+    extra_sources.length() > 0 ||
+    watermark is Some(_) {
     let pdoc : Map[String, Json] = {}
     pdoc["apiVersion"] = Json::string("moonflux.io/v1alpha1")
     pdoc["kind"] = Json::string("Pipeline")
@@ -752,6 +830,10 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       }
       None => ()
     }
+    match watermark {
+      Some(w) => pspec["watermark"] = w
+      None => ()
+    }
     pdoc["spec"] = Json::object(pspec)
     match @spec.parse_spec(Json::object(pdoc).stringify()) {
       Ok(_) => ()
@@ -785,6 +867,8 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let mut event_resolved = ""
   let mut firing_status = ""
   let mut resolved_status = ""
+  let mut absent_timeout_ms = 0L
+  let mut absent_late = ""
   if kind == "aggregate" {
     let wpath = "rules.\{rule_name}.window"
     let window = req_object(rule, "window", "rules.\{rule_name}")
@@ -971,6 +1055,43 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         }
       Some(_) =>
         fail_flow("rules.\{rule_name}.having", "bad-type", "must be a string")
+    }
+    let emits = req_object(rule, "emits", "rules.\{rule_name}")
+    unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")
+    let schema_name = req_string(emits, "schema", "rules.\{rule_name}.emits")
+    let schema = match schemas.get(schema_name) {
+      Some(s) => s
+      None =>
+        fail_flow(
+          "rules.\{rule_name}.emits.schema",
+          "bad-value",
+          "unknown schema '\{schema_name}'",
+        )
+    }
+    result_schema_name = schema_name
+    result_schema = schema
+  } else if kind == "absent" {
+    absent_timeout_ms = parse_timeout_ms(
+      match rule.get("timeout") {
+        Some(v) => v
+        None =>
+          fail_flow("rules.\{rule_name}.timeout", "missing-field", "required")
+      },
+    )
+    absent_late = match rule.get("late") {
+      None => "reject"
+      Some(String(text)) =>
+        if text == "reject" || text == "drop" {
+          text
+        } else {
+          fail_flow(
+            "rules.\{rule_name}.late",
+            "bad-value",
+            "late must be reject or drop",
+          )
+        }
+      Some(_) =>
+        fail_flow("rules.\{rule_name}.late", "bad-type", "must be a string")
     }
     let emits = req_object(rule, "emits", "rules.\{rule_name}")
     unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")
@@ -1426,7 +1547,21 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     version: "1.0.0",
     config: Json::object(key_config),
   }
-  let transforms : Array[CompiledTransform] = if kind == "aggregate" {
+  let transforms : Array[CompiledTransform] = if kind == "absent" {
+    let cfg : Map[String, Json] = {}
+    cfg["time_field"] = Json::string(event_time)
+    cfg["time_format"] = Json::string(time_format)
+    cfg["timeout_ms"] = Json::number(absent_timeout_ms.to_double())
+    cfg["late"] = Json::string(absent_late)
+    [
+      key_transform,
+      CompiledTransform::{
+        operator_id: "std.timeout",
+        version: "1.0.0",
+        config: Json::object(cfg),
+      },
+    ]
+  } else if kind == "aggregate" {
     let cfg = match aggregate_config {
       Some(cfg) => cfg
       None =>
@@ -1479,6 +1614,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     pre_transforms,
     post_transforms,
     dead_letter,
+    watermark,
     data_topic,
     state_topic,
     result_topic,
@@ -1737,6 +1873,7 @@ fn compile_flow_tasks_inner(
       pre_transforms: first.pre_transforms,
       post_transforms: first.post_transforms,
       dead_letter: derived_dead_letter,
+      watermark: first.watermark,
       data_topic,
       state_topic: derived_state,
       result_topic: outputs[0].topic,

@@ -252,6 +252,7 @@
 | golden vectors + 协议第二实现 | ✅ | `tools/gen_protocol_vectors.py` + `scripts/mfs_probe.py` |
 | 可观测性（结构化错误、状态迁移日志、凭据不入日志） | ✅ | 各门禁断言；`RecoveryReport`/`over_time_hint` 等报告位 |
 | 元数据存储可插拔（本地文件已实现；CRD 是第二个实现） | ⚠️ | 接口就位（`MetadataStore`），第二个后端随 K8s 立项 |
+| **缺失/超时触发 `std.timeout` + FlowSpec `absent` 规则**（决策 293） | ✅ | native 内置算子 `std.timeout@1.0.0`（`apps/operator-timeout`）：按键维护事件时间静默期，水位到达 `last_ts+timeout<=W` 输出一次 `moonflux.timeout.v1` `TIMEOUT`，再次有记录输出 `RECOVERED`，`finish`（`eof_flush:true`）输出剩余静默期；支持 `late:"reject"|"drop"`、`time_field/time_format`；状态 v1 带语义配置签名。FlowSpec 新规则 `kind:"absent"` 编译为 `std.keyfield → std.timeout`；FlowSpec 顶层 `watermark` 暴露（与 PipelineSpec 同一校验）：`idle_ms`/`eof_flush` 对 aggregate 与 absent 规则跨所有任务生效。门禁 `scripts/e2e-p190-flow-absent.sh`（5 腿）+ `core/flow_test` 19 条 + `apps/operator-timeout` 白盒 4 条。**边界**：只能检测已出现过的 key（没有清单驱动的「从未上报」）；没有数据到达时靠宿主 idle 水位或 EOF；时间戳须按源 `eventTime`/`timeFormat`；`std.timeout` 仅 native builtin（无 wasm 产物）。 |
 
 ## 维护规则
 

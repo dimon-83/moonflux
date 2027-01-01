@@ -596,3 +596,130 @@ test "aggregate flow maps sliding window and collect/stddev ops" {
     Err(_) => abort("sliding/collect/stddev flow rejected")
   }
 }
+
+///|
+test "FlowSpec exposes watermark and passes it through compile" {
+  let with_wm = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\",\n  \"watermark\": {\"idle_ms\": 1000, \"eof_flush\": true},",
+  )
+  match @flow.compile_flow(with_wm) {
+    Ok(flow) =>
+      match flow.watermark {
+        Some(Object(w)) => {
+          assert_true(w["idle_ms"] is Number(1000.0, ..))
+          assert_true(w["eof_flush"] is True)
+        }
+        _ => abort("watermark must survive FlowSpec compilation")
+      }
+    Err(errors) =>
+      abort("valid flow with watermark rejected: \{errors.length()} issue(s)")
+  }
+}
+
+///|
+test "FlowSpec watermark is validated by PipelineSpec" {
+  let bad = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\",\n  \"watermark\": {\"idle_ms\": 0},",
+  )
+  match @flow.compile_flow(bad) {
+    Ok(_) => abort("zero idle_ms must be rejected")
+    Err(errors) =>
+      assert_true(errors.any(fn(e) { e.path == "watermark.idle_ms" }))
+  }
+  let both_bad = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\",\n  \"watermark\": {\"nope\": 1},",
+  )
+  match @flow.compile_flow(both_bad) {
+    Ok(_) => abort("unknown watermark key must be rejected")
+    Err(_) => ()
+  }
+}
+
+///|
+fn absent_fixture() -> String {
+  (
+    #|{
+    #|  "version": 1,
+    #|  "id": "device-timeout",
+    #|  "mode": "stream",
+    #|  "schemas": {
+    #|    "Telemetry": {"fields": {"device": {"type": "string"}, "ts": {"type": "datetime"}}},
+    #|    "TimeoutEvent": {"fields": {"group": {"type": "string"}, "status": {"type": "string"}}}
+    #|  },
+    #|  "sources": {
+    #|    "devices": {
+    #|      "connector": {"type": "file", "path": "telemetry.jsonl"},
+    #|      "schema": "Telemetry",
+    #|      "key": ["device"],
+    #|      "eventTime": "ts",
+    #|      "timeFormat": "epoch_ms"
+    #|    }
+    #|  },
+    #|  "rules": {
+    #|    "silent": {
+    #|      "kind": "absent",
+    #|      "input": "devices",
+    #|      "timeout": "30s",
+    #|      "late": "drop",
+    #|      "emits": {"schema": "TimeoutEvent"}
+    #|    }
+    #|  },
+    #|  "steps": [{"id": "timeouts", "rule": "silent"}],
+    #|  "results": {
+    #|    "timeouts": {
+    #|      "schema": "TimeoutEvent",
+    #|      "key": "group",
+    #|      "store": [{"type": "topic", "name": "device-timeouts"}]
+    #|    }
+    #|  },
+    #|  "execution": {"state": {"topic": "device-timeout-state"}},
+    #|  "watermark": {"idle_ms": 1000, "eof_flush": true}
+    #|}
+  )
+}
+
+///|
+test "absent rule compiles to keyfield plus native timeout builtin" {
+  match @flow.compile_flow(absent_fixture()) {
+    Ok(flow) => {
+      assert_eq(flow.transforms.length(), 2)
+      assert_eq(flow.transforms[0].operator_id, "std.keyfield")
+      assert_eq(flow.transforms[1].operator_id, "std.timeout")
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("timeout config must be an object")
+      }
+      assert_true(cfg.get("timeout_ms") is Some(Number(30000.0, ..)))
+      assert_true(cfg.get("late") is Some(String("drop")))
+      assert_true(cfg.get("time_field") is Some(String("ts")))
+      assert_true(flow.watermark is Some(_))
+    }
+    Err(errors) => {
+      debug_inspect(errors)
+      abort("absent flow rejected: \{errors.length()} issue(s)")
+    }
+  }
+}
+
+///|
+test "absent rule rejects bad timeout and unknown field" {
+  let bad_timeout = absent_fixture().replace(
+    old="\"timeout\": \"30s\",",
+    new="\"timeout\": \"0s\",",
+  )
+  match @flow.compile_flow(bad_timeout) {
+    Ok(_) => abort("zero timeout must be rejected")
+    Err(_) => ()
+  }
+  let bad_field = absent_fixture().replace(
+    old="\"timeout\": \"30s\",",
+    new="\"timeout\": \"30s\", \"window\": {},",
+  )
+  match @flow.compile_flow(bad_field) {
+    Ok(_) => abort("unknown absent rule field must be rejected")
+    Err(_) => ()
+  }
+}
