@@ -903,6 +903,8 @@ fn kafka_url_ok(url : String) -> Bool {
   let mut has_ca = false
   let mut has_sasl = false
   let mut has_group = false
+  let mut has_partition = false
+  let mut has_partitions = false
   let mut group_tuning = false
   let mut session_timeout_ms = 10000
   let mut rebalance_timeout_ms = 10000
@@ -913,12 +915,33 @@ fn kafka_url_ok(url : String) -> Bool {
       match pair.split_once("=") {
         Some((key, value)) =>
           match key.to_owned() {
-            "partition" =>
+            "partition" => {
+              has_partition = true
               match
                 (Ok(@string.parse_int(value.to_owned())) catch { e => Err(e) }) {
                 Ok(n) => if n < 0 { return false }
                 Err(_) => return false
               }
+            }
+            "partitions" => {
+              if value.length() == 0 || value == "all" {
+                return false
+              }
+              has_partitions = true
+              let parsed : Array[Int32] = []
+              for piece in value.split(",") {
+                let piece = piece.to_owned()
+                match (Ok(@string.parse_int(piece)) catch { e => Err(e) }) {
+                  Ok(n) =>
+                    if n < 0 || parsed.contains(n) || parsed.length() >= 1024 {
+                      return false
+                    } else {
+                      parsed.push(n)
+                    }
+                  Err(_) => return false
+                }
+              }
+            }
             "from" =>
               match value.to_owned() {
                 "earliest" | "latest" => ()
@@ -1007,6 +1030,9 @@ fn kafka_url_ok(url : String) -> Bool {
   if has_credentials && !has_sasl {
     return false
   }
+  if has_partition && has_partitions {
+    return false
+  }
   if group_tuning && !has_group {
     return false
   }
@@ -1019,6 +1045,27 @@ fn kafka_url_ok(url : String) -> Bool {
     }
   }
   true
+}
+
+///|
+/// True when the URL's query contains `name=...`. Used by sink validation for
+/// parameters that only make sense on a source (multi-partition fanout).
+fn kafka_url_has_param(url : String, name : String) -> Bool {
+  let rest = match url.split_once("?") {
+    Some((_head, query)) => query.to_owned()
+    None => return false
+  }
+  if rest.length() == 0 {
+    return false
+  }
+  for pair in rest.split("&") {
+    let pair = pair.to_owned()
+    match pair.split_once("=") {
+      Some((key, _)) if key.to_owned() == name => return true
+      _ => ()
+    }
+  }
+  false
 }
 
 ///|
@@ -3266,7 +3313,7 @@ fn parse_source_object(
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N|?partitions=0,1,2&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
         })
         None
       }
@@ -3520,13 +3567,20 @@ fn parse_sink_object(
       None
     }
     (Some(String("kafka")), Some(String(url))) =>
-      if kafka_url_ok(url) {
+      if kafka_url_ok(url) && kafka_url_has_param(url, "partitions") {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "kafka ?partitions= is only valid for a source, not a sink",
+        })
+        None
+      } else if kafka_url_ok(url) {
         Some(KafkaSink(url))
       } else {
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N|?partitions=0,1,2&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
         })
         None
       }

@@ -341,7 +341,8 @@ class GroupState:
 class Broker:
     def __init__(self, host, port, topic, facts_path, received_path,
                  produce_version_max, dump_path=None, compress_gzip=False,
-                 tls_cert=None, tls_key=None, sasl_plain=None, seed_records=None):
+                 tls_cert=None, tls_key=None, sasl_plain=None, seed_records=None,
+                 partitions=1):
         self.host = host
         self.port = port
         self.topic = topic
@@ -363,9 +364,11 @@ class Broker:
         self.group_cond = threading.Condition(threading.RLock())
         self.groups = {}
         self.next_member_id = 1
-        self.partition = Partition()
+        if partitions < 1 or partitions > 1024:
+            raise SystemExit("--partitions must be 1..1024")
+        self.partitions = [Partition() for _ in range(partitions)]
         if seed_records:
-            records = []
+            by_partition = {}
             for item in seed_records:
                 headers = []
                 for pair in item.get("headers", []):
@@ -374,7 +377,10 @@ class Broker:
                         hk.encode("utf-8") if isinstance(hk, str) else hk,
                         hv.encode("utf-8") if isinstance(hv, str) else hv,
                     ))
-                records.append({
+                part = int(item.get("partition", 0))
+                if part < 0 or part >= len(self.partitions):
+                    raise SystemExit("seed record partition %d out of range" % part)
+                by_partition.setdefault(part, []).append({
                     "key": item.get("key", "").encode("utf-8")
                         if isinstance(item.get("key", ""), str)
                         else item.get("key", b""),
@@ -384,11 +390,12 @@ class Broker:
                     "timestamp": item.get("timestamp", 0),
                     "headers": headers,
                 })
-            self.partition.batches.append(
-                (0, build_batch(records, 0, self.compress_gzip))
-            )
-            self.partition.next_offset = len(records)
-            self.fact("seed records=%d" % len(records))
+            for part, records in sorted(by_partition.items()):
+                self.partitions[part].batches.append(
+                    (0, build_batch(records, 0, self.compress_gzip))
+                )
+                self.partitions[part].next_offset = len(records)
+                self.fact("seed records=%d partition=%d" % (len(records), part))
 
     def fact(self, line):
         if self.facts_path:
@@ -433,10 +440,11 @@ class Broker:
         body += w_i32(NODE_ID)  # controller
         body += w_i32(1)  # one topic
         body += w_i16(0) + w_string(self.topic) + bytes([0])  # error, name, is_internal
-        body += w_i32(1)  # one partition
-        body += w_i16(0) + w_i32(0) + w_i32(NODE_ID)  # error, index, leader
-        body += w_i32(1) + w_i32(NODE_ID)  # replicas
-        body += w_i32(1) + w_i32(NODE_ID)  # isr
+        body += w_i32(len(self.partitions))
+        for index in range(len(self.partitions)):
+            body += w_i16(0) + w_i32(index) + w_i32(NODE_ID)  # error, index, leader
+            body += w_i32(1) + w_i32(NODE_ID)  # replicas
+            body += w_i32(1) + w_i32(NODE_ID)  # isr
         return body
 
     def list_offsets(self, correlation, reader):
@@ -452,10 +460,14 @@ class Broker:
                 index = reader.i32()
                 timestamp = reader.i64()
                 with self.lock:
+                    if index < 0 or index >= len(self.partitions):
+                        body += w_i32(index) + w_i16(3) + w_i64(timestamp) + w_i64(-1)
+                        continue
+                    part = self.partitions[index]
                     if timestamp == -2:  # earliest
-                        offset = self.partition.batches[0][0] if self.partition.batches else 0
+                        offset = part.batches[0][0] if part.batches else 0
                     elif timestamp == -1:  # latest
-                        offset = self.partition.next_offset
+                        offset = part.next_offset
                     else:
                         offset = timestamp
                 body += w_i32(index) + w_i16(0) + w_i64(timestamp) + w_i64(offset)
@@ -474,16 +486,20 @@ class Broker:
                 index = reader.i32()
                 blob = reader.bytes_field()
                 base, records, codec = parse_batch(blob)  # raises on bad CRC/shape
+                if index < 0 or index >= len(self.partitions):
+                    responses.append((name, index, 3, -1))
+                    continue
+                part = self.partitions[index]
                 with self.lock:
-                    assigned = self.partition.next_offset
+                    assigned = part.next_offset
                     if self.compress_gzip:
                         stored = build_compressed_batch(records, assigned)
                     else:
                         # the base offset is outside the CRC on purpose: the
                         # broker assigns it by rewriting eight bytes
                         stored = struct.pack(">q", assigned) + blob[8:]
-                    self.partition.batches.append((assigned, stored))
-                    self.partition.next_offset += len(records)
+                    part.batches.append((assigned, stored))
+                    part.next_offset += len(records)
                 for record in records:
                     self.received(record)
                     if record.get("headers"):
@@ -543,9 +559,15 @@ class Broker:
                 fetch_offset = reader.i64()
                 reader.i32()  # partition_max_bytes
                 with self.lock:
-                    hw = self.partition.next_offset
+                    if index < 0 or index >= len(self.partitions):
+                        body += w_i32(index) + w_i16(3) + w_i64(-1) + w_i64(-1)
+                        body += w_i32(-1)
+                        body += w_bytes(b"")
+                        continue
+                    part = self.partitions[index]
+                    hw = part.next_offset
                     served = b"".join(
-                        blob for base, blob in self.partition.batches
+                        blob for base, blob in part.batches
                         if base >= fetch_offset
                     )
                 body += w_i32(index) + w_i16(0) + w_i64(hw) + w_i64(hw)
@@ -1040,7 +1062,9 @@ def main():
     ap.add_argument("--sasl-plain", default=None,
                     help="require SASL/PLAIN with USER:PASSWORD")
     ap.add_argument("--seed-json", default=None,
-                    help="JSON list of records seeded into the partition")
+                    help="JSON list of records seeded into partitions (item.partition, default 0)")
+    ap.add_argument("--partitions", type=int, default=1,
+                    help="number of partitions the topic advertises (default 1)")
     args = ap.parse_args()
     sasl_plain = None
     if args.sasl_plain:
@@ -1055,7 +1079,7 @@ def main():
     Broker(host, int(port), args.topic, args.facts, args.received,
            args.produce_version_max, args.dump,
            args.compress_gzip, args.tls_cert, args.tls_key,
-           sasl_plain, seed_records).serve()
+           sasl_plain, seed_records, args.partitions).serve()
 
 
 if __name__ == "__main__":

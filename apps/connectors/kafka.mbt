@@ -55,6 +55,10 @@ pub(all) struct KafkaUrl {
   port : Int32
   topic : String
   partition : Int32
+  /// `?partitions=0,1,2`: explicit multi-partition source selection. Empty
+  /// means the historical single `partition` field. Sinks and `partition`
+  /// combination are refused.
+  partitions : Array[Int32]
   from : KafkaFrom
   /// `?compression=gzip` (P25): outgoing batches carry the gzip
   /// container, the codec real brokers' producers use. Absent means
@@ -132,6 +136,8 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
     return Err("kafka url needs a host")
   }
   let mut partition = 0
+  let mut partitions : Array[Int32] = []
+  let mut has_partition = false
   let mut from = Earliest
   let mut gzip = false
   let mut ca = ""
@@ -156,9 +162,49 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
                     return Err("partition must not be negative in kafka url")
                   } else {
                     partition = n
+                    has_partition = true
                   }
                 Err(_) => return Err("bad partition in kafka url: \{value}")
               }
+            "partitions" => {
+              if value.length() == 0 {
+                return Err(
+                  "partitions must be a comma-separated list of partition indexes",
+                )
+              }
+              if value == "all" {
+                return Err(
+                  "partitions=all is not supported; list partitions explicitly (e.g. partitions=0,1,2)",
+                )
+              }
+              let parsed : Array[Int32] = []
+              for piece in value.split(",") {
+                let piece = piece.to_owned()
+                match (Ok(@string.parse_int(piece)) catch { e => Err(e) }) {
+                  Ok(n) =>
+                    if n < 0 {
+                      return Err(
+                        "partitions must not contain negative indexes in kafka url",
+                      )
+                    } else if parsed.contains(n) {
+                      return Err(
+                        "partitions must not repeat a partition index in kafka url",
+                      )
+                    } else {
+                      parsed.push(n)
+                    }
+                  Err(_) =>
+                    return Err(
+                      "bad partition in kafka url partitions list: \{piece}",
+                    )
+                }
+              }
+              if parsed.length() > 1024 {
+                return Err("partitions accepts at most 1024 partition indexes")
+              }
+              parsed.sort()
+              partitions = parsed
+            }
             "compression" =>
               match value.to_owned() {
                 "gzip" => gzip = true
@@ -253,6 +299,9 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
       }
     }
   }
+  if has_partition && partitions.length() > 0 {
+    return Err("kafka url cannot combine partition with partitions")
+  }
   if tls && ca.length() == 0 {
     return Err(
       "kafkas needs a trust anchor: add ?ca=<bundle> (no implicit system store)",
@@ -311,6 +360,7 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
     port,
     topic,
     partition,
+    partitions,
     from,
     gzip,
     tls,
@@ -2706,8 +2756,10 @@ fn kafka_source_group_pull(
 /// `?group=` is present. Each pull fetches one window; records keep their
 /// Kafka offsets, keys, headers and timestamps. An empty response after the
 /// broker's own wait is `Quiet`.
-pub fn kafka_source(url : String) -> Source {
-  let parsed = parse_kafka_url(url)
+fn kafka_source_single(
+  parsed : Result[KafkaUrl, String],
+  url : String,
+) -> Source {
   let retryable = match parsed {
     Ok(target) => target.group is Some(_)
     Err(_) => false
@@ -2727,6 +2779,9 @@ pub fn kafka_source(url : String) -> Source {
       let target = match parsed {
         Ok(target) => target
         Err(e) => return Err(e)
+      }
+      if target.partitions.length() > 0 {
+        return Err("kafka ?partitions= is only valid for a source, not a sink")
       }
       let transport = match state.transport {
         Some(transport) => transport
@@ -2803,6 +2858,83 @@ pub fn kafka_source(url : String) -> Source {
       }
       state.next_offset = highest
       Ok(Records(out))
+    },
+  }
+}
+
+///|
+fn kafka_url_with_partition(target : KafkaUrl, partition : Int32) -> KafkaUrl {
+  KafkaUrl::{
+    host: target.host,
+    port: target.port,
+    topic: target.topic,
+    partition,
+    partitions: [],
+    from: target.from,
+    gzip: target.gzip,
+    tls: target.tls,
+    ca: target.ca,
+    sasl: target.sasl,
+    user: target.user,
+    password: target.password,
+    acks: target.acks,
+    group: target.group,
+    session_timeout_ms: target.session_timeout_ms,
+    rebalance_timeout_ms: target.rebalance_timeout_ms,
+    heartbeat_ms: target.heartbeat_ms,
+  }
+}
+
+///|
+priv struct KafkaFanoutState {
+  sources : Array[Source]
+  mut cursor : Int32
+}
+
+///|
+/// Kafka source. With `?partitions=0,1,2` the URL expands into one
+/// single-partition reader per partition; each pull round-robins one reader,
+/// so an idle partition does not multiply the fetch deadline. Each reader is
+/// a full source: with `?group=` every partition joins the same group as its
+/// own member under the existing custom single-partition protocol, so
+/// assignment, generation fences and commits stay per partition. The fanout
+/// does not reorder records inside one partition.
+pub fn kafka_source(url : String) -> Source {
+  let parsed = parse_kafka_url(url)
+  let parts : Array[Int32] = match parsed {
+    Ok(target) if target.partitions.length() > 0 => target.partitions
+    Ok(target) => [target.partition]
+    Err(_) => []
+  }
+  if parts.length() <= 1 {
+    return kafka_source_single(parsed, url)
+  }
+  let sources : Array[Source] = []
+  match parsed {
+    Ok(target) =>
+      for p in parts {
+        sources.push(
+          kafka_source_single(Ok(kafka_url_with_partition(target, p)), url),
+        )
+      }
+    Err(_) => ()
+  }
+  let retryable = match parsed {
+    Ok(target) => target.group is Some(_)
+    Err(_) => false
+  }
+  let fan = KafkaFanoutState::{ sources, cursor: 0, }
+  Source::{
+    name: "kafka:\{url}",
+    retryable,
+    pull: fn() {
+      let n = fan.sources.length()
+      if n == 0 {
+        return Ok(Quiet)
+      }
+      let idx = fan.cursor % n
+      fan.cursor = if idx + 1 >= n { 0 } else { idx + 1 }
+      (fan.sources[idx.to_int()].pull)()
     },
   }
 }
