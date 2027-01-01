@@ -1,6 +1,6 @@
 # AI 交互面：MCP 服务器与 Skill 目录
 
-> **定位**：让 AI 客户端（Claude Desktop / Claude Code / Codex / Cursor 等）以标准 **MCP（Model Context Protocol）** 调用 moonflux，并提供版本化、受信任的 Skill 目录。**状态**：S1–S4 已实现（2027-01-01，决策 296；原立项决策 277）。**范围**：宿主入口与纯协议包，不新增 MFS 命令、数据面语义、算子或存储格式。**规约依据**：AGENTS.md §1（spec-first）、§5（内核红线）、§8.1/§8.2、§10（文档留痕）、P12/P13/P15（认证、事件循环、载荷预算）。
+> **定位**：让 AI 客户端（Claude Desktop / Claude Code / Codex / Cursor 等）以标准 **MCP（Model Context Protocol）** 调用 moonflux，并提供版本化、受信任的 Skill 目录。**状态**：S1–S3 与 S4 的嵌入文档/`SKILL.md` 导出/配置生成已实现（2027-01-01，决策 296；原立项决策 277）；发布归档安装后的 MCP 实跑与远程只读工具留作后续（§11）。**范围**：宿主入口与纯协议包，不新增 MFS 命令、数据面语义、算子或存储格式。**规约依据**：AGENTS.md §1（spec-first）、§5（内核红线）、§8.1/§8.2、§10（文档留痕）、P12/P13/P15（认证、事件循环、载荷预算）。
 >
 > **本稿已按 2027-01-01 的代码与官方 MCP 规范重新核定**；与初版规划（2026-12-31）的差异见 §1。所有协议字段以 [MCP 2026-07-28 规范](https://modelcontextprotocol.io/specification/2026-07-28) 与官方 Python SDK 2.4.1 为准，不从二手文章抄字段。
 
