@@ -9,6 +9,10 @@ import {
 // Values
 pub fn timeseries_default_config() -> TsConfig
 
+pub fn timeseries_ewma_snapshot_load(TsConfig, String) -> Result[TimeseriesStateSnapshot, String]
+
+pub fn timeseries_ewma_snapshot_text(TsConfig, TimeseriesStateSnapshot) -> Result[String, String]
+
 pub fn timeseries_parse_config(Bytes) -> Result[TsConfig, String]
 
 pub fn timeseries_process(TsConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
@@ -24,6 +28,17 @@ pub struct ColSpec {
   half_life_ms : Double
   has_alpha : Bool
   has_half_life : Bool
+}
+
+pub(all) struct TimeseriesColSnapshot {
+  has : Bool
+  value : Double
+  ts_ms : Int64
+}
+
+pub(all) struct TimeseriesStateSnapshot {
+  last_ts : Int64
+  cols : Array[TimeseriesColSnapshot]
 }
 
 pub struct TsConfig {

@@ -90,6 +90,9 @@ test "scalar expression evaluator handles arithmetic, ternary, null and sqrt" {
       Col::Num([4.0, 16.0], [true, true]),
     ],
     keys: ["k", "k"],
+    key_bytes: [b"k", b"k"],
+    ts: [0L, 0L],
+    headers: [[], []],
   }
   let expr = "(payload.a + payload.b) / 2.0 > 2.0 ? sqrt(payload.b) : 0.0"
   let prog = match compile_numeric(t, expr) {
@@ -117,6 +120,9 @@ test "scalar expression evaluator handles arithmetic, ternary, null and sqrt" {
     names: ["a"],
     cols: [Col::Num([0.0], [false])],
     keys: ["k"],
+    key_bytes: [b"k"],
+    ts: [0L],
+    headers: [[]],
   }
   let p2 = match compile_numeric(n, "payload.a > 0.0 ? 1.0 : 2.0") {
     Ok(p) => p

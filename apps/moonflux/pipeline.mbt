@@ -961,6 +961,7 @@ fn group_source_loop(
   data_dir : String,
   cluster_data : Bool,
   drain : Bool,
+  engine : String,
 ) -> Unit {
   let topic = applied.spec.topic.name
   let member = "task-\{applied.pipeline}-\{runner_pid()}"
@@ -1012,7 +1013,7 @@ fn group_source_loop(
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
-  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
+  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane, engine)
   // A sink that retries for more than the 3s liveness window must not reap a
   // live run or its group membership: keep saying "still here" in the backoff
   // slices, commit nothing, and let the normal heartbeat own progress.
@@ -1302,6 +1303,7 @@ fn cluster_topic_source_loop(
   session : RunSession?,
   data_dir : String,
   resume : Bool,
+  engine : String,
 ) -> Unit {
   let name = applied.spec.topic.name
   let leader = match leader_address(sc, name, 0, link) {
@@ -1371,7 +1373,7 @@ fn cluster_topic_source_loop(
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
-  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
+  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane, engine)
   delivery.liveness = Some(fn() {
     pipeline_metrics_poll()
     match session {
@@ -1461,6 +1463,7 @@ fn topic_source_loop(
   session : RunSession?,
   control : String?,
   link : PeerLink,
+  engine : String,
 ) -> Unit {
   let name = applied.spec.topic.name
   let mut log = match open_topic_log_shared(data_dir, name) {
@@ -1512,7 +1515,7 @@ fn topic_source_loop(
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
-  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
+  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane, engine)
   delivery.liveness = Some(fn() {
     pipeline_metrics_poll()
     match session {
@@ -2683,6 +2686,13 @@ priv struct BatchDelivery {
   applied : Applied
   sinks : Array[@connectors.Sink]
   plane : RuntimePlane
+  /// Execution engine for the transform chain: "auto" (columnar when the
+  /// chain and data fit the documented subset, row otherwise), "row" (force
+  /// the row engine), or "columnar" (require the columnar engine). Parsed
+  /// once from `pipeline run --engine`.
+  engine : String
+  mut stream_planned : Bool
+  mut stream_plan : @columnar_batch.StreamPlan?
   sink_retries : Array[RetryState]
   mut last_activity_ms : Int64
   outbox_enabled : Bool
@@ -2718,6 +2728,7 @@ fn BatchDelivery::new(
   applied : Applied,
   sinks : Array[@connectors.Sink],
   plane : RuntimePlane,
+  engine : String,
 ) -> BatchDelivery {
   let retries : Array[RetryState] = []
   for _ in sinks {
@@ -2746,6 +2757,9 @@ fn BatchDelivery::new(
     applied,
     sinks,
     plane,
+    engine,
+    stream_planned: false,
+    stream_plan: None,
     sink_retries: retries,
     last_activity_ms: now_ms(),
     outbox_enabled: applied.spec.outbox,
@@ -2985,6 +2999,131 @@ fn BatchDelivery::advance_cursors(
 }
 
 ///|
+/// Plans the columnar streaming path lazily: once per run, not once per
+/// batch. `Ok(None)` means the chain is outside the columnar subset and the
+/// row engine should run it (auto mode); an explicit `--engine columnar` run
+/// turns the refusal into the run's error.
+fn BatchDelivery::columnar_plan(
+  self : BatchDelivery,
+) -> Result[@columnar_batch.StreamPlan?, String] {
+  if self.engine == "row" {
+    return Ok(None)
+  }
+  if self.stream_planned {
+    return Ok(self.stream_plan)
+  }
+  match @columnar_batch.plan_stream(self.applied.spec) {
+    Ok(plan) => {
+      self.stream_plan = Some(plan)
+      self.stream_planned = true
+      Ok(Some(plan))
+    }
+    Err(e) =>
+      if self.engine == "columnar" {
+        Err("engine columnar: \{e}")
+      } else {
+        self.stream_plan = None
+        self.stream_planned = true
+        Ok(None)
+      }
+  }
+}
+
+///|
+/// Tries the columnar streaming chain for one batch. Before state staging this
+/// function is side-effect free: any plan or runtime refusal returns `Ok(None)`
+/// in auto mode, and the caller re-runs the batch on the row engine (the
+/// semantic authority). Once the columnar chain succeeds, the returned state
+/// updates are staged in the row engine's order; a staging failure is returned
+/// (never silently fallen back) because the host view may already have changed.
+fn BatchDelivery::try_columnar_batch(
+  self : BatchDelivery,
+  pulled : Array[@protocol.Record],
+  timed : Bool,
+) -> Result[AppliedBatch?, String] {
+  let plan = match self.columnar_plan() {
+    Ok(Some(plan)) => plan
+    Ok(None) => return Ok(None)
+    Err(e) => return Err(e)
+  }
+  let ctx = match self.state {
+    Some(ctx) => ctx
+    None =>
+      if self.engine == "columnar" {
+        return Err(
+          "engine columnar: columnar streaming stateful chain needs a state topic",
+        )
+      } else {
+        return Ok(None)
+      }
+  }
+  let scope = state_scope_of(self.applied)
+  let env = @columnar_batch.StreamEnv::{
+    load_state: fn(node_idx, keys) {
+      Ok(ctx.entries_for_scoped(keys, op_state_prefix(scope, node_idx)))
+    },
+    op_batch_records: op_batch_records(),
+  }
+  let sb = match @columnar_batch.run_stream(plan, pulled, env, timed) {
+    Ok(sb) => sb
+    Err(e) =>
+      if self.engine == "columnar" {
+        return Err("engine columnar: \{e}")
+      } else {
+        return Ok(None)
+      }
+  }
+  let staged : Array[@operator.StateEntry] = []
+  for u in sb.state_updates {
+    match ctx.stage_scoped(u.entries, op_state_prefix(scope, u.node_index)) {
+      Ok(entries) =>
+        for e in entries {
+          staged.push(e)
+        }
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(
+    Some(AppliedBatch::{
+      records: sb.records,
+      staged,
+      dead_letters: [],
+      node_ms: sb.node_ms,
+    }),
+  )
+}
+
+///|
+/// Applies one batch with the run's selected engine. Columnar refusal in auto
+/// mode falls back to the row engine; an explicit columnar run reports the
+/// refusal instead of silently changing the execution path.
+fn BatchDelivery::apply_batch(
+  self : BatchDelivery,
+  pulled : Array[@protocol.Record],
+  rights : Map[String, Array[@protocol.Record]],
+  finish : Bool,
+  timed : Bool,
+) -> Result[AppliedBatch, String] {
+  match self.try_columnar_batch(pulled, timed) {
+    Ok(Some(batch)) => Ok(batch)
+    Ok(None) =>
+      apply_nodes_watermark(
+        self.chain,
+        pulled,
+        self.state,
+        Some(rights),
+        finish,
+        self.applied.pipeline,
+        state_scope_of(self.applied),
+        None,
+        finish && self.applied.spec.watermark_eof_flush,
+        timed,
+      )
+    Err(e) => Err(e)
+  }
+}
+
+///|
 /// Delivers one batch and commits its progress. `Ok(true)` means the batch was
 /// applied and committed; `Ok(false)` means the run was stopped while retrying
 /// the sink, so the caller must not advance any cursor.
@@ -3012,19 +3151,7 @@ fn BatchDelivery::deliver(
   }
   let timed = self.timed()
   let apply_started = if timed { now_ms() } else { 0L }
-  let batch = match
-    apply_nodes_watermark(
-      self.chain,
-      pulled,
-      self.state,
-      Some(rights),
-      finish,
-      self.applied.pipeline,
-      state_scope_of(self.applied),
-      None,
-      finish && self.applied.spec.watermark_eof_flush,
-      timed,
-    ) {
+  let batch = match self.apply_batch(pulled, rights, finish, timed) {
     Ok(batch) => batch
     Err(e) => return Err("transform: \{e}")
   }
@@ -3159,6 +3286,17 @@ fn BatchDelivery::maybe_idle_watermark(
 ///|
 fn pipeline_run(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  let engine = match flags.get("engine") {
+    None => "auto"
+    Some(v) =>
+      if v == "auto" || v == "row" || v == "columnar" {
+        v
+      } else {
+        fail(
+          "pipeline run: --engine must be auto, row or columnar (got '\{v}')",
+        )
+      }
+  }
   log_otlp_init(flags, "pipeline")
   pipeline_metrics_reset()
   pipeline_alerts_init(flags)
@@ -3505,7 +3643,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
           // transport are independent).
           group_source_loop(
             applied, sinks, chain, state, sc, sink_link, group, "beginning", session,
-            data_dir, cluster_data, drain,
+            data_dir, cluster_data, drain, engine,
           )
         None =>
           // A group needs a coordinator. Locally there is none, so this is
@@ -3522,13 +3660,14 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         Some(sc) =>
           cluster_topic_source_loop(
             applied, sinks, chain, state, sc, sink_link, from, session, data_dir,
-            resume,
+            resume, engine,
           )
         None => fail("topic source: cluster mode without a control plane")
       }
     Some(from) =>
       topic_source_loop(
         applied, sinks, chain, state, data_dir, from, resume, session, control, sink_link,
+        engine,
       )
     None => ()
   }
@@ -3559,7 +3698,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     Ok(feeds) => feeds
     Err(e) => fail(e)
   }
-  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane)
+  let delivery = BatchDelivery::new(chain, state, applied, sinks, plane, engine)
   delivery.liveness = Some(fn() {
     pipeline_metrics_poll()
     match session {

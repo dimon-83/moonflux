@@ -2360,3 +2360,75 @@ pub fn aggregate_process(
   }
   Ok((final_updates, out))
 }
+
+///|
+/// Columnar snapshot of one key's count-window aggregate state: the sequence
+/// number plus the retained event rows (the last `count_size` rows in arrival
+/// order, one value per configured field).
+pub(all) struct AggregateCountSnapshot {
+  seq : Int64
+  events : Array[Array[Json]]
+}
+
+///|
+/// Encodes a typed snapshot through the row engine's `state_text`.
+pub fn aggregate_count_snapshot_text(
+  cfg : AggConfig,
+  snap : AggregateCountSnapshot,
+) -> Result[String, String] {
+  if cfg.window != "count" {
+    return Err(
+      "aggregate state snapshot supports count windows only (config window is '\{cfg.window}')",
+    )
+  }
+  if snap.seq < 0L {
+    return Err("aggregate count snapshot sequence must be non-negative")
+  }
+  if snap.events.length().to_int64() > cfg.count_size {
+    return Err(
+      "aggregate count snapshot retains \{snap.events.length()} events, count_size is \{cfg.count_size}",
+    )
+  }
+  let ks = new_key_state()
+  ks.seq = snap.seq
+  for row in snap.events {
+    if row.length() != cfg.fields.length() {
+      return Err(
+        "aggregate count snapshot event has \{row.length()} fields, config declares \{cfg.fields.length()}",
+      )
+    }
+    let vals : Array[Json] = []
+    for v in row {
+      match v {
+        Number(_, ..) | Null => vals.push(v)
+        _ =>
+          return Err("aggregate count snapshot values must be numbers or null")
+      }
+    }
+    ks.events.push(vals)
+  }
+  Ok(state_text(cfg, ks))
+}
+
+///|
+/// Decodes row-engine state text into a typed count-window snapshot after
+/// validating it with the row engine's own `parse_state`.
+pub fn aggregate_count_snapshot_load(
+  cfg : AggConfig,
+  text : String,
+) -> Result[AggregateCountSnapshot, String] {
+  if cfg.window != "count" {
+    return Err(
+      "aggregate state snapshot supports count windows only (config window is '\{cfg.window}')",
+    )
+  }
+  let ks = match parse_state(cfg, text) {
+    Ok(ks) => ks
+    Err(e) => return Err(e)
+  }
+  let events : Array[Array[Json]] = []
+  for row in ks.events {
+    events.push(row.copy())
+  }
+  Ok(AggregateCountSnapshot::{ seq: ks.seq, events, })
+}

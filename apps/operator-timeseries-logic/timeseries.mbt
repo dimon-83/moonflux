@@ -713,3 +713,70 @@ pub fn timeseries_process(
   }
   Ok((final_updates, out))
 }
+
+///|
+/// Columnar snapshot of one EWMA column's state.
+pub(all) struct TimeseriesColSnapshot {
+  has : Bool
+  value : Double
+  ts_ms : Int64
+}
+
+///|
+pub(all) struct TimeseriesStateSnapshot {
+  last_ts : Int64
+  cols : Array[TimeseriesColSnapshot]
+}
+
+///|
+/// Encodes a typed snapshot through the row engine's `state_text`.
+pub fn timeseries_ewma_snapshot_text(
+  cfg : TsConfig,
+  snap : TimeseriesStateSnapshot,
+) -> Result[String, String] {
+  if snap.cols.length() != cfg.columns.length() {
+    return Err(
+      "timeseries snapshot has \{snap.cols.length()} columns, config declares \{cfg.columns.length()}",
+    )
+  }
+  let cols : Array[ColState] = []
+  for i, spec in cfg.columns {
+    if spec.op != "ewma" || spec.has_half_life {
+      return Err(
+        "timeseries state for column '\{spec.alias}' is not an alpha EWMA; the columnar snapshot API supports alpha EWMA only",
+      )
+    }
+    let c = snap.cols[i]
+    cols.push(ColState::{ has: c.has, value: c.value, ts_ms: c.ts_ms, })
+  }
+  let ks = KeyState::{ has_last: true, last_ts: snap.last_ts, cols, }
+  Ok(state_text(cfg, ks))
+}
+
+///|
+/// Decodes row-engine state text into typed EWMA snapshots after validating it
+/// with the row engine's own `parse_state`.
+pub fn timeseries_ewma_snapshot_load(
+  cfg : TsConfig,
+  text : String,
+) -> Result[TimeseriesStateSnapshot, String] {
+  let ks = match parse_state(cfg, text) {
+    Ok(ks) => ks
+    Err(e) => return Err(e)
+  }
+  let cols : Array[TimeseriesColSnapshot] = []
+  for i, spec in cfg.columns {
+    if spec.op != "ewma" || spec.has_half_life {
+      return Err(
+        "timeseries state for column '\{spec.alias}' is not an alpha EWMA; the columnar snapshot API supports alpha EWMA only",
+      )
+    }
+    let c = ks.cols[i]
+    cols.push(TimeseriesColSnapshot::{
+      has: c.has,
+      value: c.value,
+      ts_ms: c.ts_ms,
+    })
+  }
+  Ok(TimeseriesStateSnapshot::{ last_ts: ks.last_ts, cols, })
+}

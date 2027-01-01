@@ -196,7 +196,15 @@ fn run_prelude(
     }
   }
   if records.length() == 0 {
-    return Ok(Table::{ n: 0, names: [], cols: [], keys: [], })
+    return Ok(Table::{
+      n: 0,
+      names: [],
+      cols: [],
+      keys: [],
+      key_bytes: [],
+      ts: [],
+      headers: [],
+    })
   }
   let out : Array[@protocol.Record] = []
   for r in records {
@@ -252,7 +260,7 @@ fn apply_record_transform(
     }
     None => ()
   }
-  let new_keys = match tr.key {
+  let new_keys : Array[String] = match tr.key {
     Some(expr) =>
       match eval_key_expr(cur, expr) {
         Ok(k) => k
@@ -260,12 +268,25 @@ fn apply_record_transform(
       }
     None => cur.keys
   }
+  let new_key_bytes : Array[Bytes] = match tr.key {
+    Some(_) => {
+      let out : Array[Bytes] = []
+      for k in new_keys {
+        out.push(@utf8.encode(k))
+      }
+      out
+    }
+    None => cur.key_bytes
+  }
   if tr.project.length() == 0 {
     return Ok(Table::{
       n: cur.n,
       names: cur.names,
       cols: cur.cols,
       keys: new_keys,
+      key_bytes: new_key_bytes,
+      ts: cur.ts,
+      headers: cur.headers,
     })
   }
   let names : Array[String] = []
@@ -324,7 +345,15 @@ fn apply_record_transform(
       cols.push(Col::Num(v, ok))
     }
   }
-  Ok(Table::{ n: cur.n, names, cols, keys: new_keys, })
+  Ok(Table::{
+    n: cur.n,
+    names,
+    cols,
+    keys: new_keys,
+    key_bytes: new_key_bytes,
+    ts: cur.ts,
+    headers: cur.headers,
+  })
 }
 
 ///|
@@ -566,6 +595,10 @@ fn apply_aggregate(
   let ws_v : Array[Double] = []
   let we_v : Array[Double] = []
   let groups_out : Array[String] = []
+  let keys_out : Array[String] = []
+  let key_bytes_out : Array[Bytes] = []
+  let ts_out : Array[Int64] = []
+  let headers_out : Array[Array[(Bytes, Bytes)]] = []
   let agg_v : Array[Array[Double]] = []
   let agg_ok : Array[Array[Bool]] = []
   for _ in cfg.aggregates {
@@ -588,9 +621,14 @@ fn apply_aggregate(
       let _ = st.rows.remove(0)
     }
     if st.seq >= cfg.count_size && st.seq % cfg.count_interval == 0L {
-      ws_v.push((st.seq - cfg.count_size).to_double())
+      let start = st.seq - cfg.count_size
+      ws_v.push(start.to_double())
       we_v.push(st.seq.to_double())
       groups_out.push(k)
+      keys_out.push("\{k}@\{start}")
+      key_bytes_out.push(@utf8.encode("\{k}@\{start}"))
+      ts_out.push(t.ts[i])
+      headers_out.push(t.headers[i])
       for j, agg in cfg.aggregates {
         let (val, ok) = match
           aggregate_value_from_rows(agg, st.rows, field_v, field_ok, scratch) {
@@ -615,7 +653,15 @@ fn apply_aggregate(
     names.push(agg.alias)
     cols.push(Col::Num(agg_v[j], agg_ok[j]))
   }
-  Ok(Table::{ n: out_n, names, cols, keys: groups_out.copy(), })
+  Ok(Table::{
+    n: out_n,
+    names,
+    cols,
+    keys: keys_out,
+    key_bytes: key_bytes_out,
+    ts: ts_out,
+    headers: headers_out,
+  })
 }
 
 ///|

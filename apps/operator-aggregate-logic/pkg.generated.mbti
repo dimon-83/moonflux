@@ -4,9 +4,14 @@ package "dimon-83/moonflux/apps/operator-aggregate-logic"
 import {
   "dimon-83/moonflux/core/operator",
   "dimon-83/moonflux/core/protocol",
+  "moonbitlang/core/json",
 }
 
 // Values
+pub fn aggregate_count_snapshot_load(AggConfig, String) -> Result[AggregateCountSnapshot, String]
+
+pub fn aggregate_count_snapshot_text(AggConfig, AggregateCountSnapshot) -> Result[String, String]
+
 pub fn aggregate_default_config() -> AggConfig
 
 pub fn aggregate_parse_config(Bytes) -> Result[AggConfig, String]
@@ -44,6 +49,11 @@ pub struct AggSpec {
   p : Int64
   span : Int64
   offset : Int64
+}
+
+pub(all) struct AggregateCountSnapshot {
+  seq : Int64
+  events : Array[Array[@json.Json]]
 }
 
 // Type aliases

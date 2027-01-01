@@ -801,3 +801,114 @@ pub fn analytic_process(
   }
   Ok((final_updates, out))
 }
+
+///|
+/// Columnar snapshot of the per-key analytic state. The row engine's
+/// `state_text`/`parse_state` remain the only encoder/decoder of the state
+/// format; the columnar streaming engine exchanges this typed snapshot so the
+/// two runtimes cannot drift on JSON shape or configuration signatures.
+pub(all) struct AnalyticSlotSnapshot {
+  op : String
+  history : Array[Json]
+  n : Int64
+  sum : Double
+  min : Double
+  max : Double
+}
+
+///|
+pub(all) struct AnalyticStateSnapshot {
+  slots : Array[AnalyticSlotSnapshot]
+}
+
+///|
+/// Encodes a typed snapshot through the row engine's `state_text`.
+pub fn analytic_snapshot_text(
+  cfg : AnalyticConfig,
+  snap : AnalyticStateSnapshot,
+) -> Result[String, String] {
+  if snap.slots.length() != cfg.columns.length() {
+    return Err(
+      "analytic snapshot has \{snap.slots.length()} slots, config declares \{cfg.columns.length()}",
+    )
+  }
+  let slots : Array[SlotState] = []
+  for i, spec in cfg.columns {
+    let s = snap.slots[i]
+    match spec.op {
+      "lag" => {
+        if s.op != "lag" {
+          return Err("analytic snapshot slot \{i} is not a lag state")
+        }
+        let st = new_slot(spec)
+        for v in s.history {
+          st.lag_hist.push(v)
+        }
+        if st.lag_hist.length() > spec.offset {
+          return Err(
+            "analytic lag snapshot has \{st.lag_hist.length()} history values, offset is \{spec.offset}",
+          )
+        }
+        slots.push(st)
+      }
+      "acc_sum" => {
+        if s.op != "acc_sum" {
+          return Err("analytic snapshot slot \{i} is not an acc_sum state")
+        }
+        let st = new_slot(spec)
+        st.acc_n = s.n
+        st.acc_sum = s.sum
+        st.acc_min = s.min
+        st.acc_max = s.max
+        slots.push(st)
+      }
+      op =>
+        return Err(
+          "analytic state op '\{op}' is not supported by the columnar snapshot API",
+        )
+    }
+  }
+  Ok(state_text(cfg, slots))
+}
+
+///|
+/// Decodes row-engine state text into typed snapshots after validating it with
+/// the row engine's own `parse_state`.
+pub fn analytic_snapshot_load(
+  cfg : AnalyticConfig,
+  text : String,
+) -> Result[AnalyticStateSnapshot, String] {
+  let slots = match parse_state(cfg, text) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let out : Array[AnalyticSlotSnapshot] = []
+  for i, spec in cfg.columns {
+    let st = slots[i]
+    match spec.op {
+      "lag" =>
+        out.push(AnalyticSlotSnapshot::{
+          op: "lag",
+          history: st.lag_hist.copy(),
+          n: 0L,
+          sum: 0.0,
+          min: 0.0,
+          max: 0.0,
+        })
+      "acc_sum" =>
+        out.push(AnalyticSlotSnapshot::{
+          op: "acc_sum",
+          history: [],
+          n: st.acc_n,
+          sum: st.acc_sum,
+          min: st.acc_min,
+          max: st.acc_max,
+        })
+      op =>
+        return Err(
+          "analytic state op '\{op}' is not supported by the columnar snapshot API",
+        )
+    }
+  }
+  Ok(AnalyticStateSnapshot::{ slots: out, })
+}

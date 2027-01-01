@@ -249,10 +249,21 @@ fn table_of_json_columns(
   names : Array[String],
   columns : Array[Array[Json]],
   keys : Array[String],
+  key_bytes : Array[Bytes],
+  ts : Array[Int64],
+  headers : Array[Array[(Bytes, Bytes)]],
 ) -> Table? {
   let n = keys.length()
   if n == 0 {
-    return Some(Table::{ n: 0, names: [], cols: [], keys: [], })
+    return Some(Table::{
+      n: 0,
+      names: [],
+      cols: [],
+      keys: [],
+      key_bytes: [],
+      ts: [],
+      headers: [],
+    })
   }
   let cols : Array[Col] = []
   for j, _name in names {
@@ -296,12 +307,17 @@ fn table_of_json_columns(
       cols.push(Col::Num(arr, ok))
     }
   }
-  Some(Table::{ n, names, cols, keys, })
+  Some(Table::{ n, names, cols, keys, key_bytes, ts, headers, })
 }
 
 ///|
-/// Attempts the fast prelude. `None` means: use the row-engine prelude.
-fn try_fast_prelude(tr : @spec.RecordSpec, input_path : String) -> Table? {
+/// Attempts the fast prelude over already-pulled records. `None` means: use
+/// the row-engine prelude. Used by both the offline batch reader (which turns
+/// file lines into records) and the streaming columnar engine.
+fn try_fast_prelude_records(
+  tr : @spec.RecordSpec,
+  records : Array[@protocol.Record],
+) -> Table? {
   if tr.filter is Some(_) || tr.unnest is None || tr.project.length() == 0 {
     return None
   }
@@ -335,11 +351,6 @@ fn try_fast_prelude(tr : @spec.RecordSpec, input_path : String) -> Table? {
         Err(_) => return None
       }
   }
-  let bytes = match @fs.read_file(input_path) {
-    Ok(b) => b
-    Err(_) => return None
-  }
-  let text = @utf8.decode_lossy(bytes[0:bytes.length()])
   let field_names : Array[String] = []
   for pair in tr.project {
     field_names.push(pair.0)
@@ -349,12 +360,12 @@ fn try_fast_prelude(tr : @spec.RecordSpec, input_path : String) -> Table? {
     columns.push([])
   }
   let keys : Array[String] = []
-  for raw in text.split("\n") {
-    let line = raw.trim().to_owned()
-    if line.length() == 0 {
-      continue
-    }
-    let doc = @json.parse(line[0:line.length()]) catch { _ => return None }
+  let key_bytes : Array[Bytes] = []
+  let ts : Array[Int64] = []
+  let headers : Array[Array[(Bytes, Bytes)]] = []
+  for r in records {
+    let text = @utf8.decode_lossy(r.value[0:r.value.length()])
+    let doc = @json.parse(text) catch { _ => return None }
     let payload = match doc {
       Object(obj) => Json::object(obj)
       _ => return None
@@ -376,16 +387,49 @@ fn try_fast_prelude(tr : @spec.RecordSpec, input_path : String) -> Table? {
         }
         columns[j].push(value)
       }
-      let key = match key_node {
-        None => ""
+      match key_node {
+        None => {
+          let k = @utf8.decode_lossy(r.key[0:r.key.length()])
+          keys.push(k)
+          key_bytes.push(r.key)
+        }
         Some(node) =>
           match prelude_eval(node, payload, Some(item)) {
-            Some(String(s)) => s
+            Some(String(s)) => {
+              keys.push(s)
+              key_bytes.push(@utf8.encode(s))
+            }
             _ => return None
           }
       }
-      keys.push(key)
+      ts.push(r.timestamp)
+      headers.push(r.headers)
     }
   }
-  table_of_json_columns(field_names, columns, keys)
+  table_of_json_columns(field_names, columns, keys, key_bytes, ts, headers)
+}
+
+///|
+/// Attempts the fast prelude for a file reader. `None` means: use the
+/// row-engine prelude.
+fn try_fast_prelude(tr : @spec.RecordSpec, input_path : String) -> Table? {
+  let bytes = match @fs.read_file(input_path) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let text = @utf8.decode_lossy(bytes[0:bytes.length()])
+  let records : Array[@protocol.Record] = []
+  for raw in text.split("\n") {
+    let line = raw.trim().to_owned()
+    if line.length() == 0 {
+      continue
+    }
+    records.push(@protocol.Record::{
+      timestamp: 0L,
+      key: b"",
+      value: @utf8.encode(line),
+      headers: [],
+    })
+  }
+  try_fast_prelude_records(tr, records)
 }

@@ -12,7 +12,16 @@ priv struct Table {
   n : Int32
   names : Array[String]
   cols : Array[Col]
+  /// Key text used by the columnar kernels (grouping, state, expressions).
   keys : Array[String]
+  /// The exact record key bytes for output construction. A record transform
+  /// that does not rewrite the key must preserve arbitrary key bytes, not a
+  /// lossy decode; a key-setting operator replaces both arrays together.
+  key_bytes : Array[Bytes]
+  /// Per-row record metadata, carried through transforms so emitted records
+  /// keep the input timestamp and headers (row engine: r.timestamp/r.headers).
+  ts : Array[Int64]
+  headers : Array[Array[(Bytes, Bytes)]]
 }
 
 ///|
@@ -82,10 +91,16 @@ fn compact_table(t : Table, keep : Array[Int32]) -> Table {
     }
   }
   let keys : Array[String] = Array::make(n, "")
+  let key_bytes : Array[Bytes] = Array::make(n, b"")
+  let ts : Array[Int64] = Array::make(n, 0L)
+  let headers : Array[Array[(Bytes, Bytes)]] = Array::make(n, [])
   for j, src in keep {
     keys[j] = t.keys[src]
+    key_bytes[j] = t.key_bytes[src]
+    ts[j] = t.ts[src]
+    headers[j] = t.headers[src]
   }
-  Table::{ n, names: t.names, cols, keys, }
+  Table::{ n, names: t.names, cols, keys, key_bytes, ts, headers, }
 }
 
 ///|
@@ -104,7 +119,15 @@ fn json_to_num_pair(v : Json) -> Result[(Double, Bool), String] {
 fn table_of_records(records : Array[@protocol.Record]) -> Result[Table, String] {
   let n = records.length()
   if n == 0 {
-    return Ok(Table::{ n: 0, names: [], cols: [], keys: [], })
+    return Ok(Table::{
+      n: 0,
+      names: [],
+      cols: [],
+      keys: [],
+      key_bytes: [],
+      ts: [],
+      headers: [],
+    })
   }
   let maps : Array[Map[String, Json]] = []
   let names : Array[String] = []
@@ -164,8 +187,14 @@ fn table_of_records(records : Array[@protocol.Record]) -> Result[Table, String] 
     }
   }
   let keys : Array[String] = Array::make(n, "")
+  let key_bytes : Array[Bytes] = Array::make(n, b"")
+  let ts : Array[Int64] = Array::make(n, 0L)
+  let headers : Array[Array[(Bytes, Bytes)]] = Array::make(n, [])
   for i, r in records {
     keys[i] = @utf8.decode_lossy(r.key[0:r.key.length()])
+    key_bytes[i] = r.key
+    ts[i] = r.timestamp
+    headers[i] = r.headers
   }
-  Ok(Table::{ n, names, cols, keys, })
+  Ok(Table::{ n, names, cols, keys, key_bytes, ts, headers, })
 }

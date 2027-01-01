@@ -100,6 +100,20 @@ moonflux.exe consume --topic events --remote 127.0.0.1:19420
 
 **实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB）**：冷启动中位 **16.5ms（默认 fsync）/ 12.3ms（`--no-fsync`）**；内部中位 12ms / 8ms（prelude 1ms、其余 16 个 transform 3ms、序列化+写 7ms/4ms）。相比 0.1.6 P1 行式合并流水线 96.9ms 约 **5.9–7.9×**，输出与 0.1.5 参考逐字节一致。门禁 `scripts/e2e-p187-columnar-batch.sh`（6 腿：行式字节对拍、batch=50、`--no-fsync`/`--trace`、空输入、prelude 回退、拒绝项）与 `scripts/e2e-p186-aggregate-rolling.sh`。
 
+### 流式列式路径（`pipeline run --engine`，决策 292）
+
+`pipeline run --engine auto|row|columnar` 选择转换链执行引擎；**默认 `auto`**：链与数据落在受支持子集时走列式流式引擎，否则整批回退行式引擎（行式仍是语义权威）。`--engine row` 强制行式（用于对拍/排障），`--engine columnar` 要求列式，计划或运行期不支持时按名报错而不是回退。
+
+**受支持子集（auto 自动启用，其余回退）**
+
+- 首个 transform 必须是 `mbel-record`（作为 prelude：直接 `payload.<path>` unnest + 标量投影走列式快路径，其他形状自动用行引擎 prelude）；后续 `mbel-record` 仅 batch 的数值栈标量表达式（filter 必须布尔比较/三元；project 支持数值/字符串直接透传与数值表达式；不支持 `let`、数组/高阶、布尔/容器 project、函数集、`on_error=dead_letter`）。
+- 内置算子仅 `std.analytic@1.0.0` 的 lag（`ignore_null=false`）/acc_sum、`std.timeseries@1.0.0` 的 alpha EWMA（仅 `time_format="epoch_ms"`）、`std.aggregate@1.0.0` 的 count 窗口滚动标量分支（`span` 或 mad/mse/slope/argmax/argmin/lag 等滚动算子；非滚动 count 统计分支暂回退行式）。
+- 链中至少含一个受支持状态算子，并声明 `state.topic`；状态从状态主题按行式命名空间恢复，更新按行式 call-piece 顺序（`MOONFLUX_OP_BATCH_RECORDS`）与首见 key 顺序产生，在整链成功后、sink flush 成功后随既有 sink-first 路径提交。
+- 以下一律回退行式（`--engine columnar` 则按名拒绝）：wasm/join/as-of/callout/regex/scalar、`collect`、非 count/滑动/时间窗聚合、`late:drop`、iso8601 timeseries、watermark/idle/EOF 配置、状态解析失败、乱序事件时间、非数值字段等。`auto` 下运行期拒绝会把同一批原样交给行式，因此错误文本、DLQ、状态与输出语义保持不变（例如 timeseries 乱序仍按行式报错且不提交状态/输出）。
+- 列式路径不改变至少一次、sink-first、batch 事务边界、outbox、cursors、watermark 与 telemetry 结构（`node_ms` 仍每节点一项）；不静默关闭 fsync。性能数字只报告、不作门禁（P17）。
+
+**实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB）**：P1 17-transform 默认 `pipeline run` 中位 **31.5ms**（0.1.7 行式 103.4ms；apply 11ms vs 84ms），输出与 0.1.5 参考逐字节一致，state topic 的 key/value 在 `MOONFLUX_OP_BATCH_RECORDS=2/17/50` 下与行式逐字节一致。门禁 `scripts/e2e-p188-columnar-streaming.sh`（7 腿：auto/row/columnar 输出+状态对拍、批大小、拆段续算、空输入、三类回退形状、乱序拒绝、telemetry 结构）。六段旧 collect 链路的 collect/数组列式与阶段合并（P4-3）仍在推进，详见 [`columnar-streaming-plan.md`](columnar-streaming-plan.md)。
+
 **当前投递/拓扑语义（决策 260）**：`pipeline plan` 会在进程列表前打印一行 `semantics: ...`，把当前提供的能力写成契约：至少一次、无 exactly-once/事务、无 leader epoch、线性链 + sink fanout（不是通用 DAG）。`delivery.outbox` 可以让崩溃后只续传未完成 sink（需接收端幂等），它不改变“至少一次/无事务”的结论；多 sink fanout 只重试失败 sink。spec 里写 `exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches` 会在 apply 期被当作未知字段拒绝。三项架构级语义的候选设计与重审门槛见 [`architecture-semantics.md`](architecture-semantics.md)（决策 260）；p172 是契约守门，不是这些能力的功能门禁。
 
 **生产应答的持久性等级（acks）**：`produce` 的默认应答是 **leader 本地落盘**（fsync）之后返回的，等同 Kafka 的 `acks=1`——它保证"记录在 leader 的日志里"，**不保证**"已经在每个副本上"。leader 在副本拉取之前死亡、且一个落后的副本被提升时，这段已应答但未复制的尾部会被截断（截断量会被报告）。需要更强保证的调用方有三种显式选择：`produce --wait-committed [--wait-ms N]`（默认 5000 ms）等待**水位**（`hw`，所有副本）覆盖本批；`--acks all` 是它的同义写法；`--acks quorum [--wait-ms N]`（决策 246）只要求**声明副本集合的严格多数**（`replicas/2+1`，leader 计入，离线副本仍计入分母）持久化本批，因此 3 副本中 1 个 follower 停机时仍可按 2/3 成功，而 `--acks all` 会被离线副本压低的水位卡住并超时。quorum 等待向 leader 查询副本进度，超时以结构化错误给出 `acked/replicas/quorum/leader_leo/target`。`--acks leader` 显式选择默认语义（与 `--wait-committed` 同时出现按名拒绝）；`--acks quorum` 与 `--wait-committed` 同时出现也按名拒绝（想等全部副本用 `--acks all`）。本地单副本模式两类等待都立即满足并打印说明。边界：quorum 是多数派持久化应答，不是线性一致保证，也不改默认 ack、复制方向或选举；仍无 leader epoch，等待期间不自动跟随新 leader，超时后需重试并重查 leader。

@@ -14,11 +14,28 @@ pub fn analytic_parse_config(Bytes) -> Result[AnalyticConfig, String]
 
 pub fn analytic_process(AnalyticConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
 
+pub fn analytic_snapshot_load(AnalyticConfig, String) -> Result[AnalyticStateSnapshot, String]
+
+pub fn analytic_snapshot_text(AnalyticConfig, AnalyticStateSnapshot) -> Result[String, String]
+
 // Errors
 
 // Types and methods
 pub struct AnalyticConfig {
   mut columns : Array[ColumnSpec]
+}
+
+pub(all) struct AnalyticSlotSnapshot {
+  op : String
+  history : Array[@json.Json]
+  n : Int64
+  sum : Double
+  min : Double
+  max : Double
+}
+
+pub(all) struct AnalyticStateSnapshot {
+  slots : Array[AnalyticSlotSnapshot]
 }
 
 pub struct ColumnSpec {
