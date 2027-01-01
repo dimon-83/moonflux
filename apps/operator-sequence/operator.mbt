@@ -98,6 +98,9 @@ priv struct SeqConfig {
   mut late : String
   mut max_active : Int32
   mut max_state_bytes : Int32
+  /// Optional event-time key TTL (0 disabled): a group whose last event is
+  /// older than key_ttl_ms by the watermark is removed with a tombstone.
+  mut key_ttl_ms : Int64
   mut steps : Array[StepSpec]
 }
 
@@ -118,6 +121,7 @@ fn default_config() -> SeqConfig {
     late: "reject",
     max_active: 8,
     max_state_bytes: MIN_STATE_BYTES,
+    key_ttl_ms: 0L,
     steps: [],
   }
 }
@@ -139,12 +143,21 @@ priv struct KeyState {
   mut seq : Int64
   mut late_dropped : Int64
   mut expired : Int64
+  /// Latest accepted event time for this group (v2 state); drives key TTL.
+  mut last_ts : Int64
   mut attempts : Array[Attempt]
 }
 
 ///|
 fn new_key_state() -> KeyState {
-  KeyState::{ wm: 0L, seq: 0L, late_dropped: 0L, expired: 0L, attempts: [], }
+  KeyState::{
+    wm: 0L,
+    seq: 0L,
+    late_dropped: 0L,
+    expired: 0L,
+    last_ts: 0L,
+    attempts: [],
+  }
 }
 
 ///|
@@ -456,6 +469,27 @@ fn parse_config(config : Bytes) -> Result[SeqConfig, String] {
               "max_state_bytes must be an integer between 16384 and 262144",
             )
         }
+      "key_ttl_ms" =>
+        match raw.get(key) {
+          Some(Number(n, ..)) => {
+            if !n.is_finite() || n < 0.0 || n > MAX_SAFE_MS.to_double() {
+              return Err(
+                "key_ttl_ms must be 0 (disabled) or a positive safe integer",
+              )
+            }
+            let i = n.to_int64()
+            if i.to_double() != n || i < 0L || i > MAX_SAFE_MS {
+              return Err(
+                "key_ttl_ms must be 0 (disabled) or a positive safe integer",
+              )
+            }
+            out.key_ttl_ms = i
+          }
+          _ =>
+            return Err(
+              "key_ttl_ms must be 0 (disabled) or a positive safe integer",
+            )
+        }
       "steps" => {
         let value = match raw.get(key) {
           Some(value) => value
@@ -491,6 +525,9 @@ fn parse_config(config : Bytes) -> Result[SeqConfig, String] {
   }
   if !have_steps {
     return Err("steps is required")
+  }
+  if out.key_ttl_ms > 0L && out.key_ttl_ms < out.within_ms {
+    return Err("key_ttl_ms must be 0 (disabled) or >= within_ms")
   }
   Ok(out)
 }
@@ -956,6 +993,26 @@ fn parse_control(value : Bytes) -> Result[(Bool, Int64), String] {
 ///|
 /// Applies one explicit watermark or finish to a group. Returns true when the
 /// state changed and must be written back. No matches are emitted.
+
+///|
+/// True when this control record should remove the group's whole state: the
+/// key TTL is enabled, this is not a finish record, and the group's last
+/// accepted event is at least key_ttl_ms behind the current watermark. Called
+/// after apply_control so ks.wm already reflects the new watermark.
+fn control_ttl_expired(
+  cfg : SeqConfig,
+  ks : KeyState,
+  finish : Bool,
+  watermark : Int64,
+) -> Bool {
+  if cfg.key_ttl_ms <= 0L || finish {
+    return false
+  }
+  let w = if watermark > ks.wm { watermark } else { ks.wm }
+  ks.last_ts + cfg.key_ttl_ms <= w
+}
+
+///|
 fn apply_control(
   cfg : SeqConfig,
   ks : KeyState,
@@ -1028,7 +1085,7 @@ fn check_members(
 ///|
 fn state_text(cfg : SeqConfig, ks : KeyState) -> Result[String, String] {
   let sb = StringBuilder()
-  sb.write_string("{\"v\":1,\"sig\":")
+  sb.write_string("{\"v\":2,\"sig\":")
   sb.write_string(signature_of(cfg).stringify())
   sb.write_string(",\"wm\":")
   sb.write_string(ks.wm.to_string())
@@ -1038,6 +1095,8 @@ fn state_text(cfg : SeqConfig, ks : KeyState) -> Result[String, String] {
   sb.write_string(ks.late_dropped.to_string())
   sb.write_string(",\"expired\":")
   sb.write_string(ks.expired.to_string())
+  sb.write_string(",\"last_ts\":")
+  sb.write_string(ks.last_ts.to_string())
   sb.write_string(",\"attempts\":[")
   for i, a in ks.attempts {
     if i > 0 {
@@ -1132,15 +1191,6 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
     Object(obj) => obj
     _ => return Err("sequence state envelope must be a JSON object")
   }
-  match
-    check_members(
-      obj,
-      ["v", "sig", "wm", "seq", "late_dropped", "expired", "attempts"],
-      "sequence state",
-    ) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
   let version = match obj.get("v") {
     Some(v) =>
       match json_i64(v, "sequence state version") {
@@ -1149,8 +1199,17 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
       }
     None => return Err("sequence state has no version")
   }
-  if version != 1L {
+  if version != 1L && version != 2L {
     return Err("unknown sequence state version \{version}")
+  }
+  let allowed = if version == 2L {
+    ["v", "sig", "wm", "seq", "late_dropped", "expired", "last_ts", "attempts"]
+  } else {
+    ["v", "sig", "wm", "seq", "late_dropped", "expired", "attempts"]
+  }
+  match check_members(obj, allowed, "sequence state") {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   let sig = match obj.get("sig") {
     Some(v) => v
@@ -1204,6 +1263,25 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
   }
   if expired < 0L {
     return Err("sequence state expired must be non-negative")
+  }
+  let last_ts = if version == 2L {
+    match obj.get("last_ts") {
+      Some(v) =>
+        match json_i64(v, "sequence state last_ts") {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+      None => return Err("sequence state has no last_ts")
+    }
+  } else {
+    // v1 had no last-seen field: use its watermark as a conservative upper
+    // bound on last activity; the next accepted event lowers no clock.
+    wm
+  }
+  if last_ts < 0L || last_ts > MAX_SAFE_MS {
+    return Err(
+      "sequence state last_ts must be between 0 and 9007199254740991 ms",
+    )
   }
   let raw_attempts = match obj.get("attempts") {
     Some(Array(items)) => items
@@ -1269,7 +1347,7 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
     }
     attempts.push(Attempt::{ ev: evs, })
   }
-  Ok(KeyState::{ wm, seq, late_dropped, expired, attempts, })
+  Ok(KeyState::{ wm, seq, late_dropped, expired, last_ts, attempts, })
 }
 
 ///|
@@ -1434,10 +1512,20 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
         }
         for key in state_keys {
           let ks = states[key]
-          match apply_control(cfg, ks, finish, watermark) {
-            Ok(true) => mark_touched(key, touched, touched_set)
-            Ok(false) => ()
+          let changed = match apply_control(cfg, ks, finish, watermark) {
+            Ok(changed) => changed
             Err(e) => return Err(e)
+          }
+          // Event-time key TTL: after the watermark is past the group's last
+          // accepted event + ttl, drop the whole group with a tombstone. The
+          // attempt expiry above runs first so matched/expired counts settle.
+          if control_ttl_expired(cfg, ks, finish, watermark) {
+            let _ = states.remove(key)
+            mark_touched(key, touched, touched_set)
+            continue
+          }
+          if changed {
+            mark_touched(key, touched, touched_set)
           }
         }
       } else {
@@ -1483,6 +1571,9 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
           if ts > ks.wm {
             ks.wm = ts
           }
+          if ts > ks.last_ts {
+            ks.last_ts = ts
+          }
           match process_event(cfg, group, ks, obj, ts, r, out) {
             Ok(_) => ()
             Err(e) => return Err(e)
@@ -1493,15 +1584,24 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
 
       let updates : Array[@operator.StateEntry] = []
       for key in touched {
-        let ks = states[key]
-        let text = match state_text(cfg, ks) {
-          Ok(text) => text
-          Err(e) => return Err("state for \{key}: \{e}")
+        match states.get(key) {
+          Some(ks) => {
+            let text = match state_text(cfg, ks) {
+              Ok(text) => text
+              Err(e) => return Err("state for \{key}: \{e}")
+            }
+            updates.push(@operator.StateEntry::{
+              key: @utf8.encode(key),
+              value: @utf8.encode(text),
+            })
+          }
+          None =>
+            // Explicit tombstone for an expired key (TTL): replay removes it.
+            updates.push(@operator.StateEntry::{
+              key: @utf8.encode(key),
+              value: b"",
+            })
         }
-        updates.push(@operator.StateEntry::{
-          key: @utf8.encode(key),
-          value: @utf8.encode(text),
-        })
       }
       // The host adapter caps the result envelope at MAX_BATCH_BYTES. Check
       // the same envelope here so a CEP fan-out fails as a named operator

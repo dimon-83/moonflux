@@ -8,7 +8,7 @@
   "artifact": "operator-sequence.wasm",
   "state": {
     "keyed": true,
-    "encodingVersion": 1
+    "encodingVersion": 2
   },
   "emits": "on-match",
   "deterministic": true,

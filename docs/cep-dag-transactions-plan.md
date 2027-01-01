@@ -47,7 +47,7 @@
 
 ## 4. 状态 TTL / key 回收（当前只交付第一片）
 
-本 worktree 已为 `std.timeout` 交付可选 `key_ttl_ms`/FlowSpec `key_ttl`：由 watermark 驱动的事件时间 TTL，写空值 tombstone，宿主视图与状态主题重放都删除该 key；`finish` 不回收；配置进入状态签名。**其余键控算子（sequence/aggregate/dedupe/counter/threshold-run/analytic/timeseries）的通用 TTL** 仍需逐算子定义「last activity」与「可删除状态」语义，并与状态版本迁移、compaction/retention 的关系写清；**在线键空间再均衡/迁移**仍未做（`state migrate` 是离线）。
+本 worktree 已为 `std.timeout` 交付可选 `key_ttl_ms`/FlowSpec `key_ttl`：由 watermark 驱动的事件时间 TTL，写空值 tombstone，宿主视图与状态主题重放都删除该 key；`finish` 不回收；配置进入状态签名。**本 worktree 另已交付 `std.sequence` 的事件时间 `key_ttl_ms` 与状态 v2（兼容 v1）**：组状态在 `last_ts + key_ttl_ms <= wm` 时以 tombstone 删除；FlowSpec 未暴露 sequence 的 TTL。**其余键控算子（aggregate/dedupe/counter/threshold-run/analytic/timeseries）的通用 TTL** 仍需逐算子定义「last activity」与「可删除状态」语义，并与状态版本迁移、compaction/retention 的关系写清；**在线键空间再均衡/迁移**仍未做（`state migrate` 是离线）。
 
 ## 5. 验证与提交纪律
 
@@ -55,6 +55,7 @@
 - `d012d66` 缺失/超时触发 + FlowSpec watermark；
 - `f4ec244` Kafka 显式多分区源（含组模式逐分区成员）；
 - `3234070` `std.timeout` 事件时间 `key_ttl_ms` 回收；
-- 条件路由第一片：FlowSpec 规则级 `when`（任务级分流，见 `docs/flow-spec.md` §2.6）；通用 DAG 仍未实现。
+- 条件路由第一片：FlowSpec 规则级 `when`（任务级分流，见 `docs/flow-spec.md` §2.6）；通用 DAG 仍未实现；
+- `std.sequence` 事件时间 key TTL（`key_ttl_ms`）与状态 v2（兼容 v1）。
 
 剩余项每完成一个切片：更新 `docs/feature-matrix.md` 状态与证据、README 决策记录、`docs/user-guide.md`/`docs/flow-spec.md`；运行 `moon fmt --check`、`moon check`、受影响包单测（native/wasm-gc 至少 core）、`scripts/gates.sh fast` 与相关 E2E；不得以设计稿代替实现，也不得修改 p172 声明使其看起来支持未实现能力。

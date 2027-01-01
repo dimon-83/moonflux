@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whitebox tests for the sequence operator's state v2 / key-TTL helpers.
+
+///|
+fn ttl_cfg(within_ms : Int64, key_ttl_ms : Int64) -> SeqConfig {
+  let c = default_config()
+  c.time_field = "ts"
+  c.within_ms = within_ms
+  c.key_ttl_ms = key_ttl_ms
+  c.steps = [
+    StepSpec::{
+      predicates: [
+        Predicate::{
+          field: "e",
+          op: "any",
+          value: Json::null(),
+          has_value: false,
+        },
+      ],
+      captures: [],
+    },
+  ]
+  c
+}
+
+///|
+test "sequence state v2 round-trips last_ts and still accepts v1" {
+  let c = ttl_cfg(100L, 1000L)
+  let ks = new_key_state()
+  ks.wm = 9000L
+  ks.last_ts = 2000L
+  let text = match state_text(c, ks) {
+    Ok(t) => t
+    Err(e) => abort("state_text failed: \{e}")
+  }
+  assert_true(text.contains("\"v\":2"))
+  assert_true(text.contains("\"last_ts\":2000"))
+  let back = match parse_state(c, text) {
+    Ok(s) => s
+    Err(e) => abort("parse_state v2 failed: \{e}")
+  }
+  assert_eq(back.last_ts, 2000L)
+  assert_eq(back.wm, 9000L)
+  let v1 = "{\"v\":1,\"sig\":" +
+    signature_of(c).stringify() +
+    ",\"wm\":5000,\"seq\":0,\"late_dropped\":0,\"expired\":0,\"attempts\":[]}"
+  let old = match parse_state(c, v1) {
+    Ok(s) => s
+    Err(e) => abort("parse_state v1 failed: \{e}")
+  }
+  assert_eq(old.last_ts, 5000L)
+}
+
+///|
+test "control_ttl_expired fires only after last_ts + ttl at a watermark" {
+  let c = ttl_cfg(100L, 1000L)
+  let ks = new_key_state()
+  ks.last_ts = 2000L
+  ks.wm = 2500L
+  assert_true(!control_ttl_expired(c, ks, false, 2999L))
+  // 3000 is the boundary: last_ts + key_ttl_ms <= watermark.
+  assert_true(control_ttl_expired(c, ks, false, 3000L))
+  // finish never expires by TTL.
+  assert_true(!control_ttl_expired(c, ks, true, 9000L))
+  // disabled TTL never expires.
+  let off = ttl_cfg(100L, 0L)
+  assert_true(!control_ttl_expired(off, ks, false, 9000L))
+}
+
+///|
+test "config rejects key_ttl_ms below within_ms" {
+  assert_true(
+    parse_config(
+      b"{\"time_field\":\"ts\",\"within_ms\":1000,\"key_ttl_ms\":500,\"steps\":[{\"where\":[{\"op\":\"any\"}]}]}",
+    )
+    is Err(_),
+  )
+}
