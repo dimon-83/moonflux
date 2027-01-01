@@ -127,7 +127,7 @@ scripts/e2e-p191/192/193-*.sh    三组门禁
 
 ## 9. 验证与门禁
 
-- **`scripts/e2e-p191-mcp-stdio.sh`（7 腿）**：discover/能力/缓存提示；只读工具集精确且排序；doctor/operator 与 CLI 同值；pipeline plan 与 CLI 语义行一致、不写盘、非法 spec 点名；flow plan 与真实编译器同源、不写盘、非法 flow 点名；未知工具/方法/参数、缺 `_meta`、不支持版本、坏 JSON、通知无响应、会话继续；旧版 2025-11-25 握手/ping/工具；EOF 与 SIGTERM 干净退出；stdout 全是合法 JSON-RPC、stderr 有生命周期行、单行 ≤64 KiB。
+- **`scripts/e2e-p191-mcp-stdio.sh`（8 腿）**：discover/能力/缓存提示；只读工具集精确且排序；doctor/operator 与 CLI 同值；pipeline plan 与 CLI 语义行一致、不写盘、非法 spec 点名；flow plan 与真实编译器同源、不写盘、非法 flow 点名；未知工具/方法/参数、缺 `_meta`、不支持版本、坏 JSON、通知无响应、会话继续；旧版 2025-11-25 握手/ping/工具；EOF 与 SIGTERM 干净退出；stdout 全是合法 JSON-RPC、stderr 有生命周期行、单行 ≤64 KiB。
 - **`scripts/e2e-p192-mcp-skills.sh`（7 腿）**：五个 Skill 清单/`SKILL.md`/导出；每个模板示例经 `skill render --plan` 由真实 parser 校验；MCP 只读 Skill 工具与 Schema 拒绝；flow 写路径（拒绝/过期/成功/再 apply 过期）与 CLI 任务集/记录逐字段对拍；pipeline 写路径与 CLI 对拍；`consume_preview` 权限门、50 条/64 KiB 截断、越界/缺失 topic 无副作用；审计只记哈希/结果且 `--audit-reads` 只记参数名。
 - **`scripts/e2e-p193-mcp-http.sh`（8 腿）**：回环无认证现代全流程、与 stdio 同值、405/404/Origin 403/202；`400 -32602/-32020/-32022`、`404 -32601`、坏 JSON/batch/Content-Type/Accept；半开慢客户端不阻塞；旧版会话（无会话 400）；非回环无认证拒启；静态 Bearer 401、只读/读写/root/node/租户、认证先于路径/body、token 不入审计/日志；服务器开关与角色交集；`--max-rps` 429 与恢复。
 - **单测**：`core/mcp` wbtest（JSON-RPC/协议/Schema/模板/plan_id/结果封装）native + wasm-gc；`core/codec_test/sha256_test.mbt` NIST 向量与填充边界；`apps/moonflux/skill_catalog_wbtest.mbt` 清单/示例/真实 parser/占位符一致性；既有套件全量回归。

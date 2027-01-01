@@ -247,6 +247,53 @@ lcall = responses[3]["result"]
 gate.ok("structuredContent" in lcall and lcall["structuredContent"]["ok"] is True, "legacy tool call works")
 gate.ok("resultType" not in lcall, "legacy tool result has no resultType")
 
+# 6b. resources + prompts: embedded docs/skills/operators, cache hints, prompt text
+gate.leg("resources and prompts: embedded docs/skills/operators are readable, cacheable and unknown URIs refused")
+resp = g.probe_stdio(exe, data, [
+    {"id": 75, "method": "resources/list"},
+    {"id": 76, "method": "resources/read", "params": {"uri": "moonflux://docs/agent-reference"}},
+    {"id": 77, "method": "resources/read", "params": {"uri": "moonflux://skills/pipeline_builtin_rules"}},
+    {"id": 78, "method": "resources/read", "params": {"uri": "moonflux://operators"}},
+    {"id": 79, "method": "resources/read", "params": {"uri": "moonflux://docs/nope"}},
+    {"id": 80, "method": "prompts/list"},
+    {"id": 81, "method": "prompts/get", "params": {"name": "moonflux_build_alert_flow",
+        "arguments": {"requirement": "cod above 300 for 8 hours"}}},
+    {"id": 82, "method": "prompts/get", "params": {"name": "moonflux_build_alert_flow", "arguments": {}}},
+])
+rlist = resp[0]["result"]
+gate.eq(rlist["resultType"], "complete", "resources/list resultType")
+gate.ok(isinstance(rlist.get("ttlMs"), int) and rlist.get("cacheScope") == "public",
+        "resources/list has cache hints")
+uris = [r["uri"] for r in rlist["resources"]]
+for expected in ("moonflux://docs/agent-reference", "moonflux://docs/flow-spec",
+                 "moonflux://docs/user-guide", "moonflux://operators",
+                 "moonflux://skills/flow_consecutive_alert", "moonflux://skills/operator_selection_guide"):
+    gate.ok(expected in uris, f"resource {expected} listed")
+for r in rlist["resources"]:
+    gate.ok(not any(bad in r["uri"] for bad in ("topology", "auth", "callout")),
+            f"no sensitive resource {r['uri']}")
+doc = resp[1]["result"]
+gate.eq(doc["resultType"], "complete", "resource read resultType")
+gate.ok(doc.get("ttlMs") is not None and doc.get("cacheScope") is not None, "read cache hints")
+gate.ok(doc["contents"][0]["mimeType"] == "text/markdown" and "moonflux Agent Reference" in doc["contents"][0]["text"],
+        "agent-reference doc text embedded")
+skill_doc = resp[2]["result"]["contents"][0]
+gate.ok(skill_doc["mimeType"] == "text/markdown" and skill_doc["text"].startswith("---\nname: pipeline_builtin_rules"),
+        "skill resource returns SKILL.md")
+ops = json.loads(resp[3]["result"]["contents"][0]["text"])
+gate.ok("operators" in ops and len(ops["operators"]) > 0, "operators resource is catalog JSON")
+gate.eq(resp[4]["error"]["code"], -32602, "unknown resource is -32602")
+plist = resp[5]["result"]
+gate.eq(plist["resultType"], "complete", "prompts/list resultType")
+gate.eq(sorted(p["name"] for p in plist["prompts"]),
+        ["moonflux_build_aggregate_flow", "moonflux_build_alert_flow", "moonflux_diagnose_pipeline"],
+        "prompt names")
+prompt = resp[6]["result"]
+text = prompt["messages"][0]["content"]["text"]
+gate.ok("moonflux_skill_flow_consecutive_alert" in text and "plan_id" in text and "cod above 300" in text,
+        "prompt text points at the Skill and confirmation flow")
+gate.eq(resp[7]["error"]["code"], -32602, "prompt missing required argument is -32602")
+
 # 7. lifecycle: EOF and SIGTERM exit cleanly
 gate.leg("stdio server exits 0 on stdin EOF and on SIGTERM; no stray stdout lines")
 p = subprocess.Popen([str(exe), "mcp", "serve", "--stdio", "--data-dir", str(data)],

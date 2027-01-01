@@ -894,7 +894,7 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 - **HTTP 认证与角色**：复用 `--data-dir` 下 `auth.json`（静态 Bearer，**不是 OAuth 2.1/PRM**）。`Authorization: Bearer <token>`；401 带 `WWW-Authenticate: Bearer realm="moonflux"`。只读角色可用元数据工具（`--allow-read-data` 时含预览）；写工具需 `--allow-write` **且** 角色为 `read-write` 或 `root`；`node` 角色无任何工具；带 tenant 的凭据只可 `moonflux_topic_list`（按 topic 前缀过滤）与 `moonflux_consume_preview`（过 `authorize_topic`）。非回环监听且无凭据拒绝启动；明文+认证会告警；未内建 TLS 终止。`--max-rps`/`--max-rps-reserve` 复用既有令牌桶，超限 429。
 - **审计**：写工具与数据工具的成功/拒绝/失败写 `<data-dir>/audit.log`（`event:"mcp"`，只含工具名、`outcome`、`plan_id`/`spec_sha` 哈希与拒绝原因；不含参数值、记录内容或 token）；`--audit-reads` 额外记读工具名与参数名（不记值）。认证结果走既有 `audit_auth`，凭据永不入审计/日志。
 - **边界**：MCP 只操作服务器固定的本地 `--data-dir`，不做远程集群命令、`topic create/delete`、`task start/stop`、`function-set` 管理、`pipeline delete` 或长时 `run`；无 OAuth、TLS 终止、SSE/`subscriptions/listen`、sampling/roots/elicitation/tasks；`consume_preview` 打开日志可能触发正常撕裂尾恢复；认证表无热轮转。
-- **门禁与探针**：`scripts/e2e-p191-mcp-stdio.sh`（7 腿）、`scripts/e2e-p192-mcp-skills.sh`（7 腿）、`scripts/e2e-p193-mcp-http.sh`（8 腿）；`scripts/mcp_probe.py`（独立 stdlib MCP 客户端，`--selftest` 15 项）用于调试与门禁。
+- **门禁与探针**：`scripts/e2e-p191-mcp-stdio.sh`（8 腿）、`scripts/e2e-p192-mcp-skills.sh`（7 腿）、`scripts/e2e-p193-mcp-http.sh`（8 腿）；`scripts/mcp_probe.py`（独立 stdlib MCP 客户端，`--selftest` 15 项）用于调试与门禁。
 
 ## 10. 故障排查
 
