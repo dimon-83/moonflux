@@ -92,6 +92,11 @@ priv struct StepSpec {
   /// the pattern; a completed attempt is emitted only when the watermark
   /// reaches its deadline without such an event.
   absent : Bool
+  /// Bounded repetition of this step. 1..1 is the ordinary single match;
+  /// min..max is expanded to the OR of fixed repetition alternatives at
+  /// config parse time (each alternative emits its own match).
+  repeat_min : Int32
+  repeat_max : Int32
 }
 
 ///|
@@ -350,7 +355,10 @@ fn parse_steps(value : Json) -> Result[Array[StepSpec], String] {
       _ => return Err("\{prefix} must be an object")
     }
     for key in obj.keys() {
-      if key != "where" && key != "capture" && key != "absent" {
+      if key != "where" &&
+        key != "capture" &&
+        key != "absent" &&
+        key != "repeat" {
         return Err("\{prefix} has unknown config key \{key}")
       }
     }
@@ -409,7 +417,51 @@ fn parse_steps(value : Json) -> Result[Array[StepSpec], String] {
     if absent && captures.length() > 0 {
       return Err("\{prefix}.absent must not declare capture fields")
     }
-    steps.push(StepSpec::{ predicates, captures, absent, })
+    let (repeat_min, repeat_max) = match obj.get("repeat") {
+      None => (1, 1)
+      Some(Object(robj)) => {
+        for rk in robj.keys() {
+          if rk != "min" && rk != "max" {
+            return Err("\{prefix}.repeat has unknown config key \{rk}")
+          }
+        }
+        let min = match robj.get("min") {
+          Some(Number(n)) => {
+            let i = n.to_int()
+            if !n.is_finite() || i.to_double() != n || i < 1 || i > 8 {
+              return Err("\{prefix}.repeat.min must be an integer 1..8")
+            }
+            i
+          }
+          _ => return Err("\{prefix}.repeat.min is required and must be 1..8")
+        }
+        let max = match robj.get("max") {
+          Some(Number(n)) => {
+            let i = n.to_int()
+            if !n.is_finite() || i.to_double() != n || i < 1 || i > 8 {
+              return Err("\{prefix}.repeat.max must be an integer 1..8")
+            }
+            i
+          }
+          _ => return Err("\{prefix}.repeat.max is required and must be 1..8")
+        }
+        if max < min {
+          return Err("\{prefix}.repeat.max must be >= min")
+        }
+        (min, max)
+      }
+      Some(_) => return Err("\{prefix}.repeat must be an object {min,max}")
+    }
+    if absent && (repeat_min != 1 || repeat_max != 1) {
+      return Err("\{prefix}.repeat cannot repeat an absent step")
+    }
+    steps.push(StepSpec::{
+      predicates,
+      captures,
+      absent,
+      repeat_min,
+      repeat_max,
+    })
   }
   if steps.length() >= 1 &&
     steps[steps.length() - 1].absent &&
@@ -417,6 +469,45 @@ fn parse_steps(value : Json) -> Result[Array[StepSpec], String] {
     return Err("an absent step needs at least one positive step before it")
   }
   Ok(steps)
+}
+
+///|
+fn expand_repeat_steps(
+  steps : Array[StepSpec],
+) -> Result[Array[Array[StepSpec]], String] {
+  let mut combos : Array[Array[StepSpec]] = [[]]
+  for step in steps {
+    if step.repeat_max > 1 {
+      let next : Array[Array[StepSpec]] = []
+      let base = StepSpec::{
+        predicates: step.predicates,
+        captures: step.captures,
+        absent: step.absent,
+        repeat_min: 1,
+        repeat_max: 1,
+      }
+      for k in step.repeat_min..<(step.repeat_max + 1) {
+        for combo in combos {
+          let c = combo.copy()
+          for _ in 0..<k {
+            c.push(base)
+          }
+          if c.length() > 16 {
+            return Err(
+              "repeating a step expands past the 16-step pattern limit",
+            )
+          }
+          next.push(c)
+        }
+      }
+      combos = next
+    } else {
+      for combo in combos {
+        combo.push(step)
+      }
+    }
+  }
+  Ok(combos)
 }
 
 ///|
@@ -573,6 +664,61 @@ fn parse_config(config : Bytes) -> Result[SeqConfig, String] {
   }
   if !have_steps && !have_patterns {
     return Err("steps or patterns is required")
+  }
+  // Bounded quantifiers are expanded here into the OR of each fixed
+  // repetition count; the runtime NFA stays one-step-per-event.
+  if have_steps {
+    let mut needs_expand = false
+    for step in out.steps {
+      if step.repeat_max > 1 {
+        needs_expand = true
+      }
+    }
+    if needs_expand {
+      match expand_repeat_steps(out.steps) {
+        Ok(alts) => {
+          if alts.length() > 8 {
+            return Err(
+              "repeat expansion produces \{alts.length()} patterns; at most 8 are supported",
+            )
+          }
+          let patterns : Array[PatternSpec] = []
+          for alt in alts {
+            patterns.push(PatternSpec::{ steps: alt, })
+          }
+          out.patterns = patterns
+          out.steps = []
+        }
+        Err(e) => return Err(e)
+      }
+    }
+  } else {
+    let patterns : Array[PatternSpec] = []
+    for pat in out.patterns {
+      let mut needs_expand = false
+      for step in pat.steps {
+        if step.repeat_max > 1 {
+          needs_expand = true
+        }
+      }
+      if needs_expand {
+        match expand_repeat_steps(pat.steps) {
+          Ok(alts) =>
+            for alt in alts {
+              patterns.push(PatternSpec::{ steps: alt, })
+            }
+          Err(e) => return Err(e)
+        }
+      } else {
+        patterns.push(pat)
+      }
+    }
+    if patterns.length() > 8 {
+      return Err(
+        "repeat expansion produces \{patterns.length()} patterns; at most 8 are supported",
+      )
+    }
+    out.patterns = patterns
   }
   if out.key_ttl_ms > 0L && out.key_ttl_ms < out.within_ms {
     return Err("key_ttl_ms must be 0 (disabled) or >= within_ms")

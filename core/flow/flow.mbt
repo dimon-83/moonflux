@@ -1215,13 +1215,48 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         Object(obj) => obj
         _ => fail_flow(spath, "bad-type", "must be an object")
       }
-      unknown_keys(sobj, ["where", "capture", "absent"], spath)
+      unknown_keys(sobj, ["where", "capture", "absent", "repeat"], spath)
       let absent = match sobj.get("absent") {
         None => false
         Some(True) => true
         Some(False) => false
         Some(_) =>
           fail_flow("\{spath}.absent", "bad-type", "absent must be a boolean")
+      }
+      match sobj.get("repeat") {
+        None => ()
+        Some(Object(robj)) => {
+          unknown_keys(robj, ["min", "max"], "\{spath}.repeat")
+          let rmin = req_positive_int(robj, "min", "\{spath}.repeat")
+          let rmax = req_positive_int(robj, "max", "\{spath}.repeat")
+          if rmin < 1L || rmax < 1L || rmin > 8L || rmax > 8L {
+            fail_flow(
+              "\{spath}.repeat",
+              "bad-value",
+              "repeat min/max must be integers 1..8",
+            )
+          }
+          if rmax < rmin {
+            fail_flow(
+              "\{spath}.repeat.max",
+              "bad-value",
+              "repeat max must be >= min",
+            )
+          }
+          if absent {
+            fail_flow(
+              "\{spath}.repeat",
+              "bad-value",
+              "repeat cannot repeat an absent step",
+            )
+          }
+        }
+        Some(_) =>
+          fail_flow(
+            "\{spath}.repeat",
+            "bad-type",
+            "repeat must be an object {min,max}",
+          )
       }
       if absent && i != steps_json.length() - 1 {
         fail_flow(

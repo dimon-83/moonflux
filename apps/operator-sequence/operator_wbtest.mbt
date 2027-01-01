@@ -19,6 +19,8 @@ fn ttl_cfg(within_ms : Int64, key_ttl_ms : Int64) -> SeqConfig {
       ],
       captures: [],
       absent: false,
+      repeat_min: 1,
+      repeat_max: 1,
     },
   ]
   c
@@ -226,6 +228,42 @@ test "multiple ordered patterns share a group and tag matches with pattern" {
   assert_true(
     parse_config(
       b"{\"time_field\":\"ts\",\"within_ms\":100,\"steps\":[{\"where\":[{\"op\":\"any\"}]}],\"patterns\":[{\"steps\":[{\"where\":[{\"op\":\"any\"}]}]}]}",
+    )
+    is Err(_),
+  )
+}
+
+///|
+test "repeat quantifier expands to fixed-length pattern alternatives" {
+  let c = match
+    parse_config(
+      b"{\"time_field\":\"ts\",\"time_format\":\"epoch_ms\",\"within_ms\":5000,\"steps\":[{\"where\":[{\"field\":\"event\",\"op\":\"eq\",\"value\":\"A\"}],\"repeat\":{\"min\":1,\"max\":2}},{\"where\":[{\"field\":\"event\",\"op\":\"eq\",\"value\":\"B\"}]}]}",
+    ) {
+    Ok(c) => c
+    Err(e) => abort("repeat config rejected: \{e}")
+  }
+  assert_eq(pattern_count(c), 2)
+  let ks = new_key_state()
+  let out : Array[@protocol.Record] = []
+  feed_event(c, ks, "A", 1000L, out)
+  feed_event(c, ks, "A", 1100L, out)
+  feed_event(c, ks, "B", 1200L, out)
+  // Overlapping starts are eager: the two A events start attempts of both
+  // alternatives. B completes [A,B] from A@1000, [A,B] from A@1100 and the
+  // expanded [A,A,B] alternative, in attempt-creation order.
+  assert_eq(out.length(), 3)
+  let t0 = @utf8.decode_lossy(out[0].value[0:out[0].value.length()])
+  let t1 = @utf8.decode_lossy(out[1].value[0:out[1].value.length()])
+  let t2 = @utf8.decode_lossy(out[2].value[0:out[2].value.length()])
+  assert_true(t0.contains("\"pattern\":0"))
+  assert_true(t0.contains("\"seq\":1"))
+  assert_true(t1.contains("\"pattern\":1"))
+  assert_true(t1.contains("\"seq\":2"))
+  assert_true(t2.contains("\"pattern\":0"))
+  assert_true(t2.contains("\"seq\":3"))
+  assert_true(
+    parse_config(
+      b"{\"time_field\":\"ts\",\"time_format\":\"epoch_ms\",\"within_ms\":100,\"steps\":[{\"where\":[{\"op\":\"any\"}],\"repeat\":{\"min\":0,\"max\":1}}]}",
     )
     is Err(_),
   )
