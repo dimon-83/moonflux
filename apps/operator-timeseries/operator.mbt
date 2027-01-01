@@ -85,6 +85,11 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
 }
 
 ///|
+pub fn mf_op_watermark_abi_version() -> Int32 {
+  @sdk.watermark_abi_version()
+}
+
+///|
 fn main {
   let _ = mf_op_state_abi_version()
 }
