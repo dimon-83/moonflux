@@ -25,7 +25,7 @@
 **建议增量顺序**：
 
 1. **已交付（决策 307）：否定事件（ABSENT step）**——在模式尾部允许一个 `absent` 步骤，按 `within_ms`/watermark 判定「在窗口内没有出现指定事件」；输出 `moonflux.sequence.match.v1` 并带 `absent:{step,deadline,at}`（不单独建新 schema，也不输出被否决记录）；`finish` 输出尚未被否决的尝试；FlowSpec `sequence` 已暴露该字段。每次尝试只发一次，水位驱动，不引入时钟。
-2. **已交付（决策 308）：多模式 OR**——`patterns` 1..8 个模式，同一组内并行尝试，`max_active` 全局共享，输出带 `pattern` 与组内全局 `seq`；`FlowSpec` 尚未暴露 `patterns`。仍不做跨模式互斥。
+2. **已交付（决策 308）：多模式 OR**——`patterns` 1..8 个模式，同一组内并行尝试，`max_active` 全局共享，输出带 `pattern` 与组内全局 `seq`；FlowSpec 已暴露 `patterns`（决策 311）。仍不做跨模式互斥。
 3. **乱序与允许迟到**：事件时间水位 + `allowed_lateness_ms` 的有界重排缓冲；明确水位推进前不输出、迟到超过界限按 `late:"reject"|"drop"`；状态/输出/配置签名版本化；缓冲上限拒绝而非静默丢弃。
 4. **已交付（决策 310）：有限量词**——每步 `repeat:{min,max}`（1..8）在配置期展开为固定长度模式 OR（k=min..max），复用多模式 NFA/输出，受 8 模式/16 步/`max_active`/状态字节上限约束；是「存在 k 次重复」的有限展开，不是贪婪/最少匹配，FlowSpec 已暴露 `repeat`。
 5. **完整 CEP 剩余不承诺**：乱序/allowed lateness、时钟定时器、跨分区全局顺序、模式共享/互斥、无界状态、复杂表达式谓词不在本切片。

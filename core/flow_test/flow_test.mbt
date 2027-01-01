@@ -910,3 +910,33 @@ test "aggregate rule exposes key_ttl and rejects it on count windows" {
     Err(_) => ()
   }
 }
+
+///|
+test "FlowSpec sequence compiles patterns alternatives with validation" {
+  let text = sequence_fixture().replace(
+    old="\"steps\": [\n        {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"A\"}], \"capture\": [\"v\"]},\n        {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"B\"}], \"capture\": [\"v\"]}\n      ],",
+    new="\"patterns\": [{\"steps\": [{\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"A\"}], \"capture\": [\"v\"]}, {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"B\"}], \"capture\": [\"v\"]}]}, {\"steps\": [{\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"C\"}], \"capture\": [\"v\"]}]}],",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => {
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("sequence config must be an object")
+      }
+      match cfg.get("patterns") {
+        Some(Array(patterns)) => assert_eq(patterns.length(), 2)
+        _ => abort("patterns must be compiled into the config")
+      }
+      assert_true(!cfg.contains("steps"))
+    }
+    Err(errors) => abort("pattern flow rejected: \{errors.length()} issue(s)")
+  }
+  let bad = text.replace(
+    old="\"patterns\": [",
+    new="\"steps\": [{\"where\": [{\"op\": \"any\"}]}], \"patterns\": [",
+  )
+  match @flow.compile_flow(bad) {
+    Ok(_) => abort("steps+patterns together must be rejected")
+    Err(_) => ()
+  }
+}

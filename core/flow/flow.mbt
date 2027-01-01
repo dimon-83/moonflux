@@ -430,6 +430,140 @@ fn parse_timeout_ms(json : Json) -> Int64 raise FlowFailure {
 }
 
 ///|
+/// Validates one FlowSpec sequence pattern's steps. `base` is the JSON path
+/// prefix (e.g. rules.r.steps or rules.r.patterns[0].steps). The sequence
+/// operator still performs the full init validation; this catches structural
+/// and obvious predicate errors at plan time.
+fn validate_flow_sequence_steps(
+  steps_json : Array[Json],
+  base : String,
+) -> Unit raise FlowFailure {
+  if steps_json.length() == 0 || steps_json.length() > 16 {
+    fail_flow(base, "bad-value", "steps must contain 1..16 steps")
+  }
+  let valid_ops = [
+    "eq", "ne", "lt", "le", "gt", "ge", "in", "not_in", "exists", "not_exists", "any",
+  ]
+  for i, item in steps_json {
+    let spath = "\{base}[\{i}]"
+    let sobj = match item {
+      Object(obj) => obj
+      _ => fail_flow(spath, "bad-type", "must be an object")
+    }
+    unknown_keys(sobj, ["where", "capture", "absent", "repeat"], spath)
+    let absent = match sobj.get("absent") {
+      None => false
+      Some(True) => true
+      Some(False) => false
+      Some(_) =>
+        fail_flow("\{spath}.absent", "bad-type", "absent must be a boolean")
+    }
+    match sobj.get("repeat") {
+      None => ()
+      Some(Object(robj)) => {
+        unknown_keys(robj, ["min", "max"], "\{spath}.repeat")
+        let rmin = req_positive_int(robj, "min", "\{spath}.repeat")
+        let rmax = req_positive_int(robj, "max", "\{spath}.repeat")
+        if rmin < 1L || rmax < 1L || rmin > 8L || rmax > 8L {
+          fail_flow(
+            "\{spath}.repeat",
+            "bad-value",
+            "repeat min/max must be integers 1..8",
+          )
+        }
+        if rmax < rmin {
+          fail_flow(
+            "\{spath}.repeat.max",
+            "bad-value",
+            "repeat max must be >= min",
+          )
+        }
+        if absent {
+          fail_flow(
+            "\{spath}.repeat",
+            "bad-value",
+            "repeat cannot repeat an absent step",
+          )
+        }
+      }
+      Some(_) =>
+        fail_flow(
+          "\{spath}.repeat",
+          "bad-type",
+          "repeat must be an object {min,max}",
+        )
+    }
+    if absent && i != steps_json.length() - 1 {
+      fail_flow(
+        "\{spath}.absent",
+        "bad-value",
+        "absent is only allowed on the last step",
+      )
+    }
+    let where_json = req_array(sobj, "where", spath)
+    if where_json.length() == 0 || where_json.length() > 8 {
+      fail_flow(
+        "\{spath}.where",
+        "bad-value",
+        "where must contain 1..8 predicates",
+      )
+    }
+    for j, pitem in where_json {
+      let ppath = "\{spath}.where[\{j}]"
+      let pobj = match pitem {
+        Object(obj) => obj
+        _ => fail_flow(ppath, "bad-type", "must be an object")
+      }
+      unknown_keys(pobj, ["field", "op", "value"], ppath)
+      let op = req_string(pobj, "op", ppath)
+      if !valid_ops.contains(op) {
+        fail_flow(
+          "\{ppath}.op",
+          "bad-value",
+          "op must be eq, ne, lt, le, gt, ge, in, not_in, exists, not_exists or any",
+        )
+      }
+      if op != "any" && !pobj.contains("field") {
+        fail_flow("\{ppath}.field", "missing-field", "required")
+      }
+    }
+    match sobj.get("capture") {
+      None => ()
+      Some(Array(caps)) =>
+        if caps.length() > 8 {
+          fail_flow(
+            "\{spath}.capture",
+            "bad-value",
+            "capture accepts at most 8 fields",
+          )
+        } else {
+          for cap in caps {
+            match cap {
+              String(_) => ()
+              _ =>
+                fail_flow(
+                  "\{spath}.capture",
+                  "bad-type",
+                  "capture must be an array of strings",
+                )
+            }
+          }
+        }
+      Some(_) => fail_flow("\{spath}.capture", "bad-type", "must be an array")
+    }
+  }
+  let last_absent = match steps_json[steps_json.length() - 1] {
+    Object(m) => m.get("absent") is Some(True)
+    _ => false
+  }
+  if last_absent && steps_json.length() < 2 {
+    fail_flow(
+      base, "bad-value", "an absent step needs at least one positive step before it",
+    )
+  }
+}
+
+///|
 fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let root = @json.parse(text) catch {
     e => raise FlowFailure::FlowFailure(issue("$", "invalid-json", "\{e}"))
@@ -755,7 +889,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       rule,
       [
         "kind", "input", "when", "within", "key_ttl", "late", "maxActive", "maxStateBytes",
-        "steps", "emits",
+        "steps", "patterns", "emits",
       ],
       "rules.\{rule_name}",
     )
@@ -1197,136 +1331,47 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
           "maxStateBytes must be a number",
         )
     }
-    let steps_json = req_array(rule, "steps", "rules.\{rule_name}")
-    if steps_json.length() == 0 || steps_json.length() > 16 {
+    let has_steps = rule.contains("steps")
+    let has_patterns = rule.contains("patterns")
+    if has_steps && has_patterns {
       fail_flow(
-        "rules.\{rule_name}.steps",
+        "rules.\{rule_name}",
         "bad-value",
-        "steps must contain 1..16 steps",
+        "configure either steps or patterns, not both",
       )
     }
-    let valid_ops = [
-      "eq", "ne", "lt", "le", "gt", "ge", "in", "not_in", "exists", "not_exists",
-      "any",
-    ]
-    for i, item in steps_json {
-      let spath = "rules.\{rule_name}.steps[\{i}]"
-      let sobj = match item {
-        Object(obj) => obj
-        _ => fail_flow(spath, "bad-type", "must be an object")
-      }
-      unknown_keys(sobj, ["where", "capture", "absent", "repeat"], spath)
-      let absent = match sobj.get("absent") {
-        None => false
-        Some(True) => true
-        Some(False) => false
-        Some(_) =>
-          fail_flow("\{spath}.absent", "bad-type", "absent must be a boolean")
-      }
-      match sobj.get("repeat") {
-        None => ()
-        Some(Object(robj)) => {
-          unknown_keys(robj, ["min", "max"], "\{spath}.repeat")
-          let rmin = req_positive_int(robj, "min", "\{spath}.repeat")
-          let rmax = req_positive_int(robj, "max", "\{spath}.repeat")
-          if rmin < 1L || rmax < 1L || rmin > 8L || rmax > 8L {
-            fail_flow(
-              "\{spath}.repeat",
-              "bad-value",
-              "repeat min/max must be integers 1..8",
-            )
-          }
-          if rmax < rmin {
-            fail_flow(
-              "\{spath}.repeat.max",
-              "bad-value",
-              "repeat max must be >= min",
-            )
-          }
-          if absent {
-            fail_flow(
-              "\{spath}.repeat",
-              "bad-value",
-              "repeat cannot repeat an absent step",
-            )
-          }
-        }
-        Some(_) =>
-          fail_flow(
-            "\{spath}.repeat",
-            "bad-type",
-            "repeat must be an object {min,max}",
-          )
-      }
-      if absent && i != steps_json.length() - 1 {
+    if !has_steps && !has_patterns {
+      fail_flow(
+        "rules.\{rule_name}",
+        "missing-field",
+        "steps or patterns is required",
+      )
+    }
+    let mut steps_json : Array[Json] = []
+    let patterns_json : Array[Json] = []
+    if has_steps {
+      steps_json = req_array(rule, "steps", "rules.\{rule_name}")
+      validate_flow_sequence_steps(steps_json, "rules.\{rule_name}.steps")
+    } else {
+      let pats = req_array(rule, "patterns", "rules.\{rule_name}")
+      if pats.length() == 0 || pats.length() > 8 {
         fail_flow(
-          "\{spath}.absent",
+          "rules.\{rule_name}.patterns",
           "bad-value",
-          "absent is only allowed on the last step",
+          "patterns must contain 1..8 patterns",
         )
       }
-      let where_json = req_array(sobj, "where", spath)
-      if where_json.length() == 0 || where_json.length() > 8 {
-        fail_flow(
-          "\{spath}.where",
-          "bad-value",
-          "where must contain 1..8 predicates",
-        )
-      }
-      for j, pitem in where_json {
-        let ppath = "\{spath}.where[\{j}]"
-        let pobj = match pitem {
+      for i, item in pats {
+        let ppath = "rules.\{rule_name}.patterns[\{i}]"
+        let pobj = match item {
           Object(obj) => obj
           _ => fail_flow(ppath, "bad-type", "must be an object")
         }
-        unknown_keys(pobj, ["field", "op", "value"], ppath)
-        let op = req_string(pobj, "op", ppath)
-        if !valid_ops.contains(op) {
-          fail_flow(
-            "\{ppath}.op",
-            "bad-value",
-            "op must be eq, ne, lt, le, gt, ge, in, not_in, exists, not_exists or any",
-          )
-        }
-        if op != "any" && !pobj.contains("field") {
-          fail_flow("\{ppath}.field", "missing-field", "required")
-        }
+        unknown_keys(pobj, ["steps"], ppath)
+        let ps = req_array(pobj, "steps", ppath)
+        validate_flow_sequence_steps(ps, "\{ppath}.steps")
+        patterns_json.push(Json::object(pobj))
       }
-      match sobj.get("capture") {
-        None => ()
-        Some(Array(caps)) =>
-          if caps.length() > 8 {
-            fail_flow(
-              "\{spath}.capture",
-              "bad-value",
-              "capture accepts at most 8 fields",
-            )
-          } else {
-            for cap in caps {
-              match cap {
-                String(_) => ()
-                _ =>
-                  fail_flow(
-                    "\{spath}.capture",
-                    "bad-type",
-                    "capture must be an array of strings",
-                  )
-              }
-            }
-          }
-        Some(_) => fail_flow("\{spath}.capture", "bad-type", "must be an array")
-      }
-    }
-    let last_absent = match steps_json[steps_json.length() - 1] {
-      Object(m) => m.get("absent") is Some(True)
-      _ => false
-    }
-    if last_absent && steps_json.length() < 2 {
-      fail_flow(
-        "rules.\{rule_name}.steps",
-        "bad-value",
-        "an absent step needs at least one positive step before it",
-      )
     }
     let emits = req_object(rule, "emits", "rules.\{rule_name}")
     unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")
@@ -1350,7 +1395,11 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     scfg["late"] = Json::string(seq_late)
     scfg["max_active"] = Json::number(max_active.to_double())
     scfg["max_state_bytes"] = Json::number(max_state_bytes.to_double())
-    scfg["steps"] = Json::array(steps_json)
+    if has_steps {
+      scfg["steps"] = Json::array(steps_json)
+    } else {
+      scfg["patterns"] = Json::array(patterns_json)
+    }
     sequence_config = Some(Json::object(scfg))
   } else if kind == "absent" {
     absent_timeout_ms = parse_timeout_ms(
