@@ -65,11 +65,7 @@ test "batch spec validation accepts the supported shape and names refusals" {
 }
 
 ///|
-test "batch aggregate validation rejects collect and non-count windows" {
-  let collect = spec_validation_error(
-    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cb-test\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"cb-test-in\"},\"transforms\":[{\"type\":\"mbel-record\",\"unnest\":\"payload.items\",\"key\":\"\\\"k\\\"\",\"project\":{\"x\":\"float(item[1])\"}},{\"type\":\"builtin\",\"operator\":\"std.aggregate@1.0.0\",\"config\":{\"window\":\"count\",\"count_size\":5,\"count_interval\":1,\"aggregates\":[{\"op\":\"collect\",\"field\":\"x\",\"as\":\"xs\"}]}}],\"sink\":{\"type\":\"file\",\"path\":\"out.jsonl\"}}}",
-  )
-  assert_true(collect.contains("op 'collect'"))
+test "batch aggregate validation rejects non-count windows" {
   let tumbling = spec_validation_error(
     "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"cb-test\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"cb-test-in\"},\"transforms\":[{\"type\":\"mbel-record\",\"unnest\":\"payload.items\",\"key\":\"\\\"k\\\"\",\"project\":{\"x\":\"float(item[1])\"}},{\"type\":\"builtin\",\"operator\":\"std.aggregate@1.0.0\",\"config\":{\"window\":\"tumbling\",\"time_field\":\"t\",\"time_format\":\"epoch_ms\",\"window_ms\":5000,\"aggregates\":[{\"op\":\"avg\",\"field\":\"x\",\"as\":\"a\"}]}}],\"sink\":{\"type\":\"file\",\"path\":\"out.jsonl\"}}}",
   )

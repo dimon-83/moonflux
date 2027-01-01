@@ -60,13 +60,6 @@ fn validate_builtin(op_id : String, config : String) -> Result[Unit, String] {
           "std.aggregate late='\{cfg.late}' is not supported in columnar batch mode (late=reject only)",
         )
       }
-      for agg in cfg.aggregates {
-        if agg.op == "collect" {
-          return Err(
-            "std.aggregate op 'collect' (alias \{agg.alias}) is not supported in columnar batch mode; use scalar rolling ops",
-          )
-        }
-      }
       Ok(())
     }
     "std.analytic" => {
@@ -319,6 +312,11 @@ fn apply_record_transform(
                   cols.push(Col::Str(arr.copy()))
                   done = true
                 }
+                Arr(arr) => {
+                  names.push(name)
+                  cols.push(Col::Arr(arr.copy()))
+                  done = true
+                }
                 Num(_, _) => ()
               }
             }
@@ -333,16 +331,30 @@ fn apply_record_transform(
           "project.\{name}: boolean values are not supported in columnar batch mode",
         )
       }
-      let prog = match compile_numeric_ast(cur, node) {
-        Ok(p) => p
-        Err(e) => return Err("project.\{name}: \{e}")
+      match compile_numeric_ast(cur, node) {
+        Ok(prog) => {
+          let (v, ok) = match eval_program_all(prog, cur) {
+            Ok(x) => x
+            Err(e) => return Err("project.\{name}: \{e}")
+          }
+          names.push(name)
+          cols.push(Col::Num(v, ok))
+        }
+        Err(scalar_err) =>
+          // The scalar stack machine refuses let bindings, array slices and
+          // the expr aggregate calls; try the array/higher-order evaluator
+          // before reporting the expression unsupported.
+          match array_expr_column(cur, node) {
+            Ok(col) => {
+              names.push(name)
+              cols.push(col)
+            }
+            Err(array_err) =>
+              return Err(
+                "project.\{name}: \{scalar_err} (array expression: \{array_err})",
+              )
+          }
       }
-      let (v, ok) = match eval_program_all(prog, cur) {
-        Ok(x) => x
-        Err(e) => return Err("project.\{name}: \{e}")
-      }
-      names.push(name)
-      cols.push(Col::Num(v, ok))
     }
   }
   Ok(Table::{
@@ -555,6 +567,40 @@ fn aggregate_value_from_rows(
 }
 
 ///|
+/// Collects the numeric values of one field over the selected rows, in
+/// arrival order, skipping nulls — the row engine's `collect` semantics for a
+/// count window. `span` selects the most recent rows, exactly like the scalar
+/// helper above.
+fn aggregate_array_from_rows(
+  agg : @agg_logic.AggSpec,
+  rows : Array[Int32],
+  field_v : Array[Array[Double]],
+  field_ok : Array[Array[Bool]],
+) -> Result[Array[Double], String] {
+  let rows_len = rows.length()
+  let want = if agg.span > 0L && agg.span < rows_len.to_int64() {
+    agg.span.to_int()
+  } else {
+    rows_len
+  }
+  let start = rows_len - want
+  let idx = agg.field_idx.to_int()
+  if idx < 0 || idx >= field_v.length() {
+    return Err("aggregate '\{agg.alias}' has an invalid field index")
+  }
+  let out : Array[Double] = []
+  let mut ri = start
+  while ri < rows_len {
+    let row = rows[ri]
+    if field_ok[idx][row] {
+      out.push(field_v[idx][row])
+    }
+    ri += 1
+  }
+  Ok(out)
+}
+
+///|
 /// std.aggregate count-window subset: scalar rolling columns for every output
 /// alias. Emits one row per qualifying count window, grouped by key; keys and
 /// output order follow the input row order. Arithmetic comes from the shared
@@ -572,13 +618,6 @@ fn apply_aggregate(
     return Err(
       "std.aggregate late='\{cfg.late}' is not supported in columnar batch mode (late=reject only)",
     )
-  }
-  for agg in cfg.aggregates {
-    if agg.op == "collect" {
-      return Err(
-        "std.aggregate op 'collect' (alias \{agg.alias}) is not supported in columnar batch mode; use scalar rolling ops",
-      )
-    }
   }
   let field_v : Array[Array[Double]] = []
   let field_ok : Array[Array[Bool]] = []
@@ -601,9 +640,11 @@ fn apply_aggregate(
   let headers_out : Array[Array[(Bytes, Bytes)]] = []
   let agg_v : Array[Array[Double]] = []
   let agg_ok : Array[Array[Bool]] = []
+  let agg_arr : Array[Array[Array[Double]]] = []
   for _ in cfg.aggregates {
     agg_v.push([])
     agg_ok.push([])
+    agg_arr.push([])
   }
   for i in 0..<t.n {
     let k = t.keys[i]
@@ -630,13 +671,22 @@ fn apply_aggregate(
       ts_out.push(t.ts[i])
       headers_out.push(t.headers[i])
       for j, agg in cfg.aggregates {
-        let (val, ok) = match
-          aggregate_value_from_rows(agg, st.rows, field_v, field_ok, scratch) {
-          Ok(x) => x
-          Err(e) => return Err(e)
+        if agg.op == "collect" {
+          let arr = match
+            aggregate_array_from_rows(agg, st.rows, field_v, field_ok) {
+            Ok(x) => x
+            Err(e) => return Err(e)
+          }
+          agg_arr[j].push(arr)
+        } else {
+          let (val, ok) = match
+            aggregate_value_from_rows(agg, st.rows, field_v, field_ok, scratch) {
+            Ok(x) => x
+            Err(e) => return Err(e)
+          }
+          agg_v[j].push(val)
+          agg_ok[j].push(ok)
         }
-        agg_v[j].push(val)
-        agg_ok[j].push(ok)
       }
     }
   }
@@ -651,7 +701,11 @@ fn apply_aggregate(
   ]
   for j, agg in cfg.aggregates {
     names.push(agg.alias)
-    cols.push(Col::Num(agg_v[j], agg_ok[j]))
+    if agg.op == "collect" {
+      cols.push(Col::Arr(agg_arr[j]))
+    } else {
+      cols.push(Col::Num(agg_v[j], agg_ok[j]))
+    }
   }
   Ok(Table::{
     n: out_n,
@@ -691,6 +745,22 @@ fn write_jsonl_table(
             sb.write_string("null")
           }
         Str(s) => sb.write_string(Json::string(s[row]).stringify())
+        Arr(a) => {
+          sb.write_string("[")
+          let row_arr = a[row]
+          for k, x in row_arr {
+            if k > 0 {
+              sb.write_string(",")
+            }
+            if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+              return Err(
+                "columnar batch cannot emit a non-finite number as JSON",
+              )
+            }
+            sb.write_string(x.to_string())
+          }
+          sb.write_string("]")
+        }
       }
     }
     sb.write_string("}\n")

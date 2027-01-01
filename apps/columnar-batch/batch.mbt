@@ -102,6 +102,19 @@ fn validate_record_exprs(
 fn validate_batch_spec(
   spec : @spec.PipelineSpec,
 ) -> Result[(String, String), String] {
+  validate_batch_spec_impl(spec, false, true)
+}
+
+///|
+/// Shared validation for one offline stage. `allow_state` is used only by
+/// `run_stages`: a stage spec written for streaming may declare a state topic,
+/// while the merged offline run keeps state in memory for its single pass and
+/// never persists it. Single-spec `pipeline batch --spec` still refuses state.
+fn validate_batch_spec_impl(
+  spec : @spec.PipelineSpec,
+  allow_state : Bool,
+  first_stage : Bool,
+) -> Result[(String, String), String] {
   let input_path = match spec.source {
     @spec.FileSource(path) => path
     _ =>
@@ -119,7 +132,7 @@ fn validate_batch_spec(
       "columnar batch mode has no incremental cursors (remove spec.cursors)",
     )
   }
-  if spec.state is Some(_) || spec.state_scope is Some(_) {
+  if !allow_state && (spec.state is Some(_) || spec.state_scope is Some(_)) {
     return Err(
       "columnar batch mode is offline and has no state topic; remove spec.state/state_scope (stateful operators run within this single batch only)",
     )
@@ -157,7 +170,7 @@ fn validate_batch_spec(
   for i, tr in spec.transforms {
     match tr {
       @spec.RecordTransform(rs) =>
-        match validate_record_exprs(i, rs, i == 0) {
+        match validate_record_exprs(i, rs, first_stage && i == 0) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -244,4 +257,68 @@ pub fn run_batch(
     write_ms: t_end - t_transforms,
     trace,
   })
+}
+
+///|
+/// Merges several single-pass pipeline specs into one chain and runs it in one
+/// process. This is the explicit way to collapse the old multi-process stage
+/// topology (for example `parse -> obv -> ts -> factors`) into tens of
+/// milliseconds: process startup, per-stage state replay and an fsync per
+/// stage disappear, while every stage's transforms keep their own configs and
+/// node indices (so per-node state namespaces never collide). Each stage must
+/// be a valid offline batch stage; its source must be the previous stage's
+/// sink. A stage's declared state topic is ignored because the merged run is
+/// one pass and never persists state.
+pub fn run_stages(
+  specs : Array[@spec.PipelineSpec],
+  options : BatchOptions,
+) -> Result[BatchReport, String] {
+  if specs.length() == 0 {
+    return Err("--stages needs at least one stage spec")
+  }
+  let mut prev_out : String? = None
+  for i, stage in specs {
+    let (inp, outp) = match validate_batch_spec_impl(stage, true, i == 0) {
+      Ok(pair) => pair
+      Err(e) => return Err("stages[\{i}]: \{e}")
+    }
+    match prev_out {
+      Some(prev) =>
+        if prev != inp {
+          return Err(
+            "stages[\{i}]: source path '\{inp}' must equal stages[\{i - 1}] sink path '\{prev}'",
+          )
+        }
+      None => ()
+    }
+    prev_out = Some(outp)
+  }
+  let first = specs[0]
+  let last = specs[specs.length() - 1]
+  let transforms : Array[@spec.TransformSpec] = []
+  for stage in specs {
+    for t in stage.transforms {
+      transforms.push(t)
+    }
+  }
+  let merged = @spec.PipelineSpec::{
+    metadata_name: first.metadata_name,
+    source: first.source,
+    sources: [],
+    cursors: [],
+    transforms,
+    topic: first.topic,
+    sink: last.sink,
+    sinks: last.sinks,
+    dead_letter: None,
+    state: None,
+    state_scope: None,
+    watermark_idle_ms: None,
+    watermark_eof_flush: false,
+    outbox: false,
+  }
+  match run_batch(merged, options) {
+    Ok(report) => Ok(report)
+    Err(e) => Err("stages: \{e}")
+  }
 }

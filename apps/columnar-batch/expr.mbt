@@ -113,6 +113,8 @@ fn numeric_col_index(t : Table, name : String) -> Result[Int32, String] {
   match t.cols[idx] {
     Num(_, _) => Ok(idx)
     Str(_) => Err("field payload.\{name} is a string in a numeric expression")
+    Arr(_) =>
+      Err("field payload.\{name} is an array in a numeric scalar expression")
   }
 }
 
@@ -322,7 +324,7 @@ fn compile_numeric_ast(
         vals_cols.push(v)
         ok_cols.push(ok)
       }
-      Str(_) => {
+      Str(_) | Arr(_) => {
         vals_cols.push(dummy_v)
         ok_cols.push(dummy_ok)
       }
@@ -566,7 +568,8 @@ fn eval_key_expr(
           }
           match table.cols[idx] {
             Str(arr) => Ok(arr.copy())
-            Num(_, _) => Err("key field payload.\{name} is not a string")
+            Num(_, _) | Arr(_) =>
+              Err("key field payload.\{name} is not a string")
           }
         }
         None =>

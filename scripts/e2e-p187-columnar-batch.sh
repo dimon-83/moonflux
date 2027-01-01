@@ -16,8 +16,8 @@
 #   3. a second row-engine batch size (MOONFLUX_OP_BATCH_RECORDS=50) matches
 #   4. unsupported specs are refused by name with no output file: state topic,
 #      stdin source, stdout sink, wasm transform, non-count aggregate window,
-#      aggregate collect, analytic latest, timeseries half_life, numeric filter,
-#      an invalid --data-dir flag
+#      analytic latest, timeseries half_life, numeric filter, an invalid
+#      --data-dir flag
 #   5. an empty input file yields an empty output file, matching pipeline run
 #
 # No wasm artifacts or wasmtime are needed: the chain uses the native builtins
@@ -259,11 +259,6 @@ def set_tumbling(s):
         },
     }
 
-def set_collect(s):
-    s["spec"]["transforms"][6]["config"]["aggregates"][0] = {
-        "op": "collect", "field": "close", "as": "coll"
-    }
-
 def set_latest(s):
     s["spec"]["transforms"][1]["config"]["columns"] = [
         {"op": "latest", "field": "close", "as": "latest_close"}
@@ -284,7 +279,6 @@ for name, mutate in [
     ("stdout", set_stdout),
     ("wasm", set_wasm),
     ("tumbling", set_tumbling),
-    ("collect", set_collect),
     ("latest", set_latest),
     ("half_life", set_half_life),
     ("bad_filter", set_bad_filter),
@@ -339,7 +333,7 @@ pass "2. batch=50 row parity, --no-fsync byte parity, and stderr-only trace"
 pass "3. empty input opens no file sink in either mode (no output file)"
 
 # ---- 4. unsupported specs are refused by name, with no output file -------
-for spec in state stdin stdout wasm tumbling collect latest half_life bad_filter; do
+for spec in state stdin stdout wasm tumbling latest half_life bad_filter; do
   rm -f "$WORK/bad-$spec.jsonl"
   if "${BATCH_BASE[@]}" --spec "$WORK/bad-$spec.json" > "$WORK/bad-$spec.out" 2> "$WORK/bad-$spec.err"; then
     fail "4: unsupported spec '$spec' was accepted"
@@ -352,7 +346,6 @@ for spec in state stdin stdout wasm tumbling collect latest half_life bad_filter
     stdout) needle="only a file sink" ;;
     wasm) needle="transform type is not supported" ;;
     tumbling) needle="window 'tumbling' is not supported" ;;
-    collect) needle="op 'collect'" ;;
     latest) needle="op 'latest'" ;;
     half_life) needle="half_life_ms" ;;
     bad_filter) needle="boolean comparison/ternary" ;;

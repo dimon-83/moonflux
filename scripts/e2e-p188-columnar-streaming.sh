@@ -286,8 +286,10 @@ final_state_of() { # final_state_of <data-dir> <topic>: last value per key
 
 # ---- 1. single-run parity: auto, row, explicit columnar -------------------
 for eng in auto row col; do
+  flag="$eng"
+  [ "$eng" = col ] && flag=columnar
   rm -rf "$WORK/d-single-$eng" "$WORK/single-$eng.jsonl"
-  run "$WORK/single-$eng.json" "$WORK/single-$eng" "$WORK/d-single-$eng" || fail "1: $eng single run failed: $(tail -5 "$WORK/single-$eng.err")"
+  run "$WORK/single-$eng.json" "$WORK/single-$eng" "$WORK/d-single-$eng" --engine "$flag" || fail "1: $eng single run failed: $(tail -5 "$WORK/single-$eng.err")"
 done
 cmp -s "$WORK/single-auto.jsonl" "$WORK/single-row.jsonl" || fail "1: auto output differs from row"
 cmp -s "$WORK/single-col.jsonl" "$WORK/single-row.jsonl" || fail "1: columnar output differs from row"
@@ -303,7 +305,7 @@ pass "1. auto/columnar/row produce byte-identical output and state topic content
 for batch in 2 50; do
   for eng in auto row; do
     rm -rf "$WORK/d-b$batch-$eng" "$WORK/single-$eng.jsonl"
-    MOONFLUX_OP_BATCH_RECORDS="$batch" run "$WORK/single-$eng.json" "$WORK/b$batch-$eng" "$WORK/d-b$batch-$eng" \
+    MOONFLUX_OP_BATCH_RECORDS="$batch" run "$WORK/single-$eng.json" "$WORK/b$batch-$eng" "$WORK/d-b$batch-$eng" --engine "$eng" \
       || fail "2: batch=$batch $eng run failed: $(tail -5 "$WORK/b$batch-$eng.err")"
     cp "$WORK/single-$eng.jsonl" "$WORK/b$batch-$eng.jsonl"
   done
@@ -318,8 +320,8 @@ pass "2. MOONFLUX_OP_BATCH_RECORDS=2 and 50 keep output and state identical (aut
 # ---- 3. split-run state recovery -----------------------------------------
 for eng in auto row; do
   rm -rf "$WORK/d-split-$eng" "$WORK/split1-$eng.jsonl" "$WORK/split2-$eng.jsonl"
-  run "$WORK/split1-$eng.json" "$WORK/split1-$eng" "$WORK/d-split-$eng" || fail "3: $eng split run 1 failed: $(tail -5 "$WORK/split1-$eng.err")"
-  run "$WORK/split2-$eng.json" "$WORK/split2-$eng" "$WORK/d-split-$eng" || fail "3: $eng split run 2 failed: $(tail -5 "$WORK/split2-$eng.err")"
+  run "$WORK/split1-$eng.json" "$WORK/split1-$eng" "$WORK/d-split-$eng" --engine "$eng" || fail "3: $eng split run 1 failed: $(tail -5 "$WORK/split1-$eng.err")"
+  run "$WORK/split2-$eng.json" "$WORK/split2-$eng" "$WORK/d-split-$eng" --engine "$eng" || fail "3: $eng split run 2 failed: $(tail -5 "$WORK/split2-$eng.err")"
   : > "$WORK/split-$eng.jsonl"
   for half in split1 split2; do
     if [ -f "$WORK/$half-$eng.jsonl" ]; then
@@ -341,7 +343,7 @@ pass "3. split-run restart resumes state byte-identically (auto and row)"
 # ---- 4. empty input -------------------------------------------------------
 for eng in auto row; do
   rm -rf "$WORK/d-empty-$eng" "$WORK/empty-$eng.jsonl"
-  run "$WORK/empty-$eng.json" "$WORK/empty-$eng" "$WORK/d-empty-$eng" || fail "4: $eng empty run failed: $(tail -5 "$WORK/empty-$eng.err")"
+  run "$WORK/empty-$eng.json" "$WORK/empty-$eng" "$WORK/d-empty-$eng" --engine "$eng" || fail "4: $eng empty run failed: $(tail -5 "$WORK/empty-$eng.err")"
   [ ! -s "$WORK/empty-$eng.jsonl" ] || fail "4: $eng empty input produced output"
   state_of "$WORK/d-empty-$eng" "cs-empty-state" > "$WORK/empty-$eng.state"
   [ ! -s "$WORK/empty-$eng.state" ] || fail "4: $eng empty input wrote state"
@@ -352,8 +354,8 @@ pass "4. empty input emits no output and no state on both engines"
 for label in iso latest nonrolling; do
   rm -rf "$WORK/d-fb-$label-row" "$WORK/d-fb-$label-auto" "$WORK/d-fb-$label-col"
   rm -f "$WORK/fb-$label-row.jsonl" "$WORK/fb-$label-auto.jsonl" "$WORK/fb-$label-col.jsonl"
-  run "$WORK/fb-$label-row.json" "$WORK/fb-$label-row" "$WORK/d-fb-$label-row" || fail "5: $label row failed: $(tail -5 "$WORK/fb-$label-row.err")"
-  run "$WORK/fb-$label-auto.json" "$WORK/fb-$label-auto" "$WORK/d-fb-$label-auto" || fail "5: $label auto failed: $(tail -5 "$WORK/fb-$label-auto.err")"
+  run "$WORK/fb-$label-row.json" "$WORK/fb-$label-row" "$WORK/d-fb-$label-row" --engine row || fail "5: $label row failed: $(tail -5 "$WORK/fb-$label-row.err")"
+  run "$WORK/fb-$label-auto.json" "$WORK/fb-$label-auto" "$WORK/d-fb-$label-auto" --engine auto || fail "5: $label auto failed: $(tail -5 "$WORK/fb-$label-auto.err")"
   cmp -s "$WORK/fb-$label-auto.jsonl" "$WORK/fb-$label-row.jsonl" || fail "5: $label auto output differs from row"
   state_of "$WORK/d-fb-$label-auto" "cs-fb-$label-state" > "$WORK/fb-$label-auto.state"
   state_of "$WORK/d-fb-$label-row" "cs-fb-$label-state" > "$WORK/fb-$label-row.state"
@@ -368,8 +370,8 @@ pass "5. iso8601 timeseries, analytic latest and non-rolling count aggregate fal
 
 # ---- 6. runtime refusal and engine validation ----------------------------
 rm -rf "$WORK/d-bad-row" "$WORK/d-bad-auto"
-run "$WORK/bad-row.json" "$WORK/bad-row" "$WORK/d-bad-row" && fail "6: row engine accepted out-of-order timeseries input"
-run "$WORK/bad-auto.json" "$WORK/bad-auto" "$WORK/d-bad-auto" && fail "6: auto engine accepted out-of-order timeseries input"
+run "$WORK/bad-row.json" "$WORK/bad-row" "$WORK/d-bad-row" --engine row && fail "6: row engine accepted out-of-order timeseries input"
+run "$WORK/bad-auto.json" "$WORK/bad-auto" "$WORK/d-bad-auto" --engine auto && fail "6: auto engine accepted out-of-order timeseries input"
 [ ! -s "$WORK/bad-row.jsonl" ] || fail "6: row run wrote output on failure"
 [ ! -s "$WORK/bad-auto.jsonl" ] || fail "6: auto run wrote output on failure"
 grep -q "out-of-order record for key" "$WORK/bad-row.err" || fail "6: row out-of-order error missing: $(tail -3 "$WORK/bad-row.err")"
@@ -384,7 +386,7 @@ pass "6. out-of-order input fails on auto with the row engine's error and commit
 
 # ---- 7. telemetry structure on the columnar path --------------------------
 rm -rf "$WORK/d-tel" "$WORK/tel.jsonl"
-MOONFLUX_TELEMETRY=1 run "$WORK/single-col.json" "$WORK/tel" "$WORK/d-tel" || fail "7: telemetry run failed: $(tail -5 "$WORK/tel.err")"
+MOONFLUX_TELEMETRY=1 run "$WORK/single-col.json" "$WORK/tel" "$WORK/d-tel" --engine columnar || fail "7: telemetry run failed: $(tail -5 "$WORK/tel.err")"
 python3 - "$WORK/tel.err" <<'PY' || fail "7: telemetry node_ms/node_count structure is wrong"
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.startswith("{")]

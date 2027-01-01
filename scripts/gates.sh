@@ -646,6 +646,9 @@ if [ "$MODE" != "fast" ]; then
   # Result Bus R1: result log, Projection Gate, MQTT projection (QoS1/retain=0),
   # byte identity, ledger + policy version, restart and broker-offline backfill
   step "e2e-p189-result-bus.sh" scripts/e2e-p189-result-bus.sh
+  # collect arrays + array/higher-order mbel: batch/stream parity, known values,
+  # direct array output, split state, merged --stages, fallback/refusals
+  step "e2e-p190-collect-array.sh" scripts/e2e-p190-collect-array.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

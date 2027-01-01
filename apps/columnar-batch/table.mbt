@@ -5,6 +5,11 @@
 priv enum Col {
   Num(Array[Double], Array[Bool])
   Str(Array[String])
+  /// Numeric array column (std.aggregate collect). Elements are finite JSON
+  /// numbers in arrival order; nulls are not stored (the row engine's collect
+  /// semantics). Length is per row (a count window keeps a fixed size, but
+  /// nulls or shorter windows can make it smaller).
+  Arr(Array[Array[Double]])
 }
 
 ///|
@@ -46,6 +51,7 @@ fn table_num(
   match t.cols[idx] {
     Num(v, ok) => Ok((v, ok))
     Str(_) => Err("field '\{name}' is a string, numeric expression required")
+    Arr(_) => Err("field '\{name}' is an array, numeric scalar required")
   }
 }
 
@@ -64,6 +70,16 @@ fn append_num_col(
 fn append_str_col(t : Table, alias : String, vals : Array[String]) -> Unit {
   t.names.push(alias)
   t.cols.push(Col::Str(vals))
+}
+
+///|
+fn append_arr_col(
+  t : Table,
+  alias : String,
+  vals : Array[Array[Double]],
+) -> Unit {
+  t.names.push(alias)
+  t.cols.push(Col::Arr(vals))
 }
 
 ///|
@@ -87,6 +103,13 @@ fn compact_table(t : Table, keep : Array[Int32]) -> Table {
           ns[j] = s[src]
         }
         cols.push(Col::Str(ns))
+      }
+      Arr(a) => {
+        let na : Array[Array[Double]] = Array::make(n, [])
+        for j, src in keep {
+          na[j] = a[src]
+        }
+        cols.push(Col::Arr(na))
       }
     }
   }

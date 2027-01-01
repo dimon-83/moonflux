@@ -1,6 +1,6 @@
 # 列式流式执行与旧链路提速方案（P4 规划）
 
-> **定位**：把默认 `pipeline run`（P1 17-transform）从约 103ms 降到与 Python 同量级的几十毫秒（目标约 20–30ms，Python 原始 JSON→因子约 39.8ms），并给出六段旧 collect 链路的完整提速路线。**状态**：P4-1/P4-2 已落地（决策 291/292；实测见 §9），P4-3（collect+数组列式与阶段合并）进行中；分析基线为决策 289，实施记录按 §9 回填。
+> **定位**：把默认 `pipeline run`（P1 17-transform）从约 103ms 降到与 Python 同量级的几十毫秒（目标约 20–30ms，Python 原始 JSON→因子约 39.8ms），并给出六段旧 collect 链路的完整提速路线。**状态**：P4-1/P4-2/P4-3 已落地（决策 291/292/294/295；实测见 §9）；P4-4 固定开销优化为可选后续。分析基线为决策 289，实施记录按 §9 回填。
 > **依据**：2027-01-01 在 Apple M5 Pro、macOS、release 构建（0.1.7，HEAD `afebdf3`）上的实测；用户复算产物在仓库外 `moonflux_recalc/bench_v0.1.7/`。
 
 ## 1. 目标与口径
@@ -151,7 +151,7 @@
 - state topic 记录逐字节一致；`MOONFLUX_OP_BATCH_RECORDS=2/17/50`、重启恢复、state 主题恢复；
 - 回退测试：wasm/join/as-of/regex/callout、非 count 窗口、unsupported analytic/timeseries、已有不兼容状态、布尔/数组未支持表达式；
 - `pipeline run --engine row` 与 `auto` 结果一致；`pipeline batch` p187 保持；
-- 现有 p62/p64/p89/p90/p92/p174/p179/p182/p186/p187 与 fast gates 全绿；新门禁建议 `scripts/e2e-p188-columnar-streaming.sh`（P1 流式输出/状态/多批/恢复/回退）与 `scripts/e2e-p189-collect-array.sh`（collect/数组/阶段合并）；
+- 现有 p62/p64/p89/p90/p92/p174/p179/p182/p186/p187 与 fast gates 全绿；新门禁建议 `scripts/e2e-p188-columnar-streaming.sh`（P1 流式输出/状态/多批/恢复/回退）与 `scripts/e2e-p190-collect-array.sh`（collect/数组/阶段合并）；
 - 性能数字只报告、不作 pass/fail（P17）。
 
 ## 7. 风险与需要确认的决策
@@ -229,7 +229,7 @@
 
 - 差分测试：优化计划 vs 未优化计划，对输出字节、**顺序**、错误文本/DLQ、状态主题记录、重启/续算结果做逐字节对照；覆盖 batch 大小、乱序/迟到、空/坏记录、outer join、null。
 - 重写属性测试：过滤投影下推、join 重排、CSE、投影裁剪的等价性；浮点舍入/错误时机反例必须保留为测试。
-- 新门禁（如 p188/p189 + 规划器 `e2e-p190-query-plan.sh`）；`--optimize=off` 可复现基准；`pipeline plan --explain` 输出选择的物理计划/理由/成本与回退点。
+- 新门禁（如 p188/p190 + 规划器 `e2e-p191-query-plan.sh`）；`--optimize=off` 可复现基准；`pipeline plan --explain` 输出选择的物理计划/理由/成本与回退点。
 - 性能报告仍是 report-only；plan 决策本身不能依赖墙钟门禁。
 
 **F. 产品与范围（必需）**
@@ -305,8 +305,41 @@
 - 六段旧 collect 链路（各段独立进程、`MOONFLUX_OP_BATCH_RECORDS=50`）中位：parse 15.9 / obv1 19.9 / obv2 20.6 / ts1 21.1 / ts2 21.8 / factors 114.3ms（合计 **213.6ms**，0.1.7 为 239.6–271.2ms）；obv1/obv2/ts1/ts2 的状态节点已列式化（节点耗时降到 0–1ms），factors 阶段仍 114.3ms（apply 91ms：aggregate collect 14ms + 最终 mbel 63ms 解析 8MB collect 输出）。
 - 六段独立进程固定开销合计约 108.6ms（每段 13.6–21.9ms）不变；即使 factors 阶段计算降到 0，六进程仍 >100ms。P4-3 需同时做 collect/数组列式与阶段合并（合并入口），才能进入几十毫秒。
 
-### 9.3 待办（P4-3）
+### 9.3 P4-3：collect 数组、数组表达式与阶段合并（2027-01-01）
 
-- 列式引擎支持 `collect` 聚合与数组/高阶 mbel 表达式（`let`、切片、`mean/sum/map/count/findIndex/max/min/abs/sqrt`、谓词、比较/三元），保持与行式逐字节对拍。
-- 提供显式阶段合并入口（如 `pipeline batch --stages s1.json,...` 或 `pipeline compose`），把六段 collect 链折叠为一进程；旧独立命令保持兼容。
-- 新门禁 `scripts/e2e-p189-collect-array.sh` 与 release 级验证；版本发布（建议 0.1.8）待 P4-3 收口。
+**实现**
+
+- `apps/columnar-batch/table.mbt`：新增 `Col::Arr(Array[Array[Double]])`（collect 数值数组列，null 不存储、到达序）；`compact_table`/序列化/直接字段透传统一处理。
+- aggregate 列式 kernel（`kernels.mbt` 的 `apply_aggregate`、`stream.mbt` 的 `stream_aggregate`）：支持 `collect` 输出数组（含 span）；流式支持 stats-free count 路径（collect/last_value/fieldless count）与滚动路径；P1 等非 collect 滚动配置保持原快路径。
+- `apps/columnar-batch/array_expr.mbt`：按节点编译一次、逐行求值的数组/高阶表达式引擎：
+  - `let`/序列、零拷贝数组切片、常量/运行期下标（越界/不支持形状报错→流式 auto 回退行式）、`mean/sum/max/min/abs/sqrt`、`map/filter/count/find/findIndex/findLast/findLastIndex/all/any/none/one`、`#`/`#index` 谓词、`+ - * /`、比较、`&&/||`、一元 `-`/`!`、三元与 `nil`。
+  - `mean(map(...))` 融合为无中间数组求和；`findIndex(h, # == max(h))` 一类谓词的不变子表达式每行提升一次；数值数组以 double 模型表示（整数在 ±2^53 内精确）。
+  - 不支持函数（如 `median`）明确报错；流式 `auto` 整批回退行式，`--engine columnar` 与离线 `batch` 按名拒绝。
+- `pipeline batch --stages s1.json,s2.json,...`（`batch.mbt`/`run_stages`）：逐阶段校验离线批子集、要求 `stages[i].source == stages[i-1].sink`、拼接 transforms 在单进程单趟执行并只写最后 sink；阶段规格的 `state` 在合并单趟中忽略（不持久化状态）；单 `--spec` 仍拒绝 state；`--stages` 与 `--spec` 互斥，路径不匹配按名拒绝且不产出。
+- `e2e-p187` 更新为允许 `collect`（旧“拒绝 collect”腿移除）；`e2e-p188` 改为显式 `--engine auto/row/columnar` 以真正覆盖三种选择；新增 `e2e-p190-collect-array.sh`。
+
+**验证**
+
+- `scripts/e2e-p190-collect-array.sh` **6/6**：12 行合成 collect+数组链（21 个数组表达式，含 `let`/切片/下标/mean/sum/max/min/abs/sqrt/map/filter/count/findIndex/三元 nil）row/auto/columnar/batch 输出与 state 逐字节对拍 + 21 个已知值；直接数组输出序列化；`MOONFLUX_OP_BATCH_RECORDS=2/50`；拆段续算 collect 状态；`--stages` 合并输出与逐阶段 row 引擎一致、`--no-fsync` 字节一致、flag/路径拒绝；`median` 自动回退/显式拒绝/离线拒绝。
+- `e2e-p187-columnar-batch.sh` **6/6**（collect 现为支持项）；`e2e-p188-columnar-streaming.sh` **7/7**；native **550/550**；p182 5/5、p186 5/5、p116 2/2、p179 10/10、p66 6/6、p72 5/5、p62 5/5、p64 7/7、p89 3/3、p90 3/3、p92 3/3 全绿。
+
+**性能（release、Apple M5 Pro；输出均为参考 SHA-256 `706621…2265b`）**
+
+| 路径 | 0.1.7 | P4-3 后 |
+|---|---:|---:|
+| P1 默认 `pipeline run`（非 collect） | 103.4ms | **32.55ms**（apply 10ms） |
+| P0 合并 collect 流水线（`pipeline run` auto） | 145ms（用户复算；行式） | **48.22ms**（apply 26ms） |
+| factors 阶段单独（`pipeline run` auto） | 127.1ms | **48.79ms**（apply 27ms；最终数组节点 16ms） |
+| 六段旧 collect 链（未合并，六进程 auto） | 239.6–271.2ms | **189.2ms** |
+| 六段旧 collect 链（`pipeline batch --stages` 合并） | — | **33.28ms** 默认 fsync / **28.93ms** `--no-fsync`（内部 28–32 / 24ms） |
+
+- 相对 Python 原始 JSON→因子 39.8ms：P1 约 1.22× 快、P0 约 1.21× 快、合并六段默认约 1.20× 快（`--no-fsync` 约 1.38× 快）；factors 阶段单独约 1.22× 慢（仍包含进程启动/状态 fsync/写盘）。
+- 六段独立进程固定开销仍约 108.6ms：未合并 auto 已从 239.6–271.2ms 降到 189.2ms，但物理下界决定到不了几十毫秒；`--stages` 是显式合并入口，旧六条独立命令保持兼容。
+- 基准产物与脚本仍存仓库外 `moonflux_recalc/bench_v0.1.7/`；本轮性能数字为同机 21 次（合并）/11 次（P0、factors）/9 次（P1）中位，仅报告不作门禁（P17）。
+
+**边界与后续**
+
+- `--stages` 是离线单趟合并：忽略阶段 `state` 主题、不跨进程续算、不自动替换旧命令；需要流式状态续算时用单条 streaming spec 或分别 `pipeline run`（此时六进程固定开销仍在）。
+- 数组表达式为数值数组 + 上述函数子集；`arr[.expr]`、`#acc`、reduce/sortBy/groupBy/median 等不支持（流式 auto 回退行式、离线 batch 拒绝）；混合数组/标量同列不支持；`late:drop`、非 count 窗口、非滚动统计 count 配置流式仍回退行式。
+- 数值模型是列式 double（±2^53 整数精确）；超出该范围的 mbel 整数型语义未承诺，必要时回退行式。
+- P4-4（file sink 直写、状态装配复用等固定开销优化）与 0.1.8 发布为可选后续。

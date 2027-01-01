@@ -98,6 +98,23 @@ fn stream_agg_uses_rolling(cfg : @agg_logic.AggConfig) -> Bool {
 }
 
 ///|
+/// Whether every count-window aggregate is served from retained events alone
+/// (collect / last_value / fieldless count), the row engine's stats-free
+/// direct path.
+fn stream_agg_stats_free(cfg : @agg_logic.AggConfig) -> Bool {
+  for agg in cfg.aggregates {
+    if agg.op == "collect" || agg.op == "last_value" {
+      continue
+    }
+    if agg.op == "count" && agg.field_idx < 0 {
+      continue
+    }
+    return false
+  }
+  true
+}
+
+///|
 /// Builds a streaming plan, or names why this chain cannot run columnar. A
 /// refusal is expected and the host falls back to the row engine; it is not a
 /// pipeline error.
@@ -179,9 +196,9 @@ pub fn plan_stream(spec : @spec.PipelineSpec) -> Result[StreamPlan, String] {
               Ok(c) => c
               Err(e) => return Err("transforms[\{i}] (builtin): \{e}")
             }
-            if !stream_agg_uses_rolling(cfg) {
+            if !stream_agg_uses_rolling(cfg) && !stream_agg_stats_free(cfg) {
               return Err(
-                "transforms[\{i}] (builtin): columnar streaming aggregate supports the rolling count-window path only (add a span or a rolling operator, or use the row engine)",
+                "transforms[\{i}] (builtin): columnar streaming aggregate supports count-window rolling aggregates and the stats-free collect/last_value/count path; other stats-based count configs use the row engine",
               )
             }
             nodes.push(StreamNode::Aggregate(cfg))
@@ -279,6 +296,22 @@ fn table_to_records(t : Table) -> Result[Array[@protocol.Record], String] {
             sb.write_string("null")
           }
         Str(s) => sb.write_string(Json::string(s[row]).stringify())
+        Arr(a) => {
+          sb.write_string("[")
+          let row_arr = a[row]
+          for k, x in row_arr {
+            if k > 0 {
+              sb.write_string(",")
+            }
+            if !stream_is_finite(x) {
+              return Err(
+                "columnar streaming cannot emit a non-finite number as JSON",
+              )
+            }
+            sb.write_string(x.to_string())
+          }
+          sb.write_string("]")
+        }
       }
     }
     sb.write_string("}")
@@ -493,9 +526,9 @@ fn stream_analytic(
     }
     match t.cols[idx] {
       Num(_, _) => ()
-      Str(_) =>
+      Str(_) | Arr(_) =>
         return Err(
-          "analytic '\{spec.alias}': field '\{field}' is a string, numeric field required",
+          "analytic '\{spec.alias}': field '\{field}' is not a numeric scalar column",
         )
     }
     field_cols.push(idx)
@@ -510,7 +543,7 @@ fn stream_analytic(
         field_vs.push(v)
         field_oks.push(ok)
       }
-      Str(_) => return Err("analytic field is not numeric")
+      Str(_) | Arr(_) => return Err("analytic field is not numeric")
     }
   }
   let cap = if env.op_batch_records > 0 { env.op_batch_records } else { 64 }
@@ -721,7 +754,7 @@ fn stream_timeseries(
   }
   let (time_v, time_ok) = match t.cols[time_idx] {
     Num(v, ok) => (v, ok)
-    Str(_) =>
+    Str(_) | Arr(_) =>
       return Err(
         "timeseries: time field '\{cfg.time_field}' must be numeric epoch_ms",
       )
@@ -749,9 +782,9 @@ fn stream_timeseries(
     }
     match t.cols[idx] {
       Num(_, _) => ()
-      Str(_) =>
+      Str(_) | Arr(_) =>
         return Err(
-          "timeseries '\{spec.alias}': field '\{spec.field}' is a string, numeric field required",
+          "timeseries '\{spec.alias}': field '\{spec.field}' is not a numeric scalar column",
         )
     }
     field_cols.push(idx)
@@ -766,7 +799,7 @@ fn stream_timeseries(
         field_vs.push(v)
         field_oks.push(ok)
       }
-      Str(_) => return Err("timeseries field is not numeric")
+      Str(_) | Arr(_) => return Err("timeseries field is not numeric")
     }
   }
   let cap = if env.op_batch_records > 0 { env.op_batch_records } else { 64 }
@@ -961,6 +994,34 @@ fn stream_agg_value(
 }
 
 ///|
+/// Collects one field over the selected events for a count window, in arrival
+/// order and skipping nulls (the row engine's collect semantics).
+fn stream_agg_array(
+  agg : @agg_logic.AggSpec,
+  events : Array[Array[Json]],
+) -> Array[Double] {
+  let len = events.length()
+  let (start, rows) = if agg.span > 0L && agg.span < len.to_int64() {
+    (len - agg.span.to_int(), agg.span.to_int())
+  } else {
+    (0, len)
+  }
+  let fidx = agg.field_idx.to_int()
+  let out : Array[Double] = []
+  if fidx < 0 || (len > 0 && fidx >= events[0].length()) {
+    return out
+  }
+  let stop = start + rows
+  for ri in start..<stop {
+    match events[ri][fidx] {
+      Number(x, ..) => out.push(x)
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
 fn stream_aggregate(
   t : Table,
   cfg : @agg_logic.AggConfig,
@@ -976,10 +1037,8 @@ fn stream_aggregate(
     }
     match t.cols[idx] {
       Num(_, _) => ()
-      Str(_) =>
-        return Err(
-          "aggregate: field '\{f}' is a string, numeric field required",
-        )
+      Str(_) | Arr(_) =>
+        return Err("aggregate: field '\{f}' is not a numeric scalar column")
     }
     field_cols.push(idx)
   }
@@ -991,7 +1050,7 @@ fn stream_aggregate(
         field_vs.push(v)
         field_oks.push(ok)
       }
-      Str(_) => return Err("aggregate field is not numeric")
+      Str(_) | Arr(_) => return Err("aggregate field is not numeric")
     }
   }
   let scratch : Array[Double] = Array::make(
@@ -1013,10 +1072,13 @@ fn stream_aggregate(
   let headers_out : Array[Array[(Bytes, Bytes)]] = []
   let agg_v : Array[Array[Double]] = []
   let agg_ok : Array[Array[Bool]] = []
+  let agg_arr : Array[Array[Array[Double]]] = []
   for _ in cfg.aggregates {
     agg_v.push([])
     agg_ok.push([])
+    agg_arr.push([])
   }
+  let _rolling = stream_agg_uses_rolling(cfg)
   let states : Map[String, AggKeyState] = Map([])
   let mut start = 0
   while start < t.n {
@@ -1101,9 +1163,13 @@ fn stream_aggregate(
         ts_out.push(t.ts[i])
         headers_out.push(t.headers[i])
         for j, agg in cfg.aggregates {
-          let (val, ok) = stream_agg_value(agg, st.events, scratch)
-          agg_v[j].push(val)
-          agg_ok[j].push(ok)
+          if agg.op == "collect" {
+            agg_arr[j].push(stream_agg_array(agg, st.events))
+          } else {
+            let (val, ok) = stream_agg_value(agg, st.events, scratch)
+            agg_v[j].push(val)
+            agg_ok[j].push(ok)
+          }
         }
       }
     }
@@ -1138,7 +1204,11 @@ fn stream_aggregate(
   ]
   for j, agg in cfg.aggregates {
     names.push(agg.alias)
-    cols.push(Col::Num(agg_v[j], agg_ok[j]))
+    if agg.op == "collect" {
+      cols.push(Col::Arr(agg_arr[j]))
+    } else {
+      cols.push(Col::Num(agg_v[j], agg_ok[j]))
+    }
   }
   Ok(
     (

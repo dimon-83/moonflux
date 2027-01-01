@@ -86,17 +86,23 @@ moonflux.exe consume --topic events --remote 127.0.0.1:19420
 
 ### 离线列式批处理（`pipeline batch`，决策 287）
 
-`pipeline batch --spec spec.json [--trace] [--no-fsync]`（`-f` 等价于 `--spec`）是**显式**离线列式执行模式：一次读入文件源、在类型化列上执行受支持的原生子集、一次写出文件汇；没有 broker、data-dir、状态主题、watermark、DLQ、wasm 或 outbox。它不会自动替换 `pipeline run`，FlowSpec/runner 也不会调用它。
+`pipeline batch --spec spec.json [--trace] [--no-fsync]`（`-f` 等价于 `--spec`）是**显式**离线列式执行模式：一次读入文件源、在类型化列上执行受支持的原生子集、一次写出文件汇；没有 broker、data-dir、状态主题、watermark、DLQ、wasm 或 outbox。它不会自动替换 `pipeline run`，FlowSpec/runner 也不会调用它。`--stages s1.json,s2.json,...` 把多条旧阶段规格合并成一条链、一个进程、一趟执行（见下文“阶段合并”）。
 
 **支持子集与边界**
 
-- 源只能是 `file`，汇只能是单个 `file`；`sources`/`cursors`/`state`/`state_scope`/`dead_letter`/`outbox`/`watermark` 及 `--data-dir`/`--control`/`--remote` 等流式参数一律按名拒绝。
+- 源只能是 `file`，汇只能是单个 `file`；`sources`/`cursors`/`state`/`state_scope`/`dead_letter`/`outbox`/`watermark` 及 `--data-dir`/`--control`/`--remote` 等流式参数一律按名拒绝（`--stages` 合并时各阶段规格中的 `state` 会被忽略，见下）。
 - 第一个 transform 必须是带 `unnest` 的 `mbel-record`（行引擎 prelude 语义权威；直接的 `payload.<path>` unnest 与常见 `item[i]`/`item.<field>`/`float`/`int`/`replace` 标量投影走列式快路径，其他形状自动回退行引擎）。
-- 后续 `mbel-record` 仅标量表达式：`payload.<数值字段>`、数值字面量、`+ - * /`、比较、`?:`、一元 `-`、`abs/sqrt/max/min`；字符串字段仅直接透传或字符串字面量；`filter` 必须是布尔比较/三元；project 不支持布尔/数组/对象；不支持 `let`、数组切片和高阶谓词。
-- 内置算子仅 `std.analytic@1.0.0` 的 `lag`（`ignore_null=false`）/`acc_sum`、`std.timeseries@1.0.0` 的 alpha `ewma`、`std.aggregate@1.0.0` 的 `count` 窗口标量滚动聚合（`span` + `count/sum/avg/min/max/last_value/mad/mse/slope/argmax/argmin/lag/var/stddev/stddevs/percentile`；不支持 `collect`、`late:drop` 或非 count 窗口）。其余算子/transform 按名拒绝。
-- 输入行序即事件顺序；不校验 timeseries 时间字段/乱序（需要流式迟到、状态续算或 watermark 语义时用 `pipeline run`）。数值列是 IEEE-754 double（整数需在 ±2^53 内保持精确）；不读/不写状态主题，跨运行无状态。
-- 输出是 JSONL，字段顺序与数值文本与同 spec 的 `pipeline run` 逐字节一致；整条链成功后才打开文件汇（计算错误不会新建输出文件；空输出不打开汇，与行引擎 file sink 一致）。
+- 后续 `mbel-record` 支持标量表达式与数组/高阶表达式两套（同一节点内可混用）：标量为 `payload.<数值字段>`、数值/字符串字面量、`+ - * /`、比较、`?:`、一元 `-`、`abs/sqrt/max/min`；数组表达式为 `let` 绑定/序列、数组切片 `arr[a:b]`、下标 `arr[i]`、`mean/sum/max/min/abs/sqrt`、`map/filter/count/find/findIndex/findLast/findLastIndex/all/any/none/one`、谓词 `#`/`#index`（如 `map(c, abs(# - m))`、`count(rets, # > 0)`、`let h = payload.highs; findIndex(h, # == max(h))`）、三元与 `nil`。字符串字段仅直接透传或字符串字面量；`filter` 必须是布尔比较/三元；project 不支持布尔/对象结果。数组表达式不支持 `arr[.expr]`、`#acc`、reduce/sortBy/groupBy、`median` 等（流式 auto 回退行式；离线 batch 按名拒绝）；混合数组与标量同列不支持。
+- 内置算子仅 `std.analytic@1.0.0` 的 `lag`（`ignore_null=false`）/`acc_sum`、`std.timeseries@1.0.0` 的 alpha `ewma`、`std.aggregate@1.0.0` 的 `count` 窗口聚合：支持 `collect`（输出数值数组）与全部标量滚动 op（`span` + `count/sum/avg/min/max/last_value/mad/mse/slope/argmax/argmin/lag/var/stddev/stddevs/percentile`），以及 stats-free 的 `collect/last_value/count` 直接输出；不支持 `late:drop`、非 count 窗口，以及 stats-free/滚动路径之外的 count 统计分支。其余算子/transform 按名拒绝。
+- 输入行序即事件顺序；不校验 timeseries 时间字段/乱序（需要流式迟到、状态续算或 watermark 语义时用 `pipeline run`）。数值列是 IEEE-754 double（整数需在 ±2^53 内保持精确；超出范围的 mbel 整数型语义未承诺，必要时用行式引擎）；不读/不写状态主题，跨运行无状态。
+- 输出是 JSONL，字段顺序与数值文本与同 spec 的 `pipeline run` 逐字节一致（`collect` 数组按 `[a,b,...]` 输出）；整条链成功后才打开文件汇（计算错误不会新建输出文件；空输出不打开汇，与行引擎 file sink 一致）。
 - `--trace` 把 prelude 与逐 transform 阶段耗时写到 **stderr**；成功摘要固定为一行 stderr；stdout 不承载数据。`--no-fsync` 只显式跳过写盘后的 F_FULLFSYNC/fsync 屏障（默认 durable），不改变数据字节。
+
+**阶段合并（`pipeline batch --stages`，决策 295）**
+
+`pipeline batch --stages s1.json,s2.json,...` 是旧多进程阶段拓扑的显式单进程合并：按顺序读入各阶段 spec，要求每个阶段都是合法的离线批阶段、且 `stages[i].source` 等于 `stages[i-1].sink`；把所有 transforms 拼接成一条链，从第一个阶段的源读一次、只写最后一个阶段的 sink。各阶段为流式写的 `state.topic` 在单趟离线运行中没有持久意义，因此被忽略（不读不写状态主题、不跨运行续算；各状态算子按节点索引独立计算并在本趟内保持顺序）。`--stages` 与 `--spec`/`-f` 互斥；路径不匹配、`--stages` 空路径、阶段包含离线不支持的参数/transform 均按名拒绝且不产出输出。旧六段独立命令保持兼容；不传 `--stages` 时不会自动合并。需要流式状态续算时，请把它们写成一条 streaming spec 走 `pipeline run`，或分别运行（此时六进程固定开销仍在）。
+
+**实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB，输出与 0.1.5 参考逐字节一致）**：旧 collect 六段链合并后 `--stages` 默认 fsync 中位 **33.28ms**、`--no-fsync` **28.93ms**（内部 28–32 / 24ms；prelude 1–5、transforms 18–20、write 7/4ms）；未合并六段 auto 中位 **189.2ms**（0.1.7 为 239.6–271.2ms）。P0 合并 collect 流水线默认 `pipeline run` **48.22ms**、factors 阶段单独 **48.79ms**；旧 `pipeline batch --spec` 非 collect P1 链仍为 16.5ms/12.3ms（见上）。门禁 `scripts/e2e-p187-columnar-batch.sh`（6 腿：行式字节对拍、batch=50、`--no-fsync`/`--trace`、空输入、prelude 回退、拒绝项）、`scripts/e2e-p190-collect-array.sh`（6 腿：collect/数组表达式与已知值、直接数组输出、批大小、续算、`--stages` 合并、回退/拒绝）与 `scripts/e2e-p186-aggregate-rolling.sh`。
 
 **实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB）**：冷启动中位 **16.5ms（默认 fsync）/ 12.3ms（`--no-fsync`）**；内部中位 12ms / 8ms（prelude 1ms、其余 16 个 transform 3ms、序列化+写 7ms/4ms）。相比 0.1.6 P1 行式合并流水线 96.9ms 约 **5.9–7.9×**，输出与 0.1.5 参考逐字节一致。门禁 `scripts/e2e-p187-columnar-batch.sh`（6 腿：行式字节对拍、batch=50、`--no-fsync`/`--trace`、空输入、prelude 回退、拒绝项）与 `scripts/e2e-p186-aggregate-rolling.sh`。
 
@@ -106,13 +112,13 @@ moonflux.exe consume --topic events --remote 127.0.0.1:19420
 
 **受支持子集（auto 自动启用，其余回退）**
 
-- 首个 transform 必须是 `mbel-record`（作为 prelude：直接 `payload.<path>` unnest + 标量投影走列式快路径，其他形状自动用行引擎 prelude）；后续 `mbel-record` 仅 batch 的数值栈标量表达式（filter 必须布尔比较/三元；project 支持数值/字符串直接透传与数值表达式；不支持 `let`、数组/高阶、布尔/容器 project、函数集、`on_error=dead_letter`）。
-- 内置算子仅 `std.analytic@1.0.0` 的 lag（`ignore_null=false`）/acc_sum、`std.timeseries@1.0.0` 的 alpha EWMA（仅 `time_format="epoch_ms"`）、`std.aggregate@1.0.0` 的 count 窗口滚动标量分支（`span` 或 mad/mse/slope/argmax/argmin/lag 等滚动算子；非滚动 count 统计分支暂回退行式）。
+- 首个 transform 必须是 `mbel-record`（作为 prelude：直接 `payload.<path>` unnest + 标量投影走列式快路径，其他形状自动用行引擎 prelude）；后续 `mbel-record` 支持 batch 的数值栈标量表达式与数组/高阶表达式（`let`、切片/下标、`mean/sum/max/min/abs/sqrt`、`map/filter/count/find/findIndex/all/any/none/one`、`#` 谓词、比较/三元/`nil`；filter 仍须布尔比较/三元；字符串仅直接透传/字面量；不支持函数集、`on_error=dead_letter`、布尔/容器 project、`median` 等未覆盖函数——遇到不支持形状时 auto 回退行式）。
+- 内置算子仅 `std.analytic@1.0.0` 的 lag（`ignore_null=false`）/acc_sum、`std.timeseries@1.0.0` 的 alpha EWMA（仅 `time_format="epoch_ms"`）、`std.aggregate@1.0.0` 的 count 窗口聚合：支持 `collect` 数组 + 标量滚动分支（`span` 或 mad/mse/slope/argmax/argmin/lag），以及 stats-free 的 `collect/last_value/count` 直接输出；非滚动统计 count 分支暂回退行式。
 - 链中至少含一个受支持状态算子，并声明 `state.topic`；状态从状态主题按行式命名空间恢复，更新按行式 call-piece 顺序（`MOONFLUX_OP_BATCH_RECORDS`）与首见 key 顺序产生，在整链成功后、sink flush 成功后随既有 sink-first 路径提交。
-- 以下一律回退行式（`--engine columnar` 则按名拒绝）：wasm/join/as-of/callout/regex/scalar、`collect`、非 count/滑动/时间窗聚合、`late:drop`、iso8601 timeseries、watermark/idle/EOF 配置、状态解析失败、乱序事件时间、非数值字段等。`auto` 下运行期拒绝会把同一批原样交给行式，因此错误文本、DLQ、状态与输出语义保持不变（例如 timeseries 乱序仍按行式报错且不提交状态/输出）。
+- 以下一律回退行式（`--engine columnar` 则按名拒绝）：wasm/join/as-of/callout/regex/scalar、非 count/滑动/时间窗聚合、`late:drop`、iso8601 timeseries、watermark/idle/EOF 配置、不支持的数组表达式（如 `median`、`arr[.expr]`、`#acc`、reduce/sortBy/groupBy）、非滚动统计 count 分支、状态解析失败、乱序事件时间、非数值字段等。`auto` 下运行期拒绝会把同一批原样交给行式，因此错误文本、DLQ、状态与输出语义保持不变（例如 timeseries 乱序仍按行式报错且不提交状态/输出）。
 - 列式路径不改变至少一次、sink-first、batch 事务边界、outbox、cursors、watermark 与 telemetry 结构（`node_ms` 仍每节点一项）；不静默关闭 fsync。性能数字只报告、不作门禁（P17）。
 
-**实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB）**：P1 17-transform 默认 `pipeline run` 中位 **31.5ms**（0.1.7 行式 103.4ms；apply 11ms vs 84ms），输出与 0.1.5 参考逐字节一致，state topic 的 key/value 在 `MOONFLUX_OP_BATCH_RECORDS=2/17/50` 下与行式逐字节一致。门禁 `scripts/e2e-p188-columnar-streaming.sh`（7 腿：auto/row/columnar 输出+状态对拍、批大小、拆段续算、空输入、三类回退形状、乱序拒绝、telemetry 结构）。六段旧 collect 链路的 collect/数组列式与阶段合并（P4-3）仍在推进，详见 [`columnar-streaming-plan.md`](columnar-streaming-plan.md)。
+**实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB）**：P1 17-transform 默认 `pipeline run` 中位 **32.55ms**（0.1.7 行式 103.4ms；apply 10ms vs 84ms），P0 合并 collect 流水线 **48.22ms**（0.1.7 145ms；apply 26ms），factors 阶段单独 **48.79ms**（0.1.7 127.1ms）；输出与 0.1.5 参考逐字节一致，state topic 的 key/value 在 `MOONFLUX_OP_BATCH_RECORDS=2/17/50` 下与行式逐字节一致（P1 与 P4-3 合成 collect 链均对拍）。门禁 `scripts/e2e-p188-columnar-streaming.sh`（7 腿：auto/row/columnar 输出+状态对拍、批大小、拆段续算、空输入、三类回退形状、乱序拒绝、telemetry 结构）与 `scripts/e2e-p190-collect-array.sh`（collect/数组表达式、直接数组输出、批大小、续算、`--stages` 合并、回退/拒绝）。六段旧 collect 链路的阶段合并入口与最终数字见上节与 [`columnar-streaming-plan.md`](columnar-streaming-plan.md) §9.3。
 
 **当前投递/拓扑语义（决策 260）**：`pipeline plan` 会在进程列表前打印一行 `semantics: ...`，把当前提供的能力写成契约：至少一次、无 exactly-once/事务、无 leader epoch、线性链 + sink fanout（不是通用 DAG）。`delivery.outbox` 可以让崩溃后只续传未完成 sink（需接收端幂等），它不改变“至少一次/无事务”的结论；多 sink fanout 只重试失败 sink。spec 里写 `exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches` 会在 apply 期被当作未知字段拒绝。三项架构级语义的候选设计与重审门槛见 [`architecture-semantics.md`](architecture-semantics.md)（决策 260）；p172 是契约守门，不是这些能力的功能门禁。
 
