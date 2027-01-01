@@ -7,6 +7,7 @@ fn cfg(timeout_ms : Int64, late : String) -> TimeoutConfig {
     time_field: "ts",
     time_format: "epoch_ms",
     timeout_ms,
+    key_ttl_ms: 0L,
     late,
   }
 }
@@ -135,4 +136,50 @@ test "finish flushes pending silence once" {
   assert_true(text_of(o2[0]).contains("\"deadline\":2000"))
   let (_, o3) = unwrap(timeout_process(c, s2, [fin()]))
   assert_eq(o3.length(), 0)
+}
+
+///|
+test "key_ttl_ms tombstones state after the timeout window" {
+  let c = cfg(1000L, "reject")
+  c.key_ttl_ms = 5000L
+  let (s1, _) = unwrap(timeout_process(c, [], [rec("a", 1000L)]))
+  let (s2, o2) = unwrap(timeout_process(c, s1, [wm(2000L)]))
+  assert_eq(o2.length(), 1)
+  // Before last_ts + ttl the key is still present.
+  let (s3, o3) = unwrap(timeout_process(c, s2, [wm(5999L)]))
+  assert_eq(o3.length(), 0)
+  assert_true(s3.length() == 1 && s3[0].value.length() > 0)
+  // At last_ts + ttl the operator emits an empty tombstone.
+  let (s4, o4) = unwrap(timeout_process(c, s3, [wm(6000L)]))
+  assert_eq(o4.length(), 0)
+  assert_eq(s4.length(), 1)
+  assert_eq(s4[0].value.length(), 0)
+  // A later record starts a new silence period that can time out again.
+  let (s5, o5) = unwrap(timeout_process(c, [], [rec("a", 7000L)]))
+  assert_eq(o5.length(), 0)
+  let (_, o6) = unwrap(timeout_process(c, s5, [wm(8000L)]))
+  assert_eq(o6.length(), 1)
+  assert_true(text_of(o6[0]).contains("\"status\":\"TIMEOUT\""))
+}
+
+///|
+test "key_ttl_ms below timeout_ms is refused" {
+  assert_true(
+    timeout_parse_config(
+      b"{\"time_field\":\"ts\",\"timeout_ms\":1000,\"key_ttl_ms\":500}",
+    )
+    is Err(_),
+  )
+  assert_true(
+    timeout_parse_config(
+      b"{\"time_field\":\"ts\",\"timeout_ms\":1000,\"key_ttl_ms\":-1}",
+    )
+    is Err(_),
+  )
+  assert_true(
+    timeout_parse_config(
+      b"{\"time_field\":\"ts\",\"timeout_ms\":1000,\"key_ttl_ms\":1000}",
+    )
+    is Ok(_),
+  )
 }

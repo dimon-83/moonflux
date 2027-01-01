@@ -20,6 +20,7 @@ pub struct TimeoutConfig {
   mut time_field : String
   mut time_format : String
   mut timeout_ms : Int64
+  mut key_ttl_ms : Int64
   mut late : String
 }
 

@@ -4,7 +4,7 @@
 //
 // Config (through the builtin transform config; unknown keys are refused):
 //   {"time_field":"ts","time_format":"epoch_ms"|"iso8601",
-//    "timeout_ms":30000,"late":"reject"|"drop"}
+//    "timeout_ms":30000,"key_ttl_ms":0,"late":"reject"|"drop"}
 //
 // Every record must carry a key (the group, normally a device id) and a JSON
 // object value with the configured event-time field. The operator tracks the
@@ -37,6 +37,10 @@ pub struct TimeoutConfig {
   mut time_field : String
   mut time_format : String
   mut timeout_ms : Int64
+  /// Optional event-time key TTL: when the watermark reaches
+  /// `last_ts + key_ttl_ms` the group's state is removed with a tombstone
+  /// (and a later record starts a fresh silence period). 0 disables it.
+  mut key_ttl_ms : Int64
   mut late : String
 }
 
@@ -46,6 +50,7 @@ pub fn timeout_default_config() -> TimeoutConfig {
     time_field: "",
     time_format: "epoch_ms",
     timeout_ms: 0L,
+    key_ttl_ms: 0L,
     late: "reject",
   }
 }
@@ -80,6 +85,17 @@ fn parse_config(config : Bytes) -> Result[TimeoutConfig, String] {
           }
           _ => return Err("timeout_ms must be a number")
         }
+      "key_ttl_ms" =>
+        match raw.get(key) {
+          Some(Number(n, ..)) => {
+            let i = n.to_int64()
+            if i.to_double() != n {
+              return Err("key_ttl_ms must be an integer")
+            }
+            out.key_ttl_ms = i
+          }
+          _ => return Err("key_ttl_ms must be a number")
+        }
       "late" =>
         match raw.get(key) {
           Some(String(text)) => out.late = text
@@ -96,6 +112,14 @@ fn parse_config(config : Bytes) -> Result[TimeoutConfig, String] {
   }
   if out.timeout_ms <= 0L || out.timeout_ms > MAX_SAFE_MS {
     return Err("timeout_ms must be a positive integer below 2^53")
+  }
+  if out.key_ttl_ms < 0L || out.key_ttl_ms > MAX_SAFE_MS {
+    return Err(
+      "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+    )
+  }
+  if out.key_ttl_ms > 0L && out.key_ttl_ms < out.timeout_ms {
+    return Err("key_ttl_ms must be >= timeout_ms when enabled")
   }
   if out.late != "reject" && out.late != "drop" {
     return Err("late must be reject or drop")
@@ -185,6 +209,15 @@ fn parse_state(
     Ok(_) => return Err("state was written with a different timeout_ms")
     Err(e) => return Err(e)
   }
+  match obj.get("key_ttl_ms") {
+    None => ()
+    Some(_) =>
+      match int_field(obj, "key_ttl_ms") {
+        Ok(v) if v == cfg.key_ttl_ms => ()
+        Ok(_) => return Err("state was written with a different key_ttl_ms")
+        Err(e) => return Err(e)
+      }
+  }
   let s = fresh_state()
   s.wm = match int_field(obj, "wm") {
     Ok(v) => v
@@ -220,6 +253,7 @@ fn state_text(cfg : TimeoutConfig, s : TimeoutState) -> String {
   obj["time_field"] = Json::string(cfg.time_field)
   obj["time_format"] = Json::string(cfg.time_format)
   obj["timeout_ms"] = Json::number(cfg.timeout_ms.to_double())
+  obj["key_ttl_ms"] = Json::number(cfg.key_ttl_ms.to_double())
   obj["wm"] = Json::number(s.wm.to_double())
   obj["last_ts"] = Json::number(s.last_ts.to_double())
   obj["fired"] = Json::boolean(s.fired)
@@ -411,18 +445,23 @@ pub fn timeout_process(
           }
         }
         let w = watermark_ts(s, wm)
-        if s.fired {
-          continue
+        if !s.fired {
+          let deadline = s.last_ts + cfg.timeout_ms
+          if finish {
+            s.fired = true
+            s.timeouts = s.timeouts + 1L
+            out.push(timeout_record(key, s.last_ts, deadline, w, "finish"))
+          } else if deadline <= w {
+            s.fired = true
+            s.timeouts = s.timeouts + 1L
+            out.push(timeout_record(key, s.last_ts, deadline, w, "watermark"))
+          }
         }
-        let deadline = s.last_ts + cfg.timeout_ms
-        if finish {
-          s.fired = true
-          s.timeouts = s.timeouts + 1L
-          out.push(timeout_record(key, s.last_ts, deadline, w, "finish"))
-        } else if deadline <= w {
-          s.fired = true
-          s.timeouts = s.timeouts + 1L
-          out.push(timeout_record(key, s.last_ts, deadline, w, "watermark"))
+        // Event-time key TTL: once the watermark is past the group's last
+        // activity + ttl, the state is removed with a tombstone. A later
+        // record starts a fresh group (and can time out again).
+        if cfg.key_ttl_ms > 0L && !finish && s.last_ts + cfg.key_ttl_ms <= w {
+          let _ = states.remove(key)
         }
       }
       continue
@@ -485,11 +524,20 @@ pub fn timeout_process(
   }
   let updates : Array[@operator.StateEntry] = []
   for key in touched {
-    let s = states[key]
-    updates.push(@operator.StateEntry::{
-      key: @utf8.encode(key),
-      value: @utf8.encode(state_text(cfg, s)),
-    })
+    match states.get(key) {
+      Some(s) =>
+        updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: @utf8.encode(state_text(cfg, s)),
+        })
+      None =>
+        // an explicit tombstone: the host removes the key from its view and
+        // the state topic records the deletion for replay.
+        updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: b"",
+        })
+    }
   }
   Ok((updates, out))
 }

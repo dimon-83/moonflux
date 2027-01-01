@@ -729,7 +729,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   } else {
     unknown_keys(
       rule,
-      ["kind", "input", "timeout", "late", "emits"],
+      ["kind", "input", "timeout", "key_ttl", "late", "emits"],
       "rules.\{rule_name}",
     )
   }
@@ -868,6 +868,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let mut firing_status = ""
   let mut resolved_status = ""
   let mut absent_timeout_ms = 0L
+  let mut absent_key_ttl_ms = 0L
   let mut absent_late = ""
   if kind == "aggregate" {
     let wpath = "rules.\{rule_name}.window"
@@ -1078,6 +1079,17 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
           fail_flow("rules.\{rule_name}.timeout", "missing-field", "required")
       },
     )
+    absent_key_ttl_ms = match rule.get("key_ttl") {
+      None => 0L
+      Some(v) => parse_timeout_ms(v)
+    }
+    if absent_key_ttl_ms > 0L && absent_key_ttl_ms < absent_timeout_ms {
+      fail_flow(
+        "rules.\{rule_name}.key_ttl",
+        "bad-value",
+        "key_ttl must be at least timeout when set",
+      )
+    }
     absent_late = match rule.get("late") {
       None => "reject"
       Some(String(text)) =>
@@ -1552,6 +1564,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     cfg["time_field"] = Json::string(event_time)
     cfg["time_format"] = Json::string(time_format)
     cfg["timeout_ms"] = Json::number(absent_timeout_ms.to_double())
+    cfg["key_ttl_ms"] = Json::number(absent_key_ttl_ms.to_double())
     cfg["late"] = Json::string(absent_late)
     [
       key_transform,

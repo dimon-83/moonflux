@@ -663,6 +663,7 @@ fn absent_fixture() -> String {
     #|      "kind": "absent",
     #|      "input": "devices",
     #|      "timeout": "30s",
+    #|      "key_ttl": "2m",
     #|      "late": "drop",
     #|      "emits": {"schema": "TimeoutEvent"}
     #|    }
@@ -693,6 +694,7 @@ test "absent rule compiles to keyfield plus native timeout builtin" {
         _ => abort("timeout config must be an object")
       }
       assert_true(cfg.get("timeout_ms") is Some(Number(30000.0, ..)))
+      assert_true(cfg.get("key_ttl_ms") is Some(Number(120000.0, ..)))
       assert_true(cfg.get("late") is Some(String("drop")))
       assert_true(cfg.get("time_field") is Some(String("ts")))
       assert_true(flow.watermark is Some(_))
@@ -718,6 +720,14 @@ test "absent rule rejects bad timeout and unknown field" {
     old="\"timeout\": \"30s\",",
     new="\"timeout\": \"30s\", \"window\": {},",
   )
+  let bad_ttl = absent_fixture().replace(
+    old="\"key_ttl\": \"2m\",",
+    new="\"key_ttl\": \"10s\",",
+  )
+  match @flow.compile_flow(bad_ttl) {
+    Ok(_) => abort("key_ttl below timeout must be rejected")
+    Err(_) => ()
+  }
   match @flow.compile_flow(bad_field) {
     Ok(_) => abort("unknown absent rule field must be rejected")
     Err(_) => ()
