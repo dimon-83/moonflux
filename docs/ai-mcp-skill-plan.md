@@ -133,7 +133,7 @@ scripts/e2e-p191/192/193-*.sh    三组门禁
 - **单测**：`core/mcp` wbtest（JSON-RPC/协议/Schema/模板/plan_id/结果封装）native + wasm-gc；`core/codec_test/sha256_test.mbt` NIST 向量与填充边界；`apps/moonflux/skill_catalog_wbtest.mbt` 清单/示例/真实 parser/占位符一致性；既有套件全量回归。
 - **生成物**：`gen_skill_catalog.py --check`、`gen_agent_docs.py --check` 进 `gates.sh` fast 的生成物步骤；`moon info` 生成 `core/mcp/pkg.generated.mbti` 与 `core/codec` 新增 `sha256`。
 - **外部锚点**：官方 Python SDK 2.4.1 的行为（`server/discover`、头镜像、`resultType`、legacy 回退）在实现期逐模块核对；独立 `mcp_probe.py --selftest` 15 项作为快速锚点。未把第三方 SDK 加入 CI 依赖。
-- **边界**：`gates.sh full` 含 p191–p193；fast 含生成物、fmt/info、四目标构建、native+wasm-gc 测试、js editor-kernel 测试。性能与负载只报告，不作门禁（决策 33/41）。
+- **边界**：`gates.sh full` 含 p191–p193（2027-01-01 实测 **212 passed, 0 failed**）；fast 含生成物、fmt/info、四目标构建、native+wasm-gc 测试、js editor-kernel 测试（**19/19**）。性能与负载只报告，不作门禁（决策 33/41）。
 
 ## 10. 落地记录
 
