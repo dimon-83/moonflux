@@ -640,3 +640,55 @@ test "rolling sliding window emits per-row spans over retained rows" {
   assert_true(row3.contains("\"a2\":4"))
   assert_true(row3.contains("\"prev\":null"))
 }
+
+///|
+fn ttl_agg_cfg() -> AggConfig {
+  match
+    parse_text(
+      "{\"window\":\"tumbling\",\"time_field\":\"ts\",\"time_format\":\"epoch_ms\",\"window_ms\":1000,\"aggregates\":[{\"op\":\"count\",\"as\":\"cnt\"}],\"key_ttl_ms\":1000}",
+    ) {
+    Ok(c) => c
+    Err(e) => abort("aggregate TTL config rejected: \{e}")
+  }
+}
+
+///|
+fn ttunwrap(
+  r : Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String],
+) -> (Array[@operator.StateEntry], Array[@protocol.Record]) {
+  match r {
+    Ok(v) => v
+    Err(e) => abort("unexpected: \{e}")
+  }
+}
+
+///|
+test "aggregate TTL tombstones a group at last_ts + key_ttl_ms" {
+  let c = ttl_agg_cfg()
+  let rec = @protocol.Record::{
+    timestamp: 0L,
+    key: @utf8.encode("g"),
+    value: @utf8.encode("{\"ts\":1000,\"v\":1}"),
+    headers: [],
+  }
+  let wm = @protocol.Record::{
+    timestamp: 0L,
+    key: @utf8.encode(@operator.WATERMARK_KEY),
+    value: @utf8.encode("{\"watermark\":2000}"),
+    headers: [],
+  }
+  let (s1, _o1) = ttunwrap(aggregate_process(c, [], [rec]))
+  let (s2, o2) = ttunwrap(aggregate_process(c, s1, [wm]))
+  assert_eq(o2.length(), 1) // window 0..1000 closes at wm 2000
+  assert_true(s2.length() == 1 && s2[0].value.length() == 0)
+}
+
+///|
+test "aggregate count windows reject key_ttl_ms" {
+  assert_true(
+    parse_text(
+      "{\"window\":\"count\",\"count_size\":2,\"aggregates\":[{\"op\":\"count\",\"as\":\"cnt\"}],\"key_ttl_ms\":1000}",
+    )
+    is Err(_),
+  )
+}

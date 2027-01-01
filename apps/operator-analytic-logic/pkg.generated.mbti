@@ -23,6 +23,9 @@ pub fn analytic_snapshot_text(AnalyticConfig, AnalyticStateSnapshot) -> Result[S
 // Types and methods
 pub struct AnalyticConfig {
   mut columns : Array[ColumnSpec]
+  mut key_ttl_ms : Int64
+  mut time_field : String
+  mut time_format : String
 }
 
 pub(all) struct AnalyticSlotSnapshot {

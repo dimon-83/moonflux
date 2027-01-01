@@ -4,6 +4,14 @@
 // file is only the wasm envelope around them.
 
 ///|
+priv struct ConfigCell {
+  mut cfg : @logic.CounterConfig?
+}
+
+///|
+let config_cell : ConfigCell = ConfigCell::{ cfg: None, }
+
+///|
 pub fn mf_op_abi_version() -> Int32 {
   @sdk.abi_version()
 }
@@ -15,12 +23,11 @@ pub fn mf_op_alloc_input(len : Int32) -> Bytes {
 
 ///|
 pub fn mf_op_init(config : Bytes) -> Int32 {
-  let cfg = match @sdk.parse_config(config) {
-    Ok(cfg) => cfg
-    Err(_) => return -1
-  }
-  match @logic.require_empty_config(cfg, "counter") {
-    Ok(_) => 0
+  match @logic.counter_config_from_bytes(config) {
+    Ok(cfg) => {
+      config_cell.cfg = Some(cfg)
+      0
+    }
     Err(_) => -1
   }
 }
@@ -66,10 +73,20 @@ pub fn mf_op_state_abi_version() -> Int32 {
 pub fn mf_op_state_apply(input : Bytes) -> Bytes {
   let counter = @sdk.GuestStatefulOperator::{
     name: "counter",
-    process: fn(state_in, records) { @logic.counter_process(state_in, records) },
+    process: fn(state_in, records) {
+      match config_cell.cfg {
+        Some(cfg) => @logic.counter_process_with_config(cfg, state_in, records)
+        None => Err("mf_op_init was not called before mf_op_state_apply")
+      }
+    },
   }
   let _ = @sdk.run_stateful(counter, input)
   @sdk.buffered_output()
+}
+
+///|
+pub fn mf_op_watermark_abi_version() -> Int32 {
+  @sdk.watermark_abi_version()
 }
 
 ///|

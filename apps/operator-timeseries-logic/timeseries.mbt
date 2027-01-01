@@ -22,11 +22,20 @@ pub struct TsConfig {
   mut time_field : String
   mut time_format : String
   mut columns : Array[ColSpec]
+  /// Event-time key TTL (0 disabled): a host watermark past last_ts + ttl
+  /// removes the group state with a tombstone. Not part of the state
+  /// signature (policy, like late/max_active in other operators).
+  mut key_ttl_ms : Int64
 }
 
 ///|
 fn default_config() -> TsConfig {
-  TsConfig::{ time_field: "", time_format: "iso8601", columns: [], }
+  TsConfig::{
+    time_field: "",
+    time_format: "iso8601",
+    columns: [],
+    key_ttl_ms: 0L,
+  }
 }
 
 ///|
@@ -189,6 +198,25 @@ fn parse_config(config : Bytes) -> Result[TsConfig, String] {
         match raw.get(key) {
           Some(String(text)) => out.time_format = text
           _ => return Err("time_format must be a string")
+        }
+      "key_ttl_ms" =>
+        match raw.get(key) {
+          Some(Number(n, ..)) => {
+            let i = n.to_int64()
+            if !n.is_finite() ||
+              i.to_double() != n ||
+              i < 0L ||
+              i > 9007199254740991L {
+              return Err(
+                "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+              )
+            }
+            out.key_ttl_ms = i
+          }
+          _ =>
+            return Err(
+              "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+            )
         }
       "columns" =>
         match raw.get(key) {
@@ -601,6 +629,30 @@ pub fn timeseries_parse_config(config : Bytes) -> Result[TsConfig, String] {
 }
 
 ///|
+fn ts_parse_control(value : Bytes) -> Result[(Bool, Int64), String] {
+  let text = @utf8.decode_lossy(value[0:value.length()])
+  let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
+    Ok(json) => json
+    Err(e) => return Err("watermark record is not JSON: \{e}")
+  }
+  let obj = match parsed {
+    Object(obj) => obj
+    _ => return Err("watermark record must be a JSON object")
+  }
+  match obj.get("finish") {
+    Some(True) => Ok((true, 0L))
+    _ =>
+      match obj.get("watermark") {
+        Some(Number(n, ..)) => Ok((false, n.to_int64()))
+        _ =>
+          Err(
+            "watermark record needs \"watermark\" (number) or \"finish\":true",
+          )
+      }
+  }
+}
+
+///|
 /// One stateful batch for std.timeseries. `cfg` was parsed/validated
 /// once at construction; the body is the same code the wasm guest runs.
 pub fn timeseries_process(
@@ -612,6 +664,7 @@ pub fn timeseries_process(
     return Err("timeseries is not configured (columns is required)")
   }
   let states : Map[String, KeyState] = {}
+  let all_keys : Array[String] = []
   for entry in state_in {
     let key = match
       (Ok(@utf8.decode(entry.key[0:entry.key.length()])) catch { e => Err(e) }) {
@@ -626,7 +679,10 @@ pub fn timeseries_process(
       Err(_) => return Err("state value for \{key} is not UTF-8 text")
     }
     match parse_state(cfg, value) {
-      Ok(ks) => states[key] = ks
+      Ok(ks) => {
+        states[key] = ks
+        all_keys.push(key)
+      }
       Err(e) => return Err("state for \{key}: \{e}")
     }
   }
@@ -643,6 +699,31 @@ pub fn timeseries_process(
       (Ok(@utf8.decode(r.key[0:r.key.length()])) catch { e => Err(e) }) {
       Ok(text) => text
       Err(_) => return Err("record key is not UTF-8 text")
+    }
+    if key == @operator.WATERMARK_KEY {
+      let (finish, wm) = match ts_parse_control(r.value) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      if !finish && cfg.key_ttl_ms > 0L {
+        for k in all_keys {
+          let ks = states[k]
+          if ks.has_last && ks.last_ts + cfg.key_ttl_ms <= wm {
+            let _ = states.remove(k)
+          }
+          // Mark every group touched: the host view still holds the keys, but
+          // the returned state set must carry both survivors and tombstones
+          // so a caller replaying the returned entries sees the same view.
+          match touched_set.get(k) {
+            Some(_) => ()
+            None => {
+              touched_set[k] = true
+              touched.push(k)
+            }
+          }
+        }
+      }
+      continue
     }
     let text = @utf8.decode_lossy(r.value[0:r.value.length()])
     let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
@@ -662,6 +743,7 @@ pub fn timeseries_process(
       None => {
         let fresh = new_key_state(cfg.columns.length())
         states[key] = fresh
+        all_keys.push(key)
         fresh
       }
     }
@@ -705,11 +787,18 @@ pub fn timeseries_process(
   }
   let final_updates : Array[@operator.StateEntry] = []
   for key in touched {
-    let ks = states[key]
-    final_updates.push(@operator.StateEntry::{
-      key: @utf8.encode(key),
-      value: @utf8.encode(state_text(cfg, ks)),
-    })
+    match states.get(key) {
+      Some(ks) =>
+        final_updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: @utf8.encode(state_text(cfg, ks)),
+        })
+      None =>
+        final_updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: b"",
+        })
+    }
   }
   Ok((final_updates, out))
 }

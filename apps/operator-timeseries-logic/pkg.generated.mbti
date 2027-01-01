@@ -45,6 +45,7 @@ pub struct TsConfig {
   mut time_field : String
   mut time_format : String
   mut columns : Array[ColSpec]
+  mut key_ttl_ms : Int64
 }
 
 // Type aliases

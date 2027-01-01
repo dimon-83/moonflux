@@ -154,7 +154,7 @@ set +e
 rc=$?
 set -e
 [ "$rc" -ne 0 ] || fail "6: dedupe accepted a config key"
-grep -q "takes no config keys" "$WORK/badcfg.out" \
+grep -q "unknown config key" "$WORK/badcfg.out" \
   || { cat "$WORK/badcfg.out"; fail "6: refusal does not name the rejected config"; }
 pass "6. a stateful builtin refuses config keys it does not implement"
 

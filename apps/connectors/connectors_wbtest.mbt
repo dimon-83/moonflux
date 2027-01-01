@@ -568,6 +568,7 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         port: 9092,
         topic: "events",
         partition: 0,
+        partitions: [],
         from: Earliest,
         gzip: false,
         tls: false,
@@ -576,6 +577,7 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         user: None,
         password: None,
         acks: 1,
+        idempotent: false,
         group: Some("g"),
         session_timeout_ms: 10000,
         rebalance_timeout_ms: 10000,
@@ -589,6 +591,7 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         port: 9092,
         topic: "events",
         partition: 0,
+        partitions: [],
         from: Earliest,
         gzip: false,
         tls: false,
@@ -597,6 +600,7 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         user: None,
         password: None,
         acks: 1,
+        idempotent: false,
         group: Some("g"),
         session_timeout_ms: 10000,
         rebalance_timeout_ms: 10000,
@@ -610,6 +614,7 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         port: 9092,
         topic: "events",
         partition: 1,
+        partitions: [],
         from: Earliest,
         gzip: false,
         tls: false,
@@ -618,6 +623,7 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         user: None,
         password: None,
         acks: 1,
+        idempotent: false,
         group: Some("g"),
         session_timeout_ms: 10000,
         rebalance_timeout_ms: 10000,
@@ -905,4 +911,42 @@ test "http sink breaker opens, blocks, half-opens and resets" {
   let off = HttpSinkBreaker::new(0, 0)
   off.note(false, 0L)
   assert_true(off.open_for(0L) is None)
+}
+
+///|
+test "kafka partitions URL param is explicit, sorted, and exclusive" {
+  match parse_kafka_url("kafka://broker/events?partitions=2,0,1") {
+    Ok(target) => assert_eq(target.partitions, [0, 1, 2])
+    Err(e) => abort("partitions URL rejected: \{e}")
+  }
+  assert_true(parse_kafka_url("kafka://broker/events?partitions=") is Err(_))
+  assert_true(parse_kafka_url("kafka://broker/events?partitions=0,0") is Err(_))
+  assert_true(parse_kafka_url("kafka://broker/events?partitions=-1") is Err(_))
+  assert_true(parse_kafka_url("kafka://broker/events?partitions=x") is Err(_))
+  assert_true(
+    parse_kafka_url("kafka://broker/events?partitions=0,1&partition=0")
+    is Err(_),
+  )
+  assert_true(parse_kafka_url("kafka://broker/events?partitions=all") is Err(_))
+}
+
+///|
+test "kafka idempotent URL requires acks=all and is opt-in" {
+  match parse_kafka_url("kafka://broker/events?acks=all&idempotent=true") {
+    Ok(target) => assert_true(target.idempotent)
+    Err(e) => abort("idempotent URL rejected: \{e}")
+  }
+  match parse_kafka_url("kafka://broker/events?acks=all&idempotent=false") {
+    Ok(target) => assert_true(!target.idempotent)
+    Err(e) => abort("non-idempotent URL rejected: \{e}")
+  }
+  assert_true(
+    parse_kafka_url("kafka://broker/events?idempotent=true") is Err(_),
+  )
+  assert_true(
+    parse_kafka_url("kafka://broker/events?acks=1&idempotent=true") is Err(_),
+  )
+  assert_true(
+    parse_kafka_url("kafka://broker/events?acks=all&idempotent=yes") is Err(_),
+  )
 }

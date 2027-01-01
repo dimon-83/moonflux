@@ -8,9 +8,23 @@ import {
 }
 
 // Values
+pub fn counter_config_from_bytes(Bytes) -> Result[CounterConfig, String]
+
+pub fn counter_default_config() -> CounterConfig
+
 pub fn counter_process(Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
 
+pub fn counter_process_with_config(CounterConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
+
+pub fn dedupe_config_from_bytes(Bytes) -> Result[DedupeConfig, String]
+
+pub fn dedupe_default_config() -> DedupeConfig
+
+pub fn dedupe_parse_config(Map[String, @json.Json]) -> Result[DedupeConfig, String]
+
 pub fn dedupe_process(Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
+
+pub fn dedupe_process_with_config(DedupeConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
 
 pub fn require_empty_config(Map[String, @json.Json], String) -> Result[Unit, String]
 
@@ -23,6 +37,22 @@ pub fn threshold_process(ThresholdConfig, Array[@operator.StateEntry], Array[@pr
 // Errors
 
 // Types and methods
+pub struct CounterConfig {
+  mut enabled : Bool
+  mut time_field : String
+  mut time_format : String
+  mut key_ttl_ms : Int64
+  mut late : String
+}
+
+pub struct DedupeConfig {
+  mut enabled : Bool
+  mut time_field : String
+  mut time_format : String
+  mut key_ttl_ms : Int64
+  mut late : String
+}
+
 pub(all) struct FilterConfig {
   min_len : Int32?
   contains : String?
@@ -73,6 +103,7 @@ pub struct ThresholdConfig {
   mut event_resolved : String
   mut firing_status : String
   mut resolved_status : String
+  mut key_ttl_ms : Int64
 }
 
 // Type aliases

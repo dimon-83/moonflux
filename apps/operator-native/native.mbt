@@ -58,6 +58,7 @@ fn native_operator_versions() -> Array[(String, String)] {
     ("std.predicate", "1.0.0"),
     ("std.threshold-run", "1.0.0"),
     ("std.timeseries", "1.0.0"),
+    ("std.timeout", "1.0.0"),
     ("std.upper", "1.0.0"),
   ]
 }
@@ -228,7 +229,7 @@ pub fn native_operator_create(
         id,
         version,
         has_state: true,
-        has_watermark: false,
+        has_watermark: true,
         process: fn(state_in, records) {
           @analytic_logic.analytic_process(analytic_config, state_in, records)
         },
@@ -244,36 +245,42 @@ pub fn native_operator_create(
         id,
         version,
         has_state: true,
-        has_watermark: false,
+        has_watermark: true,
         process: fn(state_in, records) {
           @ts_logic.timeseries_process(ts_config, state_in, records)
         },
       })
     }
     "std.dedupe" => {
-      match @logic.require_empty_config(cfg, "dedupe") {
+      let dedupe_config = match
+        @logic.dedupe_config_from_bytes(@utf8.encode(config)) {
+        Ok(c) => c
         Err(e) => return Err(e)
-        Ok(_) => ()
       }
       Ok(NativeOperator::{
         id,
         version,
         has_state: true,
-        has_watermark: false,
-        process: @logic.dedupe_process,
+        has_watermark: true,
+        process: fn(state_in, records) {
+          @logic.dedupe_process_with_config(dedupe_config, state_in, records)
+        },
       })
     }
     "std.counter" => {
-      match @logic.require_empty_config(cfg, "counter") {
+      let counter_config = match
+        @logic.counter_config_from_bytes(@utf8.encode(config)) {
+        Ok(c) => c
         Err(e) => return Err(e)
-        Ok(_) => ()
       }
       Ok(NativeOperator::{
         id,
         version,
         has_state: true,
-        has_watermark: false,
-        process: @logic.counter_process,
+        has_watermark: true,
+        process: fn(state_in, records) {
+          @logic.counter_process_with_config(counter_config, state_in, records)
+        },
       })
     }
     "std.threshold-run" => {
@@ -296,9 +303,35 @@ pub fn native_operator_create(
         id,
         version,
         has_state: true,
-        has_watermark: false,
+        has_watermark: true,
         process: fn(state_in, records) {
           @logic.threshold_process(threshold_config, state_in, records)
+        },
+      })
+    }
+    "std.timeout" => {
+      // Empty config is accepted at construction and refused by the process
+      // ("timeout is not configured ..."), the same init contract as the
+      // other native stateful operators.
+      let bare = match @sdk.parse_config(@utf8.encode(config)) {
+        Ok(raw) => raw.length() == 0
+        Err(e) => return Err("config: \{e}")
+      }
+      let timeout_config = if bare {
+        @timeout_logic.timeout_default_config()
+      } else {
+        match @timeout_logic.timeout_parse_config(@utf8.encode(config)) {
+          Ok(cfg) => cfg
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(NativeOperator::{
+        id,
+        version,
+        has_state: true,
+        has_watermark: true,
+        process: fn(state_in, records) {
+          @timeout_logic.timeout_process(timeout_config, state_in, records)
         },
       })
     }

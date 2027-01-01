@@ -1,0 +1,29 @@
+// Generated file, DON'T EDIT IT
+package "dimon-83/moonflux/apps/operator-timeout"
+
+import {
+  "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/protocol",
+}
+
+// Values
+pub fn timeout_default_config() -> TimeoutConfig
+
+pub fn timeout_parse_config(Bytes) -> Result[TimeoutConfig, String]
+
+pub fn timeout_process(TimeoutConfig, Array[@operator.StateEntry], Array[@protocol.Record]) -> Result[(Array[@operator.StateEntry], Array[@protocol.Record]), String]
+
+// Errors
+
+// Types and methods
+pub struct TimeoutConfig {
+  mut time_field : String
+  mut time_format : String
+  mut timeout_ms : Int64
+  mut key_ttl_ms : Int64
+  mut late : String
+}
+
+// Type aliases
+
+// Traits

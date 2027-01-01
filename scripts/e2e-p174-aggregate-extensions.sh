@@ -7,7 +7,7 @@
 #      One-value and no-value windows pin the null/0 edges.
 #   2. count window with two keys: per-key retained events rebuild the new
 #      aggregates (including last_value and sorted percentile input).
-#   3. state recovery across separate pipeline runs: the v5 state persists
+#   3. state recovery across separate pipeline runs: the v6 state persists
 #      collected percentile input and last_value; the signature gains the
 #      extended section and carries the percentile p.
 #   4. compatibility: an old config keeps its old signature, a v4 state
@@ -291,20 +291,20 @@ check(rows[2], 0, 3, "b", 200.0 / 3.0, 10.0, 10, 20, 30, 30, 30)
 PY
 pass "2. count-window leg kept keyed state separate and rebuilt percentile input/last_value from retained events"
 
-# ---- 3. state recovery across runs + v5 state and extended signature ------
+# ---- 3. state recovery across runs + v6 state and extended signature ------
 "$EXE" pipeline run --data-dir "$WORK/d3" --spec "$WORK/spec-split1.json" > "$WORK/split1.out" 2> "$WORK/split1.err" ||
   { tail -10 "$WORK/split1.err" >&2; fail "3: first split run failed"; }
 [ ! -s "$WORK/split1.out" ] || fail "3: first split run emitted an unclosed window"
 "$EXE" consume --topic p174-recover-state --data-dir "$WORK/d3" --from 0 2>/dev/null > "$WORK/split1.state" ||
   fail "3: could not read the state topic after the first split run"
-python3 - "$WORK/split1.state" <<'PY' || fail "3: v5 state or extended signature is wrong"
+python3 - "$WORK/split1.state" <<'PY' || fail "3: v6 state or extended signature is wrong"
 import json, sys
 
 lines = [l for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
 assert len(lines) == 1, lines
 key, value = lines[0].rstrip("\n").split("\t")[2:4]
 obj = json.loads(value)
-assert obj["v"] == 5, obj
+assert obj["v"] == 6, obj
 expected_sig = (
     "tumbling|5000|5000|0|0|0|0|ts|epoch_ms|x|ext|count::rows|count:x:n|"
     "var:x:var|stddevs:x:sds|percentile:x:p50:50|percentile:x:p95:95|"
@@ -332,14 +332,14 @@ assert r["last"] == 7, r
 PY
 "$EXE" consume --topic p174-recover-state --data-dir "$WORK/d3" --from 0 2>/dev/null > "$WORK/split2.state" ||
   fail "3: could not read the state topic after recovery"
-python3 - "$WORK/split2.state" <<'PY' || fail "3: state after recovery is not v5"
+python3 - "$WORK/split2.state" <<'PY' || fail "3: state after recovery is not v6"
 import json, sys
 
 lines = [l for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
 obj = json.loads(lines[-1].rstrip("\n").split("\t")[3])
-assert obj["v"] == 5, obj
+assert obj["v"] == 6, obj
 PY
-pass "3. v5 state carried vals+last across runs; the recovered window matched a single run and the extended signature includes percentile p"
+pass "3. v6 state carried vals+last across runs; the recovered window matched a single run and the extended signature includes percentile p"
 
 # ---- 4a. percentile p is part of the signature ---------------------------
 if "$EXE" pipeline run --data-dir "$WORK/d3" --spec "$WORK/spec-split-p90.json" > "$WORK/stale.out" 2> "$WORK/stale.err"; then
@@ -355,7 +355,7 @@ grep -q "aggregate state was written for a different configuration" "$WORK/stale
 [ ! -s "$WORK/old1.out" ] || fail "4b: old-config first run emitted an unclosed window"
 "$EXE" consume --topic p174-old-state --data-dir "$WORK/d4" --from 0 2>/dev/null > "$WORK/old1.state" ||
   fail "4b: could not read the old-config state topic"
-python3 - "$WORK" <<'PY' || fail "4b: old config signature changed or v5 writer shape is wrong"
+python3 - "$WORK" <<'PY' || fail "4b: old config signature changed or v6 writer shape is wrong"
 import json, sys
 
 work = sys.argv[1]
@@ -364,7 +364,7 @@ assert len(lines) == 1, lines
 parts = lines[0].rstrip("\n").split("\t")
 key, value = parts[2], parts[3]
 obj = json.loads(value)
-assert obj["v"] == 5, obj
+assert obj["v"] == 6, obj
 assert obj["sig"] == "tumbling|5000|5000|0|0|0|0|ts|epoch_ms|x", obj["sig"]
 stats = obj["wins"][0]["stats"][0]
 assert stats["vals"] == [], stats

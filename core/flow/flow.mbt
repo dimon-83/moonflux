@@ -72,6 +72,13 @@ pub(all) struct CompiledFlow {
   post_transforms : Array[Json]
   /// Optional dead-letter topic for mbel-record on_error="dead_letter".
   dead_letter : String?
+  /// Optional host watermark policy (`{"idle_ms":N,"eof_flush":bool}`),
+  /// validated by PipelineSpec and passed through to every compiled task.
+  watermark : Json?
+  /// Opt-in per-sink outbox (`delivery.outbox`): batch/sink progress lives in
+  /// the state topic and retries resume only unfinished sinks. Still
+  /// at-least-once; the receiver must be idempotent.
+  outbox : Bool
   data_topic : String
   state_topic : String
   result_topic : String
@@ -381,6 +388,8 @@ fn parse_bucket(json : Json) -> Int64 raise FlowFailure {
 }
 
 ///|
+
+///|
 /// True code-unit lexicographic order for two field names. MoonBit's built-in
 /// `String::compare` compares lengths first (so "type" would sort before
 /// "alertId"), which is not what "sorted field names" means to a reader.
@@ -406,6 +415,74 @@ fn field_name_compare(a : String, b : String) -> Int32 {
     1
   } else {
     0
+  }
+}
+
+///|
+
+///|
+/// Parses a rule timeout duration: a positive millisecond number or a string
+/// with an explicit unit (`ms`, `s`, `m`, `h`). Used by the absence rule,
+/// whose semantics need arbitrary durations rather than the bucket's
+/// historical three spellings. The result is multiplied in Int64 and refused
+/// on overflow or non-positive values.
+fn parse_timeout_ms(json : Json) -> Int64 raise FlowFailure {
+  match json {
+    Number(n, ..) => {
+      let i = n.to_int64()
+      if i.to_double() == n && i > 0L && i <= 9007199254740991L {
+        i
+      } else {
+        fail_flow(
+          "rules.timeout", "bad-value", "must be a positive millisecond count",
+        )
+      }
+    }
+    String(text) => {
+      let n = text.length()
+      if n < 2 {
+        fail_flow(
+          "rules.timeout", "bad-value", "must be a positive duration such as 30s, 5m, 1h or 5000ms",
+        )
+      }
+      let (digits, mult) = if text.has_suffix("ms") {
+        (text[0:n - 2].to_owned(), 1L)
+      } else if text.has_suffix("s") {
+        (text[0:n - 1].to_owned(), 1000L)
+      } else if text.has_suffix("m") {
+        (text[0:n - 1].to_owned(), 60000L)
+      } else if text.has_suffix("h") {
+        (text[0:n - 1].to_owned(), 3600000L)
+      } else {
+        fail_flow("rules.timeout", "bad-value", "must end with ms, s, m or h")
+      }
+      if digits.length() == 0 {
+        fail_flow("rules.timeout", "bad-value", "must be a positive duration")
+      }
+      let mut value = 0L
+      for i = 0; i < digits.length(); i = i + 1 {
+        let c = digits[i]
+        if c < '0' || c > '9' {
+          fail_flow(
+            "rules.timeout", "bad-value", "duration must be digits followed by a unit",
+          )
+        }
+        let d = (c.to_int() - '0'.to_int()).to_int64()
+        // Keep well below Int64 overflow before multiplying by the unit.
+        if value > 9007199254740991L / 10L {
+          fail_flow("rules.timeout", "bad-value", "duration is too large")
+        }
+        value = value * 10L + d
+      }
+      if value <= 0L || value > 9007199254740991L / mult {
+        fail_flow("rules.timeout", "bad-value", "duration is too large or zero")
+      }
+      value * mult
+    }
+    _ =>
+      fail_flow(
+        "rules.timeout", "bad-type", "must be a number or a duration string",
+      )
   }
 }
 
@@ -454,6 +531,142 @@ fn check_result_bus_ledger(
 }
 
 ///|
+
+///|
+/// Validates one FlowSpec sequence pattern's steps. `base` is the JSON path
+/// prefix (e.g. rules.r.steps or rules.r.patterns[0].steps). The sequence
+/// operator still performs the full init validation; this catches structural
+/// and obvious predicate errors at plan time.
+fn validate_flow_sequence_steps(
+  steps_json : Array[Json],
+  base : String,
+) -> Unit raise FlowFailure {
+  if steps_json.length() == 0 || steps_json.length() > 16 {
+    fail_flow(base, "bad-value", "steps must contain 1..16 steps")
+  }
+  let valid_ops = [
+    "eq", "ne", "lt", "le", "gt", "ge", "in", "not_in", "exists", "not_exists", "any",
+  ]
+  for i, item in steps_json {
+    let spath = "\{base}[\{i}]"
+    let sobj = match item {
+      Object(obj) => obj
+      _ => fail_flow(spath, "bad-type", "must be an object")
+    }
+    unknown_keys(sobj, ["where", "capture", "absent", "repeat"], spath)
+    let absent = match sobj.get("absent") {
+      None => false
+      Some(True) => true
+      Some(False) => false
+      Some(_) =>
+        fail_flow("\{spath}.absent", "bad-type", "absent must be a boolean")
+    }
+    match sobj.get("repeat") {
+      None => ()
+      Some(Object(robj)) => {
+        unknown_keys(robj, ["min", "max"], "\{spath}.repeat")
+        let rmin = req_positive_int(robj, "min", "\{spath}.repeat")
+        let rmax = req_positive_int(robj, "max", "\{spath}.repeat")
+        if rmin < 1L || rmax < 1L || rmin > 8L || rmax > 8L {
+          fail_flow(
+            "\{spath}.repeat",
+            "bad-value",
+            "repeat min/max must be integers 1..8",
+          )
+        }
+        if rmax < rmin {
+          fail_flow(
+            "\{spath}.repeat.max",
+            "bad-value",
+            "repeat max must be >= min",
+          )
+        }
+        if absent {
+          fail_flow(
+            "\{spath}.repeat",
+            "bad-value",
+            "repeat cannot repeat an absent step",
+          )
+        }
+      }
+      Some(_) =>
+        fail_flow(
+          "\{spath}.repeat",
+          "bad-type",
+          "repeat must be an object {min,max}",
+        )
+    }
+    if absent && i != steps_json.length() - 1 {
+      fail_flow(
+        "\{spath}.absent",
+        "bad-value",
+        "absent is only allowed on the last step",
+      )
+    }
+    let where_json = req_array(sobj, "where", spath)
+    if where_json.length() == 0 || where_json.length() > 8 {
+      fail_flow(
+        "\{spath}.where",
+        "bad-value",
+        "where must contain 1..8 predicates",
+      )
+    }
+    for j, pitem in where_json {
+      let ppath = "\{spath}.where[\{j}]"
+      let pobj = match pitem {
+        Object(obj) => obj
+        _ => fail_flow(ppath, "bad-type", "must be an object")
+      }
+      unknown_keys(pobj, ["field", "op", "value"], ppath)
+      let op = req_string(pobj, "op", ppath)
+      if !valid_ops.contains(op) {
+        fail_flow(
+          "\{ppath}.op",
+          "bad-value",
+          "op must be eq, ne, lt, le, gt, ge, in, not_in, exists, not_exists or any",
+        )
+      }
+      if op != "any" && !pobj.contains("field") {
+        fail_flow("\{ppath}.field", "missing-field", "required")
+      }
+    }
+    match sobj.get("capture") {
+      None => ()
+      Some(Array(caps)) =>
+        if caps.length() > 8 {
+          fail_flow(
+            "\{spath}.capture",
+            "bad-value",
+            "capture accepts at most 8 fields",
+          )
+        } else {
+          for cap in caps {
+            match cap {
+              String(_) => ()
+              _ =>
+                fail_flow(
+                  "\{spath}.capture",
+                  "bad-type",
+                  "capture must be an array of strings",
+                )
+            }
+          }
+        }
+      Some(_) => fail_flow("\{spath}.capture", "bad-type", "must be an array")
+    }
+  }
+  let last_absent = match steps_json[steps_json.length() - 1] {
+    Object(m) => m.get("absent") is Some(True)
+    _ => false
+  }
+  if last_absent && steps_json.length() < 2 {
+    fail_flow(
+      base, "bad-value", "an absent step needs at least one positive step before it",
+    )
+  }
+}
+
+///|
 fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let root = @json.parse(text) catch {
     e => raise FlowFailure::FlowFailure(issue("$", "invalid-json", "\{e}"))
@@ -466,7 +679,8 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     top,
     [
       "version", "id", "title", "mode", "connection", "schemas", "sources", "rules",
-      "steps", "results", "execution", "transforms", "dead_letter", "result_bus",
+      "steps", "results", "execution", "transforms", "dead_letter", "watermark",
+      "delivery", "result_bus",
     ],
     "$",
   )
@@ -544,6 +758,24 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         }
       }
     Some(_) => fail_flow("result_bus", "bad-type", "must be an object")
+  }
+  let watermark : Json? = top.get("watermark")
+  let outbox : Bool = match top.get("delivery") {
+    None => false
+    Some(Object(o)) => {
+      unknown_keys(o, ["outbox"], "delivery")
+      match o.get("outbox") {
+        None => false
+        Some(True) => true
+        Some(False) => false
+        Some(_) =>
+          fail_flow("delivery.outbox", "bad-type", "outbox must be a boolean")
+      }
+    }
+    Some(_) =>
+      fail_flow(
+        "delivery", "bad-type", "must be an object {\"outbox\": <bool>}",
+      )
   }
   // ---- sources (the rule's input is the primary/left source; every other
   // source is a join right input named by spec.transforms' join.right) ----
@@ -758,28 +990,65 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     _ => fail_flow("rules.\{rule_name}", "bad-type", "must be an object")
   }
   let kind = req_string(rule, "kind", "rules.\{rule_name}")
-  if kind != "consecutive" && kind != "aggregate" {
+  if kind != "consecutive" &&
+    kind != "aggregate" &&
+    kind != "absent" &&
+    kind != "sequence" {
     fail_flow(
       "rules.\{rule_name}.kind",
       "unsupported",
-      "supported rule kinds: consecutive, aggregate",
+      "supported rule kinds: consecutive, aggregate, absent, sequence",
     )
+  }
+  let when_filter : Json? = match rule.get("when") {
+    None => None
+    Some(String(text)) =>
+      if text.length() == 0 {
+        fail_flow(
+          "rules.\{rule_name}.when",
+          "bad-value",
+          "when must not be empty",
+        )
+      } else {
+        let filter : Map[String, Json] = {}
+        filter["type"] = Json::string("mbel-record")
+        filter["filter"] = Json::string(text)
+        Some(Json::object(filter))
+      }
+    Some(_) =>
+      fail_flow("rules.\{rule_name}.when", "bad-type", "must be a string")
   }
   if kind == "consecutive" {
     unknown_keys(
       rule,
       [
-        "kind", "input", "condition", "by", "bucket", "count", "gap", "late", "quality",
+        "kind", "input", "when", "condition", "by", "bucket", "count", "gap", "late",
+        "quality", "key_ttl", "emits", "notify",
+      ],
+      "rules.\{rule_name}",
+    )
+  } else if kind == "aggregate" {
+    unknown_keys(
+      rule,
+      [
+        "kind", "input", "when", "window", "aggregates", "having", "late", "key_ttl",
         "emits", "notify",
+      ],
+      "rules.\{rule_name}",
+    )
+  } else if kind == "sequence" {
+    unknown_keys(
+      rule,
+      [
+        "kind", "input", "when", "within", "key_ttl", "late", "maxActive", "maxStateBytes",
+        "steps", "patterns", "emits",
       ],
       "rules.\{rule_name}",
     )
   } else {
     unknown_keys(
       rule,
-      [
-        "kind", "input", "window", "aggregates", "having", "late", "emits", "notify",
-      ],
+      ["kind", "input", "when", "timeout", "key_ttl", "late", "emits"],
       "rules.\{rule_name}",
     )
   }
@@ -882,7 +1151,13 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     }
     Some(_) => fail_flow("transforms", "bad-type", "must be an array")
   }
-  if pre_transforms.length() > 0 || extra_sources.length() > 0 {
+  match when_filter {
+    Some(filter) => pre_transforms.push(filter)
+    None => ()
+  }
+  if pre_transforms.length() > 0 ||
+    extra_sources.length() > 0 ||
+    watermark is Some(_) {
     let pdoc : Map[String, Json] = {}
     pdoc["apiVersion"] = Json::string("moonflux.io/v1alpha1")
     pdoc["kind"] = Json::string("Pipeline")
@@ -922,6 +1197,10 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       }
       None => ()
     }
+    match watermark {
+      Some(w) => pspec["watermark"] = w
+      None => ()
+    }
     pdoc["spec"] = Json::object(pspec)
     match @spec.parse_spec(Json::object(pdoc).stringify()) {
       Ok(_) => ()
@@ -955,10 +1234,27 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let mut event_resolved = ""
   let mut firing_status = ""
   let mut resolved_status = ""
+  let mut absent_timeout_ms = 0L
+  let mut absent_key_ttl_ms = 0L
+  let mut absent_late = ""
+  let mut sequence_config : Json? = None
+  let mut consecutive_key_ttl_ms = 0L
+  let mut aggregate_key_ttl_ms = 0L
   if kind == "aggregate" {
     let wpath = "rules.\{rule_name}.window"
     let window = req_object(rule, "window", "rules.\{rule_name}")
     let wtype = req_string(window, "type", wpath)
+    aggregate_key_ttl_ms = match rule.get("key_ttl") {
+      None => 0L
+      Some(v) => parse_timeout_ms(v)
+    }
+    if aggregate_key_ttl_ms > 0L && wtype == "count" {
+      fail_flow(
+        "rules.\{rule_name}.key_ttl",
+        "bad-value",
+        "key_ttl is not supported for count windows (no event time)",
+      )
+    }
     let cfg : Map[String, Json] = {}
     cfg["window"] = Json::string(wtype)
     cfg["late"] = Json::string(
@@ -1123,6 +1419,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       agg_json.push(Json::object(am))
     }
     cfg["aggregates"] = Json::array(agg_json)
+    cfg["key_ttl_ms"] = Json::number(aggregate_key_ttl_ms.to_double())
     aggregate_config = Some(Json::object(cfg))
     match rule.get("having") {
       None => ()
@@ -1141,6 +1438,198 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         }
       Some(_) =>
         fail_flow("rules.\{rule_name}.having", "bad-type", "must be a string")
+    }
+    let emits = req_object(rule, "emits", "rules.\{rule_name}")
+    unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")
+    let schema_name = req_string(emits, "schema", "rules.\{rule_name}.emits")
+    let schema = match schemas.get(schema_name) {
+      Some(s) => s
+      None =>
+        fail_flow(
+          "rules.\{rule_name}.emits.schema",
+          "bad-value",
+          "unknown schema '\{schema_name}'",
+        )
+    }
+    result_schema_name = schema_name
+    result_schema = schema
+  } else if kind == "sequence" {
+    let within_ms = parse_timeout_ms(
+      match rule.get("within") {
+        Some(v) => v
+        None =>
+          fail_flow("rules.\{rule_name}.within", "missing-field", "required")
+      },
+    )
+    let seq_key_ttl_ms = match rule.get("key_ttl") {
+      None => 0L
+      Some(v) => parse_timeout_ms(v)
+    }
+    if seq_key_ttl_ms > 0L && seq_key_ttl_ms < within_ms {
+      fail_flow(
+        "rules.\{rule_name}.key_ttl",
+        "bad-value",
+        "key_ttl must be at least within when set",
+      )
+    }
+    let seq_late = match rule.get("late") {
+      None => "reject"
+      Some(String(text)) =>
+        if text == "reject" || text == "drop" {
+          text
+        } else {
+          fail_flow(
+            "rules.\{rule_name}.late",
+            "bad-value",
+            "late must be reject or drop",
+          )
+        }
+      Some(_) =>
+        fail_flow("rules.\{rule_name}.late", "bad-type", "must be a string")
+    }
+    let max_active = match rule.get("maxActive") {
+      None => 8
+      Some(Number(n, ..)) => {
+        let i = n.to_int()
+        if !n.is_finite() || i.to_double() != n || i < 1 || i > 64 {
+          fail_flow(
+            "rules.\{rule_name}.maxActive",
+            "bad-value",
+            "maxActive must be an integer between 1 and 64",
+          )
+        }
+        i
+      }
+      Some(_) =>
+        fail_flow(
+          "rules.\{rule_name}.maxActive",
+          "bad-type",
+          "maxActive must be a number",
+        )
+    }
+    let max_state_bytes = match rule.get("maxStateBytes") {
+      None => 16384
+      Some(Number(n, ..)) => {
+        let i = n.to_int()
+        if !n.is_finite() || i.to_double() != n || i < 16384 || i > 262144 {
+          fail_flow(
+            "rules.\{rule_name}.maxStateBytes",
+            "bad-value",
+            "maxStateBytes must be an integer between 16384 and 262144",
+          )
+        }
+        i
+      }
+      Some(_) =>
+        fail_flow(
+          "rules.\{rule_name}.maxStateBytes",
+          "bad-type",
+          "maxStateBytes must be a number",
+        )
+    }
+    let has_steps = rule.contains("steps")
+    let has_patterns = rule.contains("patterns")
+    if has_steps && has_patterns {
+      fail_flow(
+        "rules.\{rule_name}",
+        "bad-value",
+        "configure either steps or patterns, not both",
+      )
+    }
+    if !has_steps && !has_patterns {
+      fail_flow(
+        "rules.\{rule_name}",
+        "missing-field",
+        "steps or patterns is required",
+      )
+    }
+    let mut steps_json : Array[Json] = []
+    let patterns_json : Array[Json] = []
+    if has_steps {
+      steps_json = req_array(rule, "steps", "rules.\{rule_name}")
+      validate_flow_sequence_steps(steps_json, "rules.\{rule_name}.steps")
+    } else {
+      let pats = req_array(rule, "patterns", "rules.\{rule_name}")
+      if pats.length() == 0 || pats.length() > 8 {
+        fail_flow(
+          "rules.\{rule_name}.patterns",
+          "bad-value",
+          "patterns must contain 1..8 patterns",
+        )
+      }
+      for i, item in pats {
+        let ppath = "rules.\{rule_name}.patterns[\{i}]"
+        let pobj = match item {
+          Object(obj) => obj
+          _ => fail_flow(ppath, "bad-type", "must be an object")
+        }
+        unknown_keys(pobj, ["steps"], ppath)
+        let ps = req_array(pobj, "steps", ppath)
+        validate_flow_sequence_steps(ps, "\{ppath}.steps")
+        patterns_json.push(Json::object(pobj))
+      }
+    }
+    let emits = req_object(rule, "emits", "rules.\{rule_name}")
+    unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")
+    let schema_name = req_string(emits, "schema", "rules.\{rule_name}.emits")
+    let schema = match schemas.get(schema_name) {
+      Some(s) => s
+      None =>
+        fail_flow(
+          "rules.\{rule_name}.emits.schema",
+          "bad-value",
+          "unknown schema '\{schema_name}'",
+        )
+    }
+    result_schema_name = schema_name
+    result_schema = schema
+    let scfg : Map[String, Json] = {}
+    scfg["time_field"] = Json::string(event_time)
+    scfg["time_format"] = Json::string(time_format)
+    scfg["within_ms"] = Json::number(within_ms.to_double())
+    scfg["key_ttl_ms"] = Json::number(seq_key_ttl_ms.to_double())
+    scfg["late"] = Json::string(seq_late)
+    scfg["max_active"] = Json::number(max_active.to_double())
+    scfg["max_state_bytes"] = Json::number(max_state_bytes.to_double())
+    if has_steps {
+      scfg["steps"] = Json::array(steps_json)
+    } else {
+      scfg["patterns"] = Json::array(patterns_json)
+    }
+    sequence_config = Some(Json::object(scfg))
+  } else if kind == "absent" {
+    absent_timeout_ms = parse_timeout_ms(
+      match rule.get("timeout") {
+        Some(v) => v
+        None =>
+          fail_flow("rules.\{rule_name}.timeout", "missing-field", "required")
+      },
+    )
+    absent_key_ttl_ms = match rule.get("key_ttl") {
+      None => 0L
+      Some(v) => parse_timeout_ms(v)
+    }
+    if absent_key_ttl_ms > 0L && absent_key_ttl_ms < absent_timeout_ms {
+      fail_flow(
+        "rules.\{rule_name}.key_ttl",
+        "bad-value",
+        "key_ttl must be at least timeout when set",
+      )
+    }
+    absent_late = match rule.get("late") {
+      None => "reject"
+      Some(String(text)) =>
+        if text == "reject" || text == "drop" {
+          text
+        } else {
+          fail_flow(
+            "rules.\{rule_name}.late",
+            "bad-value",
+            "late must be reject or drop",
+          )
+        }
+      Some(_) =>
+        fail_flow("rules.\{rule_name}.late", "bad-type", "must be a string")
     }
     let emits = req_object(rule, "emits", "rules.\{rule_name}")
     unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")
@@ -1223,6 +1712,10 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
           fail_flow("rules.\{rule_name}.bucket", "missing-field", "required")
       },
     )
+    consecutive_key_ttl_ms = match rule.get("key_ttl") {
+      None => 0L
+      Some(v) => parse_timeout_ms(v)
+    }
     count = match rule.get("count") {
       Some(v) => req_int(v, "rules.\{rule_name}.count")
       None => fail_flow("rules.\{rule_name}.count", "missing-field", "required")
@@ -1623,7 +2116,36 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     version: "1.0.0",
     config: Json::object(key_config),
   }
-  let transforms : Array[CompiledTransform] = if kind == "aggregate" {
+  let transforms : Array[CompiledTransform] = if kind == "sequence" {
+    let cfg = match sequence_config {
+      Some(cfg) => cfg
+      None =>
+        fail_flow("rules.\{rule_name}", "bad-type", "missing sequence config")
+    }
+    [
+      key_transform,
+      CompiledTransform::{
+        operator_id: "std.sequence",
+        version: "1.0.0",
+        config: cfg,
+      },
+    ]
+  } else if kind == "absent" {
+    let cfg : Map[String, Json] = {}
+    cfg["time_field"] = Json::string(event_time)
+    cfg["time_format"] = Json::string(time_format)
+    cfg["timeout_ms"] = Json::number(absent_timeout_ms.to_double())
+    cfg["key_ttl_ms"] = Json::number(absent_key_ttl_ms.to_double())
+    cfg["late"] = Json::string(absent_late)
+    [
+      key_transform,
+      CompiledTransform::{
+        operator_id: "std.timeout",
+        version: "1.0.0",
+        config: Json::object(cfg),
+      },
+    ]
+  } else if kind == "aggregate" {
     let cfg = match aggregate_config {
       Some(cfg) => cfg
       None =>
@@ -1647,6 +2169,9 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     threshold_config["bucket_ms"] = Json::number(bucket_ms.to_double())
     threshold_config["consecutive"] = Json::number(count.to_double())
     threshold_config["late"] = Json::string(late)
+    threshold_config["key_ttl_ms"] = Json::number(
+      consecutive_key_ttl_ms.to_double(),
+    )
     threshold_config["event_firing"] = Json::string(event_firing)
     threshold_config["event_resolved"] = Json::string(event_resolved)
     threshold_config["firing_status"] = Json::string(firing_status)
@@ -1676,6 +2201,8 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     pre_transforms,
     post_transforms,
     dead_letter,
+    watermark,
+    outbox,
     data_topic,
     state_topic,
     result_topic,
@@ -1963,6 +2490,8 @@ fn compile_flow_tasks_inner(
       pre_transforms: first.pre_transforms,
       post_transforms: first.post_transforms,
       dead_letter: derived_dead_letter,
+      watermark: first.watermark,
+      outbox: first.outbox,
       data_topic,
       state_topic: derived_state,
       result_topic: outputs[0].topic,

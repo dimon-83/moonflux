@@ -1,6 +1,6 @@
 # FlowSpec v1：声明式流水线（M1）
 
-> **定位**：Mesa/数据平台插件面向作者的高层 Pipeline DSL：一份文档声明数据源、数据结构、规则、规则到算子的编译、步骤、结果、结果保存与结果事件订阅。**规约依据**：AGENTS.md §1（spec-first）、§8.1（算子沙箱）；**边界声明**：M1 已实现单源、`consecutive` 规则、单步、append-only topic 结果、webhook 订阅；M3 在此基础上允许**多个 `sources`**（规则 `input` 选主/左源，其余为 join 右源）与可选顶层 **`transforms`**（仅 `mbel-record`/`join`，按顺序在规则算子之前）。后续已实现多规则/多结果、共享多 sink、topic/group source、`aggregate` 规则（含 sliding/collect/stddev/HAVING）、join topic/group 附加源、**Result Bus**（顶层 `result_bus`：结果日志保存全部 Result Event v1，只有通过 Projection Gate 的事件投影到 MQTT，见 [`result-bus.md`](result-bus.md)）；仍未实现 `view`/Mesa bridge、多步 DAG、`flow`/`mesa-command` 订阅、batch 模式、完全无本地 `data-dir` 的 cluster-data FlowSpec；FlowSpec 尚未暴露 `watermark` 与 `delivery.outbox`。
+> **定位**：Mesa/数据平台插件面向作者的高层 Pipeline DSL：一份文档声明数据源、数据结构、规则、规则到算子的编译、步骤、结果、结果保存与结果事件订阅。**规约依据**：AGENTS.md §1（spec-first）、§8.1（算子沙箱）；**边界声明**：M1 已实现单源、`consecutive` 规则、单步、append-only topic 结果、webhook 订阅；M3 在此基础上允许**多个 `sources`**（规则 `input` 选主/左源，其余为 join 右源）与可选顶层 **`transforms`**（仅 `mbel-record`/`join`，按顺序在规则算子之前）。后续已实现多规则/多结果、共享多 sink、topic/group source、`aggregate` 规则（含 sliding/collect/stddev/HAVING）、`absent` 缺失/超时规则、`sequence` 规则（含 `absent` 终止步、`patterns` 多模式、有限 `repeat` 量词）、join topic/group 附加源、**Result Bus**（顶层 `result_bus`：结果日志保存全部 Result Event v1，只有通过 Projection Gate 的事件投影到 MQTT，见 [`result-bus.md`](result-bus.md)）；FlowSpec 已暴露顶层 `watermark`（`idle_ms`/`eof_flush`，与 PipelineSpec 同一校验与语义）与 `delivery.outbox`；仍未实现 `view`/Mesa bridge、多步 DAG、`flow`/`mesa-command` 订阅、batch 模式、完全无本地 `data-dir` 的 cluster-data FlowSpec。
 
 ## 1. 一份文档
 
@@ -14,15 +14,16 @@
 | `sources` | 数据源与触发方式 | 至少一个；规则 `input` 选主（左）源，其余为 join 右源；`connector.type` ∈ `http/file/mqtt/kafka/topic/group`；`topic` connector 需 `name`（可选 `from`），主源为 topic 时 flow 的 data topic 等于该 `name`；`group` connector 需 `name`（topic）与 `group`（消费组），主源为 group 时 data topic 同样等于 `name`，且 `flow run` 必须带 `--control <sc>`（group 协调者在控制面）；`schema`、`key`（一个字符串字段）、`eventTime`、`timeFormat`（`iso8601` 默认 / `epoch_ms`） |
 | `transforms` | 规则前预变换（M3，可选） | 仅 `mbel-record` / `join`，按文档顺序执行；经合成 PipelineSpec 用 `@spec.parse_spec` 同一规则校验；`join.right` 必须指向 `sources` 中声明的源 |
 | `dead_letter` | 死信主题（C，可选） | `{"topic":"..."}`；供预变换 `mbel-record` 的 `on_error:"dead_letter"` 使用；必须区别于 data/result/state topic；多 result 多任务 flow 的每个任务派生 `<base>-r<idx>` DLQ topic |
-| `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive` 或 `aggregate`。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"/"drop"`（默认 `reject`）、可选 `quality{field,good}`、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3。两种规则都可带可选 `notify`（`true`/`false` 或 `{"enabled":bool,"reason":"..."}`），只有 `result_bus` 开启时影响投影；事件级否决仍写进事件与账本 |
+| `rules` | 声明式规则 | 单任务（有 `steps`）时必须恰好一个；`kind` 为 `consecutive`、`aggregate`、`absent` 或 `sequence`；所有 kind 均可选 `when`（mbel 布尔表达式，规则任务前置 filter，未命中的记录不进入该规则任务；见 §2.6）。`absent`：`timeout`（正毫秒数或带 `ms/s/m/h` 的时长串，如 `30s`）、可选 `key_ttl`（事件时间键回收，须 ≥ `timeout`；到达后写 tombstone 删除该 key 状态）、`late:"reject"/"drop"`（默认 `reject`）、`emits.schema`；按源声明的 `eventTime`/`timeFormat` 与主键检测每个 key 的静默期，超时输出 `moonflux.timeout.v1` 的 `TIMEOUT`，恢复输出 `RECOVERED`（见 §2.5）。`consecutive`：`condition{field,op,value}`、`by`（等于主源 key）、`bucket`（`1h`/`60m`/`3600s`/毫秒数）、`count`、`gap:"break"`、`late:"reject"/"drop"`（默认 `reject`）、可选 `quality{field,good}`、可选 `key_ttl`（事件时间键回收，编译为 `std.threshold-run` 的 `key_ttl_ms`，缺省不回收）、`emits{firing,resolved}`；`condition/by/quality` 字段按**主源 schema** 校验（预变换投影出的新字段暂不能作这些字段）。`aggregate`：见 §2.3（另可带可选 `key_ttl`，编译为 `std.aggregate` 的 `key_ttl_ms`；count 窗口拒绝）；`sequence`：`within`（正毫秒数或带 `ms/s/m/h` 的时长串）、可选 `key_ttl`（事件时间键回收，启用时须 ≥ `within`；缺省不回收）、可选 `late`（默认 `reject`）、`maxActive`（1..64，默认 8）、`maxStateBytes`（16384..262144，默认 16384）、二选一：`steps`（1..16 步）或 `patterns`（1..8 个 `{steps:[...]}` 模式，与 steps 互斥）；每步 `where` 1..8 个谓词与可选 `capture` 0..8 字段；最后一步可设 `"absent":true` 作为否定终止步（该步不得有 `capture`）；任一步可设 `"repeat":{"min":N,"max":M}`（1..8 的有限重复量词，见 §2.7）、`emits.schema`；源 `eventTime`/`timeFormat` 与主键自动传给 `std.sequence`（见 §2.7）。两种规则都可带可选 `notify`（`true`/`false` 或 `{"enabled":bool,"reason":"..."}`），只有 `result_bus` 开启时影响投影；事件级否决仍写进事件与账本 |
 | `steps` | 计算步骤 | 恰好一个 `{id, rule}`；步骤 id 是结果名 |
 | `results` | 结果结构、保存与事件 | 键必须等于步骤 id；`schema/key`；`store` 恰好一个 `{type:"topic",name}`（**append-only 结果日志**）；`subscriptions[]` 仅 `{on:"transition",to:{type:"webhook",url,headers?,ca?}}` |
+| `delivery` | 投递语义（可选） | `{"outbox": <bool>}`；`outbox:true` 启用每 sink 的 outbox/幂等进度（仍在至少一次语义下，要求接收端幂等；需要 `execution.state.topic`）；未知字段拒绝，`exactly_once` 等不在本对象 |
 | `execution` | 运行语义 | `state.topic` 必填；必须与数据主题、结果主题不同 |
 | `result_bus` | Result Bus 投影（R1，可选） | `env`/`tenant`/`mqtt{url,ca?,topic_prefix?}`/`policy{include,exclude,default,on_policy_change}`/`event{...}`/`ledger_topic?`；开启后计算任务末尾追加 `result-event` 变换（结果日志存 `moonflux.result.v1`），每个计算任务生成一个投影任务 `<flow-id>-p<i>`（`topic` 源 + `result-projection` 汇）+ 账本 topic；要求每个计算任务恰好一个结果输出；完整语义见 [`result-bus.md`](result-bus.md) |
 
 未知字段一律拒绝（`unknown-field`）；错误通过 `flow plan` 以路径 + code + message 报出，非零退出。
 
-**聚合水位配置边界**：PipelineSpec 已支持顶层 `watermark`（`idle_ms` 宿主空闲水位 / `eof_flush` 有限输入结束关闭窗口，决策 165），FlowSpec 目前尚未暴露该配置；FlowSpec `aggregate` 规则当前沿用数据驱动关闭（无 idle 定时器）。
+**水位配置**：FlowSpec 顶层可选 `watermark`，形状与 PipelineSpec 完全一致：`{"idle_ms": <正整数>, "eof_flush": <bool>}`（至少一项，未知字段拒绝；与 PipelineSpec 共用同一校验与语义，决策 165/293）。`idle_ms` 由宿主在空闲时发送墙钟水位；`eof_flush:true` 在有限输入结束时发送 finish。它对所有水位能力的规则生效：`aggregate` 关闭已完成的窗口，`absent` 在 EOF 输出仍未触发的静默期并发出 `trigger:"finish"` 的超时事件。没有 `watermark` 时 `absent` 只在宿主水位到达（如 idle）时触发；普通文件源在 EOF 且无 `eof_flush` 时不产生超时事件。
 
 ## 2. 规则 → 算子编译
 
@@ -32,6 +33,8 @@
 | :--- | :--- |
 | `consecutive` | `std.keyfield@1.0.0`（`field=by[0]`） → `std.threshold-run@1.0.0` |
 | `aggregate` | `std.keyfield@1.0.0` → `std.aggregate@1.0.0` →（可选 HAVING）`mbel-record` filter |
+| `absent` | `std.keyfield@1.0.0`（源 `key`） → `std.timeout@1.0.0`（native builtin） |
+| `sequence` | `std.keyfield@1.0.0`（源 `key`） → `std.sequence@1.0.0`（wasm catalog 算子） |
 
 M3 的顶层 `transforms` 不经过算子 catalog：它们在 `flow_build` 中原样成为运行时 PipelineSpec 的 `transforms` 前缀（`mbel-record`/`join` 与 PipelineSpec 同一实现），随后才是上述规则算子。`join` 的输出 payload 是 `{"left":…,"right":…}`，通常接一个 `mbel-record` 投影回平面字段供 `consecutive` 使用。
 
@@ -91,6 +94,35 @@ flow run --name <flow> --data-dir <local-dir> --control <sc> --cli <moonflux>
 - 完全无本地 `data-dir` 的 cluster-data FlowSpec 执行目标尚未实现。
 
 门禁：`scripts/e2e-p88-flow-group-source.sh`（plan group、缺 control 拒绝、group 主源聚合并写本地结果）。
+
+### 2.5 `absent` 规则（缺失/超时触发）
+
+```json
+"heartbeat": {
+  "kind": "absent",
+  "input": "devices",
+  "timeout": "30s",
+  "late": "drop",
+  "emits": {"schema": "DeviceTimeout"}
+}
+```
+
+- 语义：每个记录 key（由源 `key` 字段经 `std.keyfield` 得到）维护事件时间上的静默期。水位 `W` 到达且 `last_ts + timeout_ms <= W` 时输出一次 `TIMEOUT`；该 key 再次有记录且未被判迟到时输出一次 `RECOVERED` 并开始新的静默期；`finish`（`watermark.eof_flush:true` 的有限输入结束）为所有尚未触发的 key 输出一次 `TIMEOUT`（`trigger:"finish"`）。缺数据不会自己产生事件——必须有水位：`watermark.idle_ms`（宿主空闲水位）或 `eof_flush`（有限输入结束）。
+- 输入要求：记录 key 必须是源 `key` 字段；每条记录值是 JSON 对象，事件时间字段采用源的 `eventTime`/`timeFormat`；迟到（事件时间低于该 key 已见水位）按 `late:"reject"` 整批失败或 `late:"drop"` 跳过并计数。
+- 输出字段：`schema/group/status/last_ts/deadline/watermark/trigger`（`TIMEOUT`）或 `schema/group/status/last_ts/deadline/watermark/previous_ts`（`RECOVERED`）；结果 `schema` 至少应声明 `group` 字段，`results.<name>.key` 通常为 `"group"`。记录 key 为 `group`，时间戳为触发水位（`finish` 时为 deadline）。
+- 不接受从未出现过任何记录的 key —— 「超时」是已见 key 的静默期，不是从清单生成缺失事件。需要发现从未上报的设备时，先用清单/维表产生基准记录或由上游补心跳。
+- `timeout` 接受正毫秒数或带单位的字符串（`ms`/`s`/`m`/`h`）；`key_ttl` 同形（可选，缺省不回收）；`late` 缺省 `reject`；未知字段按 `unknown-field` 拒绝。`key_ttl` 触发时 `std.timeout` 写空值 tombstone 删除该 key 的状态（宿主视图与状态主题重放都移除），之后该 key 再出现按新静默期重新计时。
+- 门禁：`scripts/e2e-p205-flow-absent.sh`（5 腿：plan、`eof_flush` 超时、无水位不伪造超时、非法 timeout、非法 watermark）；纯逻辑白盒测试在 `apps/operator-timeout`（另有 `key_ttl_ms` 回收/tombstone 测试）。
+
+### 2.6 规则级 `when`（条件分流的第一片）
+
+每个规则可选 `when`：一个 mbel 布尔表达式，编译为该规则任务在预变换之后、规则算子之前的 `mbel-record` filter（同一 `@spec.parse_spec` 校验，发布期编译检查仍在 apply 时执行）。`when` 为假/缺失字段的记录被该规则任务丢弃，其他规则任务不受影响；FlowSpec 多规则时每个规则是独立 compute task（不是单任务 DAG、没有分支状态/汇合/原子提交），因此用 `when` 可以把同一源按记录条件分流到不同规则任务与结果 topic。限制：没有跨规则汇合，不能在同一任务内按条件走不同算子链；`when` 的空串在 plan 期拒绝，非法表达式在 apply 期拒绝；结果仍是至少一次。门禁 `scripts/e2e-p207-flow-when.sh`（3 腿：两规则按条件分流到各自结果 topic、空串拒绝、非法表达式拒绝）。
+
+### 2.7 `sequence` 规则（有界有序序列/CEP 第一版接入 FlowSpec）
+
+`kind:"sequence"` 把 FlowSpec 规则编译为 `std.keyfield → std.sequence`（wasm catalog 算子），复用 `std.sequence@1.0.0` 的既有语义：每实例单模式、有序事件时间步骤、`within_ms` 总时长、`max_active` 有界尝试、`max_state_bytes` 状态上限、`late:"reject"/"drop"`、`capture` 字段、`moonflux.sequence.match.v1` 输出与组内 `seq` 计数；记录 key、事件时间字段/格式来自源的 `key`/`eventTime`/`timeFormat`。FlowSpec 负责结构校验并组装配置（`steps` 1..16、每步 `where` 1..8、每步 `capture` 0..8、谓词 op 在闭集内、`key_ttl` ≥ `within`、`maxActive`/`maxStateBytes` 范围）；算子自身在 init 仍做完整校验，未知/非法配置在 apply 或运行前按名拒绝。结果 schema 需声明 `group` 字段与所需输出列，`results.<name>.key` 通常为 `"group"`。
+
+**否定终止步（`absent`）**：最后一步可写 `"absent":true`，其 `where` 描述**禁止出现**的事件；前面的正向步骤完成后尝试保持等待，若在 `within_ms` 内有匹配事件到达则该尝试被否决，若 watermark 到达 `first_ts+within_ms` 截止点仍无匹配事件则输出一次 `moonflux.sequence.match.v1`，额外带 `absent:{step,deadline,at}`（`steps` 只列正向事件；`finish` 也会在截止点输出尚未被否决的尝试）。支持 watermark 空闲水位与 `eof_flush`；不输出“被否决”记录。**有限量词（`repeat`）**：`repeat:{min,max}`（min/max 1..8，max≥min；absent 步拒绝）在配置解析期展开为「该步重复 k 次」的固定长度模式 OR（k=min..max），共享多模式语义（`pattern` 输出字段、全局 `seq`、`max_active` 全局）；展开后的模式数/步数受 8 模式/16 步上限约束，超出按名拒绝。它表达的是「存在 k 次重复」的有限量词，不是贪婪/最少匹配语义；重叠尝试仍按 eager overlap 输出。仍不支持乱序缓冲/allowed lateness、相邻 step 时间约束、跨分区全局顺序；`key_ttl` 已暴露。`sequence` 是 wasm 算子，需要 wasm 产物。门禁 `scripts/e2e-p208-flow-sequence.sh`（3 腿：正向匹配/非法谓词/`key_ttl` 边界）与 `scripts/e2e-p200-flow-sequence-absent.sh`（2 腿：A 后无 B 在 finish 输出 absent match、A 后 B 不输出；非末步 absent 拒绝）与 `scripts/e2e-p203-flow-sequence-repeat.sh`（2 腿：repeat min=1 max=2 的 A→B 匹配、repeat min=0 拒绝）+ `core/flow_test` 23 条。
 
 ## 3. 结果保存与事件
 

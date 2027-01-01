@@ -55,6 +55,10 @@ pub(all) struct KafkaUrl {
   port : Int32
   topic : String
   partition : Int32
+  /// `?partitions=0,1,2`: explicit multi-partition source selection. Empty
+  /// means the historical single `partition` field. Sinks and `partition`
+  /// combination are refused.
+  partitions : Array[Int32]
   from : KafkaFrom
   /// `?compression=gzip` (P25): outgoing batches carry the gzip
   /// container, the codec real brokers' producers use. Absent means
@@ -70,6 +74,10 @@ pub(all) struct KafkaUrl {
   password : String?
   /// Produce acks: 0 = fire and forget, 1 = leader (default), -1 = all ISR.
   acks : Int32
+  /// `?idempotent=true`: opt in to Kafka's idempotent producer protocol
+  /// (InitProducerId + producerId/epoch/sequence in every batch). Requires
+  /// acks=all and a sink; the broker deduplicates retried batches.
+  idempotent : Bool
   /// `?group=NAME`: join a Kafka consumer group. Without it, offsets are
   /// process memory only (the original P20 behavior).
   group : String?
@@ -132,11 +140,14 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
     return Err("kafka url needs a host")
   }
   let mut partition = 0
+  let mut partitions : Array[Int32] = []
+  let mut has_partition = false
   let mut from = Earliest
   let mut gzip = false
   let mut ca = ""
   let mut sasl : String? = None
   let mut acks = 1
+  let mut idempotent = false
   let mut group : String? = None
   let mut session_timeout_ms = 10000
   let mut rebalance_timeout_ms = 10000
@@ -156,9 +167,49 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
                     return Err("partition must not be negative in kafka url")
                   } else {
                     partition = n
+                    has_partition = true
                   }
                 Err(_) => return Err("bad partition in kafka url: \{value}")
               }
+            "partitions" => {
+              if value.length() == 0 {
+                return Err(
+                  "partitions must be a comma-separated list of partition indexes",
+                )
+              }
+              if value == "all" {
+                return Err(
+                  "partitions=all is not supported; list partitions explicitly (e.g. partitions=0,1,2)",
+                )
+              }
+              let parsed : Array[Int32] = []
+              for piece in value.split(",") {
+                let piece = piece.to_owned()
+                match (Ok(@string.parse_int(piece)) catch { e => Err(e) }) {
+                  Ok(n) =>
+                    if n < 0 {
+                      return Err(
+                        "partitions must not contain negative indexes in kafka url",
+                      )
+                    } else if parsed.contains(n) {
+                      return Err(
+                        "partitions must not repeat a partition index in kafka url",
+                      )
+                    } else {
+                      parsed.push(n)
+                    }
+                  Err(_) =>
+                    return Err(
+                      "bad partition in kafka url partitions list: \{piece}",
+                    )
+                }
+              }
+              if parsed.length() > 1024 {
+                return Err("partitions accepts at most 1024 partition indexes")
+              }
+              parsed.sort()
+              partitions = parsed
+            }
             "compression" =>
               match value.to_owned() {
                 "gzip" => gzip = true
@@ -208,6 +259,15 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
                 other =>
                   return Err("kafka acks must be 0, 1, or all (got \{other})")
               }
+            "idempotent" =>
+              match value.to_owned() {
+                "true" => idempotent = true
+                "false" => idempotent = false
+                other =>
+                  return Err(
+                    "kafka idempotent must be true or false (got \{other})",
+                  )
+              }
             "group" =>
               if value.length() == 0 {
                 return Err("kafka group must not be empty")
@@ -252,6 +312,14 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
         None => return Err("kafka url parameters look like key=value")
       }
     }
+  }
+  if has_partition && partitions.length() > 0 {
+    return Err("kafka url cannot combine partition with partitions")
+  }
+  if idempotent && acks != -1 {
+    return Err(
+      "kafka idempotent producer requires acks=all (use acks=all&idempotent=true)",
+    )
   }
   if tls && ca.length() == 0 {
     return Err(
@@ -311,6 +379,7 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
     port,
     topic,
     partition,
+    partitions,
     from,
     gzip,
     tls,
@@ -319,6 +388,7 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
     user,
     password,
     acks,
+    idempotent,
     group,
     session_timeout_ms,
     rebalance_timeout_ms,
@@ -559,6 +629,18 @@ fn build_batch(
   now_ms : Int64,
   gzip : Bool,
 ) -> Bytes {
+  build_batch_with_producer(records, now_ms, gzip, -1L, -1, -1)
+}
+
+///|
+fn build_batch_with_producer(
+  records : Array[@protocol.Record],
+  now_ms : Int64,
+  gzip : Bool,
+  producer_id : Int64,
+  producer_epoch : Int32,
+  base_sequence : Int32,
+) -> Bytes {
   let base_ts = if records.length() > 0 { records[0].timestamp } else { now_ms }
   let mut max_ts = base_ts
   let records_bytes = Buffer::Buffer()
@@ -596,9 +678,9 @@ fn build_batch(
   kw_i32(covered, records.length() - 1) // lastOffsetDelta
   kw_i64(covered, base_ts)
   kw_i64(covered, max_ts)
-  kw_i64(covered, -1L) // producerId: not idempotent
-  kw_i16(covered, -1) // producerEpoch
-  kw_i32(covered, -1) // baseSequence
+  kw_i64(covered, producer_id) // producerId (-1 = not idempotent)
+  kw_i16(covered, producer_epoch)
+  kw_i32(covered, base_sequence) // baseSequence (-1 = not idempotent)
   kw_i32(covered, records.length())
   let records_plain = records_bytes.to_bytes()
   if gzip {
@@ -1279,6 +1361,9 @@ fn kafka_connect(
     (3, 1, 1, "Metadata v1"),
     (18, 0, 0, "ApiVersions v0"),
   ]
+  if target.idempotent {
+    requirements.push((22, 0, 0, "InitProducerId v0"))
+  }
   if target.group is Some(_) {
     requirements.push((8, 2, 2, "OffsetCommit v2"))
     requirements.push((9, 1, 1, "OffsetFetch v1"))
@@ -1541,6 +1626,46 @@ fn kafka_resolve_offset(
     }
   }
   Err("ListOffsets answered nothing for \{topic}[\{partition}]")
+}
+
+///|
+/// InitProducerId v0 (key 22): asks the broker for a producer id/epoch for
+/// this connection. A null transactional_id means idempotent-only (no
+/// transaction). The id/epoch are reused across reconnects of the same sink
+/// state; only a fresh sink asks for a new one.
+fn kafka_init_producer_id(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+) -> Result[(Int64, Int32), String] {
+  let body = Buffer::Buffer()
+  kw_nullable_string(body, None) // transactional_id: null = idempotence only
+  kw_i32(body, 60000) // transaction_timeout_ms
+  let answer = match
+    kafka_request(conn, transport, 22, 0, body.to_bytes(), 7000) {
+    Ok(answer) => answer
+    Err(e) => return Err(e)
+  }
+  let reader = @codec.Reader::new(answer)
+  let _throttle = match kr_i32(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let error = match kr_i16(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if error != 0 {
+    return Err("InitProducerId: broker error code \{error}")
+  }
+  let producer_id = match kr_i64(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let producer_epoch = match kr_i16(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  Ok((producer_id, producer_epoch))
 }
 
 ///|
@@ -2457,6 +2582,16 @@ fn kafka_open_session(
 priv struct KafkaSinkState {
   mut session : KafkaSession?
   mut transport : KafkaTransport?
+  /// Idempotent producer identity (initialized=false until InitProducerId).
+  mut initialized : Bool
+  mut producer_id : Int64
+  mut producer_epoch : Int32
+  /// Next baseSequence for a new batch of this sink's single partition.
+  mut next_sequence : Int32
+  /// A failed batch keeps its base sequence across reconnects so a retry is
+  /// deduplicated by the broker instead of being assigned a fresh sequence.
+  mut pending_sequence : Int32?
+  mut pending_count : Int32
 }
 
 ///|
@@ -2470,6 +2605,21 @@ fn open_sink_stream(
   }
   state.session = Some(session)
   state.transport = Some(transport)
+  if target.idempotent && !state.initialized {
+    match kafka_init_producer_id(session.conn, transport) {
+      Ok((producer_id, producer_epoch)) => {
+        state.producer_id = producer_id
+        state.producer_epoch = producer_epoch
+        state.initialized = true
+      }
+      Err(e) => {
+        kafka_transport_close(transport)
+        state.session = None
+        state.transport = None
+        return Err(e)
+      }
+    }
+  }
   Ok(transport)
 }
 
@@ -2482,6 +2632,12 @@ pub fn kafka_sink(url : String) -> Sink {
   let state : KafkaSinkState = KafkaSinkState::{
     session: None,
     transport: None,
+    initialized: false,
+    producer_id: -1L,
+    producer_epoch: -1,
+    next_sequence: 0,
+    pending_sequence: None,
+    pending_count: 0,
   }
   Sink::{
     name: "kafka-produce:\{url}",
@@ -2489,6 +2645,9 @@ pub fn kafka_sink(url : String) -> Sink {
       let target = match parsed {
         Ok(target) => target
         Err(e) => return Err(e)
+      }
+      if target.partitions.length() > 0 {
+        return Err("kafka ?partitions= is only valid for a source, not a sink")
       }
       if records.length() == 0 {
         return Ok(())
@@ -2505,10 +2664,38 @@ pub fn kafka_sink(url : String) -> Sink {
         Some(session) => session.conn
         None => return Err("kafka session lost")
       }
-      let batch = build_batch(
+      let base_sequence = if target.idempotent {
+        match state.pending_sequence {
+          Some(sequence) => {
+            if records.length() != state.pending_count {
+              return Err(
+                "idempotent kafka sink retry changed the batch size (\{state.pending_count} -> \{records.length()}); refusing to reuse a producer sequence for a different batch",
+              )
+            }
+            sequence
+          }
+          None => state.next_sequence
+        }
+      } else {
+        -1
+      }
+      if target.idempotent {
+        state.pending_sequence = Some(base_sequence)
+        state.pending_count = records.length()
+      }
+      let producer_id = if target.idempotent { state.producer_id } else { -1L }
+      let producer_epoch = if target.idempotent {
+        state.producer_epoch
+      } else {
+        -1
+      }
+      let batch = build_batch_with_producer(
         records,
         @env.now().reinterpret_as_int64(),
         target.gzip,
+        producer_id,
+        producer_epoch,
+        base_sequence,
       )
       match
         kafka_produce(
@@ -2519,9 +2706,17 @@ pub fn kafka_sink(url : String) -> Sink {
           batch,
           target.acks,
         ) {
-        Ok(_) => Ok(())
+        Ok(_) => {
+          if target.idempotent {
+            state.next_sequence = base_sequence + records.length()
+            state.pending_sequence = None
+          }
+          Ok(())
+        }
         Err(e) => {
-          // drop the session: the next flush re-resolves metadata
+          // drop the session: the next flush re-resolves metadata. The
+          // producer id/epoch and pending base sequence survive so the retry
+          // of this batch is deduplicated by the broker.
           kafka_transport_close(transport)
           state.session = None
           state.transport = None
@@ -2706,8 +2901,10 @@ fn kafka_source_group_pull(
 /// `?group=` is present. Each pull fetches one window; records keep their
 /// Kafka offsets, keys, headers and timestamps. An empty response after the
 /// broker's own wait is `Quiet`.
-pub fn kafka_source(url : String) -> Source {
-  let parsed = parse_kafka_url(url)
+fn kafka_source_single(
+  parsed : Result[KafkaUrl, String],
+  url : String,
+) -> Source {
   let retryable = match parsed {
     Ok(target) => target.group is Some(_)
     Err(_) => false
@@ -2803,6 +3000,84 @@ pub fn kafka_source(url : String) -> Source {
       }
       state.next_offset = highest
       Ok(Records(out))
+    },
+  }
+}
+
+///|
+fn kafka_url_with_partition(target : KafkaUrl, partition : Int32) -> KafkaUrl {
+  KafkaUrl::{
+    host: target.host,
+    port: target.port,
+    topic: target.topic,
+    partition,
+    partitions: [],
+    from: target.from,
+    gzip: target.gzip,
+    tls: target.tls,
+    ca: target.ca,
+    sasl: target.sasl,
+    user: target.user,
+    password: target.password,
+    acks: target.acks,
+    idempotent: target.idempotent,
+    group: target.group,
+    session_timeout_ms: target.session_timeout_ms,
+    rebalance_timeout_ms: target.rebalance_timeout_ms,
+    heartbeat_ms: target.heartbeat_ms,
+  }
+}
+
+///|
+priv struct KafkaFanoutState {
+  sources : Array[Source]
+  mut cursor : Int32
+}
+
+///|
+/// Kafka source. With `?partitions=0,1,2` the URL expands into one
+/// single-partition reader per partition; each pull round-robins one reader,
+/// so an idle partition does not multiply the fetch deadline. Each reader is
+/// a full source: with `?group=` every partition joins the same group as its
+/// own member under the existing custom single-partition protocol, so
+/// assignment, generation fences and commits stay per partition. The fanout
+/// does not reorder records inside one partition.
+pub fn kafka_source(url : String) -> Source {
+  let parsed = parse_kafka_url(url)
+  let parts : Array[Int32] = match parsed {
+    Ok(target) if target.partitions.length() > 0 => target.partitions
+    Ok(target) => [target.partition]
+    Err(_) => []
+  }
+  if parts.length() <= 1 {
+    return kafka_source_single(parsed, url)
+  }
+  let sources : Array[Source] = []
+  match parsed {
+    Ok(target) =>
+      for p in parts {
+        sources.push(
+          kafka_source_single(Ok(kafka_url_with_partition(target, p)), url),
+        )
+      }
+    Err(_) => ()
+  }
+  let retryable = match parsed {
+    Ok(target) => target.group is Some(_)
+    Err(_) => false
+  }
+  let fan = KafkaFanoutState::{ sources, cursor: 0, }
+  Source::{
+    name: "kafka:\{url}",
+    retryable,
+    pull: fn() {
+      let n = fan.sources.length()
+      if n == 0 {
+        return Ok(Quiet)
+      }
+      let idx = fan.cursor % n
+      fan.cursor = if idx + 1 >= n { 0 } else { idx + 1 }
+      (fan.sources[idx.to_int()].pull)()
     },
   }
 }

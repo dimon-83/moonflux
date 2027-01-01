@@ -1,0 +1,17 @@
+{
+  "id": "std.timeout",
+  "version": "1.0.0",
+  "abi": 3,
+  "category": "stateful",
+  "runtime": "native",
+  "summary": "keyed absence/timeout detector over event time: emits TIMEOUT once per silent period after a watermark or finish, and RECOVERED when the key reports again",
+  "package": "apps/operator-timeout",
+  "artifact": "operator-timeout.wasm",
+  "state": {
+    "keyed": true,
+    "encodingVersion": 1
+  },
+  "emits": "on-timeout",
+  "deterministic": true,
+  "status": "experimental"
+}

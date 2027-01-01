@@ -657,6 +657,20 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p192-mcp-skills.sh" scripts/e2e-p192-mcp-skills.sh
   # Streamable HTTP transport + static bearer roles + 2026-07-28 HTTP contract
   step "e2e-p193-mcp-http.sh" scripts/e2e-p193-mcp-http.sh
+  step "e2e-p190-flow-absent.sh" scripts/e2e-p205-flow-absent.sh
+  step "e2e-p191-kafka-partitions.sh" scripts/e2e-p206-kafka-partitions.sh
+  step "e2e-p192-flow-when.sh" scripts/e2e-p207-flow-when.sh
+  step "e2e-p193-flow-sequence.sh" scripts/e2e-p208-flow-sequence.sh
+  step "e2e-p194-dedupe-ttl.sh" scripts/e2e-p194-dedupe-ttl.sh
+  step "e2e-p195-counter-ttl.sh" scripts/e2e-p195-counter-ttl.sh
+  step "e2e-p196-timeseries-ttl.sh" scripts/e2e-p196-timeseries-ttl.sh
+  step "e2e-p197-kafka-idempotent.sh" scripts/e2e-p197-kafka-idempotent.sh
+  step "e2e-p198-threshold-ttl.sh" scripts/e2e-p198-threshold-ttl.sh
+  step "e2e-p200-flow-sequence-absent.sh" scripts/e2e-p200-flow-sequence-absent.sh
+  step "e2e-p201-sequence-patterns.sh" scripts/e2e-p201-sequence-patterns.sh
+  step "e2e-p202-analytic-ttl.sh" scripts/e2e-p202-analytic-ttl.sh
+  step "e2e-p203-flow-sequence-repeat.sh" scripts/e2e-p203-flow-sequence-repeat.sh
+  step "e2e-p204-flow-outbox.sh" scripts/e2e-p204-flow-outbox.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

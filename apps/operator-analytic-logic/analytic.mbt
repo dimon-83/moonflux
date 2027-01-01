@@ -20,13 +20,24 @@ pub struct ColumnSpec {
 ///|
 pub struct AnalyticConfig {
   mut columns : Array[ColumnSpec]
+  /// Optional event-time key TTL (0 disabled). time_field/time_format are
+  /// required only when the TTL is enabled; legacy config handles none of
+  /// these keys and keeps its old signature/state.
+  mut key_ttl_ms : Int64
+  mut time_field : String
+  mut time_format : String
 }
 
 ///|
 
 ///|
 fn default_config() -> AnalyticConfig {
-  AnalyticConfig::{ columns: [], }
+  AnalyticConfig::{
+    columns: [],
+    key_ttl_ms: 0L,
+    time_field: "",
+    time_format: "epoch_ms",
+  }
 }
 
 ///|
@@ -235,11 +246,48 @@ fn parse_config(config : Bytes) -> Result[AnalyticConfig, String] {
             }
           None => ()
         }
+      "key_ttl_ms" =>
+        match raw.get(key) {
+          Some(Number(n, ..)) => {
+            let i = n.to_int64()
+            if !n.is_finite() ||
+              i.to_double() != n ||
+              i < 0L ||
+              i > 9007199254740991L {
+              return Err(
+                "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+              )
+            }
+            out.key_ttl_ms = i
+          }
+          _ =>
+            return Err(
+              "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+            )
+        }
+      "time_field" =>
+        match raw.get(key) {
+          Some(String(t)) => out.time_field = t
+          _ => return Err("time_field must be a string")
+        }
+      "time_format" =>
+        match raw.get(key) {
+          Some(String(t)) =>
+            if t == "epoch_ms" || t == "iso8601" {
+              out.time_format = t
+            } else {
+              return Err("time_format must be epoch_ms or iso8601")
+            }
+          _ => return Err("time_format must be a string")
+        }
       _ => return Err("unknown config key \{key}")
     }
   }
   if out.columns.length() == 0 {
     return Err("columns is required")
+  }
+  if out.key_ttl_ms > 0L && out.time_field.length() == 0 {
+    return Err("time_field is required when key_ttl_ms is configured")
   }
   Ok(out)
 }
@@ -259,6 +307,16 @@ fn signature_of(cfg : AnalyticConfig) -> Json {
       Json::boolean(spec.ignore_null),
     ]
     rows.push(Json::array(row))
+  }
+  if cfg.key_ttl_ms > 0L {
+    rows.push(
+      Json::array([
+        Json::string("__ttl__"),
+        Json::string(cfg.time_field),
+        Json::string(cfg.time_format),
+        Json::number(cfg.key_ttl_ms.to_double()),
+      ]),
+    )
   }
   Json::array(rows)
 }
@@ -474,10 +532,10 @@ fn parse_state_slot(
 }
 
 ///|
-fn parse_state(
+fn parse_state_full(
   cfg : AnalyticConfig,
   text : String,
-) -> Result[Array[SlotState], String] {
+) -> Result[(Array[SlotState], Int64), String] {
   let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
     Ok(json) => json
     Err(e) => return Err("state is not JSON: \{e}")
@@ -486,16 +544,21 @@ fn parse_state(
     Object(obj) => obj
     _ => return Err("state envelope must be a JSON object")
   }
-  match check_state_keys(obj, ["v", "sig", "slots"]) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
   let version = match obj.get("v") {
     Some(Number(n, ..)) => n
     _ => return Err("state envelope has no version")
   }
-  if version != 1.0 {
+  if version != 1.0 && version != 2.0 {
     return Err("unknown analytic state version")
+  }
+  let allowed = if version == 2.0 {
+    ["v", "sig", "slots", "last_ts"]
+  } else {
+    ["v", "sig", "slots"]
+  }
+  match check_state_keys(obj, allowed) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   let sig = match obj.get("sig") {
     Some(sig) => sig
@@ -522,7 +585,37 @@ fn parse_state(
       Err(e) => return Err("slot \{i}: \{e}")
     }
   }
-  Ok(out)
+  let last_ts = if version == 2.0 {
+    match obj.get("last_ts") {
+      Some(Number(n, ..)) => {
+        let i = n.to_int64()
+        if !n.is_finite() || i.to_double() != n || i < 0L {
+          return Err("analytic state last_ts must be a non-negative integer")
+        }
+        i
+      }
+      _ => return Err("analytic state v2 has no last_ts")
+    }
+  } else {
+    if cfg.key_ttl_ms > 0L {
+      return Err(
+        "analytic state has no last_ts while key_ttl_ms is enabled; use a new state topic",
+      )
+    }
+    0L
+  }
+  Ok((out, last_ts))
+}
+
+///|
+fn parse_state(
+  cfg : AnalyticConfig,
+  text : String,
+) -> Result[Array[SlotState], String] {
+  match parse_state_full(cfg, text) {
+    Ok((slots, _)) => Ok(slots)
+    Err(e) => Err(e)
+  }
 }
 
 ///|
@@ -535,6 +628,24 @@ fn state_text(cfg : AnalyticConfig, slots : Array[SlotState]) -> String {
   obj["v"] = Json::number(1.0)
   obj["sig"] = signature_of(cfg)
   obj["slots"] = Json::array(slot_json)
+  Json::object(obj).stringify()
+}
+
+///|
+fn state_text_with_ttl(
+  cfg : AnalyticConfig,
+  slots : Array[SlotState],
+  last_ts : Int64,
+) -> String {
+  let slot_json : Array[Json] = []
+  for i, spec in cfg.columns {
+    slot_json.push(slot_to_json(spec, slots[i]))
+  }
+  let obj : Map[String, Json] = {}
+  obj["v"] = Json::number(2.0)
+  obj["sig"] = signature_of(cfg)
+  obj["slots"] = Json::array(slot_json)
+  obj["last_ts"] = Json::number(last_ts.to_double())
   Json::object(obj).stringify()
 }
 
@@ -698,6 +809,59 @@ pub fn analytic_parse_config(config : Bytes) -> Result[AnalyticConfig, String] {
 }
 
 ///|
+fn analytic_parse_control(value : Bytes) -> Result[(Bool, Int64), String] {
+  let text = @utf8.decode_lossy(value[0:value.length()])
+  let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
+    Ok(json) => json
+    Err(e) => return Err("watermark record is not JSON: \{e}")
+  }
+  let obj = match parsed {
+    Object(obj) => obj
+    _ => return Err("watermark record must be a JSON object")
+  }
+  match obj.get("finish") {
+    Some(True) => Ok((true, 0L))
+    _ =>
+      match obj.get("watermark") {
+        Some(Number(n, ..)) => Ok((false, n.to_int64()))
+        _ =>
+          Err(
+            "watermark record needs \"watermark\" (number) or \"finish\":true",
+          )
+      }
+  }
+}
+
+///|
+fn analytic_ts(
+  cfg : AnalyticConfig,
+  obj : Map[String, Json],
+) -> Result[Int64, String] {
+  let ts = match obj.get(cfg.time_field) {
+    Some(String(text)) if cfg.time_format == "iso8601" =>
+      match @sdk.parse_iso8601_ms(text) {
+        Ok(ms) => ms
+        Err(e) => return Err("record: \{e}")
+      }
+    Some(Number(n, ..)) if cfg.time_format == "epoch_ms" => {
+      let i = n.to_int64()
+      if !n.is_finite() || i.to_double() != n {
+        return Err(
+          "time field '\{cfg.time_field}' must be an integer epoch_ms value",
+        )
+      }
+      i
+    }
+    _ =>
+      return Err("record has no \{cfg.time_field} usable as \{cfg.time_format}")
+  }
+  if ts < 0L {
+    return Err("event time must be non-negative")
+  }
+  Ok(ts)
+}
+
+///|
 /// One stateful batch for std.analytic. `cfg` was parsed/validated once
 /// at construction; the body is the same code the wasm guest runs.
 pub fn analytic_process(
@@ -709,6 +873,8 @@ pub fn analytic_process(
     return Err("analytic is not configured (columns is required)")
   }
   let states : Map[String, Array[SlotState]] = {}
+  let last_times : Map[String, Int64] = Map([])
+  let all_keys : Array[String] = []
   for entry in state_in {
     let key = match
       (Ok(@utf8.decode(entry.key[0:entry.key.length()])) catch { e => Err(e) }) {
@@ -722,8 +888,12 @@ pub fn analytic_process(
       Ok(text) => text
       Err(_) => return Err("state value for \{key} is not UTF-8 text")
     }
-    match parse_state(cfg, value) {
-      Ok(slots) => states[key] = slots
+    match parse_state_full(cfg, value) {
+      Ok((slots, last_ts)) => {
+        states[key] = slots
+        last_times[key] = last_ts
+        all_keys.push(key)
+      }
       Err(e) => return Err("state for \{key}: \{e}")
     }
   }
@@ -741,6 +911,32 @@ pub fn analytic_process(
       Ok(text) => text
       Err(_) => return Err("record key is not UTF-8 text")
     }
+    if key == @operator.WATERMARK_KEY {
+      let (finish, wm) = match analytic_parse_control(r.value) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      if !finish && cfg.key_ttl_ms > 0L {
+        for k in all_keys {
+          let last = match last_times.get(k) {
+            Some(t) => t
+            None => 0L
+          }
+          if last + cfg.key_ttl_ms <= wm {
+            let _ = states.remove(k)
+            let _ = last_times.remove(k)
+          }
+          match touched_set.get(k) {
+            Some(_) => ()
+            None => {
+              touched_set[k] = true
+              touched.push(k)
+            }
+          }
+        }
+      }
+      continue
+    }
     let text = @utf8.decode_lossy(r.value[0:r.value.length()])
     let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
       Ok(json) => json
@@ -750,6 +946,14 @@ pub fn analytic_process(
       Object(obj) => obj
       _ => return Err("record value must be a JSON object")
     }
+    let ts = if cfg.key_ttl_ms > 0L {
+      match analytic_ts(cfg, obj) {
+        Ok(ts) => ts
+        Err(e) => return Err(e)
+      }
+    } else {
+      0L
+    }
     let slots = match states.get(key) {
       Some(slots) => slots
       None => {
@@ -758,7 +962,18 @@ pub fn analytic_process(
           fresh.push(new_slot(spec))
         }
         states[key] = fresh
+        last_times[key] = 0L
+        all_keys.push(key)
         fresh
+      }
+    }
+    if cfg.key_ttl_ms > 0L {
+      let previous = match last_times.get(key) {
+        Some(t) => t
+        None => 0L
+      }
+      if ts > previous {
+        last_times[key] = ts
       }
     }
     for spec in cfg.columns {
@@ -793,11 +1008,28 @@ pub fn analytic_process(
   }
   let final_updates : Array[@operator.StateEntry] = []
   for key in touched {
-    let slots = states[key]
-    final_updates.push(@operator.StateEntry::{
-      key: @utf8.encode(key),
-      value: @utf8.encode(state_text(cfg, slots)),
-    })
+    match states.get(key) {
+      Some(slots) => {
+        let value = if cfg.key_ttl_ms > 0L {
+          let last = match last_times.get(key) {
+            Some(t) => t
+            None => 0L
+          }
+          state_text_with_ttl(cfg, slots, last)
+        } else {
+          state_text(cfg, slots)
+        }
+        final_updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: @utf8.encode(value),
+        })
+      }
+      None =>
+        final_updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: b"",
+        })
+    }
   }
   Ok((final_updates, out))
 }

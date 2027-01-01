@@ -180,6 +180,15 @@ fn flow_build_one(
   let state : Map[String, Json] = {}
   state["topic"] = Json::string(flow.state_topic)
   spec["state"] = Json::object(state)
+  match flow.watermark {
+    Some(w) => spec["watermark"] = w
+    None => ()
+  }
+  if flow.outbox {
+    let delivery : Map[String, Json] = {}
+    delivery["outbox"] = Json::boolean(true)
+    spec["delivery"] = Json::object(delivery)
+  }
   match flow.dead_letter {
     Some(topic) => {
       let dead : Map[String, Json] = {}

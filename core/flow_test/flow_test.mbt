@@ -596,3 +596,375 @@ test "aggregate flow maps sliding window and collect/stddev ops" {
     Err(_) => abort("sliding/collect/stddev flow rejected")
   }
 }
+
+///|
+test "FlowSpec exposes watermark and passes it through compile" {
+  let with_wm = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\",\n  \"watermark\": {\"idle_ms\": 1000, \"eof_flush\": true},",
+  )
+  match @flow.compile_flow(with_wm) {
+    Ok(flow) =>
+      match flow.watermark {
+        Some(Object(w)) => {
+          assert_true(w["idle_ms"] is Number(1000.0, ..))
+          assert_true(w["eof_flush"] is True)
+        }
+        _ => abort("watermark must survive FlowSpec compilation")
+      }
+    Err(errors) =>
+      abort("valid flow with watermark rejected: \{errors.length()} issue(s)")
+  }
+}
+
+///|
+test "FlowSpec watermark is validated by PipelineSpec" {
+  let bad = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\",\n  \"watermark\": {\"idle_ms\": 0},",
+  )
+  match @flow.compile_flow(bad) {
+    Ok(_) => abort("zero idle_ms must be rejected")
+    Err(errors) =>
+      assert_true(errors.any(fn(e) { e.path == "watermark.idle_ms" }))
+  }
+  let both_bad = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\",\n  \"watermark\": {\"nope\": 1},",
+  )
+  match @flow.compile_flow(both_bad) {
+    Ok(_) => abort("unknown watermark key must be rejected")
+    Err(_) => ()
+  }
+}
+
+///|
+fn absent_fixture() -> String {
+  (
+    #|{
+    #|  "version": 1,
+    #|  "id": "device-timeout",
+    #|  "mode": "stream",
+    #|  "schemas": {
+    #|    "Telemetry": {"fields": {"device": {"type": "string"}, "ts": {"type": "datetime"}}},
+    #|    "TimeoutEvent": {"fields": {"group": {"type": "string"}, "status": {"type": "string"}}}
+    #|  },
+    #|  "sources": {
+    #|    "devices": {
+    #|      "connector": {"type": "file", "path": "telemetry.jsonl"},
+    #|      "schema": "Telemetry",
+    #|      "key": ["device"],
+    #|      "eventTime": "ts",
+    #|      "timeFormat": "epoch_ms"
+    #|    }
+    #|  },
+    #|  "rules": {
+    #|    "silent": {
+    #|      "kind": "absent",
+    #|      "input": "devices",
+    #|      "timeout": "30s",
+    #|      "key_ttl": "2m",
+    #|      "late": "drop",
+    #|      "emits": {"schema": "TimeoutEvent"}
+    #|    }
+    #|  },
+    #|  "steps": [{"id": "timeouts", "rule": "silent"}],
+    #|  "results": {
+    #|    "timeouts": {
+    #|      "schema": "TimeoutEvent",
+    #|      "key": "group",
+    #|      "store": [{"type": "topic", "name": "device-timeouts"}]
+    #|    }
+    #|  },
+    #|  "execution": {"state": {"topic": "device-timeout-state"}},
+    #|  "watermark": {"idle_ms": 1000, "eof_flush": true}
+    #|}
+  )
+}
+
+///|
+test "absent rule compiles to keyfield plus native timeout builtin" {
+  match @flow.compile_flow(absent_fixture()) {
+    Ok(flow) => {
+      assert_eq(flow.transforms.length(), 2)
+      assert_eq(flow.transforms[0].operator_id, "std.keyfield")
+      assert_eq(flow.transforms[1].operator_id, "std.timeout")
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("timeout config must be an object")
+      }
+      assert_true(cfg.get("timeout_ms") is Some(Number(30000.0, ..)))
+      assert_true(cfg.get("key_ttl_ms") is Some(Number(120000.0, ..)))
+      assert_true(cfg.get("late") is Some(String("drop")))
+      assert_true(cfg.get("time_field") is Some(String("ts")))
+      assert_true(flow.watermark is Some(_))
+    }
+    Err(errors) => {
+      debug_inspect(errors)
+      abort("absent flow rejected: \{errors.length()} issue(s)")
+    }
+  }
+}
+
+///|
+test "absent rule rejects bad timeout and unknown field" {
+  let bad_timeout = absent_fixture().replace(
+    old="\"timeout\": \"30s\",",
+    new="\"timeout\": \"0s\",",
+  )
+  match @flow.compile_flow(bad_timeout) {
+    Ok(_) => abort("zero timeout must be rejected")
+    Err(_) => ()
+  }
+  let bad_field = absent_fixture().replace(
+    old="\"timeout\": \"30s\",",
+    new="\"timeout\": \"30s\", \"window\": {},",
+  )
+  let bad_ttl = absent_fixture().replace(
+    old="\"key_ttl\": \"2m\",",
+    new="\"key_ttl\": \"10s\",",
+  )
+  match @flow.compile_flow(bad_ttl) {
+    Ok(_) => abort("key_ttl below timeout must be rejected")
+    Err(_) => ()
+  }
+  match @flow.compile_flow(bad_field) {
+    Ok(_) => abort("unknown absent rule field must be rejected")
+    Err(_) => ()
+  }
+}
+
+///|
+test "rule-level when compiles into a pre-rule mbel-record filter" {
+  let text = cod_fixture().replace(
+    old="\"kind\": \"consecutive\",",
+    new="\"kind\": \"consecutive\", \"when\": \"payload.cod > 0\",",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => {
+      assert_true(flow.pre_transforms.length() >= 1)
+      let last = match flow.pre_transforms[flow.pre_transforms.length() - 1] {
+        Object(m) => m
+        _ => abort("when filter must be an object")
+      }
+      assert_true(last.get("type") is Some(String("mbel-record")))
+      assert_true(last.get("filter") is Some(String("payload.cod > 0")))
+    }
+    Err(errors) =>
+      abort("valid when filter rejected: \{errors.length()} issue(s)")
+  }
+}
+
+///|
+test "rule-level when rejects an empty expression" {
+  let text = cod_fixture().replace(
+    old="\"kind\": \"consecutive\",",
+    new="\"kind\": \"consecutive\", \"when\": \"\",",
+  )
+  match @flow.compile_flow(text) {
+    Ok(_) => abort("empty when expression must be rejected")
+    Err(_) => ()
+  }
+}
+
+///|
+fn sequence_fixture() -> String {
+  (
+    #|{
+    #|  "version": 1,
+    #|  "id": "seq-flow",
+    #|  "mode": "stream",
+    #|  "schemas": {
+    #|    "Event": {"fields": {"g": {"type": "string"}, "ts": {"type": "datetime"}, "event": {"type": "string"}, "v": {"type": "int"}}},
+    #|    "SeqMatch": {"key": "group", "fields": {"group": {"type": "string"}, "seq": {"type": "int"}, "first_ts": {"type": "datetime"}, "last_ts": {"type": "datetime"}}}
+    #|  },
+    #|  "sources": {
+    #|    "events": {
+    #|      "connector": {"type": "file", "path": "events.jsonl"},
+    #|      "schema": "Event", "key": ["g"], "eventTime": "ts", "timeFormat": "epoch_ms"
+    #|    }
+    #|  },
+    #|  "rules": {
+    #|    "seq": {
+    #|      "kind": "sequence", "input": "events", "within": "5s", "key_ttl": "2m", "late": "drop",
+    #|      "maxActive": 2,
+    #|      "steps": [
+    #|        {"where": [{"field": "event", "op": "eq", "value": "A"}], "capture": ["v"]},
+    #|        {"where": [{"field": "event", "op": "eq", "value": "B"}], "capture": ["v"]}
+    #|      ],
+    #|      "emits": {"schema": "SeqMatch"}
+    #|    }
+    #|  },
+    #|  "steps": [{"id": "matches", "rule": "seq"}],
+    #|  "results": {"matches": {"schema": "SeqMatch", "key": "group", "store": [{"type": "topic", "name": "seq-flow.matches"}]}},
+    #|  "execution": {"state": {"topic": "seq-flow.state"}}
+    #|}
+  )
+}
+
+///|
+test "sequence rule compiles to keyfield plus std.sequence config" {
+  match @flow.compile_flow(sequence_fixture()) {
+    Ok(flow) => {
+      assert_eq(flow.transforms.length(), 2)
+      assert_eq(flow.transforms[1].operator_id, "std.sequence")
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("sequence config must be an object")
+      }
+      assert_true(cfg.get("within_ms") is Some(Number(5000.0, ..)))
+      assert_true(cfg.get("key_ttl_ms") is Some(Number(120000.0, ..)))
+      assert_true(cfg.get("late") is Some(String("drop")))
+      assert_true(cfg.get("max_active") is Some(Number(2.0, ..)))
+      match cfg.get("steps") {
+        Some(Array(steps)) => assert_eq(steps.length(), 2)
+        _ => abort("sequence steps must be an array")
+      }
+    }
+    Err(errors) => abort("sequence flow rejected: \{errors.length()} issue(s)")
+  }
+}
+
+///|
+test "sequence rule rejects empty steps and invalid predicate op" {
+  let empty = sequence_fixture().replace(
+    old="\"steps\": [\n        {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"A\"}], \"capture\": [\"v\"]},\n        {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"B\"}], \"capture\": [\"v\"]}\n      ],",
+    new="\"steps\": [],",
+  )
+  match @flow.compile_flow(empty) {
+    Ok(_) => abort("empty sequence steps must be rejected")
+    Err(_) => ()
+  }
+  let bad_op = sequence_fixture().replace(
+    old="\"op\": \"eq\", \"value\": \"A\"",
+    new="\"op\": \"bogus\", \"value\": \"A\"",
+  )
+  match @flow.compile_flow(bad_op) {
+    Ok(_) => abort("invalid sequence predicate op must be rejected")
+    Err(_) => ()
+  }
+  let bad_ttl = sequence_fixture().replace(
+    old="\"key_ttl\": \"2m\",",
+    new="\"key_ttl\": \"1s\",",
+  )
+  match @flow.compile_flow(bad_ttl) {
+    Ok(_) => abort("sequence key_ttl below within must be rejected")
+    Err(_) => ()
+  }
+}
+
+///|
+test "consecutive rule exposes key_ttl as threshold key_ttl_ms" {
+  let text = cod_fixture().replace(
+    old="\"count\": 8,",
+    new="\"count\": 8, \"key_ttl\": \"1h\",",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => {
+      assert_eq(flow.transforms.length(), 2)
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("threshold config must be an object")
+      }
+      assert_true(cfg.get("key_ttl_ms") is Some(Number(3600000.0, ..)))
+    }
+    Err(errors) =>
+      abort(
+        "consecutive flow with key_ttl rejected: \{errors.length()} issue(s)",
+      )
+  }
+  let bad = cod_fixture().replace(
+    old="\"count\": 8,",
+    new="\"count\": 8, \"key_ttl\": \"0s\",",
+  )
+  match @flow.compile_flow(bad) {
+    Ok(_) => abort("zero consecutive key_ttl must be rejected")
+    Err(_) => ()
+  }
+}
+
+///|
+test "aggregate rule exposes key_ttl and rejects it on count windows" {
+  let text = aggregate_fixture().replace(
+    old="\"window\": {\"type\": \"tumbling\", \"ms\": 1000},",
+    new="\"window\": {\"type\": \"tumbling\", \"ms\": 1000}, \"key_ttl\": \"1h\",",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => {
+      assert_eq(flow.transforms.length(), 2)
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("aggregate config must be an object")
+      }
+      assert_true(cfg.get("key_ttl_ms") is Some(Number(3600000.0, ..)))
+    }
+    Err(errors) =>
+      abort("aggregate flow with key_ttl rejected: \{errors.length()} issue(s)")
+  }
+  let count = aggregate_fixture().replace(
+    old="\"window\": {\"type\": \"tumbling\", \"ms\": 1000},",
+    new="\"window\": {\"type\": \"count\", \"size\": 2}, \"key_ttl\": \"1h\",",
+  )
+  match @flow.compile_flow(count) {
+    Ok(_) => abort("count window with key_ttl must be rejected")
+    Err(_) => ()
+  }
+}
+
+///|
+test "FlowSpec sequence compiles patterns alternatives with validation" {
+  let text = sequence_fixture().replace(
+    old="\"steps\": [\n        {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"A\"}], \"capture\": [\"v\"]},\n        {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"B\"}], \"capture\": [\"v\"]}\n      ],",
+    new="\"patterns\": [{\"steps\": [{\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"A\"}], \"capture\": [\"v\"]}, {\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"B\"}], \"capture\": [\"v\"]}]}, {\"steps\": [{\"where\": [{\"field\": \"event\", \"op\": \"eq\", \"value\": \"C\"}], \"capture\": [\"v\"]}]}],",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => {
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("sequence config must be an object")
+      }
+      match cfg.get("patterns") {
+        Some(Array(patterns)) => assert_eq(patterns.length(), 2)
+        _ => abort("patterns must be compiled into the config")
+      }
+      assert_true(!cfg.contains("steps"))
+    }
+    Err(errors) => abort("pattern flow rejected: \{errors.length()} issue(s)")
+  }
+  let bad = text.replace(
+    old="\"patterns\": [",
+    new="\"steps\": [{\"where\": [{\"op\": \"any\"}]}], \"patterns\": [",
+  )
+  match @flow.compile_flow(bad) {
+    Ok(_) => abort("steps+patterns together must be rejected")
+    Err(_) => ()
+  }
+}
+
+///|
+test "FlowSpec exposes delivery outbox and rejects unknown delivery fields" {
+  let text = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\", \"delivery\": {\"outbox\": true},",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => assert_true(flow.outbox)
+    Err(errors) => abort("outbox flow rejected: \{errors.length()} issue(s)")
+  }
+  let bad = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\", \"delivery\": {\"exactly_once\": true},",
+  )
+  match @flow.compile_flow(bad) {
+    Ok(_) => abort("unknown delivery field must be rejected")
+    Err(_) => ()
+  }
+  let false_text = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\", \"delivery\": {\"outbox\": false},",
+  )
+  match @flow.compile_flow(false_text) {
+    Ok(flow) => assert_true(!flow.outbox)
+    Err(_) => abort("explicitly false outbox must compile")
+  }
+}
