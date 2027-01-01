@@ -249,7 +249,9 @@ step "generated artifacts are current" bash -c '
   python3 tools/gen_spec_corpus.py --check &&
   python3 tools/gen_protocol_vectors.py --check &&
   python3 tools/gen_operator_golden.py --check &&
-  python3 tools/gen_operator_catalog.py --check'
+  python3 tools/gen_operator_catalog.py --check &&
+  python3 tools/gen_skill_catalog.py --check &&
+  python3 tools/gen_agent_docs.py --check'
 
 # interfaces must be regenerated with the code that changed them: a
 # stale pkg.generated.mbti is how P15 shipped a whole round without
@@ -649,6 +651,12 @@ if [ "$MODE" != "fast" ]; then
   # collect arrays + array/higher-order mbel: batch/stream parity, known values,
   # direct array output, split state, merged --stages, fallback/refusals
   step "e2e-p190-collect-array.sh" scripts/e2e-p190-collect-array.sh
+  # MCP AI interaction surface: stdio modern+legacy protocol, Skill catalog and
+  # four builtin/plan tools, plan->confirm apply, bounded consume_preview/audit
+  step "e2e-p191-mcp-stdio.sh" scripts/e2e-p191-mcp-stdio.sh
+  step "e2e-p192-mcp-skills.sh" scripts/e2e-p192-mcp-skills.sh
+  # Streamable HTTP transport + static bearer roles + 2026-07-28 HTTP contract
+  step "e2e-p193-mcp-http.sh" scripts/e2e-p193-mcp-http.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

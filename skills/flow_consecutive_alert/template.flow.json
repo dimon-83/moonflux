@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "id": "{{flow_id}}",
+  "title": "Consecutive threshold alert",
+  "mode": "stream",
+  "connection": "default",
+  "schemas": {
+    "Sample": {
+      "fields": {
+        "point": {"type": "string"},
+        "value": {"type": "float"},
+        "cod": {"type": "float"},
+        "temperature": {"type": "float"},
+        "ts": {"type": "datetime"},
+        "quality": {
+          "type": "enum",
+          "values": ["good", "bad", "missing"],
+          "optional": true
+        }
+      }
+    },
+    "Alert": {
+      "key": "alertId",
+      "fields": {
+        "alertId": {"type": "string"},
+        "type": {"type": "string"},
+        "point": {"type": "string"},
+        "status": {"type": "enum", "values": ["FIRING", "RESOLVED"]},
+        "value": {"type": "float"},
+        "threshold": {"type": "float"},
+        "count": {"type": "int"},
+        "firstAt": {"type": "datetime"},
+        "lastAt": {"type": "datetime"}
+      }
+    }
+  },
+  "sources": {
+    "samples": {
+      "connector": {
+        "type": "file",
+        "path": "{{source_path}}"
+      },
+      "schema": "Sample",
+      "key": ["point"],
+      "eventTime": "ts",
+      "timeFormat": "iso8601"
+    }
+  },
+  "rules": {
+    "run": {
+      "kind": "consecutive",
+      "input": "samples",
+      "condition": {
+        "field": "{{field}}",
+        "op": "gt",
+        "value": "{{threshold}}"
+      },
+      "by": ["point"],
+      "bucket": "{{bucket}}",
+      "count": "{{count}}",
+      "gap": "break",
+      "late": "{{late}}",
+      "quality": {
+        "field": "{{quality_field}}",
+        "good": ["good"],
+        "optional": true
+      },
+      "emits": {
+        "firing": {
+          "event": "CONSECUTIVE_THRESHOLD_EXCEEDED",
+          "status": "FIRING",
+          "schema": "Alert"
+        },
+        "resolved": {
+          "event": "CONSECUTIVE_THRESHOLD_RECOVERED",
+          "status": "RESOLVED",
+          "schema": "Alert"
+        }
+      }
+    }
+  },
+  "steps": [
+    {"id": "alerts", "rule": "run"}
+  ],
+  "results": {
+    "alerts": {
+      "schema": "Alert",
+      "key": "alertId",
+      "store": [
+        {"type": "topic", "name": "moonflux-alert-results"}
+      ]
+    }
+  },
+  "execution": {
+    "state": {"topic": "{{flow_id}}"}
+  }
+}

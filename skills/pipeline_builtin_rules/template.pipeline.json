@@ -1,0 +1,42 @@
+{
+  "apiVersion": "moonflux.io/v1alpha1",
+  "kind": "Pipeline",
+  "metadata": {
+    "name": "{{name}}"
+  },
+  "spec": {
+    "source": {
+      "type": "file",
+      "path": "{{path}}"
+    },
+    "topic": {
+      "name": "{{name}}"
+    },
+    "transforms": [
+      {
+        "type": "builtin",
+        "operator": "std.predicate@1.0.0",
+        "config": {
+          "field": "{{filter_field}}",
+          "op": "{{filter_op}}",
+          "value": "{{filter_value}}"
+        }
+      },
+      {
+        "type": "builtin",
+        "operator": "std.keyfield@1.0.0",
+        "config": {
+          "field": "{{filter_field}}"
+        }
+      },
+      {
+        "type": "builtin",
+        "operator": "std.upper@1.0.0",
+        "config": {}
+      }
+    ],
+    "sink": {
+      "type": "stdout"
+    }
+  }
+}

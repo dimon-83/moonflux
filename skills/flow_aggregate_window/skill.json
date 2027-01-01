@@ -1,0 +1,106 @@
+{
+  "id": "flow_aggregate_window",
+  "version": "1.0.0",
+  "title": "Windowed Aggregate Flow",
+  "description": "Render a FlowSpec with a tumbling or sliding aggregate rule over a file source.",
+  "when_to_use": "Use to build a windowed aggregate flow (count/sum/avg/min/max/collect/stddev) with tumbling or sliding windows over a newline-delimited JSON file. Not for consecutive alerts, joins, hopping/session/count windows, or non-file sources.",
+  "kind": "template",
+  "produces": "flow",
+  "write": false,
+  "template": "template.flow.json",
+  "skill_md": "SKILL.md",
+  "parameters": {
+    "type": "object",
+    "description": "Parameters for the windowed aggregate FlowSpec template.",
+    "additionalProperties": false,
+    "required": [
+      "flow_id",
+      "source_path",
+      "field",
+      "window_type",
+      "window_ms",
+      "aggregates"
+    ],
+    "properties": {
+      "flow_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63,
+        "description": "Flow id and DNS-1123 label (lowercase letters, digits, hyphens; max 63 chars). It also names the compacted state topic and the data topic is <flow_id>-in. Do not use the fixed result topic name moonflux-aggregate-results."
+      },
+      "source_path": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Path to the newline-delimited JSON input file read by the file source."
+      },
+      "field": {
+        "type": "string",
+        "enum": ["ts", "event_time"],
+        "description": "Event-time field used for window bucketing. The generated Sample schema declares ts and event_time as iso8601 datetime fields; choose one and provide it in the input records."
+      },
+      "window_type": {
+        "type": "string",
+        "enum": ["tumbling", "sliding"],
+        "description": "Window shape. Both tumbling and sliding take only type and ms, so both are valid here. Hopping, session and count windows are intentionally excluded because they need hopMs, gapMs/maxMs or size keys."
+      },
+      "window_ms": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Positive window size in milliseconds (for tumbling, this is the window length)."
+      },
+      "aggregates": {
+        "type": "array",
+        "minItems": 1,
+        "description": "Non-empty list of aggregate definitions. Each alias must be one of the aliases declared in WindowStats; use the conventional alias for each op.",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "as"],
+          "description": "One aggregate output: op, optional numeric field, and result alias.",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": ["count", "sum", "avg", "min", "max", "collect", "stddev"],
+              "description": "Aggregate operator: count, sum, avg, min, max, collect or stddev."
+            },
+            "field": {
+              "type": "string",
+              "enum": ["value", "cod", "temperature"],
+              "description": "Numeric Sample field for every op except count. Omit it for count."
+            },
+            "as": {
+              "type": "string",
+              "enum": ["cnt", "total", "avgValue", "minValue", "maxValue", "stddevValue", "values"],
+              "description": "Output alias declared in WindowStats. Use the conventional alias: count->cnt, sum->total, avg->avgValue, min->minValue, max->maxValue, stddev->stddevValue, collect->values (array)."
+            }
+          }
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "flow_id": "agg-window",
+      "source_path": "data/samples.jsonl",
+      "field": "ts",
+      "window_type": "tumbling",
+      "window_ms": 60000,
+      "aggregates": [
+        {"op": "count", "as": "cnt"},
+        {"op": "avg", "field": "value", "as": "avgValue"},
+        {"op": "sum", "field": "cod", "as": "total"}
+      ]
+    },
+    {
+      "flow_id": "sliding-window",
+      "source_path": "data/samples.jsonl",
+      "field": "event_time",
+      "window_type": "sliding",
+      "window_ms": 5000,
+      "aggregates": [
+        {"op": "max", "field": "temperature", "as": "maxValue"},
+        {"op": "collect", "field": "value", "as": "values"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "id": "flow_consecutive_alert",
+  "version": "1.0.0",
+  "title": "Consecutive Threshold Alert Flow",
+  "description": "Render a FlowSpec that alerts after N consecutive time buckets exceed a numeric threshold.",
+  "when_to_use": "Use to build a consecutive-threshold alert flow over a newline-delimited JSON file. Not for windowed aggregates, joins, or non-file sources.",
+  "kind": "template",
+  "produces": "flow",
+  "write": false,
+  "template": "template.flow.json",
+  "skill_md": "SKILL.md",
+  "parameters": {
+    "type": "object",
+    "description": "Parameters for the consecutive threshold alert FlowSpec template.",
+    "additionalProperties": false,
+    "required": [
+      "flow_id",
+      "source_path",
+      "field",
+      "threshold",
+      "bucket",
+      "count",
+      "quality_field",
+      "late"
+    ],
+    "properties": {
+      "flow_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63,
+        "description": "Flow id and DNS-1123 label (lowercase letters, digits, hyphens; max 63 chars). It also names the compacted state topic and the data topic is <flow_id>-in. Do not use the fixed result topic name moonflux-alert-results."
+      },
+      "source_path": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Path to the newline-delimited JSON input file read by the file source."
+      },
+      "field": {
+        "type": "string",
+        "enum": ["value", "cod", "temperature"],
+        "description": "Numeric Sample field watched by the rule. The generated Sample schema declares value, cod and temperature as float columns; choose one of them."
+      },
+      "threshold": {
+        "type": "number",
+        "description": "Threshold compared against the watched field with the gt operator."
+      },
+      "bucket": {
+        "type": ["string", "integer"],
+        "minimum": 1,
+        "description": "Bucket width: one of the FlowSpec names \"1h\", \"60m\" or \"3600s\", or a positive integer count of milliseconds such as 300000. Other strings are rejected by the FlowSpec compiler."
+      },
+      "count": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Number of consecutive matching buckets required before a FIRING event."
+      },
+      "quality_field": {
+        "type": "string",
+        "enum": ["quality"],
+        "description": "Quality column used by the always-present quality gate. The generated Sample schema only declares the optional enum field quality (good, bad, missing), so this must be quality."
+      },
+      "late": {
+        "type": "string",
+        "enum": ["reject", "drop"],
+        "description": "Late-record policy: reject fails the batch on a late record; drop skips late records and counts them in keyed state."
+      }
+    }
+  },
+  "examples": [
+    {
+      "flow_id": "cod-alert",
+      "source_path": "examples/flows/cod-alert/samples.jsonl",
+      "field": "cod",
+      "threshold": 300,
+      "bucket": "1h",
+      "count": 8,
+      "quality_field": "quality",
+      "late": "reject"
+    },
+    {
+      "flow_id": "temp-alert",
+      "source_path": "data/temperature.jsonl",
+      "field": "temperature",
+      "threshold": 80.5,
+      "bucket": 300000,
+      "count": 3,
+      "quality_field": "quality",
+      "late": "drop"
+    }
+  ]
+}

@@ -275,3 +275,41 @@ int64_t mf_cli_reap(int32_t pid) {
   }
   return (int64_t)code + 1;
 }
+
+/*
+ * stdout guard for the MCP stdio server. The host library contains legacy
+ * note()/println() diagnostics (log recovery, legacy migration) that write to
+ * stdout. For a stdio MCP server stdout is the protocol channel: one stray
+ * line corrupts the JSON-RPC stream. Around every host/operation call we
+ * temporarily point fd 1 at stderr and restore the saved descriptor before the
+ * protocol writer emits the reply. Nested guards are reference-counted.
+ */
+static int mf_mcp_saved_stdout = -1;
+static int mf_mcp_stdout_depth = 0;
+
+void mf_mcp_stdout_to_stderr(void) {
+  if (mf_mcp_stdout_depth == 0) {
+    fflush(stdout);
+    fflush(stderr);
+    mf_mcp_saved_stdout = dup(1);
+    if (mf_mcp_saved_stdout >= 0) {
+      (void)dup2(2, 1);
+    }
+  }
+  mf_mcp_stdout_depth++;
+}
+
+void mf_mcp_stdout_restore(void) {
+  if (mf_mcp_stdout_depth > 0) {
+    mf_mcp_stdout_depth--;
+    if (mf_mcp_stdout_depth == 0) {
+      fflush(stdout);
+      fflush(stderr);
+      if (mf_mcp_saved_stdout >= 0) {
+        (void)dup2(mf_mcp_saved_stdout, 1);
+        (void)close(mf_mcp_saved_stdout);
+        mf_mcp_saved_stdout = -1;
+      }
+    }
+  }
+}

@@ -133,6 +133,10 @@ fn usage() -> Unit {
     "  observe  serve|sc|spu|runner|pipeline run accept --log-otlp-endpoint URL [--log-otlp-timeout-ms N] (OTLP/HTTP JSON diagnostics)",
   )
   println("  flow     plan|apply|list|run -f flow.json ...")
+  println(
+    "  mcp      serve --stdio | --listen host:port [--data-dir D] [--allow-write] [--allow-read-data] [--audit-reads] [--allow-origin LIST] [--max-connections N] [--max-rps N] [--max-rps-reserve N]; config --client claude|cursor|codex [--url URL]",
+  )
+  println("  skill    list|show|render|export ...")
   println("  run      list --remote host:port [--wide]")
   println("  profile  add|list|use|remove ...")
   println("  partition list --topic T --remote host:port")
@@ -215,7 +219,14 @@ fn flag_is_boolean(name : String) -> Bool {
   // offline columnar batch mode: trace prints phase timings; --no-fsync is
   // an explicit opt-out of the durable write barrier (default remains durable)
   name == "trace" ||
-  name == "no-fsync"
+  name == "no-fsync" ||
+  // MCP server/client-config switches and Skill cursor-free options
+  name == "stdio" ||
+  name == "allow-write" ||
+  name == "allow-read-data" ||
+  name == "audit-reads" ||
+  name == "all" ||
+  name == "plan"
 }
 
 ///|
@@ -296,6 +307,8 @@ fn main {
     text == "group" ||
     text == "operator" ||
     text == "flow" ||
+    text == "mcp" ||
+    text == "skill" ||
     text == "benchmark" ||
     text == "profile" ||
     text == "partition" ||
@@ -342,6 +355,8 @@ fn main {
     "group" => cmd_group(rest)
     "operator" => cmd_operator(rest)
     "flow" => cmd_flow(rest)
+    "mcp" => cmd_mcp(rest)
+    "skill" => cmd_skill(rest)
     "benchmark" => cmd_benchmark(rest)
     "profile" => cmd_profile(rest)
     "partition" => cmd_partition(rest)
@@ -431,11 +446,7 @@ fn parse_listen_addr(addr : String) -> (String, Int32) {
 /// the binary does, on whichever platform it is running.
 fn cmd_doctor(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
-  let flush = @fs.flush_mode()
-  let wasmtime = match @env.get_env_var("MOONFLUX_WASMTIME_LIB") {
-    Some(path) => path
-    None => "(unset: the operator host uses its default search path)"
-  }
+  let (flush, wasmtime) = doctor_facts()
   if flags.get("json") is Some(_) {
     let root : Map[String, Json] = {}
     root["flush"] = Json::string(flush)

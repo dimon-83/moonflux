@@ -1,0 +1,12 @@
+// core/mcp: pure Model Context Protocol support (2026-07-28 modern
+// per-request envelope + 2025-era initialize compatibility). JSON-RPC 2.0
+// framing, protocol metadata, JSON Schema subset validation, tool/result
+// models, deterministic plan ids and Skill template rendering. No IO, no
+// clock, no randomness; compiles for every target.
+
+import {
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "moonbitlang/core/encoding/utf8",
+  "dimon-83/moonflux/core/codec",
+}

@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "id": "{{flow_id}}",
+  "title": "Windowed aggregate flow",
+  "mode": "stream",
+  "connection": "default",
+  "schemas": {
+    "Sample": {
+      "fields": {
+        "point": {"type": "string"},
+        "value": {"type": "float"},
+        "cod": {"type": "float"},
+        "temperature": {"type": "float"},
+        "ts": {"type": "datetime"},
+        "event_time": {"type": "datetime"}
+      }
+    },
+    "WindowStats": {
+      "key": "group",
+      "fields": {
+        "window_start": {"type": "datetime"},
+        "window_end": {"type": "datetime"},
+        "group": {"type": "string"},
+        "cnt": {"type": "int"},
+        "total": {"type": "float"},
+        "avgValue": {"type": "float"},
+        "minValue": {"type": "float"},
+        "maxValue": {"type": "float"},
+        "stddevValue": {"type": "float"},
+        "values": {"type": "array"}
+      }
+    }
+  },
+  "sources": {
+    "samples": {
+      "connector": {
+        "type": "file",
+        "path": "{{source_path}}"
+      },
+      "schema": "Sample",
+      "key": ["point"],
+      "eventTime": "{{field}}",
+      "timeFormat": "iso8601"
+    }
+  },
+  "rules": {
+    "stats": {
+      "kind": "aggregate",
+      "input": "samples",
+      "window": {
+        "type": "{{window_type}}",
+        "ms": "{{window_ms}}"
+      },
+      "aggregates": "{{aggregates}}",
+      "late": "reject",
+      "emits": {"schema": "WindowStats"}
+    }
+  },
+  "steps": [
+    {"id": "window-stats", "rule": "stats"}
+  ],
+  "results": {
+    "window-stats": {
+      "schema": "WindowStats",
+      "key": "group",
+      "store": [
+        {"type": "topic", "name": "moonflux-aggregate-results"}
+      ]
+    }
+  },
+  "execution": {
+    "state": {"topic": "{{flow_id}}"}
+  }
+}

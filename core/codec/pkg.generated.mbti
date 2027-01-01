@@ -42,6 +42,8 @@ pub fn kafka_decompress(Bytes, Int32) -> Result[Bytes, String]
 
 pub fn sha1(Bytes) -> Bytes
 
+pub fn sha256(Bytes) -> Bytes
+
 pub fn zlib_wrap(Bytes, Bytes) -> Bytes
 
 // Errors
