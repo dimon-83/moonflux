@@ -28,6 +28,7 @@ options(
         "mf_op_last_error",
         "mf_op_state_abi_version",
         "mf_op_state_apply",
+        "mf_op_watermark_abi_version",
       ],
     },
   },

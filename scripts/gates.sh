@@ -648,6 +648,7 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p192-flow-when.sh" scripts/e2e-p192-flow-when.sh
   step "e2e-p193-flow-sequence.sh" scripts/e2e-p193-flow-sequence.sh
   step "e2e-p194-dedupe-ttl.sh" scripts/e2e-p194-dedupe-ttl.sh
+  step "e2e-p195-counter-ttl.sh" scripts/e2e-p195-counter-ttl.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
