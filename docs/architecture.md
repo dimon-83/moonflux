@@ -55,11 +55,13 @@ flowchart LR
 
 ```
 core/        内核（不声明 supported_targets ⇒ 全后端）
-├── codec        LEB128 / 字节序 / Reader-Writer 原语
+├── codec        LEB128 / 字节序 / Reader-Writer / hex / base64 / sha1 / sha256 / deflate / kafka+sasl 等字节原语
 ├── protocol     线协议批帧 + CRC（P0 对拍基线）
 ├── log          分区日志：偏移分配、恢复、分段、索引、retention、压实（P14）
 ├── spec         PipelineSpec v1alpha1 解析与校验（主题名白名单的唯一真相）
 ├── result       Result Event v1 / Projection Gate / 投影账本（纯计算，决策 293）
+├── mcp          MCP 2026-07-28 纯协议模型：JSON-RPC/版本/`_meta`/Schema 子集/工具信封/
+│                canonical JSON + plan_id / Skill 模板渲染（无 IO，决策 296）
 ├── flow         FlowSpec v1：声明式规则→算子编译（纯函数）
 ├── pipeline     拓扑编译（spec → 纯函数链）
 ├── operator     算子 ABI v1 语义 + 预算 tier（记录数上限）
@@ -85,6 +87,8 @@ apps/        入口与产品（按目标打包）
 ├── operator-upper / operator-fixture / operator-identity
 └── vectortool       协议 golden 向量工具（对拍用）
 ```
+
+**AI 交互面（决策 296）**：`apps/moonflux/mcp*.mbt` 是宿主入口（`mcp serve --stdio|--listen` 与 `mcp config`），把 doctor/operator/pipeline/flow/topic/consume_preview 经 `mcp_host*.mbt` 暴露为固定白名单工具；`core/mcp` 只做纯协议与校验，Skill 模板经真实 `@spec`/`@flow` 解析器验证后出 plan。stdio 的 stdout 是协议通道（宿主调用期间由垫片暂指 stderr）；HTTP 是单线程 poll 循环 + 非阻塞 outbox，认证先于解析，角色/租户/开关取交集；不接数据面协议、不加 `CMD_*`。
 
 每包的公开接口以 `.mbti` 生成文件为准（`moon info`）；对外接口未变的重构以 `.mbti` 无 diff 为证（AGENTS.md §4）。
 

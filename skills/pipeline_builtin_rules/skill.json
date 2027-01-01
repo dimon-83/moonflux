@@ -1,0 +1,61 @@
+{
+  "id": "pipeline_builtin_rules",
+  "version": "1.0.0",
+  "title": "Builtin Rules Pipeline",
+  "description": "Render a single-machine PipelineSpec from a file source through builtin predicate, keyfield and upper transforms to stdout.",
+  "when_to_use": "Use to filter a JSONL file by one JSON field with a builtin predicate, key the matching records and uppercase their text before writing to stdout. Not for stateful aggregation, multiple sources, or non-stdout sinks.",
+  "kind": "template",
+  "produces": "pipeline",
+  "write": false,
+  "template": "template.pipeline.json",
+  "skill_md": "SKILL.md",
+  "parameters": {
+    "type": "object",
+    "description": "Parameters for the builtin-rules PipelineSpec template.",
+    "additionalProperties": false,
+    "required": ["name", "path", "filter_field", "filter_op", "filter_value"],
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63,
+        "description": "Pipeline metadata name (DNS-1123 label) and data topic name. The file source feeds this topic; the template uses the same name for metadata.name and spec.topic.name."
+      },
+      "path": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Path of the newline-delimited input file read by the file source."
+      },
+      "filter_field": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Top-level JSON field name each record is tested on by std.predicate and used as the record key by std.keyfield. Every matching record must contain this field."
+      },
+      "filter_op": {
+        "type": "string",
+        "enum": ["eq", "ne", "lt", "le", "gt", "ge"],
+        "description": "std.predicate comparison operator. Ordering operators lt/le/gt/ge apply to numeric filter_value; text and boolean values support only eq/ne. A mismatched value type makes the operator fail closed at runtime."
+      },
+      "filter_value": {
+        "type": ["number", "string", "boolean"],
+        "description": "Value compared against filter_field. Its JSON type selects numeric, text or boolean comparison in std.predicate; use a number with ordering operators and a string or boolean with eq/ne."
+      }
+    }
+  },
+  "examples": [
+    {
+      "name": "builtin-rules-demo",
+      "path": "examples/flows/cod-alert/samples.jsonl",
+      "filter_field": "cod",
+      "filter_op": "gt",
+      "filter_value": 300
+    },
+    {
+      "name": "text-filter",
+      "path": "data/events.jsonl",
+      "filter_field": "status",
+      "filter_op": "eq",
+      "filter_value": "ok"
+    }
+  ]
+}

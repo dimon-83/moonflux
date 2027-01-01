@@ -1,0 +1,191 @@
+// Generated file, DON'T EDIT IT
+package "dimon-83/moonflux/core/mcp"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+}
+
+// Values
+pub const FORBIDDEN : Int32 = -28000
+
+pub const HEADER_MISMATCH : Int32 = -32020
+
+pub const INTERNAL_ERROR : Int32 = -32603
+
+pub const INVALID_PARAMS : Int32 = -32602
+
+pub const INVALID_REQUEST : Int32 = -32600
+
+pub const LATEST_LEGACY_VERSION : String = "2025-11-25"
+
+pub const LATEST_PROTOCOL_VERSION : String = "2026-07-28"
+
+pub const MAX_TOOL_NAME_CHARS : Int32 = 128
+
+pub const META_CLIENT_CAPABILITIES : String = "io.modelcontextprotocol/clientCapabilities"
+
+pub const META_CLIENT_INFO : String = "io.modelcontextprotocol/clientInfo"
+
+pub const META_PROTOCOL_VERSION : String = "io.modelcontextprotocol/protocolVersion"
+
+pub const META_SERVER_INFO : String = "io.modelcontextprotocol/serverInfo"
+
+pub const METHOD_NOT_FOUND : Int32 = -32601
+
+pub const MISSING_REQUIRED_CLIENT_CAPABILITY : Int32 = -32021
+
+pub const PARSE_ERROR : Int32 = -32700
+
+pub const RATE_LIMITED : Int32 = -28001
+
+pub const UNAUTHORIZED : Int32 = -28002
+
+pub const UNSUPPORTED_PROTOCOL_VERSION : Int32 = -32022
+
+pub fn canonical_json(@json.Json) -> String
+
+pub fn canonical_sha256(@json.Json) -> String
+
+pub fn check_modern_version(String) -> Result[Unit, RpcError]
+
+pub fn complete_result(@json.Json, Bool, @json.Json) -> @json.Json
+
+pub fn discover_result(@json.Json, Int32, String?) -> @json.Json
+
+pub fn encode_error(@json.Json?, RpcError) -> @json.Json
+
+pub fn encode_result(@json.Json, @json.Json) -> @json.Json
+
+pub fn encode_success(@json.Json, @json.Json) -> @json.Json
+
+pub fn error_envelope(String, String, String?, @json.Json?) -> @json.Json
+
+pub fn error_tool_result(String, String, String?, @json.Json?) -> @json.Json
+
+pub fn header_mismatch_error(String) -> RpcError
+
+pub fn implementation_json(String, String, String) -> @json.Json
+
+pub fn is_legacy_protocol_version(String) -> Bool
+
+pub fn is_modern_protocol_version(String) -> Bool
+
+pub fn issues_to_json(Array[SchemaIssue]) -> @json.Json
+
+pub fn legacy_protocol_versions() -> Array[String]
+
+pub fn missing_client_capability_error(@json.Json, String) -> RpcError
+
+pub fn modern_protocol_versions() -> Array[String]
+
+pub fn negotiate_legacy_version(String) -> String
+
+pub fn ok_envelope(@json.Json, Array[String], Bool) -> @json.Json
+
+pub fn ok_tool_result(@json.Json, Array[String], Bool) -> @json.Json
+
+pub fn parse_incoming(@json.Json) -> Result[Incoming, RpcError]
+
+pub fn parse_incoming_text(String) -> Result[Incoming, RpcError]
+
+pub fn parse_request_meta(@json.Json) -> Result[RequestMeta, RpcError]
+
+pub fn plan_id(String, @json.Json, @json.Json, String) -> String
+
+pub fn read_only_tool(String, String?, String, @json.Json) -> ToolSpec
+
+pub fn render_template(@json.Json, @json.Json) -> Result[@json.Json, Array[TemplateIssue]]
+
+pub fn schema_error_tool_result(Array[SchemaIssue]) -> @json.Json
+
+pub fn server_capabilities_json() -> @json.Json
+
+pub fn server_info_json(String) -> @json.Json
+
+pub fn sha256_hex(String) -> String
+
+pub fn spec_sha(@json.Json) -> String
+
+pub fn supported_protocol_versions() -> Array[String]
+
+pub fn template_placeholder_names(@json.Json) -> Array[String]
+
+pub fn validate_schema(@json.Json, @json.Json, path? : String) -> Array[SchemaIssue]
+
+pub fn validate_tool_spec(ToolSpec) -> Array[String]
+
+pub fn with_cache_hints(@json.Json, Int32, String) -> @json.Json
+
+pub fn write_tool(String, String?, String, @json.Json) -> ToolSpec
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum Incoming {
+  Request(RpcRequest)
+  Notification(RpcNotification)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RequestMeta {
+  protocol_version : String
+  client_info : @json.Json?
+  client_capabilities : @json.Json
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RpcError {
+  code : Int32
+  message : String
+  data : @json.Json?
+}
+pub fn RpcError::new(Int32, String) -> Self
+pub fn RpcError::to_json(Self) -> @json.Json
+pub fn RpcError::with_data(Int32, String, @json.Json) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RpcNotification {
+  method : String
+  params : @json.Json
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RpcRequest {
+  id : @json.Json
+  method : String
+  params : @json.Json
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SchemaIssue {
+  path : String
+  code : String
+  message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TemplateIssue {
+  path : String
+  code : String
+  message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ToolSpec {
+  name : String
+  title : String?
+  description : String
+  input_schema : @json.Json
+  output_schema : @json.Json?
+  read_only : Bool
+  destructive : Bool
+  idempotent : Bool
+  open_world : Bool
+}
+pub fn ToolSpec::to_json(Self) -> @json.Json
+
+// Type aliases
+
+// Traits

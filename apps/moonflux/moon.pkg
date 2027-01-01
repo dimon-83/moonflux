@@ -11,6 +11,7 @@ import {
   "dimon-83/moonflux/core/log",
   "dimon-83/moonflux/core/operator",
   "dimon-83/moonflux/core/result",
+  "dimon-83/moonflux/core/mcp",
   "dimon-83/moonflux/core/auth",
   "dimon-83/moonflux/core/cluster",
   "dimon-83/moonflux/core/group",

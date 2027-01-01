@@ -1,0 +1,20 @@
+{
+  "id": "pipeline_troubleshooting",
+  "version": "1.0.0",
+  "title": "Pipeline Troubleshooting Guide",
+  "description": "Guide for a read-only diagnosis order of doctor, pipeline plan and bounded consume_preview.",
+  "when_to_use": "Use when a pipeline plan, apply or consume is failing or behaving unexpectedly and the user wants a read-only diagnosis. Not for applying fixes, deleting state, or reading unbounded data.",
+  "kind": "guide",
+  "produces": "none",
+  "write": false,
+  "template": null,
+  "skill_md": "SKILL.md",
+  "parameters": {
+    "type": "object",
+    "description": "Guides take no parameters.",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+  },
+  "examples": []
+}

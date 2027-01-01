@@ -1,0 +1,20 @@
+{
+  "id": "operator_selection_guide",
+  "version": "1.0.0",
+  "title": "Operator Selection Guide",
+  "description": "Guide for choosing moonflux operators from the read-only catalog and describing their config contracts.",
+  "when_to_use": "Use when choosing between filter, predicate, keyfield and aggregate operators or when checking what an installed operator accepts. Not for rendering a template, applying a spec, or installing operators.",
+  "kind": "guide",
+  "produces": "none",
+  "write": false,
+  "template": null,
+  "skill_md": "SKILL.md",
+  "parameters": {
+    "type": "object",
+    "description": "Guides take no parameters.",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+  },
+  "examples": []
+}

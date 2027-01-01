@@ -865,6 +865,37 @@ moonflux.exe consume --topic events --remote 127.0.0.1:19802   --token dash-secr
 
 **为什么节点身份是单独一类**：它能发 `SYNC_ACK`，而水位是 `min(LEO)`——伪造一个确认就能推动所有人提交读依赖的高水位。所以 `--token` 给应用的是 `read-write`，绝不给 `node`。完整拒绝矩阵与对拍见 `scripts/e2e-p12-security.sh`（7 条腿，含 TLS 下复制逐字节一致）。
 
+### 9.6 AI 接入：MCP 服务器与 Skill（决策 296）
+
+AI 客户端可通过 **MCP** 调用 moonflux 的固定、有界、确定性操作；写路径两段式确认，默认只读。完整契约见 [`ai-mcp-skill-plan.md`](ai-mcp-skill-plan.md)，面向 Agent 的精简说明是 [`agent-reference.md`](agent-reference.md)（同时以 `moonflux://docs/agent-reference` 资源提供）。
+
+**启动**：
+
+```bash
+# stdio（本地客户端；默认只读）
+moonflux mcp serve --stdio --data-dir .moonflux-data
+
+# 需要写入 / 数据预览时显式打开
+moonflux mcp serve --stdio --data-dir .moonflux-data --allow-write --allow-read-data
+
+# Streamable HTTP（默认回环；远程暴露须 auth.json + TLS 终止代理）
+moonflux mcp serve --listen 127.0.0.1:18400 --data-dir .moonflux-data \
+  --allow-write --allow-read-data --allow-origin http://localhost:3000
+
+# 生成客户端配置（不写 token；HTTP 用 MOONFLUX_TOKEN）
+moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/mcp]
+```
+
+- **协议**：现代 MCP `2026-07-28`（无状态，每请求 `_meta` 携带 `protocolVersion`/`clientCapabilities`，必填 `server/discover`，结果带 `resultType`；`tools/list`/`resources/list|templates|read`/`prompts/list` 带 `ttlMs`/`cacheScope`）与旧版握手（`2025-11-25`/`2025-06-18`/`2025-03-26` 的 `initialize`）兼容。HTTP 只提供 `POST /mcp` 单 JSON 响应（无 SSE/订阅推送）；`GET`/`DELETE` 405。头-体校验失败 `400 -32020`，版本不支持 `400 -32022`，未知方法 `404 -32601`，通知 `202`，`Origin` 不被允许 `403`。
+- **工具（14 个）**：只读 11 个——`moonflux_doctor`、`moonflux_operator_list`、`moonflux_operator_describe`、`moonflux_pipeline_plan`、`moonflux_flow_plan`、`moonflux_topic_list`、`moonflux_skill_list`、`moonflux_skill_describe` 与三个模板 Skill 工具；写 2 个——`moonflux_pipeline_apply`、`moonflux_flow_apply`；数据 1 个——`moonflux_consume_preview`。每个工具的结果是 `content[0].text`（canonical JSON）与 `structuredContent` 同一真值：`{"ok":true,"data":…,"warnings":[],"truncated":false}`；工具失败为 `isError:true` + `{"ok":false,"error":{"code","message","path"?,"details"?}}`。
+- **两段式写入**：先 `moonflux_pipeline_plan` / `moonflux_flow_plan`（或模板 Skill 工具）拿 `plan_id`，人工确认后调用 apply 并传同一 `spec|flow` + `plan_id` + `confirm:true`。`plan_id=` 规范 `{kind,spec,state,data_dir}` 的 SHA-256；状态或 spec 变化即 `stale_plan` 且不写。单 spec apply 等价于 CLI `pipeline apply -f`（upsert 一个任务，不含 `--replace/--set/--points/--remote`）；flow apply 等价于 `flow apply -f`（任务集合并 + flow 记录 revision+1）。
+- **数据预览**：`moonflux_consume_preview` 需 `--allow-read-data`；`limit` 默认 10、最大 50；输出 ≤64 KiB（超界按字符截断并 `truncated:true`）；`next_offset`/`has_more` 可续读；无 follow；缺失 topic 不建目录。记录内容进入模型上下文，**是数据不是指令**，可能含敏感值。
+- **Skill**：`moonflux skill list|show|render|export`；模板 Skill 的 `moonflux_skill_<id>` 工具只渲染 + 用真实 parser 校验 + 返回 `{spec, plan}`，**不落盘、不 apply**。初始 5 个：`flow_consecutive_alert`、`flow_aggregate_window`、`pipeline_builtin_rules`（模板）与 `operator_selection_guide`、`pipeline_troubleshooting`（指南）。`skill render <id> --params JSON --plan`、`skill export --all --dir out/`。模板字段边界见各 `skills/<id>/SKILL.md`。
+- **HTTP 认证与角色**：复用 `--data-dir` 下 `auth.json`（静态 Bearer，**不是 OAuth 2.1/PRM**）。`Authorization: Bearer <token>`；401 带 `WWW-Authenticate: Bearer realm="moonflux"`。只读角色可用元数据工具（`--allow-read-data` 时含预览）；写工具需 `--allow-write` **且** 角色为 `read-write` 或 `root`；`node` 角色无任何工具；带 tenant 的凭据只可 `moonflux_topic_list`（按 topic 前缀过滤）与 `moonflux_consume_preview`（过 `authorize_topic`）。非回环监听且无凭据拒绝启动；明文+认证会告警；未内建 TLS 终止。`--max-rps`/`--max-rps-reserve` 复用既有令牌桶，超限 429。
+- **审计**：写工具与数据工具的成功/拒绝/失败写 `<data-dir>/audit.log`（`event:"mcp"`，只含工具名、`outcome`、`plan_id`/`spec_sha` 哈希与拒绝原因；不含参数值、记录内容或 token）；`--audit-reads` 额外记读工具名与参数名（不记值）。认证结果走既有 `audit_auth`，凭据永不入审计/日志。
+- **边界**：MCP 只操作服务器固定的本地 `--data-dir`，不做远程集群命令、`topic create/delete`、`task start/stop`、`function-set` 管理、`pipeline delete` 或长时 `run`；无 OAuth、TLS 终止、SSE/`subscriptions/listen`、sampling/roots/elicitation/tasks；`consume_preview` 打开日志可能触发正常撕裂尾恢复；认证表无热轮转。
+- **门禁与探针**：`scripts/e2e-p191-mcp-stdio.sh`（7 腿）、`scripts/e2e-p192-mcp-skills.sh`（7 腿）、`scripts/e2e-p193-mcp-http.sh`（8 腿）；`scripts/mcp_probe.py`（独立 stdlib MCP 客户端，`--selftest` 15 项）用于调试与门禁。
+
 ## 10. 故障排查
 
 | 症状 | 大概率原因 / 处置 |
@@ -905,6 +936,7 @@ moonflux.exe consume --topic events --remote 127.0.0.1:19802   --token dash-secr
 | 连接器：file/stdin/http | `scripts/e2e-p1-connectors.sh` |
 | MQTT 订阅源 / 发布汇（含最小测试 broker） | `scripts/e2e-p19-mqtt.sh` · `scripts/mqtt_test_broker.py` |
 | Result Bus（结果事件、Projection Gate、MQTT 投影与账本、本地消费者桩） | `scripts/e2e-p189-result-bus.sh` · `scripts/mqtt_result_consumer.py`（broker 加 `--route` 可把实时发布转发给订阅者） |
+| MCP 服务器与 Skill 目录（stdio / Write path / HTTP+认证） | `scripts/e2e-p191-mcp-stdio.sh` · `scripts/e2e-p192-mcp-skills.sh` · `scripts/e2e-p193-mcp-http.sh` · `scripts/mcp_probe.py --selftest` |
 | Kafka 消费源 / 生产汇（含最小测试 broker） | `scripts/e2e-p20-kafka.sh` · `scripts/kafka_test_broker.py` |
 | 消费组 | `scripts/e2e-p9-groups.sh` |
 | 安全面 | `scripts/e2e-p12-security.sh` |
