@@ -106,6 +106,8 @@ priv struct SeqConfig {
   /// older than key_ttl_ms by the watermark is removed with a tombstone.
   mut key_ttl_ms : Int64
   mut steps : Array[StepSpec]
+  /// Optional ordered alternatives (2..8). Empty = legacy single `steps`.
+  mut patterns : Array[PatternSpec]
 }
 
 ///|
@@ -127,6 +129,7 @@ fn default_config() -> SeqConfig {
     max_state_bytes: MIN_STATE_BYTES,
     key_ttl_ms: 0L,
     steps: [],
+    patterns: [],
   }
 }
 
@@ -139,6 +142,13 @@ priv struct AttemptEvent {
 ///|
 priv struct Attempt {
   ev : Array[AttemptEvent]
+  /// Which pattern this attempt belongs to (0 for the legacy single pattern).
+  pattern : Int32
+}
+
+///|
+priv struct PatternSpec {
+  steps : Array[StepSpec]
 }
 
 ///|
@@ -422,6 +432,7 @@ fn parse_config(config : Bytes) -> Result[SeqConfig, String] {
   }
   let out = default_config()
   let mut have_steps = false
+  let mut have_patterns = false
   for key in raw.keys() {
     match key {
       "time_field" =>
@@ -524,6 +535,19 @@ fn parse_config(config : Bytes) -> Result[SeqConfig, String] {
           Err(e) => return Err(e)
         }
       }
+      "patterns" => {
+        let value = match raw.get(key) {
+          Some(value) => value
+          None => continue
+        }
+        match parse_patterns(value) {
+          Ok(patterns) => {
+            out.patterns = patterns
+            have_patterns = true
+          }
+          Err(e) => return Err(e)
+        }
+      }
       _ => return Err("unknown config key \{key}")
     }
   }
@@ -544,8 +568,11 @@ fn parse_config(config : Bytes) -> Result[SeqConfig, String] {
   if out.late != "reject" && out.late != "drop" {
     return Err("late must be reject or drop")
   }
-  if !have_steps {
-    return Err("steps is required")
+  if have_steps && have_patterns {
+    return Err("configure either steps or patterns, not both")
+  }
+  if !have_steps && !have_patterns {
+    return Err("steps or patterns is required")
   }
   if out.key_ttl_ms > 0L && out.key_ttl_ms < out.within_ms {
     return Err("key_ttl_ms must be 0 (disabled) or >= within_ms")
@@ -567,9 +594,61 @@ fn predicate_signature(p : Predicate) -> Json {
 }
 
 ///|
-fn signature_of(cfg : SeqConfig) -> Json {
-  let step_json : Array[Json] = []
-  for step in cfg.steps {
+fn pattern_count(cfg : SeqConfig) -> Int32 {
+  if cfg.patterns.length() > 0 {
+    cfg.patterns.length()
+  } else {
+    1
+  }
+}
+
+///|
+fn pattern_steps(cfg : SeqConfig, pattern : Int32) -> Array[StepSpec] {
+  if cfg.patterns.length() > 0 &&
+    pattern >= 0 &&
+    pattern < cfg.patterns.length() {
+    cfg.patterns[pattern.to_int()].steps
+  } else {
+    cfg.steps
+  }
+}
+
+///|
+fn parse_patterns(value : Json) -> Result[Array[PatternSpec], String] {
+  let items = match value {
+    Array(items) => items
+    _ => return Err("patterns must be an array")
+  }
+  if items.length() < 1 || items.length() > 8 {
+    return Err("patterns must contain between 1 and 8 patterns")
+  }
+  let out : Array[PatternSpec] = []
+  for pi, item in items {
+    let obj = match item {
+      Object(obj) => obj
+      _ => return Err("patterns[\{pi}] must be an object")
+    }
+    for key in obj.keys() {
+      if key != "steps" {
+        return Err("patterns[\{pi}] has unknown config key \{key}")
+      }
+    }
+    let steps_json = match obj.get("steps") {
+      Some(v) => v
+      None => return Err("patterns[\{pi}].steps is required")
+    }
+    match parse_steps(steps_json) {
+      Ok(steps) => out.push(PatternSpec::{ steps, })
+      Err(e) => return Err("patterns[\{pi}]: \{e}")
+    }
+  }
+  Ok(out)
+}
+
+///|
+fn steps_signature(steps : Array[StepSpec]) -> Array[Json] {
+  let out : Array[Json] = []
+  for step in steps {
     let preds : Array[Json] = []
     for p in step.predicates {
       preds.push(predicate_signature(p))
@@ -584,13 +663,28 @@ fn signature_of(cfg : SeqConfig) -> Json {
     if step.absent {
       sm["absent"] = Json::boolean(true)
     }
-    step_json.push(Json::object(sm))
+    out.push(Json::object(sm))
   }
+  out
+}
+
+///|
+fn signature_of(cfg : SeqConfig) -> Json {
   let m : Map[String, Json] = Map([])
   m["time_field"] = Json::string(cfg.time_field)
   m["time_format"] = Json::string(cfg.time_format)
   m["within_ms"] = Json::number(cfg.within_ms.to_double())
-  m["steps"] = Json::array(step_json)
+  if cfg.patterns.length() > 0 {
+    let patterns : Array[Json] = []
+    for pat in cfg.patterns {
+      let pm : Map[String, Json] = Map([])
+      pm["steps"] = Json::array(steps_signature(pat.steps))
+      patterns.push(Json::object(pm))
+    }
+    m["patterns"] = Json::array(patterns)
+  } else {
+    m["steps"] = Json::array(steps_signature(cfg.steps))
+  }
   Json::object(m)
 }
 
@@ -808,6 +902,7 @@ fn render_match(
   group : String,
   seq : Int64,
   events : Array[AttemptEvent],
+  pattern : Int32,
   absent_step : Int32,
   absent_deadline : Int64,
   absent_at : Int64,
@@ -822,6 +917,10 @@ fn render_match(
   sb.write_string(Json::string(group).stringify())
   sb.write_string(",\"seq\":")
   sb.write_string(seq.to_string())
+  if cfg.patterns.length() > 0 {
+    sb.write_string(",\"pattern\":")
+    sb.write_string(pattern.to_string())
+  }
   sb.write_string(",\"first_ts\":")
   sb.write_string(first_ts.to_string())
   sb.write_string(",\"last_ts\":")
@@ -836,7 +935,7 @@ fn render_match(
     sb.write_string(",\"ts\":")
     sb.write_string(ev.t.to_string())
     sb.write_string(",\"fields\":")
-    write_capture_fields(sb, cfg.steps[i].captures, ev.fields)
+    write_capture_fields(sb, pattern_steps(cfg, pattern)[i].captures, ev.fields)
     sb.write_string("}")
   }
   sb.write_string("]")
@@ -865,10 +964,11 @@ fn emit_match(
   group : String,
   seq : Int64,
   events : Array[AttemptEvent],
+  pattern : Int32,
   r : @protocol.Record,
   out : Array[@protocol.Record],
 ) -> Result[Unit, String] {
-  let value = match render_match(cfg, group, seq, events, -1, 0L, 0L) {
+  let value = match render_match(cfg, group, seq, events, pattern, -1, 0L, 0L) {
     Ok(value) => value
     Err(e) => return Err(e)
   }
@@ -892,13 +992,14 @@ fn emit_absent_match(
   group : String,
   seq : Int64,
   events : Array[AttemptEvent],
+  pattern : Int32,
   deadline : Int64,
   at : Int64,
   out : Array[@protocol.Record],
 ) -> Result[Unit, String] {
-  let absent_step = cfg.steps.length() - 1
+  let absent_step = pattern_steps(cfg, pattern).length() - 1
   let value = match
-    render_match(cfg, group, seq, events, absent_step, deadline, at) {
+    render_match(cfg, group, seq, events, pattern, absent_step, deadline, at) {
     Ok(value) => value
     Err(e) => return Err(e)
   }
@@ -929,15 +1030,16 @@ fn process_event(
   let mut expired_now = 0L
   let survivors : Array[Attempt] = []
   for a in ks.attempts {
+    let steps = pattern_steps(cfg, a.pattern)
     if ts - a.ev[0].t > cfg.within_ms {
       expired_now += 1L
       continue
     }
     let step_index = a.ev.length()
-    if step_index >= cfg.steps.length() {
+    if step_index >= steps.length() {
       return Err("internal: stored attempt already has all steps")
     }
-    let step = cfg.steps[step_index]
+    let step = steps[step_index]
     if step.absent {
       // A matching event violates the negative terminal step; a non-matching
       // event leaves the attempt pending until the watermark closes it.
@@ -949,15 +1051,15 @@ fn process_event(
     } else if step_matches(step, obj) {
       let evs = a.ev.copy()
       evs.push(AttemptEvent::{ t: ts, fields: captures_of(step, obj), })
-      if evs.length() == cfg.steps.length() {
+      if evs.length() == steps.length() {
         let next_seq = ks.seq + 1L
         ks.seq = next_seq
-        match emit_match(cfg, group, next_seq, evs, r, out) {
+        match emit_match(cfg, group, next_seq, evs, a.pattern, r, out) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
       } else {
-        survivors.push(Attempt::{ ev: evs, })
+        survivors.push(Attempt::{ ev: evs, pattern: a.pattern, })
       }
     } else {
       survivors.push(a)
@@ -967,23 +1069,27 @@ fn process_event(
   ks.attempts = survivors
 
   // 2. Start a new attempt only after advancing old ones; a newly started
-  // attempt cannot also be advanced by this event.
-  let first = cfg.steps[0]
-  if step_matches(first, obj) {
-    let ev = AttemptEvent::{ t: ts, fields: captures_of(first, obj), }
-    if cfg.steps.length() == 1 {
-      let next_seq = ks.seq + 1L
-      ks.seq = next_seq
-      match emit_match(cfg, group, next_seq, [ev], r, out) {
-        Ok(_) => ()
-        Err(e) => return Err(e)
+  // attempt cannot also be advanced by this event. Every pattern is tried.
+  let pattern_len = pattern_count(cfg)
+  for pattern in 0..<pattern_len {
+    let steps = pattern_steps(cfg, pattern)
+    let first = steps[0]
+    if step_matches(first, obj) {
+      let ev = AttemptEvent::{ t: ts, fields: captures_of(first, obj), }
+      if steps.length() == 1 {
+        let next_seq = ks.seq + 1L
+        ks.seq = next_seq
+        match emit_match(cfg, group, next_seq, [ev], pattern, r, out) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      } else if ks.attempts.length() >= cfg.max_active.to_int() {
+        return Err(
+          "active attempt limit max_active=\{cfg.max_active} reached for group '\{group}' at event time \{ts}; refusing rather than evicting a candidate (raise max_active or narrow the pattern)",
+        )
+      } else {
+        ks.attempts.push(Attempt::{ ev: [ev], pattern, })
       }
-    } else if ks.attempts.length() >= cfg.max_active.to_int() {
-      return Err(
-        "active attempt limit max_active=\{cfg.max_active} reached for group '\{group}' at event time \{ts}; refusing rather than evicting a candidate (raise max_active or narrow the pattern)",
-      )
-    } else {
-      ks.attempts.push(Attempt::{ ev: [ev], })
     }
   }
   Ok(())
@@ -1098,13 +1204,23 @@ fn apply_control(
   if finish {
     let mut changed = false
     for a in ks.attempts {
+      let steps = pattern_steps(cfg, a.pattern)
       let step_index = a.ev.length()
-      if step_index < cfg.steps.length() && cfg.steps[step_index].absent {
+      if step_index < steps.length() && steps[step_index].absent {
         let deadline = a.ev[0].t + cfg.within_ms
         let next_seq = ks.seq + 1L
         ks.seq = next_seq
         match
-          emit_absent_match(cfg, group, next_seq, a.ev, deadline, deadline, out) {
+          emit_absent_match(
+            cfg,
+            group,
+            next_seq,
+            a.ev,
+            a.pattern,
+            deadline,
+            deadline,
+            out,
+          ) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -1125,8 +1241,9 @@ fn apply_control(
   let survivors : Array[Attempt] = []
   let mut expired_now = 0L
   for a in ks.attempts {
+    let steps = pattern_steps(cfg, a.pattern)
     let step_index = a.ev.length()
-    if step_index < cfg.steps.length() && cfg.steps[step_index].absent {
+    if step_index < steps.length() && steps[step_index].absent {
       let deadline = a.ev[0].t + cfg.within_ms
       if watermark >= deadline {
         let next_seq = ks.seq + 1L
@@ -1137,6 +1254,7 @@ fn apply_control(
             group,
             next_seq,
             a.ev,
+            a.pattern,
             deadline,
             watermark,
             out,
@@ -1199,7 +1317,7 @@ fn check_members(
 ///|
 fn state_text(cfg : SeqConfig, ks : KeyState) -> Result[String, String] {
   let sb = StringBuilder()
-  sb.write_string("{\"v\":2,\"sig\":")
+  sb.write_string("{\"v\":3,\"sig\":")
   sb.write_string(signature_of(cfg).stringify())
   sb.write_string(",\"wm\":")
   sb.write_string(ks.wm.to_string())
@@ -1216,7 +1334,10 @@ fn state_text(cfg : SeqConfig, ks : KeyState) -> Result[String, String] {
     if i > 0 {
       sb.write_string(",")
     }
-    sb.write_string("{\"ev\":[")
+    sb.write_string("{\"p\":")
+    sb.write_string(a.pattern.to_string())
+    sb.write_string(",\"ev\":[")
+    let steps = pattern_steps(cfg, a.pattern)
     for j, ev in a.ev {
       if j > 0 {
         sb.write_string(",")
@@ -1224,7 +1345,7 @@ fn state_text(cfg : SeqConfig, ks : KeyState) -> Result[String, String] {
       sb.write_string("{\"t\":")
       sb.write_string(ev.t.to_string())
       sb.write_string(",\"f\":")
-      write_capture_fields(sb, cfg.steps[j].captures, ev.fields)
+      write_capture_fields(sb, steps[j].captures, ev.fields)
       sb.write_string("}")
     }
     sb.write_string("]}")
@@ -1241,7 +1362,7 @@ fn state_text(cfg : SeqConfig, ks : KeyState) -> Result[String, String] {
 
 ///|
 fn parse_attempt_event(
-  cfg : SeqConfig,
+  steps : Array[StepSpec],
   step_index : Int32,
   item : Json,
   wm : Int64,
@@ -1274,7 +1395,7 @@ fn parse_attempt_event(
     Some(_) => return Err("\{what}.f must be an object")
     None => return Err("\{what}.f is missing")
   }
-  let captures = cfg.steps[step_index].captures
+  let captures = steps[step_index].captures
   let fields : Map[String, Json] = Map([])
   for path in captures {
     match f.get(path) {
@@ -1313,10 +1434,10 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
       }
     None => return Err("sequence state has no version")
   }
-  if version != 1L && version != 2L {
+  if version != 1L && version != 2L && version != 3L {
     return Err("unknown sequence state version \{version}")
   }
-  let allowed = if version == 2L {
+  let allowed = if version >= 2L {
     ["v", "sig", "wm", "seq", "late_dropped", "expired", "last_ts", "attempts"]
   } else {
     ["v", "sig", "wm", "seq", "late_dropped", "expired", "attempts"]
@@ -1378,7 +1499,7 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
   if expired < 0L {
     return Err("sequence state expired must be non-negative")
   }
-  let last_ts = if version == 2L {
+  let last_ts = if version >= 2L {
     match obj.get("last_ts") {
       Some(v) =>
         match json_i64(v, "sequence state last_ts") {
@@ -1413,7 +1534,33 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
       Object(obj) => obj
       _ => return Err("sequence state attempt \{ai} must be an object")
     }
-    match check_members(aobj, ["ev"], "sequence state attempt \{ai}") {
+    let pattern = if version == 3L {
+      match aobj.get("p") {
+        Some(v) =>
+          match json_i64(v, "sequence state attempt \{ai}.p") {
+            Ok(p) =>
+              if p < 0L || p >= pattern_count(cfg).to_int64() {
+                return Err("sequence state attempt \{ai}.p is out of range")
+              } else {
+                p.to_int()
+              }
+            Err(e) => return Err(e)
+          }
+        None => return Err("sequence state attempt \{ai}.p is missing")
+      }
+    } else {
+      0
+    }
+    match
+      check_members(
+        aobj,
+        if version == 3L {
+          ["p", "ev"]
+        } else {
+          ["ev"]
+        },
+        "sequence state attempt \{ai}",
+      ) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }
@@ -1425,7 +1572,8 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
     if raw_ev.length() == 0 {
       return Err("sequence state attempt \{ai} has no events")
     }
-    if raw_ev.length() >= cfg.steps.length() {
+    let steps = pattern_steps(cfg, pattern)
+    if raw_ev.length() >= steps.length() {
       return Err(
         "sequence state attempt \{ai} has \{raw_ev.length()} events, but a complete attempt is never stored",
       )
@@ -1435,7 +1583,7 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
     for j, raw in raw_ev {
       let ev = match
         parse_attempt_event(
-          cfg,
+          steps,
           j,
           raw,
           wm,
@@ -1459,7 +1607,7 @@ fn parse_state(cfg : SeqConfig, text : String) -> Result[KeyState, String] {
         "sequence state attempt \{ai} spans \{last_ts - first_ts} ms, exceeding within_ms \{cfg.within_ms}",
       )
     }
-    attempts.push(Attempt::{ ev: evs, })
+    attempts.push(Attempt::{ ev: evs, pattern, })
   }
   Ok(KeyState::{ wm, seq, late_dropped, expired, last_ts, attempts, })
 }
@@ -1547,7 +1695,7 @@ pub fn mf_op_state_apply(input : Bytes) -> Bytes {
         Ok(cfg) => cfg
         Err(e) => return Err(e)
       }
-      if cfg.steps.length() == 0 {
+      if cfg.steps.length() == 0 && cfg.patterns.length() == 0 {
         return Err(
           "sequence is not configured (steps is required; {} only proves the module loads)",
         )

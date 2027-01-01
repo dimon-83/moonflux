@@ -653,6 +653,7 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p197-kafka-idempotent.sh" scripts/e2e-p197-kafka-idempotent.sh
   step "e2e-p198-threshold-ttl.sh" scripts/e2e-p198-threshold-ttl.sh
   step "e2e-p200-flow-sequence-absent.sh" scripts/e2e-p200-flow-sequence-absent.sh
+  step "e2e-p201-sequence-patterns.sh" scripts/e2e-p201-sequence-patterns.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

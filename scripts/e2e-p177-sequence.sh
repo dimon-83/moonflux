@@ -921,14 +921,14 @@ for line in open(sys.argv[1], encoding="utf-8"):
 PY
 )
 [ -n "$R1_KEY" ] || fail "7c: could not find r1 physical state key"
-printf '%s\n' '{"v":3}' > "$WORK/badstate.jsonl"
+printf '%s\n' '{"v":4}' > "$WORK/badstate.jsonl"
 "$EXE" produce --topic p177-rec-state --file "$WORK/badstate.jsonl" --key "$R1_KEY" \
   --data-dir "$WORK/d-rec" > "$WORK/produce-state.out" 2> "$WORK/produce-state.err" ||
   { cat "$WORK/produce-state.err" >&2; fail "7c: could not append v2 state"; }
 write_spec "$WORK/spec-rec-version.json" "p177-rec" "$WORK/data-rec2.jsonl" \
   "p177-rec-state" "p177-rec-out4" "$WORK/cfg-rec.json"
 expect_fail "7c" "$WORK/spec-rec-version.json" "$WORK/d-rec" \
-  "unknown sequence state version 3" "$WORK/out-rec4.txt" "$WORK/err-rec4.txt"
+  "unknown sequence state version 4" "$WORK/out-rec4.txt" "$WORK/err-rec4.txt"
 pass "7b. semantic config change refused by name with zero output and no state overwrite; 7c. unknown state version 3 refused by name"
 
 # ---------------------------------------------------------------------------
@@ -1107,7 +1107,7 @@ assert m["category"] == "stateful", m
 assert m["status"] == "stable", m
 assert m["emits"] == "on-match", m
 assert m["deterministic"] is True, m
-assert m["state"] == {"keyed": True, "encodingVersion": 2}, m
+assert m["state"] == {"keyed": True, "encodingVersion": 3}, m
 assert m["package"] == "apps/operator-sequence", m
 assert m["artifact"] == "operator-sequence.wasm", m
 assert "sequence" in m["summary"].lower(), m["summary"]

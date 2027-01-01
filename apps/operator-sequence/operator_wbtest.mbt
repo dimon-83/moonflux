@@ -34,7 +34,7 @@ test "sequence state v2 round-trips last_ts and still accepts v1" {
     Ok(t) => t
     Err(e) => abort("state_text failed: \{e}")
   }
-  assert_true(text.contains("\"v\":2"))
+  assert_true(text.contains("\"v\":3"))
   assert_true(text.contains("\"last_ts\":2000"))
   let back = match parse_state(c, text) {
     Ok(s) => s
@@ -183,6 +183,49 @@ test "absent step also emits at finish and invalid placements are rejected" {
   assert_true(
     parse_config(
       b"{\"time_field\":\"ts\",\"time_format\":\"epoch_ms\",\"within_ms\":100,\"steps\":[{\"where\":[{\"op\":\"any\"}],\"absent\":true},{\"where\":[{\"op\":\"any\"}]}]}",
+    )
+    is Err(_),
+  )
+}
+
+///|
+test "multiple ordered patterns share a group and tag matches with pattern" {
+  let c = match
+    parse_config(
+      b"{\"time_field\":\"ts\",\"time_format\":\"epoch_ms\",\"within_ms\":1000,\"patterns\":[{\"steps\":[{\"where\":[{\"field\":\"event\",\"op\":\"eq\",\"value\":\"A\"}]},{\"where\":[{\"field\":\"event\",\"op\":\"eq\",\"value\":\"B\"}]}]},{\"steps\":[{\"where\":[{\"field\":\"event\",\"op\":\"eq\",\"value\":\"C\"}]}]}]}",
+    ) {
+    Ok(c) => c
+    Err(e) => abort("multi-pattern config rejected: \{e}")
+  }
+  let ks = new_key_state()
+  let out : Array[@protocol.Record] = []
+  feed_event(c, ks, "A", 1000L, out)
+  feed_event(c, ks, "B", 1100L, out)
+  feed_event(c, ks, "C", 2000L, out)
+  assert_eq(out.length(), 2)
+  let text0 = @utf8.decode_lossy(out[0].value[0:out[0].value.length()])
+  let text1 = @utf8.decode_lossy(out[1].value[0:out[1].value.length()])
+  assert_true(text0.contains("\"pattern\":0"))
+  assert_true(text0.contains("\"seq\":1"))
+  assert_true(text1.contains("\"pattern\":1"))
+  assert_true(text1.contains("\"seq\":2"))
+  // A stored attempt records its pattern in state v3 and round-trips.
+  feed_event(c, ks, "A", 3000L, out)
+  ks.wm = 3000L
+  let state = match state_text(c, ks) {
+    Ok(t) => t
+    Err(e) => abort("state_text failed: \{e}")
+  }
+  assert_true(state.contains("\"v\":3"))
+  let back = match parse_state(c, state) {
+    Ok(s) => s
+    Err(e) => abort("parse_state failed: \{e}")
+  }
+  assert_eq(back.attempts.length(), 1)
+  assert_eq(back.attempts[0].pattern, 0)
+  assert_true(
+    parse_config(
+      b"{\"time_field\":\"ts\",\"within_ms\":100,\"steps\":[{\"where\":[{\"op\":\"any\"}]}],\"patterns\":[{\"steps\":[{\"where\":[{\"op\":\"any\"}]}]}]}",
     )
     is Err(_),
   )
