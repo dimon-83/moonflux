@@ -23,7 +23,7 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
   curl -fsSL https://raw.githubusercontent.com/dimon-83/moonflux/main/scripts/install-from-release.sh | sh
   # 固定版本 / 指定前缀（环境变量作用于 sh，不是 curl）：
   curl -fsSL https://raw.githubusercontent.com/dimon-83/moonflux/main/scripts/install-from-release.sh \
-    | MOONFLUX_VERSION=0.1.6 MOONFLUX_PREFIX="$HOME/.moonflux" sh
+    | MOONFLUX_VERSION=0.1.7 MOONFLUX_PREFIX="$HOME/.moonflux" sh
   ```
   安装器下载 `moonflux-<version>-<os>-<arch>.tar.gz` 与 `.sha256`，校验后安装到 `$MOONFLUX_PREFIX`（默认 `$HOME/.moonflux`），包装器在 `$MOONFLUX_PREFIX/bin/moonflux`。归档在打包时若带 libwasmtime（`lib/libwasmtime.*`），包装器会自动把 `MOONFLUX_WASMTIME_LIB` 指向它，用户无需另外安装 wasmtime；native 内置算子不依赖它。**目标机不需要 MoonBit 工具链。**
 - **从 mooncakes 安装（源码路径，面向开发者）**：`moon install dimon-83/moonflux/apps/moonflux`（默认落到 `~/.moon/bin/moonflux`，本机需 MoonBit 工具链与 native 构建环境；二进制已内嵌 wasm 运行时算子，首次解析时解包到 `$HOME/.moonflux/operators/<version>-<id>/`，**无需**再执行 `scripts/build-operators.sh`）。`mooncakes` 是 MoonBit 的**源码 registry**，`moon install` 必然在目标机编译；上游 [moonbitlang/moon#2269](https://github.com/moonbitlang/moon/issues/2269) 正在讨论预编译 CLI 分发。因此最终用户应使用上面的 GitHub Releases 路径，mooncakes 路径留给需要从源码构建的开发者。
@@ -33,11 +33,11 @@ scripts/gates.sh                    # 全量门禁（54 步）；scripts/gates.s
 **版本化产物、安装、升级与回滚（第一步；边界见 `production-readiness.md` §3.2）**：
 
 ```bash
-moonflux.exe version                               # moonflux 0.1.6（= 仓库 VERSION）
-MOONFLUX_WASMTIME_LIB=/path/libwasmtime.* scripts/package-release.sh  # dist/moonflux-0.1.6-<os>-<arch>.tar.gz + .sha256（含 lib/ 可选）
+moonflux.exe version                               # moonflux 0.1.7（= 仓库 VERSION）
+MOONFLUX_WASMTIME_LIB=/path/libwasmtime.* scripts/package-release.sh  # dist/moonflux-0.1.7-<os>-<arch>.tar.gz + .sha256（含 lib/ 可选）
 scripts/package-release.sh --sign-key release-key.pem  # 同上 + 分离式 .sig（openssl dgst -sha256 -sign）
 scripts/install-release.sh install --prefix /opt/moonflux \
-  --archive dist/moonflux-0.1.6-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.6-<os>-<arch>.tar.gz.sha256 \
+  --archive dist/moonflux-0.1.7-<os>-<arch>.tar.gz --sha256 dist/moonflux-0.1.7-<os>-<arch>.tar.gz.sha256 \
   --verify-key release-pub.pem                   # 给了公钥就必须有 .sig 且验证通过
 /opt/moonflux/bin/moonflux version            # 包装器按当前 release 的 VERSION 报告
 scripts/install-release.sh upgrade --prefix /opt/moonflux --archive <new.tar.gz> --sha256 <new.sha256>
