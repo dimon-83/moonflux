@@ -36,6 +36,9 @@ pub struct AggConfig {
   mut aggregates : Array[AggSpec]
   mut fields : Array[String]
   mut collect_mask : Array[Bool]
+  /// Event-time key TTL (0 disabled), driven by the host watermark. Count
+  /// windows are rejected when enabled because they carry no event time.
+  mut key_ttl_ms : Int64
 }
 
 ///|
@@ -54,6 +57,7 @@ fn default_config() -> AggConfig {
     aggregates: [],
     fields: [],
     collect_mask: [],
+    key_ttl_ms: 0L,
   }
 }
 
@@ -421,6 +425,25 @@ fn parse_config(config : Bytes) -> Result[AggConfig, String] {
           Some(String(text)) => out.late = text
           _ => return Err("late must be a string")
         }
+      "key_ttl_ms" =>
+        match raw.get(key) {
+          Some(Number(n, ..)) => {
+            let i = n.to_int64()
+            if !n.is_finite() ||
+              i.to_double() != n ||
+              i < 0L ||
+              i > 9007199254740991L {
+              return Err(
+                "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+              )
+            }
+            out.key_ttl_ms = i
+          }
+          _ =>
+            return Err(
+              "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+            )
+        }
       "aggregates" =>
         match raw.get(key) {
           Some(value) =>
@@ -432,6 +455,9 @@ fn parse_config(config : Bytes) -> Result[AggConfig, String] {
         }
       _ => return Err("unknown config key \{key}")
     }
+  }
+  if out.key_ttl_ms > 0L && out.window == "count" {
+    return Err("key_ttl_ms is not supported for count windows (no event time)")
   }
   if out.window != "tumbling" &&
     out.window != "hopping" &&
@@ -623,6 +649,8 @@ priv struct KeyState {
   mut event_texts : Array[Array[String?]]
   mut event_ts : Array[Int64]
   mut late_dropped : Int64
+  /// Latest accepted event time for this group (state v6); drives key TTL.
+  mut last_ts : Int64
 }
 
 ///|
@@ -635,6 +663,7 @@ fn new_key_state() -> KeyState {
     event_texts: [],
     event_ts: [],
     late_dropped: 0L,
+    last_ts: 0L,
   }
 }
 
@@ -1007,7 +1036,7 @@ fn state_text(cfg : AggConfig, ks : KeyState) -> String {
     ets.push(Json::number(ts.to_double()))
   }
   let m : Map[String, Json] = {}
-  m["v"] = Json::number(5.0)
+  m["v"] = Json::number(6.0)
   m["mode"] = Json::string(cfg.window)
   m["sig"] = Json::string(config_sig(cfg))
   m["wm"] = Json::number(ks.wm.to_double())
@@ -1016,6 +1045,7 @@ fn state_text(cfg : AggConfig, ks : KeyState) -> String {
   m["events"] = Json::array(events)
   m["ets"] = Json::array(ets)
   m["late_dropped"] = Json::number(ks.late_dropped.to_double())
+  m["last_ts"] = Json::number(ks.last_ts.to_double())
   Json::object(m).stringify()
 }
 
@@ -1154,7 +1184,7 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
   }
   match
     check_members(obj, [
-      "v", "mode", "sig", "wm", "seq", "wins", "events", "ets", "late_dropped",
+      "v", "mode", "sig", "wm", "seq", "wins", "events", "ets", "late_dropped", "last_ts",
     ]) {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -1167,7 +1197,7 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
       }
     None => return Err("state has no version")
   }
-  if version != 2L && version != 3L && version != 4L && version != 5L {
+  if version < 2L || version > 6L {
     return Err("unknown aggregate state version \{version}")
   }
   let mode = match obj.get("mode") {
@@ -1195,6 +1225,22 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
         Err(e) => return Err(e)
       }
     None => return Err("state has no wm")
+  }
+  let last_ts = if version == 6L {
+    match obj.get("last_ts") {
+      Some(v) =>
+        match json_i64(v, "last_ts") {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+      None => return Err("state has no last_ts")
+    }
+  } else {
+    // v1-v5 had no last-seen field: wm is a conservative activity upper bound.
+    wm
+  }
+  if last_ts < 0L {
+    return Err("state last_ts must be non-negative")
   }
   let seq = match obj.get("seq") {
     Some(v) =>
@@ -1268,6 +1314,7 @@ fn parse_state(cfg : AggConfig, text : String) -> Result[KeyState, String] {
   }
   let ks = new_key_state()
   ks.wm = wm
+  ks.last_ts = last_ts
   ks.seq = seq
   ks.wins = wins
   ks.events = events
@@ -2125,12 +2172,21 @@ fn feed_row(
   out : Array[@protocol.Record],
   r : @protocol.Record,
 ) -> Result[Unit, String] {
-  match cfg.window {
+  let result = match cfg.window {
     "tumbling" | "hopping" =>
       fixed_add_row(cfg, ks, row.ts_ms, row.obj, group, out, r)
     "session" => session_add_row(cfg, ks, row.ts_ms, row.obj, group, out, r)
     "sliding" => sliding_add_row(cfg, ks, row.ts_ms, row.obj, group, out, r)
     _ => count_add_row(cfg, ks, row.obj, group, out, r)
+  }
+  match result {
+    Ok(_) => {
+      if row.ts_ms > ks.last_ts {
+        ks.last_ts = row.ts_ms
+      }
+      Ok(())
+    }
+    Err(e) => Err(e)
   }
 }
 
@@ -2314,6 +2370,11 @@ pub fn aggregate_process(
           Ok(_) => ()
           Err(e) => return Err(e)
         }
+        if cfg.key_ttl_ms > 0L &&
+          !finish &&
+          ks.last_ts + cfg.key_ttl_ms <= ks.wm {
+          let _ = states.remove(key)
+        }
         match touched_set.get(key) {
           Some(_) => ()
           None => {
@@ -2352,11 +2413,18 @@ pub fn aggregate_process(
   }
   let final_updates : Array[@operator.StateEntry] = []
   for key in touched {
-    let ks = states[key]
-    final_updates.push(@operator.StateEntry::{
-      key: @utf8.encode(key),
-      value: @utf8.encode(state_text(cfg, ks)),
-    })
+    match states.get(key) {
+      Some(ks) =>
+        final_updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: @utf8.encode(state_text(cfg, ks)),
+        })
+      None =>
+        final_updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: b"",
+        })
+    }
   }
   Ok((final_updates, out))
 }

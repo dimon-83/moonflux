@@ -745,7 +745,8 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     unknown_keys(
       rule,
       [
-        "kind", "input", "when", "window", "aggregates", "having", "late", "emits",
+        "kind", "input", "when", "window", "aggregates", "having", "late", "key_ttl",
+        "emits",
       ],
       "rules.\{rule_name}",
     )
@@ -908,10 +909,22 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let mut absent_late = ""
   let mut sequence_config : Json? = None
   let mut consecutive_key_ttl_ms = 0L
+  let mut aggregate_key_ttl_ms = 0L
   if kind == "aggregate" {
     let wpath = "rules.\{rule_name}.window"
     let window = req_object(rule, "window", "rules.\{rule_name}")
     let wtype = req_string(window, "type", wpath)
+    aggregate_key_ttl_ms = match rule.get("key_ttl") {
+      None => 0L
+      Some(v) => parse_timeout_ms(v)
+    }
+    if aggregate_key_ttl_ms > 0L && wtype == "count" {
+      fail_flow(
+        "rules.\{rule_name}.key_ttl",
+        "bad-value",
+        "key_ttl is not supported for count windows (no event time)",
+      )
+    }
     let cfg : Map[String, Json] = {}
     cfg["window"] = Json::string(wtype)
     cfg["late"] = Json::string(
@@ -1076,6 +1089,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       agg_json.push(Json::object(am))
     }
     cfg["aggregates"] = Json::array(agg_json)
+    cfg["key_ttl_ms"] = Json::number(aggregate_key_ttl_ms.to_double())
     aggregate_config = Some(Json::object(cfg))
     match rule.get("having") {
       None => ()

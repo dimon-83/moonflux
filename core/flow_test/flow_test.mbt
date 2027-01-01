@@ -882,3 +882,31 @@ test "consecutive rule exposes key_ttl as threshold key_ttl_ms" {
     Err(_) => ()
   }
 }
+
+///|
+test "aggregate rule exposes key_ttl and rejects it on count windows" {
+  let text = aggregate_fixture().replace(
+    old="\"window\": {\"type\": \"tumbling\", \"ms\": 1000},",
+    new="\"window\": {\"type\": \"tumbling\", \"ms\": 1000}, \"key_ttl\": \"1h\",",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => {
+      assert_eq(flow.transforms.length(), 2)
+      let cfg = match flow.transforms[1].config {
+        Object(m) => m
+        _ => abort("aggregate config must be an object")
+      }
+      assert_true(cfg.get("key_ttl_ms") is Some(Number(3600000.0, ..)))
+    }
+    Err(errors) =>
+      abort("aggregate flow with key_ttl rejected: \{errors.length()} issue(s)")
+  }
+  let count = aggregate_fixture().replace(
+    old="\"window\": {\"type\": \"tumbling\", \"ms\": 1000},",
+    new="\"window\": {\"type\": \"count\", \"size\": 2}, \"key_ttl\": \"1h\",",
+  )
+  match @flow.compile_flow(count) {
+    Ok(_) => abort("count window with key_ttl must be rejected")
+    Err(_) => ()
+  }
+}

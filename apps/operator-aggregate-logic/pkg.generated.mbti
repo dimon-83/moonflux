@@ -39,6 +39,7 @@ pub struct AggConfig {
   mut aggregates : Array[AggSpec]
   mut fields : Array[String]
   mut collect_mask : Array[Bool]
+  mut key_ttl_ms : Int64
 }
 
 pub struct AggSpec {
