@@ -4,7 +4,7 @@
 >
 > 基线：`main@ad987c8`（`v0.1.8` + 发布结果记录，包含 `feature/rules-roadmap@f06a894`）。
 >
-> **本轮选择（2027-01-01）**：`1=C`、`2=A`、`4=B`、`5=A`；第 3 项（Kafka 标准消费组互操作）尚未选择，暂按「本期不做、按触发」记录，待确认。选择已写入 README 决策 318–323 并同步 roadmap；C0 推荐项见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)，C1 第一片见 README 323；EOS 的详细解释见 [`eos-primer.md`](eos-primer.md)。
+> **本轮选择（2027-01-01）**：`1=C`、`2=A`、`4=B`、`5=A`；第 3 项（Kafka 标准消费组互操作）尚未选择，暂按「本期不做、按触发」记录，待确认。选择已写入 README 决策 318–324 并同步 roadmap；C0 推荐项见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)，C1 第一片见 README 323、集群第二片见 README 324；EOS 的详细解释见 [`eos-primer.md`](eos-primer.md)。
 >
 > **一句话总览**：这 5 项不是「加不加功能」的偏好题，而是范围、边界与顺序的选择。本轮结果：**1 按真实需求重开 DAG/EOS；2 窄闭环；3 暂缓、按触发；4 已选 B，FlowSpec 可达性单独立项；5 暂缓、只做护栏。**
 
@@ -227,10 +227,11 @@
 **已执行（2027-01-02）**：
 
 1. C0 推荐项已成文（README 322）：能力协商 + MFB v2、SC/serve 协调者、offset T1、租约围栏；B1/E2 设计草案已出。
-2. C1 第一片已落地（README 323）：MFB v2 编解码、能力尾段、`CMD_INIT_PRODUCER` + `producers.json`、standalone `serve` 每分区 5 批去重窗口与旧 epoch 立即围栏、重启从 v2 帧恢复、v2 段 compaction/retention 保护；新增 `e2e-p212` 3/3。**C1 集群部分（SC/数据节点）未完成，C2–C4 未实现**。
+2. C1 第一片已落地（README 323）：MFB v2 编解码、能力尾段、`CMD_INIT_PRODUCER` + `producers.json`、standalone `serve` 每分区 5 批去重窗口与旧 epoch 立即围栏、重启从 v2 帧恢复、v2 段 compaction/retention 保护；新增 `e2e-p212` 3/3。
+3. C1 集群第二片已落地（README 324）：SC 发身份（`producers.json` + HA 保存前复检）、数据节点 v2 生产（Node-only `CMD_PRODUCER_EPOCH` 向 SC 查当前 epoch，未知/未签发/旧 epoch 立即拒绝）、leader 迁移后窗口重建、SC 重启后注册表与旧 epoch 围栏；新增 `e2e-p213` 3/3。**C2–C4 未实现**；C1 剩余故障/混版/SC-HA 门禁与 producer 状态快照/回收未完成。
 
 **下一步待做**：
 
 1. 对第 3 项（Kafka 标准 consumer group 互操作）给出明确选择：本期做 D3，还是按触发条件另立项。
-2. C1 第二片：SC 的 `CMD_INIT_PRODUCER`、数据节点 v2 produce 与即时 epoch 围栏、换主/截断/混版节点门禁、producer 状态快照与回收；不得在集群 C1 未过门禁时宣告 C1 完成。
+2. C1 剩余门禁：追加后应答前 kill、截断/对抗性换主、混版节点二进制矩阵、SC-HA 专项 producer 门禁、producer 状态快照与回收；每批查询 SC/读注册表的性能优化。未完成前不要写 C2 事务命令，也不要对外宣称 EOS。
 3. B1（DAG IR/编译）与 E2（FlowSpec operator step）开实现；A0 的批大小/跨重启/FlowSpec 自动映射等剩余项按设计稿后续处理。

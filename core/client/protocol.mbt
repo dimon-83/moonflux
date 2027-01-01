@@ -103,6 +103,14 @@ pub const CMD_ACK_INFO = 52
 pub const CMD_INIT_PRODUCER = 53
 
 ///|
+/// Read-only lookup used by a partition leader to learn the coordinator's
+/// current epoch for a producer before accepting an MFB v2 batch. The
+/// reply is `encode_producer_epoch`: a non-negative epoch, or -1 for an
+/// unknown producer. A Node-role command (a tenant-bound Node credential
+/// may not ask about another tenant's producer).
+pub const CMD_PRODUCER_EPOCH = 54
+
+///|
 /// Additive HELLO/WELCOME capability: this host supports explicit MFB v2
 /// idempotent batches and `CMD_INIT_PRODUCER`. A client requests the
 /// capability and must not send v2 batches to a server that did not
@@ -998,6 +1006,35 @@ pub fn decode_producer_identity(
     return Err("bad producer identity reply: trailing bytes")
   }
   Ok((producer_id, producer_epoch))
+}
+
+///|
+/// `CMD_PRODUCER_EPOCH` reply: the coordinator's current epoch, or -1
+/// when the producer id was never issued.
+pub fn encode_producer_epoch(producer_epoch : Int32) -> Bytes {
+  let out = @buffer.Buffer::Buffer()
+  out.write_uint_be(producer_epoch.reinterpret_as_uint())
+  out.to_bytes()
+}
+
+///|
+/// `CMD_PRODUCER_EPOCH` request: the producer id whose coordinator epoch
+/// the leader is validating. Same i64 wire shape as InitProducerId.
+pub fn encode_producer_epoch_query(producer_id : Int64) -> Bytes {
+  encode_init_producer(producer_id)
+}
+
+///|
+pub fn decode_producer_epoch(payload : Bytes) -> Result[Int32, String] {
+  let reader = @codec.Reader::new(payload)
+  let epoch = match reader.read_u32_be() {
+    Ok(value) => value.reinterpret_as_int()
+    Err(_) => return Err("bad producer epoch reply")
+  }
+  if !reader.is_empty() {
+    return Err("bad producer epoch reply: trailing bytes")
+  }
+  Ok(epoch)
 }
 
 ///|

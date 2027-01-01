@@ -199,6 +199,9 @@ pub fn is_node_command(cmd : Int32) -> Bool {
   cmd == @client.CMD_SYNC_DIGEST ||
   // compaction-aware record-level prefix proof (wave 2): peers only
   cmd == @client.CMD_SYNC_SURVIVOR ||
+  // a data node asks the coordinator for a producer's current epoch
+  // before accepting an idempotent v2 batch
+  cmd == @client.CMD_PRODUCER_EPOCH ||
   cmd == @client.CMD_CONFIRM ||
   cmd == @client.CMD_LEADER ||
   cmd == @client.CMD_CLUSTER_PIPELINE_FETCH ||
@@ -218,6 +221,7 @@ pub fn is_cluster_node_infrastructure_command(cmd : Int32) -> Bool {
   cmd == @client.CMD_SYNC_ACK ||
   cmd == @client.CMD_SYNC_DIGEST ||
   cmd == @client.CMD_SYNC_SURVIVOR ||
+  cmd == @client.CMD_PRODUCER_EPOCH ||
   cmd == @client.CMD_CONFIRM ||
   cmd == @client.CMD_LEADER
 }

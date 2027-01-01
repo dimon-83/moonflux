@@ -496,7 +496,7 @@ fn cmd_spu(argv : Array[String]) -> Unit {
     on_frame: fn(frame, identity) {
       metrics.inc(command_counter(frame.cmd))
       let reply = dispatch_data_frame(
-        frame, data_dir, rules, hosts, sc_addr, identity,
+        frame, data_dir, rules, hosts, sc_addr, sc_link, identity,
       )
       if reply.0 == @client.CMD_ERR {
         let (code, _) = @client.decode_error(reply.1)
@@ -869,6 +869,17 @@ fn cmd_sc(argv : Array[String]) -> Unit {
   } else {
     file_metadata_store(data_dir)
   }
+  // C1 producer epochs are published by this coordinator. The handler
+  // already refuses a standby before dispatch; this re-check happens
+  // immediately before the durable registry write so a pause between
+  // the two cannot publish an epoch after the lease was lost.
+  let producer_fence = fn() {
+    if ha && !keeper.is_active() {
+      Err(standby_message(data_dir))
+    } else {
+      Ok(())
+    }
+  }
   // metrics + health (P35)
   let metrics = Metrics::new(now_ms())
   preregister_server_counters(metrics)
@@ -926,7 +937,7 @@ fn cmd_sc(argv : Array[String]) -> Unit {
       metrics.inc(command_counter(frame.cmd))
       let reply = dispatch_control_frame(
         frame, data_dir, table, placement, store, groups, asset, runs, workers, scheduler,
-        identity,
+        identity, producer_fence,
       )
       // the control plane puts the CODE in the reply's cmd field (P12's
       // shape), so anything that is not CMD_OK is an error code here
@@ -1520,6 +1531,7 @@ fn dispatch_control_frame(
   workers : WorkerRegistry,
   scheduler : Scheduler,
   identity : @auth.Identity?,
+  producer_fence : () -> Result[Unit, String],
 ) -> (Int32, Bytes) {
   // one permission check for every control command (P12), before the
   // payload is parsed: the control port is where a forged REGISTER or
@@ -1601,7 +1613,8 @@ fn dispatch_control_frame(
       // other command goes through (that is how `serve` and the data node
       // are built), so the control plane answers it here: major version
       // gate, then WELCOME.
-      let (major, _minor) = match @client.decode_hello(frame.payload) {
+      let (major, _minor, _caps) = match
+        @client.decode_hello_caps(frame.payload) {
         Ok(parts) => parts
         Err(e) =>
           return (
@@ -1620,8 +1633,37 @@ fn dispatch_control_frame(
       }
       // the reply's *command* is WELCOME, not OK: this arm answers the
       // handshake rather than a request, so it returns the frame itself
-      return (@client.CMD_WELCOME, @client.encode_hello(1, 0))
+      return (
+        @client.CMD_WELCOME,
+        @client.encode_hello_caps(1, 0, @client.HELLO_CAP_IDEMPOTENT_PRODUCER),
+      )
     }
+    @client.CMD_INIT_PRODUCER =>
+      match @client.decode_init_producer(frame.payload) {
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+        Ok(requested_id) =>
+          match
+            allocate_producer_identity(data_dir, requested_id, producer_fence) {
+            Err(e) => Err((@client.ERR_STORAGE, e))
+            Ok(allocation) =>
+              Ok(
+                @client.encode_producer_identity(
+                  allocation.producer_id,
+                  allocation.producer_epoch,
+                ),
+              )
+          }
+      }
+    @client.CMD_PRODUCER_EPOCH =>
+      match @client.decode_init_producer(frame.payload) {
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+        Ok(producer_id) =>
+          match current_producer_epoch(data_dir, producer_id) {
+            Ok(Some(epoch)) => Ok(@client.encode_producer_epoch(epoch))
+            Ok(None) => Ok(@client.encode_producer_epoch(-1))
+            Err(e) => Err((@client.ERR_STORAGE, e))
+          }
+      }
     @client.CMD_REGISTER | @client.CMD_HEARTBEAT =>
       match @client.decode_node_full(frame.payload) {
         Ok(parts) => {
@@ -4839,6 +4881,40 @@ fn require_leader(
 }
 
 ///|
+/// Asks the control plane for a producer's current epoch while a data
+/// node is deciding whether to accept an MFB v2 batch. C1 correctness
+/// wins over the extra round trip here: an unknown producer, a stale
+/// epoch, or an unreachable coordinator all fail closed instead of
+/// letting a partition accept an identity the coordinator did not
+/// issue. A later slice can cache/push this registry and keep the same
+/// decision. `None` means the coordinator has never issued that id.
+fn lookup_coordinator_producer_epoch(
+  sc_addr : String,
+  link : PeerLink,
+  producer_id : Int64,
+) -> Result[Int32?, String] {
+  if sc_addr.length() == 0 {
+    return Err(
+      "this data node has no control plane to validate a producer identity",
+    )
+  }
+  let payload = match
+    control_call_secure(
+      sc_addr,
+      @client.CMD_PRODUCER_EPOCH,
+      @client.encode_producer_epoch_query(producer_id),
+      link,
+    ) {
+    Ok(payload) => payload
+    Err(e) => return Err(e)
+  }
+  match @client.decode_producer_epoch(payload) {
+    Ok(epoch) => if epoch < 0 { Ok(None) } else { Ok(Some(epoch)) }
+    Err(e) => Err(e)
+  }
+}
+
+///|
 /// One request against a data node. Data commands behave exactly as
 /// they do under `serve`; the replication commands are answered only
 /// by the node that is actually the leader for the partition, so a
@@ -4849,6 +4925,7 @@ fn dispatch_data_frame(
   rules : RuleState,
   hosts : HostTable,
   sc_addr : String,
+  sc_link : PeerLink,
   identity : @auth.Identity?,
 ) -> (Int32, Bytes) {
   // one permission check for every data command (P12)
@@ -4878,12 +4955,16 @@ fn dispatch_data_frame(
       return (@client.CMD_ERR, @client.encode_error(code, message))
     Ok(_) => ()
   }
+  let epoch_check = fn(producer_id) {
+    lookup_coordinator_producer_epoch(sc_addr, sc_link, producer_id)
+  }
   match frame.cmd {
     @client.CMD_HELLO => {
       // the hub delivers the handshake frame to the same dispatcher the
       // data commands use (that is how `serve` works too), so the data
       // node answers it here rather than in a separate connection loop
-      let (major, _minor) = match @client.decode_hello(frame.payload) {
+      let (major, _minor, _caps) = match
+        @client.decode_hello_caps(frame.payload) {
         Ok(parts) => parts
         Err(e) =>
           return (
@@ -4900,8 +4981,19 @@ fn dispatch_data_frame(
           ),
         )
       }
-      (@client.CMD_WELCOME, @client.encode_hello(1, 0))
+      (
+        @client.CMD_WELCOME,
+        @client.encode_hello_caps(1, 0, @client.HELLO_CAP_IDEMPOTENT_PRODUCER),
+      )
     }
+    @client.CMD_INIT_PRODUCER =>
+      (
+        @client.CMD_ERR,
+        @client.encode_error(
+          @client.ERR_WRONG_ROLE,
+          "producer identities are allocated by the control plane (sc) or standalone serve, not by a data node; call InitProducerId there, then attach the identity to the leader",
+        ),
+      )
     @client.CMD_PRODUCE => {
       // the unpartitioned commands mean partition 0 of the topic they
       // name — true since P5, still true here
@@ -4921,10 +5013,18 @@ fn dispatch_data_frame(
         Ok(_) => ()
         Err(reply) => return reply
       }
-      // Cluster C1 (SC-issued producer ids and v2 produce) is a later
-      // slice; a data node refuses v2 by name instead of appending it
-      // without producer-state validation.
-      let reply = dispatch_produce(frame.payload, data_dir, identity, false)
+      // A data node accepts v2 idempotent batches under the partition
+      // log's epoch/sequence state. The leader also asks the coordinator
+      // for the current epoch before appending, so an unknown id, a
+      // never-issued epoch and a superseded epoch all fail before the
+      // log is touched (C1's immediate fencing).
+      let reply = dispatch_produce(
+        frame.payload,
+        data_dir,
+        identity,
+        true,
+        Some(epoch_check),
+      )
       // the append just moved this node's log end; the ledger is what
       // the watermark arithmetic reads
       match hosts.get(topic, 0) {
@@ -5019,7 +5119,8 @@ fn dispatch_data_frame(
         frame.payload,
         data_dir,
         identity,
-        false,
+        true,
+        Some(epoch_check),
       )
       match hosts.get(ref.topic, ref.partition) {
         Some(fresh) => fresh.sync_leader_leo()

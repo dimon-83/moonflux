@@ -88,25 +88,27 @@
 - **事务字段**：v2 预留 `txn_flags`/`txn_id` 供 C2；C1 先只验证非事务幂等批（flags=0、txn_id 为空），C2 再定义标记记录与 LSO。
 - **顺序**：`HELLO`/`WELCOME` 的能力尾段先协商；未协商事务能力的连接不得发送事务批/命令。能力尾段为 additive，旧对端忽略尾部，新端收到无尾段即视为不支持。
 
-### 3.4 C1 第一片实现状态（2027-01-02，README 决策 323）
+### 3.4 C1 实现状态（2027-01-02，README 决策 323/324）
 
-**已实现（仅 standalone `serve`）**：
+**已实现（standalone `serve`，以及 SC + 数据节点集群）**：
 
 - MFB v2 编解码（`core/protocol`）：v2 的 producer/epoch/sequence 与预留 txn 字段、CRC 覆盖完整 v2 体；`decode_frame_legacy` 明确返回 `UnsupportedVersion(2)`；v1 帧语义不变。
-- 能力协商：`HELLO`/`WELCOME` 可选 4 字节尾段；`serve` 宣告 `HELLO_CAP_IDEMPOTENT_PRODUCER`；客户端无能力时 `init_idempotent` 按名拒绝，不发送 v2、不降级。数据节点/SC 暂不宣告，数据节点对 v2 produce 按名拒绝。
-- 身份分配：`CMD_INIT_PRODUCER` 由 `serve` 处理；`producers.json` 原子写；id 单调、带已有 id 重新 init 提升 epoch；未知 id/损坏文件按名失败；读-写/根凭据可用。
-- 分区状态：`SegmentedLog::append_idempotent` 维护每 `(producer_id, epoch)` 最近 5 个批次；精确重试返回原 base/count，不追加；空洞、窗口外旧序号、旧 epoch 分别按名拒绝；状态从日志 v2 帧惰性重建（重启可恢复）；`serve` 在追加前还校验协调者当前 epoch，旧 epoch 立即围栏。
+- 能力协商：`HELLO`/`WELCOME` 可选 4 字节尾段；`serve`、SC 与数据节点都宣告 `HELLO_CAP_IDEMPOTENT_PRODUCER`；客户端无能力时 `init_idempotent` 按名拒绝，不发送 v2、不降级。
+- 身份分配：`CMD_INIT_PRODUCER` 由 `serve` 或 SC 处理（`producers.json` 原子写；id 单调、带已有 id 重新 init 提升 epoch；未知 id/损坏文件按名失败；读-写/根凭据可用；SC-HA 保存前复检 active 租约）；数据节点对 InitProducerId 返回 `ERR_WRONG_ROLE` 并指向协调者。
+- 分区状态：`SegmentedLog::append_idempotent` 维护每 `(producer_id, epoch)` 最近 5 个批次；精确重试返回原 base/count，不追加；空洞、窗口外旧序号、旧 epoch 分别按名拒绝；状态从日志 v2 帧惰性重建（重启/换主可恢复）。
+- 即时 epoch 围栏：`serve` 追加前读 `producers.json`；集群 leader 追加前用 Node-only `CMD_PRODUCER_EPOCH` 向 SC 查询当前 epoch。未知 id、从未签发的 epoch、旧 epoch 均在追加前按名拒绝；SC 不可达 fail-closed。
+- 集群恢复：leader 迁移后新 leader 从复制到的 v2 帧重建窗口；旧 leader 因租约自围栏拒绝写入；SC 重启后从 `producers.json` 恢复身份与 epoch。
 - 兼容与保护：v1 生产路径不变；v2 段跳过 compaction、含 v2 段的 retention 按名拒绝，避免抹掉身份/序号证据。
-- 门禁：`scripts/e2e-p212-idempotent-producer.sh` 3/3；`core/protocol` 18/18、`core/log_test` 35/35、`core/client` 33/33。
+- 门禁：`scripts/e2e-p212-idempotent-producer.sh` 3/3（serve）、`scripts/e2e-p213-cluster-idempotent-producer.sh` 3/3（集群/换主/SC 重启）；`core/protocol` 18/18、`core/log_test` 35/35、`core/client` 33/33。
 
-**本片明确未做 / 下一片**：
+**明确未做 / 后续**：
 
-- SC 的 `CMD_INIT_PRODUCER` 与数据节点 v2 produce（集群 C1）；数据节点换主/截断、旧 leader 围栏、SC-HA 下的 producer 状态与混版节点门禁。
+- 追加后应答前 kill、截断/对抗性换主、混版节点二进制矩阵、SC-HA 专项 producer 门禁（HA 保存前复检已接线，但未由 p213 覆盖）。
 - producer 状态快照/回收；当前恢复靠扫描日志、保护靠跳过 compaction/拒绝 retention，长期空间回收待设计。
-- `serve` 每个 v2 批读取 `producers.json`（即时的协调者 epoch 校验）；集群会需要不阻塞主循环的校验/缓存方案。
+- 性能口径：`serve` 每个 v2 批读 `producers.json`，集群 leader 每个 v2 批同步查询一次 SC；首期优先正确性，未做缓存/推送/批量化，也未引入 leader epoch。
 - 事务标记、LSO、read_committed、offset 入事务与新配置（C2–C4）。
 
-这是实现状态，不是 EOS 能力声明；C1 的集群完成门禁见 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)。
+这是实现状态，不是 EOS 能力声明；C1 剩余门禁见 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)。
 
 ## 4. 事务协调者与标记（C2）
 

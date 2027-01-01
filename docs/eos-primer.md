@@ -26,7 +26,7 @@
 
 Moonflux 当前是**至少一次**：`delivery.outbox`、Kafka sink 的 `?idempotent=true`、接收端幂等键都能减少或吸收重复，但它们都不是 EOS。
 
-> **2027-01-02 进展**：C1 第一片已落到 standalone `serve`（MFB v2 + 能力协商 + `InitProducerId` + 分区去重窗口，见 README 323 与 [`eos-c0-design.md`](eos-c0-design.md) §3.4）。它是「同一 producer 的同一批重试不重复追加」的内部原语，**不改变默认至少一次**，也还没有把输出、状态、offset 放进同一事务；C2–C4 仍未实现。集群 C1（SC/数据节点）也尚未完成。
+> **2027-01-02 进展**：C1 主路径已落到 standalone `serve` 与 SC/数据节点集群（MFB v2 + 能力协商 + `InitProducerId` + 分区去重窗口 + 协调者即时 epoch 校验；见 README 323/324 与 [`eos-c0-design.md`](eos-c0-design.md) §3.4）。它是「同一 producer 的同一批重试不重复追加」的内部原语，**不改变默认至少一次**，也还没有把输出、状态、offset 放进同一事务；C2–C4 仍未实现，C1 的追加后应答前崩溃、截断/混版/SC-HA 门禁与性能优化仍待补。
 
 - **outbox**（决策 166）：每个 sink 成功后记一笔进度/幂等键；sink 成功但标记尚未提交时崩溃仍会重试，需要接收端按幂等键去重。
 - **Kafka idempotent producer**（决策 307）：只在「同一个 Kafka producer 的同一批重试」上由 broker 去重；不覆盖 Moonflux 状态、消费 offset、多 sink，而且当前 producer id 不跨进程持久化。

@@ -419,6 +419,7 @@ fn dispatch_session_frame(
         data_dir,
         identity,
         true,
+        Some(fn(producer_id) { current_producer_epoch(data_dir, producer_id) }),
       )
       reply_frame(frame.rid, code, payload)
     }
@@ -438,6 +439,7 @@ fn dispatch_session_frame(
         data_dir,
         identity,
         true,
+        Some(fn(producer_id) { current_producer_epoch(data_dir, producer_id) }),
       )
       reply_frame(frame.rid, code, payload)
     }
@@ -919,6 +921,7 @@ fn dispatch_produce(
   data_dir : String,
   identity : @auth.Identity?,
   allow_idempotent : Bool,
+  epoch_check : ((Int64) -> Result[Int32?, String])?,
 ) -> (Int32, Bytes) {
   let reader = @codec.Reader::new(payload)
   let topic = match read_topic_name(reader) {
@@ -944,7 +947,7 @@ fn dispatch_produce(
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, e)
   }
   let (base, count) = match
-    append_produced_batch(log, data_dir, batch, allow_idempotent) {
+    append_produced_batch(log, data_dir, batch, allow_idempotent, epoch_check) {
     Ok(result) => result
     Err((code, message)) => return err_reply(code, message)
   }
@@ -1004,6 +1007,7 @@ fn append_produced_batch(
   data_dir : String,
   batch : @protocol.DecodedBatch,
   allow_idempotent : Bool,
+  epoch_check : ((Int64) -> Result[Int32?, String])?,
 ) -> Result[(Int64, Int32), (Int32, String)] {
   if batch.version == 1 {
     return match log.append(batch.records) {
@@ -1031,33 +1035,38 @@ fn append_produced_batch(
   // coordinator has superseded *before* accepting any batch under it.
   // Without this, an old producer could write until the new epoch's
   // first batch reached the partition log.
-  if batch.producer_id > 0L {
-    match current_producer_epoch(data_dir, batch.producer_id) {
-      Ok(Some(current)) =>
-        if batch.producer_epoch < current {
-          return Err(
-            (
-              @client.ERR_SEQUENCE,
-              "producer \{batch.producer_id} epoch \{batch.producer_epoch} is fenced by the coordinator's current epoch \{current}",
-            ),
-          )
-        } else if batch.producer_epoch > current {
-          return Err(
-            (
-              @client.ERR_SEQUENCE,
-              "producer \{batch.producer_id} epoch \{batch.producer_epoch} was never issued by the coordinator (current epoch \{current})",
-            ),
-          )
+  match epoch_check {
+    None => ()
+    Some(check) =>
+      if batch.producer_id > 0L {
+        match check(batch.producer_id) {
+          Ok(Some(current)) =>
+            if batch.producer_epoch < current {
+              return Err(
+                (
+                  @client.ERR_SEQUENCE,
+                  "producer \{batch.producer_id} epoch \{batch.producer_epoch} is fenced by the coordinator's current epoch \{current}",
+                ),
+              )
+            } else if batch.producer_epoch > current {
+              return Err(
+                (
+                  @client.ERR_SEQUENCE,
+                  "producer \{batch.producer_id} epoch \{batch.producer_epoch} was never issued by the coordinator (current epoch \{current})",
+                ),
+              )
+            }
+          Ok(None) =>
+            return Err(
+              (
+                @client.ERR_BAD_PAYLOAD,
+                "unknown producer_id \{batch.producer_id}; call InitProducerId before sending v2 batches",
+              ),
+            )
+          Err(e) =>
+            return Err((@client.ERR_STORAGE, "producer epoch check: \{e}"))
         }
-      Ok(None) =>
-        return Err(
-          (
-            @client.ERR_BAD_PAYLOAD,
-            "unknown producer_id \{batch.producer_id}; call InitProducerId before sending v2 batches",
-          ),
-        )
-      Err(e) => return Err((@client.ERR_STORAGE, "producer registry: \{e}"))
-    }
+      }
   }
   match
     log.append_idempotent(
@@ -1081,6 +1090,7 @@ fn dispatch_produce_partition(
   data_dir : String,
   identity : @auth.Identity?,
   allow_idempotent : Bool,
+  epoch_check : ((Int64) -> Result[Int32?, String])?,
 ) -> (Int32, Bytes) {
   let (topic, partition, frame) = match
     @client.decode_partitioned_produce(payload) {
@@ -1107,7 +1117,7 @@ fn dispatch_produce_partition(
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, e)
   }
   let (base, count) = match
-    append_produced_batch(log, data_dir, batch, allow_idempotent) {
+    append_produced_batch(log, data_dir, batch, allow_idempotent, epoch_check) {
     Ok(result) => result
     Err((code, message)) => return err_reply(code, message)
   }

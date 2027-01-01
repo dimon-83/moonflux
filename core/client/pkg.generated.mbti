@@ -102,6 +102,8 @@ pub const CMD_OK : Int32 = 5
 
 pub const CMD_PRODUCE : Int32 = 3
 
+pub const CMD_PRODUCER_EPOCH : Int32 = 54
+
 pub const CMD_PRODUCE_PARTITION : Int32 = 20
 
 pub const CMD_REGISTER : Int32 = 7
@@ -270,6 +272,8 @@ pub fn decode_partitioned_fetch(Bytes) -> Result[(String, Int32, Int64, Int32), 
 
 pub fn decode_partitioned_produce(Bytes) -> Result[(String, Int32, Bytes), String]
 
+pub fn decode_producer_epoch(Bytes) -> Result[Int32, String]
+
 pub fn decode_producer_identity(Bytes) -> Result[(Int64, Int32), String]
 
 pub fn decode_rebalance_request(Bytes) -> Result[RebalanceRequest, String]
@@ -383,6 +387,10 @@ pub fn encode_partition_view(PartitionView) -> Bytes
 pub fn encode_partitioned_fetch(String, Int32, Int64, Int32) -> Bytes
 
 pub fn encode_partitioned_produce(String, Int32, Bytes) -> Bytes
+
+pub fn encode_producer_epoch(Int32) -> Bytes
+
+pub fn encode_producer_epoch_query(Int64) -> Bytes
 
 pub fn encode_producer_identity(Int64, Int32) -> Bytes
 

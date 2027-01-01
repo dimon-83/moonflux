@@ -682,6 +682,9 @@ if [ "$MODE" != "fast" ]; then
   # C1 first slice: MFB v2 idempotent produce on standalone serve — dedup
   # window, epoch fence, restart recovery, mixed old v1 path
   step "e2e-p212-idempotent-producer.sh" scripts/e2e-p212-idempotent-producer.sh
+  # C1 cluster slice: SC-issued producer identity, node v2 produce, leader
+  # move recovery, coordinator restart and immediate epoch fencing
+  step "e2e-p213-cluster-idempotent-producer.sh" scripts/e2e-p213-cluster-idempotent-producer.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

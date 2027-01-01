@@ -125,6 +125,7 @@ test "node commands are node-only: forging a watermark is not a privilege" {
     @client.CMD_SYNC_FETCH,
     @client.CMD_SYNC_ACK,
     @client.CMD_SYNC_DIGEST,
+    @client.CMD_PRODUCER_EPOCH,
     @client.CMD_CONFIRM,
   ]
   for cmd in node_only {
@@ -541,6 +542,7 @@ test "a tenant-bound Node cannot issue cluster node infrastructure commands" {
       @client.CMD_SYNC_ACK,
       @client.CMD_SYNC_DIGEST,
       @client.CMD_SYNC_SURVIVOR,
+      @client.CMD_PRODUCER_EPOCH,
       @client.CMD_CONFIRM,
     ] {
     assert_true(@auth.is_cluster_node_infrastructure_command(cmd))
@@ -585,6 +587,7 @@ test "a tenant-bound Node cannot issue cluster node infrastructure commands" {
       @client.CMD_SYNC_ACK,
       @client.CMD_SYNC_DIGEST,
       @client.CMD_SYNC_SURVIVOR,
+      @client.CMD_PRODUCER_EPOCH,
       @client.CMD_CONFIRM,
     ] {
     assert_true(@auth.tenant_bound_may_issue_node_infrastructure(global, cmd))
@@ -614,6 +617,7 @@ test "a tenant-bound Root cannot forge node infrastructure, but may still ask fo
       @client.CMD_SYNC_ACK,
       @client.CMD_SYNC_DIGEST,
       @client.CMD_SYNC_SURVIVOR,
+      @client.CMD_PRODUCER_EPOCH,
       @client.CMD_CONFIRM,
     ] {
     assert_true(!@auth.tenant_bound_may_issue_node_infrastructure(root, cmd))
