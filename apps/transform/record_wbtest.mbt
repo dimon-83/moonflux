@@ -238,3 +238,32 @@ test "record: JSONPath over a payload field publishes under check-only" {
   }
   assert_eq(values_of(rows), ["{\"v\":[1,2]}"])
 }
+
+///|
+test "record: key-only literal fast path keeps bytes and JSON validation" {
+  let rt = match compile_record(None, [], None, Some("\"002164\""), []) {
+    Ok(rt) => rt
+    Err(e) => abort("compile key-only record: \{e}")
+  }
+  // Valid JSON object: original bytes retained verbatim, key replaced.
+  let rows = match
+    apply_record(rt, record_of("{\"z\": 1, \"a\": [2, 3]}", "old")) {
+    Ok(rows) => rows
+    Err(e) => abort("key-only apply: \{e}")
+  }
+  assert_eq(rows.length(), 1)
+  assert_eq(values_of(rows), ["{\"z\": 1, \"a\": [2, 3]}"])
+  assert_eq(@utf8.decode_lossy(rows[0].key[0:rows[0].key.length()]), "002164")
+  // Error semantics are unchanged: malformed JSON and non-objects still fail
+  // with the same messages as the general parse path.
+  let bad = match apply_record(rt, record_of("not json", "old")) {
+    Ok(_) => abort("malformed JSON accepted by key-only fast path")
+    Err(e) => e
+  }
+  assert_true(bad.contains("record value is not JSON"))
+  let non_obj = match apply_record(rt, record_of("[1,2]", "old")) {
+    Ok(_) => abort("non-object accepted by key-only fast path")
+    Err(e) => e
+  }
+  assert_true(non_obj.contains("record value must be a JSON object"))
+}

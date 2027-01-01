@@ -17,6 +17,14 @@ pub struct RecordTransform {
   key : Transform?
   project : Array[(String, Transform)]
   on_error : String
+  /// Precomputed JSON prefixes for projection fields: `{"name":` for the
+  /// first and `,"name":` for later fields. Field names are static per node;
+  /// quoting them per row was pure overhead.
+  project_prefixes : Array[String]
+  /// A constant string key expression (for example `"\"002164\""`) lets a
+  /// key-only node skip AST construction and VM evaluation. JSON validation
+  /// still runs, so error semantics stay unchanged.
+  key_literal : Bytes?
 }
 
 ///|
@@ -141,6 +149,49 @@ pub fn compile_record(
 }
 
 ///|
+/// Extracts a constant string key so a key-only record node can skip the
+/// AST/VM path. Anything else returns None and takes the normal path.
+fn literal_string_key(t : Transform) -> Bytes? {
+  let parsed = @mexpr.compile_expr_limited(t.source, BUDGET_MAX_NODES) catch {
+    @evaluator.EvalErr(_) => return None
+  }
+  match parsed {
+    Some(node) =>
+      match node.node_type {
+        @ast.LiteralNode =>
+          match node.value {
+            @ast.StrVal(text) => Some(@utf8.encode(text))
+            _ => None
+          }
+        _ => None
+      }
+    None => None
+  }
+}
+
+///|
+fn project_field_prefixes(
+  project : Array[(String, Transform)],
+) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  for pair in project {
+    let (name, _expr) = pair
+    let sb = StringBuilder::new()
+    if i == 0 {
+      sb.write_string("{")
+    } else {
+      sb.write_string(",")
+    }
+    sb.write_string(Json::string(name).stringify())
+    sb.write_string(":")
+    out.push(sb.to_string())
+    i += 1
+  }
+  out
+}
+
+///|
 pub fn compile_record_with_error(
   filter : String?,
   project : Array[(String, String)],
@@ -189,12 +240,18 @@ pub fn compile_record_with_error(
       Err(e) => return Err("project.\{name}: \{e}")
     }
   }
+  let key_literal : Bytes? = match compiled_key {
+    Some(t) => literal_string_key(t)
+    None => None
+  }
   Ok(RecordTransform::{
     filter: compiled_filter,
     unnest: compiled_unnest,
     key: compiled_key,
     project: compiled_project,
     on_error,
+    project_prefixes: project_field_prefixes(compiled_project),
+    key_literal,
   })
 }
 
@@ -265,6 +322,34 @@ fn value_to_json_text(v : @ast.Value) -> Result[String, String] {
 }
 
 ///|
+/// Writes one projection value directly into the output builder. Scalar
+/// numbers/bools/null are the common case and use the same text as
+/// `@mbel_builtin.to_json_string` without allocating an intermediate String
+/// per field; containers and other shapes fall back to that encoder.
+fn write_record_value(
+  sb : StringBuilder,
+  v : @ast.Value,
+) -> Result[Unit, String] {
+  match v {
+    @ast.NumVal(d) =>
+      if d != d || d == 1.0 / 0.0 || d == -1.0 / 0.0 {
+        sb.write_string("null")
+      } else {
+        sb.write_string(d.to_string())
+      }
+    @ast.IntVal(i) => sb.write_string(i.to_string())
+    @ast.BoolVal(b) => sb.write_string(if b { "true" } else { "false" })
+    @ast.NullVal | @ast.UndefVal => sb.write_string("null")
+    _ =>
+      match value_to_json_text(v) {
+        Ok(text) => sb.write_string(text)
+        Err(e) => return Err(e)
+      }
+  }
+  Ok(())
+}
+
+///|
 fn emit_record_row(
   t : RecordTransform,
   record : @protocol.Record,
@@ -276,24 +361,28 @@ fn emit_record_row(
   let mut new_key = record.key
   if t.project.length() > 0 {
     let sb = StringBuilder::new()
-    sb.write_string("{")
     let mut idx = 0
     for _, pair in t.project {
       let (name, expr) = pair
-      if idx > 0 {
-        sb.write_string(",")
+      if idx < t.project_prefixes.length() {
+        sb.write_string(t.project_prefixes[idx])
+      } else {
+        if idx == 0 {
+          sb.write_string("{")
+        } else {
+          sb.write_string(",")
+        }
+        sb.write_string(Json::string(name).stringify())
+        sb.write_string(":")
       }
-      sb.write_string(Json::string(name).stringify())
-      sb.write_string(":")
       let v = match eval_record_expr(expr, ctx) {
         Ok(v) => v
         Err(e) => return Err("project.\{name}: \{e}")
       }
-      let text = match value_to_json_text(v) {
-        Ok(text) => text
+      match write_record_value(sb, v) {
+        Ok(_) => ()
         Err(e) => return Err("project.\{name}: \{e}")
       }
-      sb.write_string(text)
       idx += 1
     }
     sb.write_string("}")
@@ -335,6 +424,33 @@ pub fn apply_record(
   t : RecordTransform,
   record : @protocol.Record,
 ) -> Result[Array[@protocol.Record], String] {
+  // Key-only node with a constant key: keep the same JSON object validation
+  // (including its exact error text), then skip AST construction, VM setup
+  // and key evaluation. This is the common `mbel-record` key setter shape.
+  if t.project.length() == 0 && t.filter is None && t.unnest is None {
+    match t.key_literal {
+      Some(key) => {
+        let value = @utf8.decode_lossy(record.value[0:record.value.length()])
+        let parsed = match (Ok(@json.parse(value)) catch { e => Err(e) }) {
+          Ok(json) => json
+          Err(e) => return Err("record value is not JSON: \{e}")
+        }
+        match parsed {
+          Object(_) => ()
+          _ => return Err("record value must be a JSON object")
+        }
+        return Ok([
+          @protocol.Record::{
+            timestamp: record.timestamp,
+            key,
+            value: record.value,
+            headers: record.headers,
+          },
+        ])
+      }
+      None => ()
+    }
+  }
   let value = @utf8.decode_lossy(record.value[0:record.value.length()])
   let parsed = match (Ok(@json.parse(value)) catch { e => Err(e) }) {
     Ok(json) => json

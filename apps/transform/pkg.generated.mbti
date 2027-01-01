@@ -145,6 +145,8 @@ pub struct RecordTransform {
   key : Transform?
   project : Array[(String, Transform)]
   on_error : String
+  project_prefixes : Array[String]
+  key_literal : Bytes?
 }
 
 #derive(Eq, Show, @debug.Debug)
