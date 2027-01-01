@@ -634,6 +634,9 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p182-native-series.sh" scripts/e2e-p182-native-series.sh
   # chunked HTTP responses + positional array items (direct Tencent-style APIs)
   step "e2e-p185-http-chunked-array.sh" scripts/e2e-p185-http-chunked-array.sh
+  # aggregate rolling scalar primitives: span + mad/mse/slope/argmax/argmin/lag,
+  # native-vs-wasm parity, split-run state, sliding, config rejections
+  step "e2e-p186-aggregate-rolling.sh" scripts/e2e-p186-aggregate-rolling.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

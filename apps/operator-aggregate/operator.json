@@ -4,7 +4,7 @@
   "abi": 3,
   "category": "stateful",
   "runtime": "both",
-  "summary": "windowed aggregate (tumbling/hopping/session/count/sliding; collect/stddev/var/stddevs/percentile/last_value)",
+  "summary": "windowed aggregate (tumbling/hopping/session/count/sliding; count/sum/avg/min/max/collect/stddev/var/stddevs/percentile/last_value; count/sliding rolling span/mad/mse/slope/argmax/argmin/lag)",
   "package": "apps/operator-aggregate",
   "artifact": "operator-aggregate.wasm",
   "state": {

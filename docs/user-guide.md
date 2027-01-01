@@ -401,6 +401,8 @@ moonflux.exe operator describe --file operator.wasm       # 预算 tier 与墙�
 
 **算子扩展（A/B，决策 266/267）**：`std.aggregate` 新增 `var`（总体方差）、`stddevs`（样本标准差）、`percentile`（nearest-rank，整数 `p` 0..100）、`last_value`；新增 `std.topn`（按 key/事件时间 tumbling 窗口，按数值 `score_field` 对 `label_field` 做 Top-N，支持 desc/asc 与 late reject/drop）与 `std.timeseries`（逐 key 的每秒 `rate` 和 `alpha`/`half_life_ms` 两种 EWMA 计算列）。三者都是 ABI v3 keyed state 算子，要求 `spec.state.topic`；配置与完整边界见 [`feature-matrix.md`](feature-matrix.md) 的对应行。
 
+**滚动标量原语（决策 284）**：`std.aggregate` 的 `count`/`sliding` 窗口支持按输出字段的 `span`（取最近 N 行，1..1024；count 时必须 ≤ `count_size`）以及 `mad`（平均绝对偏差）、`mse`（两遍均方偏差）、`slope`（最小二乘每步斜率）、`argmax`/`argmin`（首个极值在数值序列中的下标）、`lag`（`offset` 从最新数值回溯，默认 1）。含 `span` 或新 op 的配置走事件数组滚动发射，旧配置签名、状态与输出保持不变；时间窗口拒绝这些特性；null 跳过，索引/offset 按数值序列计。门禁 `scripts/e2e-p186-aggregate-rolling.sh`（5 腿）；完整边界见 [`feature-matrix.md`](feature-matrix.md)。
+
 ## 6. 安全面配置
 
 **认证**（默认关闭但启动明示；`auth.json` 放在各进程的 data-dir）：

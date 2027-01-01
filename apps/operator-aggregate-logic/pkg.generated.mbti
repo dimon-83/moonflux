@@ -38,6 +38,8 @@ pub struct AggSpec {
   alias : String
   field_idx : Int32
   p : Int64
+  span : Int64
+  offset : Int64
 }
 
 // Type aliases

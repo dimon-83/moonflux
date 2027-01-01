@@ -13,6 +13,12 @@ pub struct AggSpec {
   alias : String
   field_idx : Int32
   p : Int64
+  /// Number of most recent rows in the window to use for this output, or 0
+  /// for the whole window. Only allowed with count/sliding windows.
+  span : Int64
+  /// For `lag`: how many numeric values back from the newest value in the
+  /// selected span (0 = newest). Defaults to 1 for lag, 0 otherwise.
+  offset : Int64
 }
 
 ///|
@@ -49,6 +55,53 @@ fn default_config() -> AggConfig {
     fields: [],
     collect_mask: [],
   }
+}
+
+///|
+fn is_known_aggregate_op(op : String) -> Bool {
+  op == "count" ||
+  op == "sum" ||
+  op == "avg" ||
+  op == "min" ||
+  op == "max" ||
+  op == "collect" ||
+  op == "stddev" ||
+  op == "var" ||
+  op == "stddevs" ||
+  op == "percentile" ||
+  op == "last_value" ||
+  op == "mad" ||
+  op == "mse" ||
+  op == "slope" ||
+  op == "argmax" ||
+  op == "argmin" ||
+  op == "lag"
+}
+
+///|
+/// Order-sensitive or two-pass rolling operators. They need the per-row
+/// values (not just running sums), so they are only supported where the
+/// window keeps its rows: count and sliding windows.
+fn is_rolling_aggregate_op(op : String) -> Bool {
+  op == "mad" ||
+  op == "mse" ||
+  op == "slope" ||
+  op == "argmax" ||
+  op == "argmin" ||
+  op == "lag"
+}
+
+///|
+/// Whether any aggregate uses a per-output span or a rolling-only operator.
+/// Such configs take the event-based rolling emitter instead of the Stats
+/// rebuild; configs without them keep the exact pre-existing path.
+fn cfg_uses_rolling(cfg : AggConfig) -> Bool {
+  for agg in cfg.aggregates {
+    if agg.span > 0L || is_rolling_aggregate_op(agg.op) {
+      return true
+    }
+  }
+  false
 }
 
 ///|
@@ -105,6 +158,16 @@ fn field_index(fields : Array[String], field : String) -> Int32 {
 }
 
 ///|
+priv struct RawAggSpec {
+  op : String
+  field : String
+  alias : String
+  p : Int64
+  span : Int64
+  offset : Int64
+}
+
+///|
 fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
   let items = match value {
     Array(items) => items
@@ -113,7 +176,7 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
   if items.length() == 0 {
     return Err("aggregates must not be empty")
   }
-  let raw_ops : Array[(String, String, String, Int64)] = []
+  let raw_ops : Array[RawAggSpec] = []
   let fields : Array[String] = []
   for i, item in items {
     let obj = match item {
@@ -121,7 +184,12 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
       _ => return Err("aggregates[\{i}] must be an object")
     }
     for key in obj.keys() {
-      if key != "op" && key != "field" && key != "as" && key != "p" {
+      if key != "op" &&
+        key != "field" &&
+        key != "as" &&
+        key != "p" &&
+        key != "span" &&
+        key != "offset" {
         return Err("aggregates[\{i}]: unknown config key \{key}")
       }
     }
@@ -129,19 +197,9 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
       Some(String(text)) => text
       _ => return Err("aggregates[\{i}].op must be a string")
     }
-    if op != "count" &&
-      op != "sum" &&
-      op != "avg" &&
-      op != "min" &&
-      op != "max" &&
-      op != "collect" &&
-      op != "stddev" &&
-      op != "var" &&
-      op != "stddevs" &&
-      op != "percentile" &&
-      op != "last_value" {
+    if !is_known_aggregate_op(op) {
       return Err(
-        "aggregates[\{i}].op must be count, sum, avg, min, max, collect, stddev, var, stddevs, percentile or last_value",
+        "aggregates[\{i}].op must be count, sum, avg, min, max, collect, stddev, var, stddevs, percentile, last_value, mad, mse, slope, argmax, argmin or lag",
       )
     }
     let mut p = 0L
@@ -167,6 +225,46 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
         None => ()
       }
     }
+    let mut span = 0L
+    match obj.get("span") {
+      None => ()
+      Some(Number(n, ..)) => {
+        let si = n.to_int64()
+        if si.to_double() != n || si < 1L || si > 1024L {
+          return Err(
+            "aggregates[\{i}].span must be an integer between 1 and 1024",
+          )
+        }
+        span = si
+      }
+      Some(_) =>
+        return Err(
+          "aggregates[\{i}].span must be an integer between 1 and 1024",
+        )
+    }
+    let mut offset = 0L
+    match obj.get("offset") {
+      None => if op == "lag" { offset = 1L }
+      Some(Number(n, ..)) => {
+        let oi = n.to_int64()
+        if oi.to_double() != n || oi < 0L || oi > 1024L {
+          return Err(
+            "aggregates[\{i}].offset must be an integer between 0 and 1024",
+          )
+        }
+        offset = oi
+      }
+      Some(_) =>
+        return Err(
+          "aggregates[\{i}].offset must be an integer between 0 and 1024",
+        )
+    }
+    if op != "lag" {
+      match obj.get("offset") {
+        Some(_) => return Err("aggregates[\{i}].offset is only allowed for lag")
+        None => ()
+      }
+    }
     let alias = match obj.get("as") {
       Some(String(text)) => text
       _ => return Err("aggregates[\{i}].as must be a string")
@@ -186,21 +284,32 @@ fn parse_aggregates(cfg : AggConfig, value : Json) -> Result[Unit, String] {
     if field.length() > 0 && !contains_string(fields, field) {
       fields.push(field)
     }
-    raw_ops.push((op, field, alias, p))
+    raw_ops.push(RawAggSpec::{ op, field, alias, p, span, offset, })
   }
   let aliases : Array[String] = []
-  for _, tuple in raw_ops {
-    let alias = tuple.2
+  for raw in raw_ops {
+    let alias = raw.alias
     if contains_string(aliases, alias) {
       return Err("duplicate aggregate alias '\{alias}'")
     }
     aliases.push(alias)
   }
   let aggregates : Array[AggSpec] = []
-  for _, tuple in raw_ops {
-    let (op, field, alias, p) = tuple
-    let idx = if field.length() == 0 { -1 } else { field_index(fields, field) }
-    aggregates.push(AggSpec::{ op, field, alias, field_idx: idx, p, })
+  for raw in raw_ops {
+    let idx = if raw.field.length() == 0 {
+      -1
+    } else {
+      field_index(fields, raw.field)
+    }
+    aggregates.push(AggSpec::{
+      op: raw.op,
+      field: raw.field,
+      alias: raw.alias,
+      field_idx: idx,
+      p: raw.p,
+      span: raw.span,
+      offset: raw.offset,
+    })
   }
   let collect_mask : Array[Bool] = []
   for _ in fields {
@@ -381,6 +490,22 @@ fn parse_config(config : Bytes) -> Result[AggConfig, String] {
       }
       if (out.window_ms + out.hop_ms - 1L) / out.hop_ms > 64L {
         return Err("at most 64 overlapping windows are supported")
+      }
+    }
+  }
+  if cfg_uses_rolling(out) {
+    if out.window != "count" && out.window != "sliding" {
+      return Err(
+        "rolling aggregates (span or mad/mse/slope/argmax/argmin/lag) require window count or sliding",
+      )
+    }
+    if out.window == "count" {
+      for i, agg in out.aggregates {
+        if agg.span > out.count_size {
+          return Err(
+            "aggregates[\{i}].span must be at most count_size (\{out.count_size})",
+          )
+        }
       }
     }
   }
@@ -831,7 +956,9 @@ fn config_sig(cfg : AggConfig) -> String {
       agg.op == "var" ||
       agg.op == "stddevs" ||
       agg.op == "percentile" ||
-      agg.op == "last_value" {
+      agg.op == "last_value" ||
+      is_rolling_aggregate_op(agg.op) ||
+      agg.span > 0L {
       extended = true
     }
   }
@@ -847,6 +974,14 @@ fn config_sig(cfg : AggConfig) -> String {
       if agg.op == "percentile" {
         sb.write_string(":")
         sb.write_string(agg.p.to_string())
+      }
+      if agg.span > 0L {
+        sb.write_string(":span:")
+        sb.write_string(agg.span.to_string())
+      }
+      if agg.op == "lag" {
+        sb.write_string(":offset:")
+        sb.write_string(agg.offset.to_string())
       }
     }
   }
@@ -1689,6 +1824,336 @@ fn emit_count_window_direct(
 }
 
 ///|
+/// Number of rows and their starting index for an aggregate's `span`.
+/// `span == 0` selects the whole retained window; a positive span selects
+/// the most recent rows (or all rows when the window currently has fewer).
+fn selected_range(events_len : Int32, span : Int64) -> (Int32, Int32) {
+  if span > 0L {
+    let want = span.to_int()
+    if want < events_len {
+      (events_len - want, want)
+    } else {
+      (0, events_len)
+    }
+  } else {
+    (0, events_len)
+  }
+}
+
+///|
+/// Collects non-null numeric field values in arrival order. All rolling
+/// value/lag/index semantics operate on this numeric sequence, matching
+/// `collect` + mbel array slices (nulls were never stored by collect).
+fn gather_numbers(
+  events : Array[Array[Json]],
+  field_idx : Int32,
+  start : Int32,
+  rows : Int32,
+) -> Array[Double] {
+  let out : Array[Double] = []
+  let end = start + rows
+  let mut i = start
+  while i < end {
+    match events[i][field_idx] {
+      Number(n, ..) => out.push(n)
+      _ => ()
+    }
+    i += 1
+  }
+  out
+}
+
+///|
+/// Computes one aggregate from the retained event rows for rolling configs.
+/// Existing operators keep their old semantics; the new rolling operators
+/// are two-pass where a mbel expression would be (mean first, then MAD/MSE/
+/// slope), so their serialized values match the equivalent mbel formulas.
+fn rolling_aggregate_value(
+  agg : AggSpec,
+  events : Array[Array[Json]],
+) -> String {
+  let (start, rows) = selected_range(events.length(), agg.span)
+  if agg.op == "count" && agg.field_idx < 0 {
+    return rows.to_string()
+  }
+  let vals = gather_numbers(events, agg.field_idx, start, rows)
+  let n = vals.length()
+  match agg.op {
+    "count" => n.to_string()
+    "sum" =>
+      if n == 0 {
+        "null"
+      } else {
+        let mut s = 0.0
+        for v in vals {
+          s += v
+        }
+        s.to_string()
+      }
+    "avg" =>
+      if n == 0 {
+        "null"
+      } else {
+        let mut s = 0.0
+        for v in vals {
+          s += v
+        }
+        (s / n.to_double()).to_string()
+      }
+    "min" =>
+      if n == 0 {
+        "null"
+      } else {
+        let mut best = vals[0]
+        for v in vals {
+          if v < best {
+            best = v
+          }
+        }
+        best.to_string()
+      }
+    "max" =>
+      if n == 0 {
+        "null"
+      } else {
+        let mut best = vals[0]
+        for v in vals {
+          if v > best {
+            best = v
+          }
+        }
+        best.to_string()
+      }
+    "collect" => {
+      let sb = StringBuilder::new()
+      sb.write_string("[")
+      for i, v in vals {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(v.to_string())
+      }
+      sb.write_string("]")
+      sb.to_string()
+    }
+    "stddev" | "var" =>
+      if n == 0 {
+        "null"
+      } else {
+        let mut s = 0.0
+        let mut ss = 0.0
+        for v in vals {
+          s += v
+          ss += v * v
+        }
+        let nn = n.to_double()
+        let mean = s / nn
+        let variance = ss / nn - mean * mean
+        let clamped = if variance < 0.0 { 0.0 } else { variance }
+        if agg.op == "var" {
+          clamped.to_string()
+        } else {
+          sqrt_double(clamped).to_string()
+        }
+      }
+    "stddevs" =>
+      if n < 2 {
+        "null"
+      } else {
+        let mut s = 0.0
+        let mut ss = 0.0
+        for v in vals {
+          s += v
+          ss += v * v
+        }
+        let nn = n.to_double()
+        let mean = s / nn
+        let variance = ss / nn - mean * mean
+        let clamped = if variance < 0.0 { 0.0 } else { variance }
+        sqrt_double(clamped * nn / (nn - 1.0)).to_string()
+      }
+    "percentile" =>
+      if n == 0 {
+        "null"
+      } else if agg.p <= 0L {
+        let mut best = vals[0]
+        for v in vals {
+          if v < best {
+            best = v
+          }
+        }
+        best.to_string()
+      } else if agg.p >= 100L {
+        let mut best = vals[0]
+        for v in vals {
+          if v > best {
+            best = v
+          }
+        }
+        best.to_string()
+      } else {
+        let sorted = vals.copy()
+        sorted.sort()
+        let nn = n.to_int64()
+        let mut rank = (agg.p * nn + 99L) / 100L
+        if rank < 1L {
+          rank = 1L
+        }
+        if rank > nn {
+          rank = nn
+        }
+        sorted[rank.to_int() - 1].to_string()
+      }
+    "last_value" => if n == 0 { "null" } else { vals[n - 1].to_string() }
+    "mad" =>
+      if n == 0 {
+        "null"
+      } else {
+        let mut s = 0.0
+        for v in vals {
+          s += v
+        }
+        let mean = s / n.to_double()
+        let mut dev = 0.0
+        for v in vals {
+          let d = v - mean
+          dev += if d < 0.0 { -d } else { d }
+        }
+        (dev / n.to_double()).to_string()
+      }
+    "mse" =>
+      if n == 0 {
+        "null"
+      } else {
+        let mut s = 0.0
+        for v in vals {
+          s += v
+        }
+        let mean = s / n.to_double()
+        let mut ss = 0.0
+        for v in vals {
+          let d = v - mean
+          ss += d * d
+        }
+        (ss / n.to_double()).to_string()
+      }
+    "slope" =>
+      if n < 2 {
+        "null"
+      } else {
+        let mut s = 0.0
+        for v in vals {
+          s += v
+        }
+        let mean = s / n.to_double()
+        let center = (n - 1).to_double() / 2.0
+        let mut num = 0.0
+        let mut den = 0.0
+        for i in 0..<n {
+          let dx = i.to_double() - center
+          den += dx * dx
+          let term = dx * (vals[i] - mean)
+          if i == 0 {
+            num = term
+          } else {
+            num += term
+          }
+        }
+        (num / den).to_string()
+      }
+    "argmax" =>
+      if n == 0 {
+        "null"
+      } else {
+        let mut best = vals[0]
+        let mut at = 0
+        for i in 1..<n {
+          if vals[i] > best {
+            best = vals[i]
+            at = i
+          }
+        }
+        at.to_string()
+      }
+    "argmin" =>
+      if n == 0 {
+        "null"
+      } else {
+        let mut best = vals[0]
+        let mut at = 0
+        for i in 1..<n {
+          if vals[i] < best {
+            best = vals[i]
+            at = i
+          }
+        }
+        at.to_string()
+      }
+    "lag" =>
+      if agg.offset < 0L || agg.offset >= n.to_int64() {
+        "null"
+      } else {
+        vals[n - agg.offset.to_int() - 1].to_string()
+      }
+    _ => "null"
+  }
+}
+
+///|
+/// Emits a window for a rolling configuration. `start`/`end` are the window
+/// metadata (the full window), while each output restricts itself to its own
+/// `span` (or the full window when span is 0).
+fn emit_rolling_window(
+  cfg : AggConfig,
+  group : String,
+  start : Int64,
+  end : Int64,
+  late_dropped : Int64,
+  events : Array[Array[Json]],
+  out : Array[@protocol.Record],
+  r : @protocol.Record,
+) -> Unit {
+  let sb = StringBuilder::new()
+  sb.write_string(
+    "{\"window_start\":\{start},\"window_end\":\{end},\"group\":\"\{group}\"",
+  )
+  for agg in cfg.aggregates {
+    sb.write_string(",\"\{agg.alias}\":\{rolling_aggregate_value(agg, events)}")
+  }
+  if cfg.late == "drop" {
+    sb.write_string(",\"late_dropped\":\{late_dropped}")
+  }
+  sb.write_string("}")
+  out.push(@protocol.Record::{
+    timestamp: r.timestamp,
+    key: @utf8.encode("\{group}@\{start}"),
+    value: @utf8.encode(sb.to_string()),
+    headers: r.headers,
+  })
+}
+
+///|
+fn emit_count_window_rolling(
+  cfg : AggConfig,
+  ks : KeyState,
+  group : String,
+  out : Array[@protocol.Record],
+  r : @protocol.Record,
+) -> Unit {
+  let start = ks.seq - cfg.count_size
+  emit_rolling_window(
+    cfg,
+    group,
+    start,
+    ks.seq,
+    ks.late_dropped,
+    ks.events,
+    out,
+    r,
+  )
+}
+
+///|
 fn emit_count_window(
   cfg : AggConfig,
   ks : KeyState,
@@ -1745,8 +2210,14 @@ fn count_add_row(
     Ok(vals) => vals
     Err(e) => return Err(e)
   }
+  let rolling = cfg_uses_rolling(cfg)
   ks.seq += 1L
-  if count_window_stats_free(cfg) {
+  if rolling {
+    ks.events.push(vals)
+    while ks.events.length().to_int64() > cfg.count_size {
+      let _ = ks.events.remove(0)
+    }
+  } else if count_window_stats_free(cfg) {
     // Keep the derived text cache aligned with the retained events.
     ensure_count_texts(cfg, ks)
     let texts : Array[String?] = []
@@ -1775,9 +2246,13 @@ fn count_add_row(
     }
   }
   if ks.seq >= cfg.count_size && ks.seq % cfg.count_interval == 0L {
-    match emit_count_window(cfg, ks, group, out, r) {
-      Ok(_) => ()
-      Err(e) => return Err(e)
+    if rolling {
+      emit_count_window_rolling(cfg, ks, group, out, r)
+    } else {
+      match emit_count_window(cfg, ks, group, out, r) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
     }
   }
   Ok(())
@@ -1818,6 +2293,19 @@ fn sliding_add_row(
   while ks.event_ts.length() > 0 && ks.event_ts[0] < start {
     let _ = ks.event_ts.remove(0)
     let _ = ks.events.remove(0)
+  }
+  if cfg_uses_rolling(cfg) {
+    emit_rolling_window(
+      cfg,
+      group,
+      start,
+      ts,
+      ks.late_dropped,
+      ks.events,
+      out,
+      r,
+    )
+    return Ok(())
   }
   let w = new_win(cfg.fields.length())
   w.start = start
