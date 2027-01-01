@@ -656,6 +656,7 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p201-sequence-patterns.sh" scripts/e2e-p201-sequence-patterns.sh
   step "e2e-p202-analytic-ttl.sh" scripts/e2e-p202-analytic-ttl.sh
   step "e2e-p203-flow-sequence-repeat.sh" scripts/e2e-p203-flow-sequence-repeat.sh
+  step "e2e-p204-flow-outbox.sh" scripts/e2e-p204-flow-outbox.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

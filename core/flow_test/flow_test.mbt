@@ -940,3 +940,31 @@ test "FlowSpec sequence compiles patterns alternatives with validation" {
     Err(_) => ()
   }
 }
+
+///|
+test "FlowSpec exposes delivery outbox and rejects unknown delivery fields" {
+  let text = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\", \"delivery\": {\"outbox\": true},",
+  )
+  match @flow.compile_flow(text) {
+    Ok(flow) => assert_true(flow.outbox)
+    Err(errors) => abort("outbox flow rejected: \{errors.length()} issue(s)")
+  }
+  let bad = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\", \"delivery\": {\"exactly_once\": true},",
+  )
+  match @flow.compile_flow(bad) {
+    Ok(_) => abort("unknown delivery field must be rejected")
+    Err(_) => ()
+  }
+  let false_text = cod_fixture().replace(
+    old="\"mode\": \"stream\",",
+    new="\"mode\": \"stream\", \"delivery\": {\"outbox\": false},",
+  )
+  match @flow.compile_flow(false_text) {
+    Ok(flow) => assert_true(!flow.outbox)
+    Err(_) => abort("explicitly false outbox must compile")
+  }
+}

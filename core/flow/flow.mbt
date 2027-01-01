@@ -64,6 +64,10 @@ pub(all) struct CompiledFlow {
   /// Optional host watermark policy (`{"idle_ms":N,"eof_flush":bool}`),
   /// validated by PipelineSpec and passed through to every compiled task.
   watermark : Json?
+  /// Opt-in per-sink outbox (`delivery.outbox`): batch/sink progress lives in
+  /// the state topic and retries resume only unfinished sinks. Still
+  /// at-least-once; the receiver must be idempotent.
+  outbox : Bool
   data_topic : String
   state_topic : String
   result_topic : String
@@ -577,6 +581,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     [
       "version", "id", "title", "mode", "connection", "schemas", "sources", "rules",
       "steps", "results", "execution", "transforms", "dead_letter", "watermark",
+      "delivery",
     ],
     "$",
   )
@@ -625,6 +630,23 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       )
   }
   let watermark : Json? = top.get("watermark")
+  let outbox : Bool = match top.get("delivery") {
+    None => false
+    Some(Object(o)) => {
+      unknown_keys(o, ["outbox"], "delivery")
+      match o.get("outbox") {
+        None => false
+        Some(True) => true
+        Some(False) => false
+        Some(_) =>
+          fail_flow("delivery.outbox", "bad-type", "outbox must be a boolean")
+      }
+    }
+    Some(_) =>
+      fail_flow(
+        "delivery", "bad-type", "must be an object {\"outbox\": <bool>}",
+      )
+  }
   // ---- sources (the rule's input is the primary/left source; every other
   // source is a join right input named by spec.transforms' join.right) ----
   let sources = req_object(top, "sources", "$")
@@ -1979,6 +2001,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     post_transforms,
     dead_letter,
     watermark,
+    outbox,
     data_topic,
     state_topic,
     result_topic,
@@ -2238,6 +2261,7 @@ fn compile_flow_tasks_inner(
       post_transforms: first.post_transforms,
       dead_letter: derived_dead_letter,
       watermark: first.watermark,
+      outbox: first.outbox,
       data_topic,
       state_topic: derived_state,
       result_topic: outputs[0].topic,

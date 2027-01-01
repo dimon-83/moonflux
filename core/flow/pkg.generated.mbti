@@ -25,6 +25,7 @@ pub(all) struct CompiledFlow {
   post_transforms : Array[@json.Json]
   dead_letter : String?
   watermark : @json.Json?
+  outbox : Bool
   data_topic : String
   state_topic : String
   result_topic : String

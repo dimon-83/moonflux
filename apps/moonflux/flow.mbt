@@ -167,6 +167,11 @@ fn flow_build_one(
     Some(w) => spec["watermark"] = w
     None => ()
   }
+  if flow.outbox {
+    let delivery : Map[String, Json] = {}
+    delivery["outbox"] = Json::boolean(true)
+    spec["delivery"] = Json::object(delivery)
+  }
   match flow.dead_letter {
     Some(topic) => {
       let dead : Map[String, Json] = {}
