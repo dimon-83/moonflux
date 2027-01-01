@@ -103,6 +103,7 @@ pub struct ThresholdConfig {
   mut event_resolved : String
   mut firing_status : String
   mut resolved_status : String
+  mut key_ttl_ms : Int64
 }
 
 // Type aliases

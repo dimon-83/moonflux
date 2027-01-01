@@ -303,7 +303,7 @@ pub fn native_operator_create(
         id,
         version,
         has_state: true,
-        has_watermark: false,
+        has_watermark: true,
         process: fn(state_in, records) {
           @logic.threshold_process(threshold_config, state_in, records)
         },

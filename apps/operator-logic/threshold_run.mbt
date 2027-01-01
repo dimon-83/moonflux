@@ -22,6 +22,8 @@ pub struct ThresholdConfig {
   mut event_resolved : String
   mut firing_status : String
   mut resolved_status : String
+  /// Event-time key TTL (0 disabled), driven by the host watermark.
+  mut key_ttl_ms : Int64
 }
 
 ///|
@@ -41,6 +43,7 @@ fn default_config() -> ThresholdConfig {
     event_resolved: "",
     firing_status: "FIRING",
     resolved_status: "RESOLVED",
+    key_ttl_ms: 0L,
   }
 }
 
@@ -99,6 +102,25 @@ fn parse_config(config : Bytes) -> Result[ThresholdConfig, String] {
             }
           }
           _ => return Err("\{key} must be a number")
+        }
+      "key_ttl_ms" =>
+        match value {
+          Some(Number(n, ..)) => {
+            let i = n.to_int64()
+            if !n.is_finite() ||
+              i.to_double() != n ||
+              i < 0L ||
+              i > 9007199254740991L {
+              return Err(
+                "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+              )
+            }
+            out.key_ttl_ms = i
+          }
+          _ =>
+            return Err(
+              "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+            )
         }
       "good_quality" =>
         match value {
@@ -458,6 +480,30 @@ pub fn threshold_parse_config(
 }
 
 ///|
+fn threshold_parse_control(value : Bytes) -> Result[(Bool, Int64), String] {
+  let text = @utf8.decode_lossy(value[0:value.length()])
+  let parsed = match (Ok(@json.parse(text)) catch { e => Err(e) }) {
+    Ok(json) => json
+    Err(e) => return Err("watermark record is not JSON: \{e}")
+  }
+  let obj = match parsed {
+    Object(obj) => obj
+    _ => return Err("watermark record must be a JSON object")
+  }
+  match obj.get("finish") {
+    Some(True) => Ok((true, 0L))
+    _ =>
+      match obj.get("watermark") {
+        Some(Number(n, ..)) => Ok((false, n.to_int64()))
+        _ =>
+          Err(
+            "watermark record needs \"watermark\" (number) or \"finish\":true",
+          )
+      }
+  }
+}
+
+///|
 /// One stateful batch for the threshold-run operator. `cfg` was parsed
 /// once at construction; the body is the same code the wasm guest runs.
 pub fn threshold_process(
@@ -482,6 +528,7 @@ pub fn threshold_process(
     return Err("event and status names must be JSON-safe text")
   }
   let states : Map[String, RunState] = {}
+  let all_keys : Array[String] = []
   for entry in state_in {
     let key = match
       (Ok(@utf8.decode(entry.key[0:entry.key.length()])) catch { e => Err(e) }) {
@@ -496,7 +543,10 @@ pub fn threshold_process(
       Err(_) => return Err("state value for \{key} is not UTF-8 text")
     }
     match parse_state(value) {
-      Ok(st) => states[key] = st
+      Ok(st) => {
+        states[key] = st
+        all_keys.push(key)
+      }
       Err(e) => return Err("state for \{key}: \{e}")
     }
   }
@@ -517,6 +567,28 @@ pub fn threshold_process(
     if !json_safe(point) {
       return Err("record key is not JSON-safe text")
     }
+    if point == @operator.WATERMARK_KEY {
+      let (finish, wm) = match threshold_parse_control(r.value) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      if !finish && cfg.key_ttl_ms > 0L {
+        for k in all_keys {
+          let st = states[k]
+          if st.last_ms + cfg.key_ttl_ms <= wm {
+            let _ = states.remove(k)
+          }
+          match touched_set.get(k) {
+            Some(_) => ()
+            None => {
+              touched_set[k] = true
+              touched.push(k)
+            }
+          }
+        }
+      }
+      continue
+    }
     let rows = match rows_of(cfg, r.value) {
       Ok(rows) => rows
       Err(e) => return Err(e)
@@ -527,6 +599,7 @@ pub fn threshold_process(
         None => {
           let fresh = new_run_state()
           states[point] = fresh
+          all_keys.push(point)
           fresh
         }
       }
@@ -686,11 +759,18 @@ pub fn threshold_process(
   }
   let final_updates : Array[@operator.StateEntry] = []
   for key in touched {
-    let st = states[key]
-    final_updates.push(@operator.StateEntry::{
-      key: @utf8.encode(key),
-      value: @utf8.encode(state_text(st)),
-    })
+    match states.get(key) {
+      Some(st) =>
+        final_updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: @utf8.encode(state_text(st)),
+        })
+      None =>
+        final_updates.push(@operator.StateEntry::{
+          key: @utf8.encode(key),
+          value: b"",
+        })
+    }
   }
   Ok((final_updates, out))
 }
