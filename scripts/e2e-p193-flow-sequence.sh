@@ -36,7 +36,8 @@ flow = {
     "sources": {"events": {"connector": {"type": "file", "path": w + "/in.jsonl"},
                            "schema": "Event", "key": ["g"], "eventTime": "ts", "timeFormat": "epoch_ms"}},
     "rules": {"seq": {
-        "kind": "sequence", "input": "events", "within": "5s", "late": "drop", "maxActive": 2,
+        "kind": "sequence", "input": "events", "within": "5s", "key_ttl": "2m",
+        "late": "drop", "maxActive": 2,
         "steps": [
             {"where": [{"field": "event", "op": "eq", "value": "A"}], "capture": ["v"]},
             {"where": [{"field": "event", "op": "eq", "value": "B"}], "capture": ["v"]},
@@ -52,6 +53,9 @@ json.dump(flow, open(w + "/flow.json", "w"), indent=2)
 bad = copy.deepcopy(flow)
 bad["rules"]["seq"]["steps"][0]["where"][0]["op"] = "bogus"
 json.dump(bad, open(w + "/bad.json", "w"), indent=2)
+bad_ttl = copy.deepcopy(flow)
+bad_ttl["rules"]["seq"]["key_ttl"] = "1s"
+json.dump(bad_ttl, open(w + "/bad-ttl.json", "w"), indent=2)
 PY
 
 "$EXE" flow plan --file "$WORK/flow.json" > "$WORK/plan.out" 2>&1 ||
@@ -88,4 +92,11 @@ fi
 grep -q "op must be" "$WORK/bad.out" || { cat "$WORK/bad.out" >&2; fail "2: refusal does not name the predicate op"; }
 pass "2. invalid sequence predicate op refused at plan"
 
-echo "E2E-P193-FLOW-SEQUENCE: $PASS/2 passed"
+if "$EXE" flow plan --file "$WORK/bad-ttl.json" > "$WORK/badttl.out" 2>&1; then
+  fail "3: key_ttl below within was accepted at plan"
+fi
+grep -q "key_ttl must be at least within" "$WORK/badttl.out" ||
+  { cat "$WORK/badttl.out" >&2; fail "3: refusal does not name the key_ttl bound"; }
+pass "3. key_ttl below within refused at plan"
+
+echo "E2E-P193-FLOW-SEQUENCE: $PASS/3 passed"

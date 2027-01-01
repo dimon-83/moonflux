@@ -753,7 +753,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     unknown_keys(
       rule,
       [
-        "kind", "input", "when", "within", "late", "maxActive", "maxStateBytes",
+        "kind", "input", "when", "within", "key_ttl", "late", "maxActive", "maxStateBytes",
         "steps", "emits",
       ],
       "rules.\{rule_name}",
@@ -1116,6 +1116,17 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
           fail_flow("rules.\{rule_name}.within", "missing-field", "required")
       },
     )
+    let seq_key_ttl_ms = match rule.get("key_ttl") {
+      None => 0L
+      Some(v) => parse_timeout_ms(v)
+    }
+    if seq_key_ttl_ms > 0L && seq_key_ttl_ms < within_ms {
+      fail_flow(
+        "rules.\{rule_name}.key_ttl",
+        "bad-value",
+        "key_ttl must be at least within when set",
+      )
+    }
     let seq_late = match rule.get("late") {
       None => "reject"
       Some(String(text)) =>
@@ -1260,6 +1271,7 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     scfg["time_field"] = Json::string(event_time)
     scfg["time_format"] = Json::string(time_format)
     scfg["within_ms"] = Json::number(within_ms.to_double())
+    scfg["key_ttl_ms"] = Json::number(seq_key_ttl_ms.to_double())
     scfg["late"] = Json::string(seq_late)
     scfg["max_active"] = Json::number(max_active.to_double())
     scfg["max_state_bytes"] = Json::number(max_state_bytes.to_double())

@@ -786,7 +786,7 @@ fn sequence_fixture() -> String {
     #|  },
     #|  "rules": {
     #|    "seq": {
-    #|      "kind": "sequence", "input": "events", "within": "5s", "late": "drop",
+    #|      "kind": "sequence", "input": "events", "within": "5s", "key_ttl": "2m", "late": "drop",
     #|      "maxActive": 2,
     #|      "steps": [
     #|        {"where": [{"field": "event", "op": "eq", "value": "A"}], "capture": ["v"]},
@@ -813,6 +813,7 @@ test "sequence rule compiles to keyfield plus std.sequence config" {
         _ => abort("sequence config must be an object")
       }
       assert_true(cfg.get("within_ms") is Some(Number(5000.0, ..)))
+      assert_true(cfg.get("key_ttl_ms") is Some(Number(120000.0, ..)))
       assert_true(cfg.get("late") is Some(String("drop")))
       assert_true(cfg.get("max_active") is Some(Number(2.0, ..)))
       match cfg.get("steps") {
@@ -840,6 +841,14 @@ test "sequence rule rejects empty steps and invalid predicate op" {
   )
   match @flow.compile_flow(bad_op) {
     Ok(_) => abort("invalid sequence predicate op must be rejected")
+    Err(_) => ()
+  }
+  let bad_ttl = sequence_fixture().replace(
+    old="\"key_ttl\": \"2m\",",
+    new="\"key_ttl\": \"1s\",",
+  )
+  match @flow.compile_flow(bad_ttl) {
+    Ok(_) => abort("sequence key_ttl below within must be rejected")
     Err(_) => ()
   }
 }
