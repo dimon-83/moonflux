@@ -1,10 +1,20 @@
 # EOS C0 设计稿：首期内部窄闭环事务
 
-> **状态**：设计稿（2027-01-01，C0 进行中，未实现）。配套：[`eos-primer.md`](eos-primer.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、[`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)。
+> **状态**：C0 决策已成文（2027-01-02，按推荐采用；未实现）。配套：[`eos-primer.md`](eos-primer.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、[`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)。
 >
 > **范围（已拍板 A）**：`group/topic 源 → 有/无状态算子 → 单个内部 topic sink`；消费 offset + 状态 + 输出同一事务；先单状态分片/单分区；其余组合按名拒绝。**当前没有实现任何 EOS 原语**：`pipeline plan` 仍写 `exactly_once=unsupported; transactions=unsupported`，`p172` 不变。
 >
 > 本文是 C0 的工作稿：把必须回答的问题、推荐选择与门禁列清楚，供实现前评审；不把设计稿当能力声明。
+
+## 0. C0 已定决策（2027-01-02，README 决策 322）
+
+按 2027-01-02「按推荐执行下一步」采用以下推荐项；**C1 仍未实现，声明不变**：
+
+1. **协议版本**：`HELLO`/`WELCOME` 追加可选能力尾段（旧对端忽略尾段，新端只在双方协商后使用事务能力）；数据批引入 **MFB v2**（显式 `version=2`，携带 `producer_id`/`producer_epoch`/`base_sequence` 与事务属性位；旧节点见 v2 按 `UnsupportedVersion` 拒绝；新节点继续读 v1）。事务命令用新 CMD；旧节点按未知命令拒绝。
+2. **协调者位置**：首期 SC/serve 宿主协调者，事务状态持久化到独立状态文档（原子写 + fsync；active 租约/见证围栏，与 `groups.json` 同一套 HA 模型）；提交决定先持久化，再补写分区标记。**不新增 leader epoch**作为首期前提；依赖 active SC 租约 + partition leader 租约自围栏 + producer/事务 epoch。C1/C2 必须证明旧协调者/旧 leader 不能提交；若证明失败，**暂停 C1/C4 并单独立项 leader epoch/fencing**，不半套加入。
+3. **offset**：首期 **T1**——事务协调者持有已提交 offset；组协调者从事务型管道读取 TC 的已提交 offset；非事务组继续用 `groups.json`。T2（内部 offset 日志）作为跨 SC/多成员演进；不采纳 T3 缩小已拍板范围。
+4. **首期配置/范围**：事务模式 opt-in；最小配置形状建议 `delivery.transactional: true`（C4 落地时定稿，未知字段拒绝）；只支持 group/topic 源 + 状态 + 单个内部 topic sink + 单状态分片/单分区；DLQ/callout/外部 sink/多 sink/多 state 分片按名拒绝。`pipeline plan` 在 C4 门禁前保持 `transactions=unsupported`；C4 后只对支持组合声明事务模式。
+5. **范围外**：Kafka 标准消费组互操作（D3）本期延后；在线键空间再均衡延后；Kafka 源/汇、外部 sink 的 EOS 另按 C5/各自边界处理。
 
 ## 1. 当前事实（设计起点）
 
@@ -51,6 +61,34 @@
 - 推荐第一实现把 producer 状态放在分区日志的可恢复控制记录/快照中，随复制走；若用旁路状态，则它本身必须可复制/可恢复，并定义与日志截断的顺序。
 
 **C1 门禁**：丢 Produce 应答重试去重；追加后应答前 kill；换主/截断恢复；旧 epoch 拒绝；乱序/空洞按名拒绝；未开启时旧路径回归；混版拒绝。**C1 不是 EOS。**
+
+### 3.3 C1 协议草案（MFB v2；待实现）
+
+采用显式版本升级而不是把新字段塞进 v1 尾段：
+
+```text
+0   3  magic "MFB"
+3   1  version = 0x02
+4   4  batch_length (bytes after this field)
+8   8  base_offset: i64, -1 = unassigned; EXCLUDED from CRC
+16  4  crc32: over bytes 20..end
+20  4  record_count: u32
+24  4  records_len: u32 (records blob byte length)
+28  8  producer_id: i64 (-1 = non-idempotent)
+36  4  producer_epoch: i32
+40  4  base_sequence: i32 (-1 = non-idempotent)
+44  1  txn_flags: u8 (bit0 transactional; other bits must be 0)
+45  …  txn_id: uleb128 length + bytes (0 = none)
+…   N  records blob (same record format as v1)
+```
+
+- `batch_length` 覆盖到帧尾；`records_len` 只算 records blob；CRC 覆盖 `record_count` 之后的全部字段（含 producer/txn 字段）。v1 解码路径不变，新解码器同时支持 v1/v2；v1 在新逻辑中映射为 `producer_id=-1`、非事务。
+- **旧节点**：v1 解码器看到 `version=2` 返回 `UnsupportedVersion(2)`，不会把事务批当普通批写入；新命令（如 producer init）在旧节点按未知命令拒绝。
+- **producer 身份**：首期由 SC/serve 协调者发出 `producer_id`/`producer_epoch`（持久化，重新初始化提升 epoch）；per-partition 校验 `producer_id/epoch/base_sequence`：旧 epoch 拒绝、空洞/乱序拒绝、同 `(producer, epoch, base_sequence)` 在去重窗口内返回原 base offset、窗口外按名拒绝而不是静默重写。producer 状态从分区日志中的 v2 批恢复；去重窗口大小与回收由 C1 门禁固定并写入文档。
+- **事务字段**：v2 预留 `txn_flags`/`txn_id` 供 C2；C1 先只验证非事务幂等批（flags=0、txn_id 为空），C2 再定义标记记录与 LSO。
+- **顺序**：`HELLO`/`WELCOME` 的能力尾段先协商；未协商事务能力的连接不得发送事务批/命令。能力尾段为 additive，旧对端忽略尾部，新端收到无尾段即视为不支持。
+
+这是实现草案，不是已实现协议；C1 开工前需为每一字段/拒绝路径补 golden/混版/崩溃门禁。
 
 ## 4. 事务协调者与标记（C2）
 
@@ -158,15 +196,23 @@
 
 C1–C3 是内部原语；**C4 才是首个可对外说明的 EOS 闭环**。在 C4 门禁通过前，`pipeline plan` 仍保持 `exactly_once=unsupported; transactions=unsupported`。
 
-## 10. C0 需要评审拍板/继续设计的问题
+## 10. C0 已决定与 C1 开工前仍需落细的项
 
-1. 协议版本路线：MFB 批版本升级 vs MFS 能力协商；旧节点对事务帧/标记的拒绝方式。
-2. 协调者位置与恢复：SC/serve + 共享目录租约是否足够；还是先补 leader epoch/fencing token 再继续。
-3. offset 方案：T1（TC 持 offset）还是 T2（内部 offset 日志）；若接受 T3（topic 源首期），必须显式改写「group/topic 源」范围。
-4. producer 状态与去重窗口的持久化/复制/回收；截断后的恢复语义。
-5. LSO 与现有 `Committed=HW`、retention/compaction 的精确关系。
-6. 首期事务模式的最小配置/CLI 形状与 `pipeline plan` 的词汇（只支持组合才显示；绝不默认开启）。
-7. 混版兼容窗口与回滚策略：新事务状态/标记的旧二进制行为，必须按名拒绝。
+**已决定（README 322）**：
+
+1. 协议：能力协商 + MFB v2（§3.3）；旧节点按 `UnsupportedVersion`/未知命令拒绝，绝不降级。
+2. 协调者：SC/serve + 持久事务状态 + 租约/见证与 producer/事务 epoch；首期不引入 leader epoch，但 C1/C2 门禁必须证明旧协调者/旧 leader 不能提交；否则暂停并另立 leader epoch/fencing 项目。
+3. offset：T1（TC 持已提交 offset），T2 留作演进；不用 T3 缩小范围。
+4. 首期范围/配置：`delivery.transactional: true`（C4 定稿），仅 group/topic 源 + 状态 + 单个内部 topic sink + 单状态分片/单分区；其余按名拒绝；C4 前 `pipeline plan` 仍 unsupported。
+5. Kafka D3 与在线键空间再均衡延后；Kafka 源/汇、外部 sink 另按 C5/各自边界。
+
+**C1/C2 实现前仍需落细（不是重新拍板）**：
+
+1. producer 状态与去重窗口的持久化/复制/回收；截断后的恢复语义（§3.2/§3.3）。
+2. LSO 与 `Committed=HW`、retention/compaction 的精确关系（§4.3/§5）。
+3. 事务状态文档的具体格式、fsync 时序、协调者故障恢复与 HA 接管步骤（§4.2）。
+4. 事务模式配置定稿与 `pipeline plan` 词汇（C4 门禁时一起更新，不提前显示 supported）。
+5. 混版兼容窗口与回滚策略：旧二进制遇到事务状态/标记/配置按名拒绝，必须由探针钉住。
 
 ---
 
