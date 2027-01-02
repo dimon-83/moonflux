@@ -489,6 +489,8 @@ pub fn preregister_server_counters(metrics : Metrics) -> Unit {
       @client.CMD_FETCH_COMMITTED,
       @client.CMD_PRODUCE_PARTITION,
       @client.CMD_FETCH_PARTITION,
+      @client.CMD_FETCH_READ_COMMITTED,
+      @client.CMD_FETCH_PARTITION_READ_COMMITTED,
       @client.CMD_INIT_PRODUCER,
       @client.CMD_PRODUCER_EPOCH,
       @client.CMD_TXN_BEGIN,

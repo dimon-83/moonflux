@@ -185,6 +185,8 @@ fn Flags::require(self : Flags, name : String) -> String {
 /// (P18/T76).
 fn flag_is_boolean(name : String) -> Bool {
   name == "committed" ||
+  // C3 opt-in read visibility: a switch, not a value
+  name == "read-committed" ||
   name == "follow" ||
   name == "verify" ||
   name == "ws" ||

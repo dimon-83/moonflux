@@ -94,14 +94,14 @@ fn StateContext::open(
   let mut next = log.first_offset()
   let watermark = log.high_watermark()
   while next < watermark {
-    let entries = match log.read(next, 100000) {
-      Ok(entries) => entries
+    // State replay reads the C3 committed view: an open or aborted
+    // transactional state record must not be loaded, while every
+    // non-transactional state record keeps replaying exactly as before.
+    let window = match log.read_committed_bounded(next, 100000, 0) {
+      Ok(window) => window
       Err(e) => return Err("replay: \{e}")
     }
-    if entries.length() == 0 {
-      break
-    }
-    for entry in entries {
+    for entry in window.entries {
       let key = match
         (Ok(@utf8.decode(entry.record.key[0:entry.record.key.length()])) catch {
           e => Err(e)
@@ -123,10 +123,13 @@ fn StateContext::open(
         )
       }
     }
-    // advance by the last entry's offset, not by count: a compacted log
-    // has holes, and a count smaller than the span would read the tail
-    // twice (P18/T76)
-    next = entries[entries.length() - 1].offset + 1L
+    // advance by the scan end, not by count: a compacted log has holes, and
+    // hidden (open/aborted) records still move the scan end so replay does
+    // not re-read the same prefix forever
+    if window.scan_end <= next {
+      break
+    }
+    next = window.scan_end
   }
   Ok(StateContext::{ data_dir, topic, view, partitions: 1, remote_write, })
 }
@@ -222,16 +225,18 @@ fn replay_state_partition(
   }
   let mut cursor = 0L
   while true {
+    // C3: state replay uses the committed view so a state record written by
+    // an open or aborted transaction is not loaded. Non-transactional state
+    // records are returned exactly as before.
     let window = match
-      consumer.fetch_partition_window(topic, partition, cursor, 100000) {
+      consumer.fetch_partition_read_committed_window(
+        topic, partition, cursor, 100000,
+      ) {
       Ok(window) => window
       Err(e) => {
         consumer.close()
         return Err("state \{topic}: replay: \{e}")
       }
-    }
-    if window.entries.length() == 0 || window.scan_end <= cursor {
-      break
     }
     for entry in window.entries {
       let key = match
@@ -257,6 +262,9 @@ fn replay_state_partition(
           "state view is full (\{cap} keys; raise MOONFLUX_STATE_KEYS or rethink the key space) — refusing rather than evicting",
         )
       }
+    }
+    if window.scan_end <= cursor {
+      break
     }
     cursor = window.scan_end
   }

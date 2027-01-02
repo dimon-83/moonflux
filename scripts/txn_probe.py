@@ -21,6 +21,11 @@ Commands:
     logstate <addr> --topic T --partition P
         CMD_TXN_* against a partition leader (standalone serve or data node).
 
+    fetch-rc <addr> --topic T [--partition P] [--from N] [--max N]
+        CMD_FETCH_READ_COMMITTED / CMD_FETCH_PARTITION_READ_COMMITTED (C3
+        opt-in visibility): decodes the returned MFB frames itself and prints
+        {"entries":[{offset,key,value}],"scan_end":N,"high_watermark":N}.
+
     produce <addr> --topic T [--partition P] --values a,b --producer-id N
             --epoch E --sequence S --txn-id ID [--txn-flags 1]
         CMD_PRODUCE/CMD_PRODUCE_PARTITION with an MFB v2 batch. The default
@@ -48,12 +53,18 @@ from idempotent_probe import (
     decode_error,
     encode_v2,
     field,
+    read_uleb128,
     request,
     uleb128,
 )
 
 HELLO_CAP_TRANSACTIONS = 2
-HELLO_CAP_BOTH = HELLO_CAP_IDEMPOTENT_PRODUCER | HELLO_CAP_TRANSACTIONS
+HELLO_CAP_READ_COMMITTED = 4
+HELLO_CAP_BOTH = (
+    HELLO_CAP_IDEMPOTENT_PRODUCER
+    | HELLO_CAP_TRANSACTIONS
+    | HELLO_CAP_READ_COMMITTED
+)
 
 CMD_TXN_BEGIN = 56
 CMD_TXN_ADD_PARTITIONS = 57
@@ -62,6 +73,8 @@ CMD_TXN_ABORT = 59
 CMD_TXN_STATUS = 60
 CMD_TXN_MARKER = 61
 CMD_TXN_LOG_STATE = 62
+CMD_FETCH_READ_COMMITTED = 63
+CMD_FETCH_PARTITION_READ_COMMITTED = 64
 
 
 def emit(result: dict) -> int:
@@ -197,6 +210,134 @@ def cmd_raw(args) -> int:
         sock.close()
 
 
+def decode_record_blob(blob: bytes) -> list[tuple[bytes, bytes]]:
+    """Decode MFB record headers/values; returns (key, value) pairs."""
+    out = []
+    off = 0
+    while off < len(blob):
+        total, off = read_uleb128(blob, off)
+        end = off + total
+        if end > len(blob):
+            raise ValueError("record total_len exceeds blob")
+        off += 8  # timestamp
+        klen, off = read_uleb128(blob, off)
+        key = blob[off : off + klen]
+        off += klen
+        vlen, off = read_uleb128(blob, off)
+        value = blob[off : off + vlen]
+        off += vlen
+        hcount, off = read_uleb128(blob, off)
+        for _ in range(hcount):
+            hk, off = read_uleb128(blob, off)
+            off += hk
+            hv, off = read_uleb128(blob, off)
+            off += hv
+        if off != end:
+            raise ValueError(f"record parse ended at {off}, expected {end}")
+        out.append((key, value))
+    return out
+
+
+def decode_mfb_entries(frame: bytes) -> list[tuple[int, bytes, bytes]]:
+    """Decode one MFB v1/v2 reply frame into (offset, key, value)."""
+    if frame[0:3] != b"MFB":
+        raise ValueError(f"bad MFB magic {frame[0:3]!r}")
+    version = frame[3]
+    if version not in (1, 2):
+        raise ValueError(f"unsupported MFB version {version}")
+    count = int.from_bytes(frame[20:24], "big")
+    records_len = int.from_bytes(frame[24:28], "big")
+    base = int.from_bytes(frame[8:16], "big", signed=True)
+    off = 28
+    if version == 2:
+        # producer_id(8) + producer_epoch(4) + base_sequence(4) + txn_flags(1)
+        off += 17
+        txn_len, off = read_uleb128(frame, off)
+        off += txn_len
+    blob = frame[off : off + records_len]
+    if len(blob) != records_len:
+        raise ValueError("truncated records blob")
+    records = decode_record_blob(blob)
+    if len(records) != count:
+        raise ValueError(f"record_count {count} != decoded {len(records)}")
+    return [
+        (base + i, key, value) for i, (key, value) in enumerate(records)
+    ]
+
+
+def decode_fetch_reply(payload: bytes) -> dict:
+    """Decode the C3 fetch reply (batch frames + scan_end + optional hw)."""
+    if len(payload) < 4:
+        raise ValueError("short fetch reply")
+    batches = int.from_bytes(payload[0:4], "big")
+    off = 4
+    entries = []
+    for _ in range(batches):
+        if off + 4 > len(payload):
+            raise ValueError("truncated batch length")
+        flen = int.from_bytes(payload[off : off + 4], "big")
+        off += 4
+        if off + flen > len(payload):
+            raise ValueError("truncated batch frame")
+        frame = payload[off : off + flen]
+        off += flen
+        for offset, key, value in decode_mfb_entries(frame):
+            entries.append({
+                "offset": offset,
+                "key": key.decode("utf-8", errors="replace"),
+                "value": value.decode("utf-8", errors="replace"),
+            })
+    if off + 8 > len(payload):
+        raise ValueError("truncated scan_end")
+    scan_end = int.from_bytes(payload[off : off + 8], "big", signed=True)
+    off += 8
+    high_watermark = None
+    if len(payload) - off >= 8:
+        high_watermark = int.from_bytes(payload[off : off + 8], "big", signed=True)
+    return {
+        "batches": batches,
+        "entries": entries,
+        "count": len(entries),
+        "scan_end": scan_end,
+        "high_watermark": high_watermark,
+    }
+
+
+def cmd_fetch_rc(args) -> int:
+    """Send CMD_FETCH_READ_COMMITTED / CMD_FETCH_PARTITION_READ_COMMITTED."""
+    sock, server_caps = connect(args.addr, args.request_caps, args.token)
+    try:
+        if server_caps & HELLO_CAP_READ_COMMITTED == 0:
+            return emit({
+                "ok": False,
+                "error": "server did not advertise the read_committed capability",
+                "server_caps": server_caps,
+            })
+        payload = bytearray(field(args.topic))
+        if args.partition is not None:
+            payload += uleb128(args.partition)
+            cmd = CMD_FETCH_PARTITION_READ_COMMITTED
+        else:
+            cmd = CMD_FETCH_READ_COMMITTED
+        payload += int(args.from_offset).to_bytes(8, "big", signed=True)
+        payload += int(args.max).to_bytes(4, "big")
+        reply_cmd, reply = request(sock, cmd, 2, bytes(payload))
+        if reply_cmd == CMD_ERR:
+            code, msg = decode_error(reply)
+            return emit({"ok": False, "error_code": code, "error": msg})
+        if reply_cmd != CMD_OK:
+            return emit({"ok": False, "error": f"unexpected cmd {reply_cmd}"})
+        try:
+            body = decode_fetch_reply(reply)
+        except (ValueError, IndexError) as exc:
+            return emit({"ok": False, "error": f"bad fetch reply: {exc}"})
+        out = {"ok": True, "server_caps": server_caps}
+        out.update(body)
+        return emit(out)
+    finally:
+        sock.close()
+
+
 def cmd_produce(args) -> int:
     sock, caps = connect(args.addr, args.request_caps, args.token)
     try:
@@ -214,6 +355,7 @@ def cmd_produce(args) -> int:
             args.sequence,
             args.txn_flags,
             args.txn_id.encode() if args.txn_id else b"",
+            args.key.encode() if getattr(args, "key", None) else b"",
         )
         payload = bytearray(field(args.topic))
         if args.partition is not None:
@@ -302,11 +444,20 @@ def main() -> int:
     raw.add_argument("--payload-hex", default=None)
     raw.set_defaults(func=cmd_raw)
 
+    fetch_rc = sub.add_parser("fetch-rc")
+    common(fetch_rc)
+    fetch_rc.add_argument("--topic", required=True)
+    fetch_rc.add_argument("--partition", type=int, default=None)
+    fetch_rc.add_argument("--from", dest="from_offset", type=int, default=0)
+    fetch_rc.add_argument("--max", type=int, default=100)
+    fetch_rc.set_defaults(func=cmd_fetch_rc)
+
     produce = sub.add_parser("produce")
     common(produce)
     produce.add_argument("--topic", required=True)
     produce.add_argument("--partition", type=int, default=None)
     produce.add_argument("--values", default="")
+    produce.add_argument("--key", default=None)
     produce.add_argument("--producer-id", type=int, required=True)
     produce.add_argument("--epoch", type=int, default=0)
     produce.add_argument("--sequence", type=int, default=0)

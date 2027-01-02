@@ -27,6 +27,11 @@ fn encode_ascii(s : String) -> Bytes {
 }
 
 ///|
+fn encode_ascii_text(data : Bytes) -> String {
+  @utf8.decode_lossy(data[0:data.length()])
+}
+
+///|
 test "append assigns consecutive offsets and read replays them" {
   let mem = @log.MemorySegment::new()
   let l = match @log.SegmentedLog::open(mem.handle()) {
@@ -1464,4 +1469,168 @@ test "C2 transactional append dedup, idempotent markers, and LSO by frames" {
   assert_eq(again.markers.length(), 2)
   assert_eq(again.lso, 6L)
   assert_eq(again.leo, 6L)
+}
+
+///|
+test "C3 read_committed: open invisible, commit visible, abort skipped, LSO bound" {
+  let mem = @log.MemorySegment::new()
+  let log = match @log.SegmentedLog::open(mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("open: \{e}")
+  }
+  // offsets: n0=0, A=1,2, n1=3, idempotent i0=4, B=5
+  assert_eq(log.append([rec("n0")]), Ok(0L))
+  assert_eq(
+    log.append_transactional([rec("a1"), rec("a2")], 7L, 0, 0, b"tA"),
+    Ok(Appended(1L)),
+  )
+  assert_eq(log.append([rec("n1")]), Ok(3L))
+  assert_eq(log.append_idempotent([rec("i0")], 9L, 0, 0), Ok(Appended(4L)))
+  assert_eq(
+    log.append_transactional([rec("b1")], 7L, 0, 2, b"tB"),
+    Ok(Appended(5L)),
+  )
+  let open = match log.read_committed_bounded(0L, 100, 0) {
+    Ok(w) => w
+    Err(e) => abort("committed read: \{e}")
+  }
+  assert_eq(open.entries.length(), 1)
+  assert_eq(open.entries[0].offset, 0L)
+  assert_eq(open.entries[0].record.value, encode_ascii("n0"))
+  assert_eq(open.scan_end, 1L)
+  // reading at the stable boundary is empty and does not advance
+  let at_lso = match log.read_committed_bounded(1L, 100, 0) {
+    Ok(w) => w
+    Err(e) => abort("committed read at LSO: \{e}")
+  }
+  assert_eq(at_lso.entries.length(), 0)
+  assert_eq(at_lso.scan_end, 1L)
+  // both transactions closed: commit marker for A, abort marker for B, both
+  // written at the current end offset 6 (markers consume no offset)
+  assert_eq(log.append_txn_marker(b"tA", true), Ok(6L))
+  assert_eq(log.append_txn_marker(b"tB", false), Ok(6L))
+  let closed = match log.read_committed_bounded(0L, 100, 0) {
+    Ok(w) => w
+    Err(e) => abort("committed read after markers: \{e}")
+  }
+  assert_eq(closed.entries.map(fn(entry) { entry.offset }), [0L, 1L, 2L, 3L, 4L])
+  assert_eq(
+    closed.entries.map(fn(entry) { encode_ascii_text(entry.record.value) }),
+    ["n0", "a1", "a2", "n1", "i0"],
+  )
+  assert_eq(closed.scan_end, 6L)
+  // markers never become entries; the old uncommitted read is unchanged
+  let old = match log.read(0L, 100) {
+    Ok(entries) => entries
+    Err(e) => abort("old read: \{e}")
+  }
+  assert_eq(old.length(), 6)
+  assert_eq(encode_ascii_text(old[5].record.value), "b1")
+}
+
+///|
+test "C3 read_committed: an open transaction holds LSO even past non-transactional records" {
+  let mem = @log.MemorySegment::new()
+  let log = match @log.SegmentedLog::open(mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("open: \{e}")
+  }
+  assert_eq(
+    log.append_transactional([rec("a1"), rec("a2")], 7L, 0, 0, b"tA"),
+    Ok(Appended(0L)),
+  )
+  assert_eq(log.append([rec("n2")]), Ok(2L))
+  // LSO = 0 while A is open: even the non-transactional record at 2 is held
+  let held = match log.read_committed_bounded(0L, 100, 0) {
+    Ok(w) => w
+    Err(e) => abort("committed read: \{e}")
+  }
+  assert_eq(held.entries.length(), 0)
+  assert_eq(held.scan_end, 0L)
+  assert_eq(log.append_txn_marker(b"tA", true), Ok(3L))
+  let released = match log.read_committed_bounded(0L, 100, 0) {
+    Ok(w) => w
+    Err(e) => abort("committed read after marker: \{e}")
+  }
+  assert_eq(
+    released.entries.map(fn(entry) { encode_ascii_text(entry.record.value) }),
+    ["a1", "a2", "n2"],
+  )
+  assert_eq(released.scan_end, 3L)
+}
+
+///|
+test "C3 read_committed: windows advance across hidden/aborted records and honor byte budgets" {
+  let mem = @log.MemorySegment::new()
+  let log = match @log.SegmentedLog::open(mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("open: \{e}")
+  }
+  // aborted transaction at 0,1,2; abort marker at the end offset 3 (a marker
+  // consumes no offset, so the non-transactional record also lands at 3)
+  assert_eq(
+    log.append_transactional([rec("x0"), rec("x1"), rec("x2")], 3L, 0, 0, b"tX"),
+    Ok(Appended(0L)),
+  )
+  assert_eq(log.append_txn_marker(b"tX", false), Ok(3L))
+  assert_eq(log.append([rec("n4")]), Ok(3L))
+  // two raw records per window: the first window is entirely hidden, yet
+  // scan_end moves to 2 so the caller makes progress instead of looping
+  let w1 = match log.read_committed_bounded(0L, 2, 0) {
+    Ok(w) => w
+    Err(e) => abort("window 1: \{e}")
+  }
+  assert_eq(w1.entries.length(), 0)
+  assert_eq(w1.scan_end, 2L)
+  let w2 = match log.read_committed_bounded(2L, 2, 0) {
+    Ok(w) => w
+    Err(e) => abort("window 2: \{e}")
+  }
+  assert_eq(w2.entries.length(), 1)
+  assert_eq(w2.entries[0].offset, 3L)
+  assert_eq(encode_ascii_text(w2.entries[0].record.value), "n4")
+  assert_eq(w2.scan_end, 4L)
+  // a tighter window walks one raw record at a time
+  let s1 = match log.read_committed_bounded(2L, 1, 0) {
+    Ok(w) => w
+    Err(e) => abort("step 1: \{e}")
+  }
+  assert_eq(s1.entries.length(), 0)
+  assert_eq(s1.scan_end, 3L)
+  let s2 = match log.read_committed_bounded(3L, 1, 0) {
+    Ok(w) => w
+    Err(e) => abort("step 2: \{e}")
+  }
+  assert_eq(s2.entries.length(), 1)
+  assert_eq(s2.entries[0].offset, 3L)
+  assert_eq(s2.scan_end, 4L)
+  // byte budget: the first visible record always fits, the next one waits
+  let mem2 = @log.MemorySegment::new()
+  let log2 = match @log.SegmentedLog::open(mem2.handle()) {
+    Ok(l) => l
+    Err(e) => abort("open 2: \{e}")
+  }
+  assert_eq(
+    log2.append_transactional([rec("c0"), rec("c1")], 5L, 0, 0, b"tC"),
+    Ok(Appended(0L)),
+  )
+  assert_eq(log2.append_txn_marker(b"tC", true), Ok(2L))
+  let b1 = match log2.read_committed_bounded(0L, 100, 1) {
+    Ok(w) => w
+    Err(e) => abort("byte window 1: \{e}")
+  }
+  assert_eq(b1.entries.length(), 1)
+  assert_eq(b1.entries[0].offset, 0L)
+  assert_eq(b1.scan_end, 1L)
+  let b2 = match log2.read_committed_bounded(1L, 100, 1) {
+    Ok(w) => w
+    Err(e) => abort("byte window 2: \{e}")
+  }
+  assert_eq(b2.entries.length(), 1)
+  assert_eq(b2.entries[0].offset, 1L)
+  assert_eq(b2.scan_end, 2L)
+  // structural refusals match read_bounded
+  assert_eq(log2.read_committed_bounded(-1L, 10, 0), Err(OffsetOutOfRange))
+  assert_eq(log2.read_committed_bounded(99L, 10, 0), Err(OffsetOutOfRange))
+  assert_eq(log2.read_committed_bounded(0L, -1, 0), Err(OffsetOutOfRange))
 }

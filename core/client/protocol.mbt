@@ -127,6 +127,16 @@ pub const HELLO_CAP_IDEMPOTENT_PRODUCER : Int32 = 1
 pub const HELLO_CAP_TRANSACTIONS : Int32 = 2
 
 ///|
+/// Additive HELLO/WELCOME capability: this host serves the opt-in
+/// `read_committed` fetch commands (63/64) that return only records at or
+/// below the last stable offset and skip open/aborted transactions. A client
+/// requests this mode explicitly; old fetch commands keep the at-least-once
+/// (uncommitted) and HW-bounded committed semantics unchanged. Advertising
+/// the bit is not an EOS claim: offsets/state are not in the transaction yet
+/// (C4).
+pub const HELLO_CAP_READ_COMMITTED : Int32 = 4
+
+///|
 /// A candidate telling the control plane it has taken a partition.
 /// Authority still arrives only by nomination — the control plane
 /// advertises the nomination in its leader reply (see `PartitionView`)
@@ -2241,6 +2251,20 @@ pub const CMD_TXN_MARKER = 61
 /// and never changes the log; C3's read_committed filter builds on the same
 /// scan.
 pub const CMD_TXN_LOG_STATE = 62
+
+///|
+/// C3 opt-in read mode: the same payload/reply shapes as `CMD_FETCH` and
+/// `CMD_FETCH_PARTITION`, but the leader filters by transaction visibility:
+/// only records below the last stable offset (LSO) are eligible, open and
+/// aborted transactions are skipped, committed transactions and
+/// non-transactional records are returned, and markers are never records.
+/// New commands (not a trailing flag on the old ones) keep every old fetch
+/// frame's semantics byte-identical; an old node refuses these by unknown
+/// command.
+pub const CMD_FETCH_READ_COMMITTED = 63
+
+///|
+pub const CMD_FETCH_PARTITION_READ_COMMITTED = 64
 
 ///|
 /// The control plane's dry-run plan reply: the revision the plan was computed

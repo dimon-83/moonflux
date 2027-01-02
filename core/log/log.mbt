@@ -1814,6 +1814,158 @@ fn fits_one_more(
 }
 
 ///|
+/// One C3 committed-visibility window: the visible entries plus the offset the
+/// scan reached. `scan_end` advances across hidden (open/aborted) records and
+/// never passes the LSO, so a caller draining at the stable boundary makes
+/// progress without ever skipping an unexamined record.
+#derive(Debug, Eq, Show)
+pub(all) struct CommittedWindow {
+  entries : Array[LogEntry]
+  scan_end : Int64
+}
+
+///|
+/// Reads at most `max_records` raw records starting at absolute offset `from`
+/// and returns only the transaction-visible ones: non-transactional records
+/// and records of committed transactions below the last stable offset (LSO).
+/// Records of open transactions, aborted transactions, and records at or
+/// above LSO are skipped; markers are zero-record frames and never entries.
+///
+/// Visibility is derived from the log itself (C2 markers + first appearance of
+/// open transactions), so the answer survives restarts and leader changes.
+/// `max_records` bounds the raw records examined (not just returned) and
+/// `max_bytes` bounds the encoded reply; a window may therefore return no
+/// entries while still advancing `scan_end`, which is what lets a consumer
+/// move past an aborted prefix without treating "nothing visible yet" as "end
+/// of partition". `read_committed` is opt-in: `read_bounded` above keeps the
+/// old uncommitted view unchanged.
+pub fn SegmentedLog::read_committed_bounded(
+  self : SegmentedLog,
+  from : Int64,
+  max_records : Int32,
+  max_bytes : Int32,
+) -> Result[CommittedWindow, LogError] {
+  if from < 0L || from > self.next_offset || max_records < 0 {
+    return Err(OffsetOutOfRange)
+  }
+  if from < self.first_offset() {
+    return Err(OffsetOutOfRange)
+  }
+  let state = match self.txn_log_state() {
+    Ok(state) => state
+    Err(e) => return Err(e)
+  }
+  let lso = state.lso
+  if from >= lso || from == self.next_offset || max_records == 0 {
+    return Ok(CommittedWindow::{ entries: [], scan_end: from, })
+  }
+  // Visibility per transaction id: a commit marker makes the transaction
+  // visible, an abort marker hides it. A hand-written log with both markers
+  // is treated as hidden (never expose a transaction that has an abort).
+  let committed : Map[Bytes, Bool] = Map::new()
+  let aborted : Map[Bytes, Bool] = Map::new()
+  for marker in state.markers {
+    if marker.commit {
+      committed[marker.txn_id] = true
+    } else {
+      aborted[marker.txn_id] = true
+    }
+  }
+  let out : Array[LogEntry] = []
+  let start = match self.segment_index_for(from) {
+    Some(i) => i
+    None => return Err(OffsetOutOfRange)
+  }
+  let mut used = @protocol.FRAME_OVERHEAD_BYTES
+  let mut examined = 0
+  let mut scanned = from
+  let mut stopped = false
+  let mut budget_stopped = false
+  for i = start; i < self.segments.length(); i = i + 1 {
+    if stopped || examined >= max_records || budget_stopped {
+      break
+    }
+    let seg = self.segments[i]
+    let anchor = anchor_for(seg, from)
+    let bytes = match
+      (seg.file.read)(anchor.position, seg.size - anchor.position) {
+      Ok(bytes) => bytes
+      Err(e) => return Err(e)
+    }
+    let reader = @codec.Reader::new(bytes)
+    let mut expected = anchor.offset
+    while reader.remaining() > 0 &&
+          examined < max_records &&
+          !stopped &&
+          !budget_stopped {
+      let batch = match @protocol.decode_frame(reader) {
+        Ok(batch) => batch
+        Err(_) => return Err(CorruptFrame)
+      }
+      let count = batch.records.length()
+      let base = batch.base_offset
+      if base < expected {
+        return Err(CorruptFrame)
+      }
+      let batch_end = base + count.to_int64()
+      if base >= lso {
+        // Frames are ordered: everything from here is at or past LSO.
+        stopped = true
+        break
+      }
+      if batch_end > from {
+        let visible = if batch.version == 2 {
+          let flags = batch.txn_flags
+          if flags == 0 {
+            true
+          } else if flags == @protocol.MFB_TXN_FLAG_DATA {
+            committed.contains(batch.txn_id) && !aborted.contains(batch.txn_id)
+          } else {
+            // marker frames carry zero records (txn_log_state already
+            // validated their shape), so there is nothing to emit
+            false
+          }
+        } else {
+          true
+        }
+        let raw_skip = (from - base).to_int()
+        let mut j = if raw_skip < 0 { 0 } else { raw_skip }
+        while j < count && examined < max_records && !stopped && !budget_stopped {
+          let off = base + j.to_int64()
+          if off >= lso {
+            stopped = true
+            break
+          }
+          if visible {
+            let size = @protocol.record_wire_size(batch.records[j])
+            if !fits_one_more(out.length(), used, size, max_bytes) {
+              budget_stopped = true
+              break
+            }
+            used += size
+            out.push(LogEntry::{ offset: off, record: batch.records[j], })
+          }
+          examined += 1
+          scanned = off + 1L
+          j += 1
+        }
+      }
+      expected = batch_end
+    }
+  }
+  // If the scan ended naturally (not at LSO, not at a record/byte budget), all
+  // holes up to LSO were examined: report LSO so the caller advances past
+  // them. A record-limit or byte-limit stop reports the exact next offset.
+  let hit_limit = examined >= max_records
+  let scan_end = if stopped || (!budget_stopped && !hit_limit) {
+    lso
+  } else {
+    scanned
+  }
+  Ok(CommittedWindow::{ entries: out, scan_end, })
+}
+
+///|
 /// What a truncation discarded. Reported rather than silent: dropping
 /// an unreplicated tail is a correctness action, and an operator (or
 /// a test) must be able to see how much was dropped and why.

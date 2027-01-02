@@ -696,6 +696,10 @@ if [ "$MODE" != "fast" ]; then
   # markers, LSO read view, timeout/conflict/forged-marker/epoch fencing,
   # restart and corrupt-state recovery, fail-closed coordinator lookup
   step "e2e-p229-eos-transactions.sh" scripts/e2e-p229-eos-transactions.sh
+  # C3 read_committed / LSO visibility: opt-in fetch commands, open invisible,
+  # commit visible at the marker, aborted skipped, old read modes unchanged,
+  # window progress, concurrent readers, restarts, leader move, state replay
+  step "e2e-p230-eos-read-committed.sh" scripts/e2e-p230-eos-read-committed.sh
   # B1 static DAG IR/compiler: goldens, validation, host expression hook;
   # B4 plan exposure + cycle refusal; legacy semantics unchanged
   step "e2e-p214-dag-compile.sh" scripts/e2e-p214-dag-compile.sh

@@ -144,10 +144,11 @@ def connect(addr: str, caps: int, token: str | None):
     return sock, server_caps
 
 
-def encode_record(value: bytes) -> bytes:
+def encode_record(value: bytes, key: bytes = b"") -> bytes:
     body = (
         (0).to_bytes(8, "big", signed=True)
-        + uleb128(0)  # key length
+        + uleb128(len(key))
+        + key
         + uleb128(len(value))
         + value
         + uleb128(0)  # headers
@@ -181,8 +182,9 @@ def encode_v2(
     base_sequence: int,
     txn_flags: int = 0,
     txn_id: bytes = b"",
+    key: bytes = b"",
 ) -> bytes:
-    blob = b"".join(encode_record(v.encode()) for v in values)
+    blob = b"".join(encode_record(v.encode(), key) for v in values)
     crc_input = (
         len(values).to_bytes(4, "big")
         + len(blob).to_bytes(4, "big")

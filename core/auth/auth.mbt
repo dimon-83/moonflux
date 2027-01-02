@@ -169,7 +169,11 @@ fn is_data_read(cmd : Int32) -> Bool {
   // topic-level read authorization still applies in the handler, exactly
   // like CMD_FETCH_PARTITION. Transaction STATUS is not here: coordinator
   // state spans topics and is a Node/operator lookup.
-  cmd == @client.CMD_TXN_LOG_STATE
+  cmd == @client.CMD_TXN_LOG_STATE ||
+  // C3 opt-in read mode: still a partition read, gated by the same topic
+  // read authorization as the legacy fetch commands.
+  cmd == @client.CMD_FETCH_READ_COMMITTED ||
+  cmd == @client.CMD_FETCH_PARTITION_READ_COMMITTED
 }
 
 ///|

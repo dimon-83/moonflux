@@ -143,7 +143,12 @@ test "idempotent producer negotiates capability, initializes and sends v2 batche
     Ok((major, minor, caps)) => {
       assert_eq(major, 1)
       assert_eq(minor, 0)
-      assert_eq(caps, HELLO_CAP_IDEMPOTENT_PRODUCER)
+      assert_eq(
+        caps,
+        HELLO_CAP_IDEMPOTENT_PRODUCER |
+        HELLO_CAP_TRANSACTIONS |
+        HELLO_CAP_READ_COMMITTED,
+      )
     }
     Err(e) => abort("hello caps: \{e}")
   }
@@ -1012,4 +1017,114 @@ test "survivor probe and ACK sections round-trip" {
   bad.write_bytes(encode_sync_ack(full))
   bad.write_byte(b'\x00')
   assert_true(decode_sync_ack(bad.to_bytes()) is Err(_))
+}
+
+///|
+test "read_committed fetch requires the advertised capability" {
+  let (client_conn, server_conn) = Conn::memory_pair()
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_WELCOME,
+      rid: 0,
+      payload: encode_hello_caps(
+        1,
+        0,
+        HELLO_CAP_IDEMPOTENT_PRODUCER | HELLO_CAP_TRANSACTIONS,
+      ),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed welcome: \{e}")
+  }
+  let consumer = match Consumer::from_conn(client_conn) {
+    Ok(consumer) => consumer
+    Err(e) => abort("handshake: \{e}")
+  }
+  assert_true(!consumer.supports_read_committed())
+  match consumer.fetch_read_committed("events", 0L, 10) {
+    Err(Protocol(msg)) => assert_true(msg.contains("read_committed"))
+    Ok(_) => abort("read_committed must require the server capability")
+    Err(e) => abort("unexpected error: \{e}")
+  }
+  consumer.close()
+}
+
+///|
+test "read_committed fetch sends the new commands and decodes the fetch reply" {
+  let (client_conn, server_conn) = Conn::memory_pair()
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_WELCOME,
+      rid: 0,
+      payload: encode_hello_caps(
+        1,
+        0,
+        HELLO_CAP_IDEMPOTENT_PRODUCER |
+        HELLO_CAP_TRANSACTIONS |
+        HELLO_CAP_READ_COMMITTED,
+      ),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed welcome: \{e}")
+  }
+  let consumer = match Consumer::from_conn(client_conn) {
+    Ok(consumer) => consumer
+    Err(e) => abort("handshake: \{e}")
+  }
+  assert_true(consumer.supports_read_committed())
+  // The memory pair buffers the reply, so seed it before the call and read
+  // the request the client wrote afterwards.
+  let batch = @protocol.encode_frame(3L, [rec("x"), rec("y")])
+  let reply = Buffer::Buffer()
+  reply.write_uint_be(1U)
+  reply.write_uint_be(batch.length().reinterpret_as_uint())
+  reply.write_bytes(batch[0:batch.length()])
+  reply.write_int64_be(5L)
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_OK,
+      rid: 1,
+      payload: reply.to_bytes(),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed reply: \{e}")
+  }
+  let window = match consumer.fetch_read_committed_window("events", 3L, 10) {
+    Ok(window) => window
+    Err(e) => abort("read_committed fetch: \{e}")
+  }
+  assert_eq(window.entries.length(), 2)
+  assert_eq(window.entries[0].offset, 3L)
+  assert_eq(window.entries[1].offset, 4L)
+  assert_eq(window.scan_end, 5L)
+  // The handshake and the fetch request are both queued server-side.
+  match server_conn.recv_frame() {
+    Ok(Some(frame)) => assert_eq(frame.cmd, CMD_HELLO)
+    _ => abort("missing hello")
+  }
+  match server_conn.recv_frame() {
+    Ok(Some(frame)) => assert_eq(frame.cmd, CMD_FETCH_READ_COMMITTED)
+    _ => abort("missing read_committed request")
+  }
+  // Partitioned form: same payload shape, its own command.
+  let reply2 = Buffer::Buffer()
+  reply2.write_uint_be(0U)
+  reply2.write_int64_be(0L)
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_OK,
+      rid: 2,
+      payload: reply2.to_bytes(),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed reply 2: \{e}")
+  }
+  match consumer.fetch_partition_read_committed_window("events", 2, 0L, 10) {
+    Ok(window) => assert_eq(window.scan_end, 0L)
+    Err(e) => abort("read_committed partition fetch: \{e}")
+  }
+  match server_conn.recv_frame() {
+    Ok(Some(frame)) => assert_eq(frame.cmd, CMD_FETCH_PARTITION_READ_COMMITTED)
+    _ => abort("missing partitioned read_committed request")
+  }
+  consumer.close()
 }

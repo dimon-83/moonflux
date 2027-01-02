@@ -373,7 +373,9 @@ fn dispatch_session_frame(
         payload: @client.encode_hello_caps(
           1,
           0,
-          @client.HELLO_CAP_IDEMPOTENT_PRODUCER | @client.HELLO_CAP_TRANSACTIONS,
+          @client.HELLO_CAP_IDEMPOTENT_PRODUCER |
+          @client.HELLO_CAP_TRANSACTIONS |
+          @client.HELLO_CAP_READ_COMMITTED,
         ),
       }
     }
@@ -431,6 +433,18 @@ fn dispatch_session_frame(
         data_dir,
         rules,
         identity,
+        false,
+      )
+      reply_frame(frame.rid, code, payload)
+    }
+    @client.CMD_FETCH_READ_COMMITTED => {
+      rules.sync(data_dir)
+      let (code, payload) = dispatch_fetch(
+        frame.payload,
+        data_dir,
+        rules,
+        identity,
+        true,
       )
       reply_frame(frame.rid, code, payload)
     }
@@ -641,6 +655,18 @@ fn dispatch_session_frame(
         data_dir,
         rules,
         identity,
+        false,
+      )
+      reply_frame(frame.rid, code, payload)
+    }
+    @client.CMD_FETCH_PARTITION_READ_COMMITTED => {
+      rules.sync(data_dir)
+      let (code, payload) = dispatch_fetch_partition(
+        frame.payload,
+        data_dir,
+        rules,
+        identity,
+        true,
       )
       reply_frame(frame.rid, code, payload)
     }
@@ -1401,20 +1427,19 @@ fn dispatch_fetch_partition(
   data_dir : String,
   rules : RuleState,
   identity : @auth.Identity?,
+  read_committed : Bool,
 ) -> (Int32, Bytes) {
   let (topic, partition, from, max) = match
     @client.decode_partitioned_fetch(payload) {
     Ok(parsed) => parsed
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, e)
   }
-  match
-    authorize_data_command(
-      identity,
-      data_dir,
-      topic,
-      false,
-      @client.CMD_FETCH_PARTITION,
-    ) {
+  let cmd = if read_committed {
+    @client.CMD_FETCH_PARTITION_READ_COMMITTED
+  } else {
+    @client.CMD_FETCH_PARTITION
+  }
+  match authorize_data_command(identity, data_dir, topic, false, cmd) {
     Ok(_) => ()
     Err((code, message)) => return err_reply(code, message)
   }
@@ -1425,22 +1450,69 @@ fn dispatch_fetch_partition(
   // the read is bounded by the reply's byte budget, not just the
   // client's record count: a window is materialised and then encoded
   // into one frame, so an unbounded window is an unmovable frame (P15)
-  let entries = match log.read_bounded(from, max, @client.FETCH_WINDOW_BYTES) {
-    Ok(entries) => entries
-    Err(e) => return err_reply(@client.ERR_STORAGE, "read: \{e}")
+  let (entries, committed_end) = match
+    read_fetch_window(log, from, max, read_committed) {
+    Ok(parsed) => parsed
+    Err((code, message)) => return err_reply(code, message)
   }
   let framed = match frame_window(entries, rules, topic, from) {
     Ok(framed) => framed
     Err((code, message)) => return err_reply(code, message)
   }
+  let scan_end = match committed_end {
+    Some(raw) => committed_scan_end(entries, framed.scan_end, raw)
+    None => framed.scan_end
+  }
   reply(
     @client.CMD_OK,
     @client.encode_fetch_reply_with_watermark(
       framed.frames,
-      framed.scan_end,
+      scan_end,
       log.high_watermark(),
     ),
   )
+}
+
+///|
+/// Reads one fetch window: the legacy uncommitted window, or (C3 opt-in) the
+/// committed-visibility window, which also reports how far the raw scan went
+/// so hidden records do not make the caller re-read the same prefix.
+fn read_fetch_window(
+  log : @log.SegmentedLog,
+  from : Int64,
+  max : Int32,
+  read_committed : Bool,
+) -> Result[(Array[@log.LogEntry], Int64?), (Int32, String)] {
+  if read_committed {
+    match log.read_committed_bounded(from, max, @client.FETCH_WINDOW_BYTES) {
+      Ok(window) => Ok((window.entries, Some(window.scan_end)))
+      Err(e) => Err((@client.ERR_STORAGE, "read: \{e}"))
+    }
+  } else {
+    match log.read_bounded(from, max, @client.FETCH_WINDOW_BYTES) {
+      Ok(entries) => Ok((entries, None))
+      Err(e) => Err((@client.ERR_STORAGE, "read: \{e}"))
+    }
+  }
+}
+
+///|
+/// The scan end a read_committed reply reports: the raw committed scan end
+/// when every visible entry was framed (so trailing hidden records do not
+/// force another round trip), otherwise the rule chain's own stop point so no
+/// unframed entry is skipped.
+fn committed_scan_end(
+  entries : Array[@log.LogEntry],
+  framed_scan_end : Int64,
+  raw_scan_end : Int64,
+) -> Int64 {
+  if entries.length() == 0 {
+    raw_scan_end
+  } else if framed_scan_end >= entries[entries.length() - 1].offset + 1L {
+    raw_scan_end
+  } else {
+    framed_scan_end
+  }
 }
 
 ///|
@@ -1593,14 +1665,19 @@ fn dispatch_fetch(
   data_dir : String,
   rules : RuleState,
   identity : @auth.Identity?,
+  read_committed : Bool,
 ) -> (Int32, Bytes) {
   let reader = @codec.Reader::new(payload)
   let topic = match read_topic_name(reader) {
     Ok(topic) => topic
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, e)
   }
-  match
-    authorize_data_command(identity, data_dir, topic, false, @client.CMD_FETCH) {
+  let cmd = if read_committed {
+    @client.CMD_FETCH_READ_COMMITTED
+  } else {
+    @client.CMD_FETCH
+  }
+  match authorize_data_command(identity, data_dir, topic, false, cmd) {
     Ok(_) => ()
     Err((code, message)) => return err_reply(code, message)
   }
@@ -1616,9 +1693,10 @@ fn dispatch_fetch(
     Ok(log) => log
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, e)
   }
-  let entries = match log.read_bounded(from, max, @client.FETCH_WINDOW_BYTES) {
-    Ok(entries) => entries
-    Err(e) => return err_reply(@client.ERR_STORAGE, "read: \{e}")
+  let (entries, committed_end) = match
+    read_fetch_window(log, from, max, read_committed) {
+    Ok(parsed) => parsed
+    Err((code, message)) => return err_reply(code, message)
   }
   // the frames carry the window (one per contiguous run of offsets);
   // the client derives per-record offsets from each frame's own base.
@@ -1628,11 +1706,15 @@ fn dispatch_fetch(
     Ok(framed) => framed
     Err((code, message)) => return err_reply(code, message)
   }
+  let scan_end = match committed_end {
+    Some(raw) => committed_scan_end(entries, framed.scan_end, raw)
+    None => framed.scan_end
+  }
   reply(
     @client.CMD_OK,
     @client.encode_fetch_reply_with_watermark(
       framed.frames,
-      framed.scan_end,
+      scan_end,
       log.high_watermark(),
     ),
   )

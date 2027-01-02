@@ -256,6 +256,7 @@ fn consume_group(
   follow : Bool,
   commit_ms : Int64,
   token : String?,
+  read_committed : Bool,
 ) -> Unit {
   let join = @client.GroupJoin::{
     group,
@@ -307,13 +308,22 @@ fn consume_group(
       // cursor advances by the log's progress rather than by what a
       // rule happened to emit — and a byte-capped reply (P15) is not
       // mistaken for the end of the partition
-      let window = match
+      let fetched = if read_committed {
+        consumer.fetch_partition_read_committed_window(
+          cursor.topic,
+          cursor.partition,
+          cursor.next,
+          1000,
+        )
+      } else {
         consumer.fetch_partition_window(
           cursor.topic,
           cursor.partition,
           cursor.next,
           1000,
-        ) {
+        )
+      }
+      let window = match fetched {
         Ok(window) => window
         Err(_) => {
           consumer.close()

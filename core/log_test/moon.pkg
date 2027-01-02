@@ -1,6 +1,7 @@
 // Blackbox tests for moonflux/core/log.
 import {
   "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/utf8",
   "dimon-83/moonflux/core/codec",
   "dimon-83/moonflux/core/log",
   "dimon-83/moonflux/core/protocol",

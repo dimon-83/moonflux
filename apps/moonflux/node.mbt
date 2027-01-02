@@ -1720,7 +1720,9 @@ fn dispatch_control_frame(
         @client.encode_hello_caps(
           1,
           0,
-          @client.HELLO_CAP_IDEMPOTENT_PRODUCER | @client.HELLO_CAP_TRANSACTIONS,
+          @client.HELLO_CAP_IDEMPOTENT_PRODUCER |
+          @client.HELLO_CAP_TRANSACTIONS |
+          @client.HELLO_CAP_READ_COMMITTED,
         ),
       )
     }
@@ -2757,7 +2759,10 @@ fn dispatch_control_frame(
           "transaction markers and partition log state belong to a partition leader (data node); the control plane only decides transactions",
         ),
       )
-    @client.CMD_PRODUCE | @client.CMD_FETCH =>
+    @client.CMD_PRODUCE
+    | @client.CMD_FETCH
+    | @client.CMD_FETCH_READ_COMMITTED
+    | @client.CMD_FETCH_PARTITION_READ_COMMITTED =>
       Err(
         (
           @client.ERR_WRONG_ROLE,
@@ -5252,7 +5257,9 @@ fn dispatch_data_frame(
         @client.encode_hello_caps(
           1,
           0,
-          @client.HELLO_CAP_IDEMPOTENT_PRODUCER | @client.HELLO_CAP_TRANSACTIONS,
+          @client.HELLO_CAP_IDEMPOTENT_PRODUCER |
+          @client.HELLO_CAP_TRANSACTIONS |
+          @client.HELLO_CAP_READ_COMMITTED,
         ),
       )
     }
@@ -5306,7 +5313,11 @@ fn dispatch_data_frame(
     }
     @client.CMD_FETCH => {
       rules.sync(data_dir)
-      dispatch_fetch(frame.payload, data_dir, rules, identity)
+      dispatch_fetch(frame.payload, data_dir, rules, identity, false)
+    }
+    @client.CMD_FETCH_READ_COMMITTED => {
+      rules.sync(data_dir)
+      dispatch_fetch(frame.payload, data_dir, rules, identity, true)
     }
     @client.CMD_FETCH_COMMITTED => {
       let ref = match peek_committed_ref(frame.payload) {
@@ -5407,6 +5418,18 @@ fn dispatch_data_frame(
         data_dir,
         rules,
         identity,
+        false,
+      )
+      (code, payload)
+    }
+    @client.CMD_FETCH_PARTITION_READ_COMMITTED => {
+      rules.sync(data_dir)
+      let (code, payload) = dispatch_fetch_partition(
+        frame.payload,
+        data_dir,
+        rules,
+        identity,
+        true,
       )
       (code, payload)
     }

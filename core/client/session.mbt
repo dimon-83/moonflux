@@ -25,6 +25,10 @@ pub struct Consumer {
   conn : Conn
   mut next_rid : Int32
   session : (Int32, Int32)
+  /// Capabilities advertised in WELCOME (0 against an old server). The
+  /// opt-in read_committed fetch refuses to send its command unless the
+  /// server advertised `HELLO_CAP_READ_COMMITTED`.
+  caps : Int32
 }
 
 ///|
@@ -120,7 +124,13 @@ fn hello_exchange(conn : Conn) -> Result[(Int32, Int32, Int32), ClientError] {
     conn.send_frame(Frame::{
       cmd: CMD_HELLO,
       rid: 0,
-      payload: encode_hello_caps(1, 0, HELLO_CAP_IDEMPOTENT_PRODUCER),
+      payload: encode_hello_caps(
+        1,
+        0,
+        HELLO_CAP_IDEMPOTENT_PRODUCER |
+        HELLO_CAP_TRANSACTIONS |
+        HELLO_CAP_READ_COMMITTED,
+      ),
     }) {
     Ok(_) => ()
     Err(e) => return Err(Transport(e))
@@ -569,27 +579,33 @@ pub fn Consumer::from_conn_with(
   conn : Conn,
   token : String?,
 ) -> Result[Consumer, ClientError] {
-  let session = match handshake_with(conn, token) {
-    Ok(session) => session
+  let (major, minor, caps) = match handshake_caps_with(conn, token) {
+    Ok(parts) => parts
     Err(e) => return Err(e)
   }
-  Ok(Consumer::{ conn, next_rid: 2, session, })
+  Ok(Consumer::{ conn, next_rid: 2, session: (major, minor), caps, })
 }
 
 ///|
 /// Wraps an already-connected pipe (tests, loopback).
 pub fn Consumer::from_conn(conn : Conn) -> Result[Consumer, ClientError] {
-  let session = match handshake(conn) {
-    Ok(session) => session
+  let (major, minor, caps) = match handshake_caps_with(conn, None) {
+    Ok(parts) => parts
     Err(e) => return Err(e)
   }
-  Ok(Consumer::{ conn, next_rid: 1, session, })
+  Ok(Consumer::{ conn, next_rid: 1, session: (major, minor), caps, })
 }
 
 ///|
 /// The server's advertised protocol version.
 pub fn Consumer::session_version(self : Consumer) -> (Int32, Int32) {
   self.session
+}
+
+///|
+/// Whether the server advertised the opt-in `read_committed` fetch capability.
+pub fn Consumer::supports_read_committed(self : Consumer) -> Bool {
+  (self.caps & HELLO_CAP_READ_COMMITTED) != 0
 }
 
 ///|
@@ -676,6 +692,118 @@ pub fn Consumer::fetch_committed(
       }
       Ok((entries, response.high_watermark, response.log_end_offset))
     }
+    CMD_ERR => {
+      let (code, message) = decode_error(reply.payload)
+      Err(Server(code, message))
+    }
+    _ => Err(Protocol("unexpected reply cmd \{reply.cmd}"))
+  }
+}
+
+///|
+/// The C3 opt-in committed-visibility read (unpartitioned = partition 0):
+/// like `fetch`, but the server returns only records below the last stable
+/// offset, skipping open and aborted transactions and returning committed
+/// transactions and non-transactional records. Markers are never records.
+/// Requires the server's `HELLO_CAP_READ_COMMITTED`; the legacy `fetch` and
+/// `fetch_committed` (HW-bounded) paths are unchanged.
+pub fn Consumer::fetch_read_committed(
+  self : Consumer,
+  topic : String,
+  from : Int64,
+  max : Int32,
+) -> Result[Array[@log.LogEntry], ClientError] {
+  match self.fetch_read_committed_window(topic, from, max) {
+    Ok(window) => Ok(window.entries)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+pub fn Consumer::fetch_read_committed_window(
+  self : Consumer,
+  topic : String,
+  from : Int64,
+  max : Int32,
+) -> Result[FetchWindow, ClientError] {
+  if !self.supports_read_committed() {
+    return Err(
+      Protocol("server does not advertise the read_committed capability"),
+    )
+  }
+  let payload = Buffer::Buffer()
+  let topic_bytes = @utf8.encode(topic[0:topic.length()])
+  payload.write_leb128(topic_bytes.length())
+  payload.write_bytes(topic_bytes[0:topic_bytes.length()])
+  payload.write_int64_be(from)
+  payload.write_uint_be(max.reinterpret_as_uint())
+  let rid = self.next_rid
+  self.next_rid += 1
+  let reply = match
+    request(self.conn, rid, CMD_FETCH_READ_COMMITTED, payload.to_bytes()) {
+    Ok(reply) => reply
+    Err(e) => return Err(e)
+  }
+  match reply.cmd {
+    CMD_OK => decode_fetch_reply(reply.payload, from)
+    CMD_ERR => {
+      let (code, message) = decode_error(reply.payload)
+      Err(Server(code, message))
+    }
+    _ => Err(Protocol("unexpected reply cmd \{reply.cmd}"))
+  }
+}
+
+///|
+/// Partitioned form of `fetch_read_committed`.
+pub fn Consumer::fetch_partition_read_committed(
+  self : Consumer,
+  topic : String,
+  partition : Int32,
+  from : Int64,
+  max : Int32,
+) -> Result[Array[@log.LogEntry], ClientError] {
+  match
+    self.fetch_partition_read_committed_window(topic, partition, from, max) {
+    Ok(window) => Ok(window.entries)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+pub fn Consumer::fetch_partition_read_committed_window(
+  self : Consumer,
+  topic : String,
+  partition : Int32,
+  from : Int64,
+  max : Int32,
+) -> Result[FetchWindow, ClientError] {
+  if !self.supports_read_committed() {
+    return Err(
+      Protocol("server does not advertise the read_committed capability"),
+    )
+  }
+  let payload = Buffer::Buffer()
+  let topic_bytes = @utf8.encode(topic[0:topic.length()])
+  payload.write_leb128(topic_bytes.length())
+  payload.write_bytes(topic_bytes[0:topic_bytes.length()])
+  payload.write_leb128(partition)
+  payload.write_int64_be(from)
+  payload.write_uint_be(max.reinterpret_as_uint())
+  let rid = self.next_rid
+  self.next_rid += 1
+  let reply = match
+    request(
+      self.conn,
+      rid,
+      CMD_FETCH_PARTITION_READ_COMMITTED,
+      payload.to_bytes(),
+    ) {
+    Ok(reply) => reply
+    Err(e) => return Err(e)
+  }
+  match reply.cmd {
+    CMD_OK => decode_fetch_reply(reply.payload, from)
     CMD_ERR => {
       let (code, message) = decode_error(reply.payload)
       Err(Server(code, message))

@@ -17,6 +17,12 @@ fn cmd_consume(argv : Array[String]) -> Unit {
     None => 0L
   }
   let committed = flags.get("committed") is Some(_)
+  let read_committed = flags.get("read-committed") is Some(_)
+  if committed && read_committed {
+    fail(
+      "--committed (HW-bounded read) and --read-committed (C3 transaction visibility) are different opt-in read modes; choose one",
+    )
+  }
   let partition = match flags.get("partition") {
     Some(text) =>
       match
@@ -55,6 +61,7 @@ fn cmd_consume(argv : Array[String]) -> Unit {
       follow,
       commit_ms,
       client_token(flags),
+      read_committed,
     )
     return
   }
@@ -66,12 +73,13 @@ fn cmd_consume(argv : Array[String]) -> Unit {
         from,
         addr,
         committed,
+        read_committed,
         client_token(flags),
         tls_options(flags),
       )
     None => {
       let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
-      consume_local(topic, from, data_dir)
+      consume_local(topic, from, data_dir, read_committed)
     }
   }
 }
@@ -94,7 +102,12 @@ fn print_entry(entry : @log.LogEntry) -> Unit {
 }
 
 ///|
-fn consume_local(topic : String, from : Int64, data_dir : String) -> Unit {
+fn consume_local(
+  topic : String,
+  from : Int64,
+  data_dir : String,
+  read_committed : Bool,
+) -> Unit {
   let log = match open_topic_log(data_dir, topic) {
     Ok(log) => log
     Err(e) => fail(e)
@@ -103,22 +116,37 @@ fn consume_local(topic : String, from : Int64, data_dir : String) -> Unit {
   let mut next = from
   let mut total = 0
   while next < log.high_watermark() {
-    let entries = match log.read(next, 100000) {
-      Ok(entries) => entries
-      Err(e) => fail("read: \{e}")
+    if read_committed {
+      let window = match log.read_committed_bounded(next, 100000, 0) {
+        Ok(window) => window
+        Err(e) => fail("read: \{e}")
+      }
+      for entry in window.entries {
+        print_entry(entry)
+      }
+      total += window.entries.length()
+      if window.scan_end <= next {
+        break
+      }
+      next = window.scan_end
+    } else {
+      let entries = match log.read(next, 100000) {
+        Ok(entries) => entries
+        Err(e) => fail("read: \{e}")
+      }
+      if entries.length() == 0 {
+        break
+      }
+      for entry in entries {
+        print_entry(entry)
+      }
+      total += entries.length()
+      // advance by the last entry's offset, not by count: a compacted log
+      // has holes, and a count smaller than the span would land the
+      // cursor behind the tail and read it twice (P18/T76 — measured as
+      // duplicated records after compaction)
+      next = entries[entries.length() - 1].offset + 1L
     }
-    if entries.length() == 0 {
-      break
-    }
-    for entry in entries {
-      print_entry(entry)
-    }
-    total += entries.length()
-    // advance by the last entry's offset, not by count: a compacted log
-    // has holes, and a count smaller than the span would land the
-    // cursor behind the tail and read it twice (P18/T76 — measured as
-    // duplicated records after compaction)
-    next = entries[entries.length() - 1].offset + 1L
   }
   let _ = total
   cli_exit(0)
@@ -131,6 +159,7 @@ fn consume_remote(
   from : Int64,
   addr : String,
   committed : Bool,
+  read_committed : Bool,
   token : String?,
   tls : TlsOptions?,
 ) -> Unit {
@@ -171,8 +200,17 @@ fn consume_remote(
         Err(e) => fail("committed fetch: \{e}")
       }
     } else {
-      match
-        consumer.fetch_partition_window(topic, partition, next, CONSUME_WINDOW) {
+      let fetched = if read_committed {
+        consumer.fetch_partition_read_committed_window(
+          topic,
+          partition,
+          next,
+          CONSUME_WINDOW,
+        )
+      } else {
+        consumer.fetch_partition_window(topic, partition, next, CONSUME_WINDOW)
+      }
+      match fetched {
         Ok(window) => {
           for entry in window.entries {
             print_entry(entry)

@@ -188,6 +188,39 @@ fn maintenance_due(last : Int64, now : Int64, interval : Int64) -> Bool {
 }
 
 ///|
+/// C3 storage boundary: retention and compaction floors must not pass the
+/// last stable offset. An open transaction's first offset (LSO) is the
+/// earliest record whose visibility is still being decided; deleting above it
+/// would destroy data a later commit marker would make visible (and would
+/// move LSO past records that were never resolved). When the transaction
+/// state cannot be read the floor fails closed to 0 — delete nothing.
+fn read_committed_storage_floor(
+  log : @log.SegmentedLog,
+  topic : String,
+  partition : Int32,
+  floor : Int64,
+  operation : String,
+) -> Int64 {
+  match log.txn_log_state() {
+    Ok(state) =>
+      if state.lso < floor {
+        note(
+          "\{operation} \{topic}[\{partition}] floor \{floor} lowered to LSO \{state.lso}: an open transaction holds visibility",
+        )
+        state.lso
+      } else {
+        floor
+      }
+    Err(e) => {
+      note(
+        "warning: \{operation} \{topic}[\{partition}] cannot read transaction state (\{e}); keeping floor at 0",
+      )
+      0L
+    }
+  }
+}
+
+///|
 /// One retention pass over a partition's log: roll if the active
 /// segment has aged out, then drop whole segments that are both below
 /// `floor` and outside the policy. Returns the number of segments
@@ -217,7 +250,15 @@ fn retain_partition(
     Err(e) => note("warning: cannot roll \{topic}[\{partition}]: \{e}")
   }
   let policy = retention_policy()
-  let report = match log.apply_retention(floor, now_ms, policy) {
+  // Only pay for the transaction-state scan when retention can actually
+  // delete something; with both bounds off the pass is a no-op and the old
+  // path stays as cheap as it was.
+  let safe_floor = if policy.max_bytes > 0 || policy.max_age_ms > 0 {
+    read_committed_storage_floor(log, topic, partition, floor, "retention")
+  } else {
+    floor
+  }
+  let report = match log.apply_retention(safe_floor, now_ms, policy) {
     Ok(report) => report
     Err(e) => return Err("retention \{topic}[\{partition}]: \{e}")
   }
@@ -251,7 +292,14 @@ fn compact_partition(
     Ok(log) => log
     Err(e) => return Err(e)
   }
-  let report = match log.apply_compaction(floor, now_ms, policy) {
+  // Compaction is deletion's cousin: the same LSO floor applies. With no
+  // sealed segment there is nothing to rewrite, so skip the txn-state scan.
+  let safe_floor = if log.segment_summaries().length() > 1 {
+    read_committed_storage_floor(log, topic, partition, floor, "compaction")
+  } else {
+    floor
+  }
+  let report = match log.apply_compaction(safe_floor, now_ms, policy) {
     Ok(report) => report
     Err(e) => return Err("compaction \{topic}[\{partition}]: \{e}")
   }
@@ -262,7 +310,7 @@ fn compact_partition(
   }
   if report.rewritten.length() > 0 {
     note(
-      "compaction \{topic}[\{partition}] (floor \{floor}): \{report.rewritten.length()} segment(s) rewritten, \{report.dropped_records()} records dropped, \{report.freed_bytes()} bytes freed",
+      "compaction \{topic}[\{partition}] (floor \{safe_floor}): \{report.rewritten.length()} segment(s) rewritten, \{report.dropped_records()} records dropped, \{report.freed_bytes()} bytes freed",
     )
   }
   Ok(report)
