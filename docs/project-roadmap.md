@@ -2,7 +2,7 @@
 
 > **定位**：项目的**进度管理**单一真相——分阶段路线图、每阶段的交付物与门禁证据、已达成的里程碑清单与后续排期。**规约依据**：AGENTS.md §2（阶段与门禁，工程纪律口径）；**边界声明**：README 只保留路线图**摘要**并链接到这里（2026-09-17 文档重构，决策 37）；阶段推进的门禁必须可证伪、可复现，"看起来能跑"不计数（AGENTS.md §2）。
 >
-> **日期**：2027-01-02 · 状态：P0–P29、FlowSpec 后续、v0.1.8（规则/CEP/TTL/Kafka 幂等生产）、Result Bus 与 MCP/Skill 已落地；**规则能力二期（DAG / 完整 CEP / 内部 EOS）已立项**（决策 318–328）；其中 E1 状态护栏、A0 事件时间水位、C1 主路径（serve + SC/数据节点集群幂等生产）、B1 图 IR/编译器、B2/B3 图运行时（分支/状态/outbox/union merge）与 B4 通用静态图暴露（plan/apply/task set/view + 契约演进）已落地，C0 决策与 E2 设计已成文，C1 剩余故障/混版/SC-HA 门禁、E2 代码与 EOS 本体未实现；跨分支/多 sink 原子（C5）、keyed/barrier join、图内 join/as-of 专项门禁、no-hit 指标、FlowSpec DAG、MCP/编辑器图渲染未做 · 门禁步数以 `scripts/gates.sh` 为准 · CI 已接线（`fast` Linux 随推送；`full` macOS 与 `full-linux` ubuntu 手动触发，`full-linux` 跑完整 `gates.sh`）
+> **日期**：2027-01-02 · 状态：P0–P29、FlowSpec 后续、v0.1.9（通用 DAG B1–B4 非原子范围、内部 EOS C1 幂等生产、E1/A0 护栏）、Result Bus 与 MCP/Skill 已落地；**规则能力二期（DAG / 完整 CEP / 内部 EOS）已立项**（决策 318–328）；其中 E1 状态护栏、A0 事件时间水位、C1 主路径（serve + SC/数据节点集群幂等生产）、B1 图 IR/编译器、B2/B3 图运行时（分支/状态/outbox/union merge）与 B4 通用静态图暴露（plan/apply/task set/view + 契约演进）已落地，C0 决策与 E2 设计已成文，C1 剩余故障/混版/SC-HA 门禁、E2 代码与 EOS 本体未实现；跨分支/多 sink 原子（C5）、keyed/barrier join、图内 join/as-of 专项门禁、no-hit 指标、FlowSpec DAG、MCP/编辑器图渲染未做 · 门禁步数以 `scripts/gates.sh` 为准 · CI 已接线（`fast` Linux 随推送；`full` macOS 与 `full-linux` ubuntu 手动触发，`full-linux` 跑完整 `gates.sh`）
 
 ## AI 交互面：MCP 服务器与 Skill 目录（2027-01-01，决策 296）
 
