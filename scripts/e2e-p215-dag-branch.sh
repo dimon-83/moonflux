@@ -9,8 +9,10 @@
 #   4. graph outbox: sink A succeeds, sink B fails; kill -9; restart with B
 #      healthy flushes only B, A receives no duplicate, and each sink node
 #      carries its own idempotency key.
-#   5. --engine columnar is refused for a graph by name; a legacy linear
-#      spec still runs through the old runtime unchanged.
+#   5. an eligible graph runs through the columnar graph path (--engine
+#      columnar) with the same sinks/drops as the row engine; a barrier merge
+#      graph is refused by name; a legacy linear spec still runs through the
+#      old runtime unchanged.
 #
 # B3 union merge and B4 plan/apply/view exposure have their own gates.
 set -uo pipefail
@@ -162,13 +164,35 @@ assert open(b_posts, "rb").read() == b'{"score":10,"name":"lo"}\n'
 PY
 pass "4: graph outbox records per-sink progress and skips the successful branch on restart"
 
-# ---- 5. columnar refusal and legacy linear regression ---------------------
-if "$EXE" pipeline run --spec "$WORK/branch.json" --data-dir "$WORK/d-columnar" \
-    --engine columnar > "$WORK/col.out" 2> "$WORK/col.err"; then
-  fail "5: graph accepted --engine columnar"
+# ---- 5. columnar graph fast path and legacy linear regression -------------
+python3 - "$WORK/branch.json" "$WORK/branch-col.json" "$WORK/hi-col.jsonl" "$WORK/lo-col.jsonl" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+doc["metadata"]["name"] = "dag-b2-col"
+doc["spec"]["graph"]["nodes"][2]["sink"]["path"] = sys.argv[3]
+doc["spec"]["graph"]["nodes"][3]["sink"]["path"] = sys.argv[4]
+json.dump(doc, open(sys.argv[2], "w"))
+PY
+"$EXE" pipeline run --spec "$WORK/branch-col.json" --data-dir "$WORK/d-columnar" \
+  --engine columnar > "$WORK/col.out" 2> "$WORK/col.err" ||
+  { tail -15 "$WORK/col.err" >&2; fail "5: eligible graph refused --engine columnar"; }
+cmp "$WORK/hi-col.jsonl" "$WORK/hi.jsonl" ||
+  { cat "$WORK/hi-col.jsonl" >&2; fail "5: columnar graph hi sink differs from row"; }
+cmp "$WORK/lo-col.jsonl" "$WORK/lo.jsonl" ||
+  { cat "$WORK/lo-col.jsonl" >&2; fail "5: columnar graph lo sink differs from row"; }
+grep -qF 'graph: dropped 1 record(s) with no matching edge' "$WORK/col.err" ||
+  { cat "$WORK/col.err" >&2; fail "5: columnar graph drop report differs from row"; }
+printf '{"k":"a","side":"a"}\n' > "$WORK/barrier-col-in.jsonl"
+cat > "$WORK/barrier-col.json" <<JSON
+{"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"dag-b2-col-barrier"},"spec":{"source":{"type":"file","path":"$WORK/barrier-col-in.jsonl"},"state":{"topic":"dag-b2-col-barrier-state"},"topic":{"name":"dag-b2-col-barrier-in"},"graph":{"nodes":[{"id":"a","kind":"transform","transform":{"type":"mbel-record","filter":"true","key":"payload.k"}},{"id":"b","kind":"transform","transform":{"type":"mbel-record","filter":"true","key":"payload.k"}},{"id":"m","kind":"merge","mode":"barrier"},{"id":"out","kind":"sink","sink":{"type":"stdout"}}],"edges":[{"from":"\$source","to":"a","when":"payload.side == \"a\""},{"from":"\$source","to":"b","when":"payload.side == \"b\""},{"from":"a","to":"m"},{"from":"b","to":"m"},{"from":"m","to":"out"}]}}}
+JSON
+if "$EXE" pipeline run --spec "$WORK/barrier-col.json" --data-dir "$WORK/d-col-barrier" \
+    --engine columnar > "$WORK/bcol.out" 2> "$WORK/bcol.err"; then
+  fail "5: barrier merge graph accepted --engine columnar"
 fi
-grep -qF 'graph pipelines use the row engine' "$WORK/col.err" ||
-  { cat "$WORK/col.err" >&2; fail "5: columnar refusal did not name the graph row-engine boundary"; }
+grep -qF 'engine columnar:' "$WORK/bcol.err" &&
+  grep -qF 'barrier merge uses durable host state' "$WORK/bcol.err" ||
+  { cat "$WORK/bcol.err" >&2; fail "5: barrier columnar refusal did not name the boundary"; }
 printf '{"v":7}\n' > "$WORK/legacy-in.jsonl"
 cat > "$WORK/legacy.json" <<JSON
 {"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"dag-legacy"},"spec":{"source":{"type":"file","path":"$WORK/legacy-in.jsonl"},"topic":{"name":"dag-legacy-in"},"sink":{"type":"stdout"}}}
@@ -178,6 +202,6 @@ JSON
   { tail -15 "$WORK/legacy.err" >&2; fail "5: legacy linear run failed"; }
 grep -qF '{"v":7}' "$WORK/legacy.out" ||
   { cat "$WORK/legacy.out" >&2; fail "5: legacy output changed"; }
-pass "5: graph refuses columnar by name; legacy linear run is unchanged"
+pass "5: eligible graph runs columnar with row-identical sinks/drops; barrier graph columnar is refused by name; legacy linear run is unchanged"
 
 echo "E2E-P215-DAG-BRANCH: $PASS/5 passed"

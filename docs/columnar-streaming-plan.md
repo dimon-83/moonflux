@@ -343,3 +343,21 @@
 - 数组表达式为数值数组 + 上述函数子集；`arr[.expr]`、`#acc`、reduce/sortBy/groupBy/median 等不支持（流式 auto 回退行式、离线 batch 拒绝）；混合数组/标量同列不支持；`late:drop`、非 count 窗口、非滚动统计 count 配置流式仍回退行式。
 - 数值模型是列式 double（±2^53 整数精确）；超出该范围的 mbel 整数型语义未承诺，必要时回退行式。
 - P4-4（file sink 直写、状态装配复用等固定开销优化）与 0.1.8 发布为可选后续。
+
+### 9.4 P4-4：列式图执行（2027-01-02，README 335）
+
+**实现**
+
+- 新增 `apps/columnar-batch/graph_stream.mbt`（`plan_graph_stream` / `run_graph_stream`），列式包新增 `core/pipeline` 依赖；在 `apps/moonflux/pipeline.mbt` 的图路径上按批尝试：`columnar_graph_plan` 一次规划并缓存，`try_columnar_graph_batch` 在整图成功后把状态更新按图节点状态命名空间 `stage_scoped`；`--engine auto` 拒绝/运行期错误在**暂存状态之前**整批回退行式图运行时，`--engine columnar` 报 `engine columnar: ...`；EOF/finish 控制批与空拉取留在行式。启动时不再对图拒绝 `--engine columnar`。
+- 支持的图列式子集：至少一个 transform；`mbel-record`（filter/project/key/数组表达式同线性列式，不允许 unnest、函数集、`on_error!=fail`）、`std.analytic` lag/acc_sum、`std.timeseries` alpha EWMA（`epoch_ms`）、`std.aggregate` count 窗口滚动/stats-free；`merge` 的 `union`/`keyed`；`edge_routing` first-match/all 且边 `when` 可用列式布尔表达式求值；`on_no_match=drop`（计数完整）；多个 sink。join/as-of/wasm/callout/regex/scalar、`merge(barrier)`（宿主持久状态）、`on_no_match=dead_letter`（DLQ 要保留原始字节）、无 transform 的 source→sink 图、配置了 watermark/idle/EOF/event-time 控制的图均按名拒绝并回退/拒绝。
+- 执行语义与行式逐项对齐：按图拓扑序；源记录转类型化列；边条件列式求值后按 first-match/all 生成各边子表；合并节点拼接入边表（要求非空入边表列名/列类型一致，否则运行时拒绝并回退）；keyed merge 按首见 key 重排；`dropped`/`dropped_by_node`/`edge_matches`/`edge_rejections`/`edge_drops`、`node_ms`（每 transform 一项）、状态命名空间与状态主题 key/value 均与行式对拍；状态更新在整图成功后暂存，随后由既有 sink-first 路径提交。
+- **字节保真规则**：行式对 filter/key-only 的 `mbel-record` 保留原始 value 字节，而列式输出从类型化列重建 JSON；因此计划要求每条源→sink 路径至少经过一个“重建值”的 transform（带 `project` 的 `mbel-record` 或受支持的状态内置算子），否则整图留在行式。这样 `auto` 不改变既有输出字节；`--engine columnar` 对此类图按名拒绝。
+
+**验证**
+
+- `scripts/e2e-p224-columnar-graph.sh` **5/5**：first-match 路由/丢弃/边与节点计数器 + `all`/union 重复在 row/auto/columnar 输出逐字节一致且 telemetry 计数器一致；`merge(keyed)` 顺序对拍；key+`std.analytic` 有状态图拆两次运行输出与状态主题 key/value 行对拍、`node_ms`/state_keys/bytes 一致；运行时回退（实际列形状不同的两分支 auto 回退行式、columnar 拒绝无输出；空输入；无 transform 图）；计划期拒绝（barrier merge、dead_letter、join 在 auto/row 仍可用或保持 pending，columnar 按名拒绝无输出）。
+- `e2e-p215` 更新为 5/5（合格图 `--engine columnar` 与行式 sink/丢弃一致；barrier 图按名拒绝；线性回归）；`e2e-p188` 7 腿线性列式回归；DAG 回归 p214/p216/p217/p218/p219/p220/p221/p222/p223、p172、p91。
+
+**边界**
+
+- 仍至少一次、跨分支/多 sink 不原子；列式图仅在 `pipeline run` 的图路径，离线 `pipeline batch` 仍是 file→file 线性；barrier/dead_letter/join/as-of/watermark 的列式版本未做（回退行式或按名拒绝）；无图级并行/分区/分布式执行（后续 W2 项）；不声明性能数字（只报告结构正确性，P17）。

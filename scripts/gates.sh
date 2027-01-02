@@ -721,6 +721,10 @@ if [ "$MODE" != "fast" ]; then
   # keyed/barrier merge: keyed grouping, barrier rounds with durable state and
   # pending reporting, mode in plan/view/diff, validation, bounded buffers
   step "e2e-p223-dag-keyed-barrier-merge.sh" scripts/e2e-p223-dag-keyed-barrier-merge.sh
+  # columnar graph fast path: row/auto/columnar parity for routing/merge,
+  # counters, keyed order, stateful graph + state rows; fallback shapes and
+  # refusals (heterogeneous schemas, barrier, dead_letter, join, no transforms)
+  step "e2e-p224-columnar-graph.sh" scripts/e2e-p224-columnar-graph.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

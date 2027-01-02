@@ -1,14 +1,14 @@
 # B2/B3 图运行时与 B4 通用静态图暴露
 
-> **状态**：B2/B3 已实现（2027-01-02，README 决策 326/327），B4 的 plan/apply/task-set/view 暴露已实现（README 328），后核对收口见 README 330（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁、no-hit 指标），DAG 观测收口见 README 331（`on_no_match` DLQ、per-node/edge 指标、sink 重试指标），统一 Plan 内核与集群侧 plan/diff 见 README 332（§7），MCP graph 见 README 333（§8），W2 keyed/barrier merge 见 README 334（§9）。入口：`pipeline run --spec <graph-doc>` 与 `pipeline run --name`（存储的 graph 任务）；`pipeline plan`/`apply`/`view` 与 task set 通过独立 `parse_graph_document` 接受 `spec.graph`（`parse_spec` 仍拒绝 graph，线性路径不变）。配套：[`dag-b1-design.md`](dag-b1-design.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md) §3.2、[`architecture-semantics.md`](architecture-semantics.md) §6。
+> **状态**：B2/B3 已实现（2027-01-02，README 决策 326/327），B4 的 plan/apply/task-set/view 暴露已实现（README 328），后核对收口见 README 330（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁、no-hit 指标），DAG 观测收口见 README 331（`on_no_match` DLQ、per-node/edge 指标、sink 重试指标），统一 Plan 内核与集群侧 plan/diff 见 README 332（§7），MCP graph 见 README 333（§8），W2 keyed/barrier merge 见 README 334（§9），列式图执行见 README 335（§10）。入口：`pipeline run --spec <graph-doc>` 与 `pipeline run --name`（存储的 graph 任务）；`pipeline plan`/`apply`/`view` 与 task set 通过独立 `parse_graph_document` 接受 `spec.graph`（`parse_spec` 仍拒绝 graph，线性路径不变）。配套：[`dag-b1-design.md`](dag-b1-design.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md) §3.2、[`architecture-semantics.md`](architecture-semantics.md) §6。
 
 ## 1. 入口与范围
 
 - **B2**：单任务静态图运行期。`pipeline run --spec` 识别 `spec.graph`，走 `load_run_spec_doc` + `GraphRuntime`；旧线性 spec 继续走原 `BatchDelivery`。
 - **B3**：`merge` 节点 `mode:"union"` 的运行时语义；`keyed`/`barrier` 模式见 §9（README 334）。
 - **B4**：`pipeline plan`/`apply`/`view`、task set、`run --name` 与集群 `apply --remote`/`list --remote`/节点采纳对 graph 的接受；图语义声明、图 diff 与 view model（§5）。
-- **不包含**：跨分支/多 sink 原子提交（C5）、通用 keyed/barrier join（另立；merge 的 keyed/barrier 模式见 §9）、环/CBO/任意 join 重排、FlowSpec 规则改成 DAG、编辑器图暴露（按需另立）、图执行分布化/列式；集群侧 plan/diff 已由 `README 332`（§7）落地，MCP plan/apply 已由 `README 333`（§8）落地。
-- **执行器**：图路径始终使用行式引擎；`--engine columnar` 在启动时按名拒绝，`auto` 对图选择行式。旧线性路径的列式优化保持不变。
+- **不包含**：跨分支/多 sink 原子提交（C5）、通用 keyed/barrier join（另立；merge 的 keyed/barrier 模式见 §9）、环/CBO/任意 join 重排、FlowSpec 规则改成 DAG、编辑器图暴露（按需另立）、图执行分布化/并行（列式图见 §10）；集群侧 plan/diff 已由 `README 332`（§7）落地，MCP plan/apply 已由 `README 333`（§8）落地。
+- **执行器**：行式图运行时是语义权威；`--engine auto`（默认）在数据批上先尝试列式图执行器，计划/运行期拒绝时在暂存状态之前整批回退行式；`--engine columnar` 要求列式图子集（§10），`row` 强制行式；旧线性路径的列式优化保持不变。
 - **默认语义**：至少一次。分支 A 的 sink 成功、分支 B 失败时可能重放 A（`delivery.outbox` 可让 A 跳过）；不宣称跨分支原子。
 
 ## 2. 运行语义
@@ -32,7 +32,7 @@
   - 幂等键为 `"{pipeline}:{seq}:sink-{sink_index}"`（与旧线性路径的 `{pipeline}:{seq}` 不同，避免两个不同分支写同一接收端时被误去重）；
   - 崩溃后重启跳过已成功的 sink，只重试未完成的 sink；所有 sink 完成后才清理 outbox、推进 batch seq、提交分支状态（`e2e-p215` 第 4 腿）。
 - **状态提交顺序**：分支状态与 outbox 清理在 sink flush 之后统一 `commit_state`；不是跨分支原子。死信仍走 `spec.dead_letter`；额外源/合并 feed 的 cursor 仍随批提交。
-- **列式**：图路径不使用列式；`--engine columnar` 按名拒绝，`auto` 对图回退行式（在启动时决定，不是每批隐式切换）。
+- **列式**：图路径在 `auto` 下按批尝试列式图执行器（§10）；子集外或运行期拒绝整批回退行式且不暂存状态，`--engine columnar` 报 `engine columnar: ...`；EOF/finish 控制批与空拉取仍由行式处理。
 
 ## 3. 边界与未完成
 
@@ -71,8 +71,8 @@
 - **集群**：`pipeline apply --remote` 的单 spec（upsert/`--replace`）与 `--set` 都接受 graph 文档（`ClusterAsset::publish` 用 `parse_task_spec` 识别图；SC 发布与节点采纳都执行 `validate_graph_edges_host`，坏边按 `task <name>: graph edge rejected: $.spec.graph.edges[i].when ...` 拒绝且不推进修订/节点保留旧集）；`pipeline list --remote` 可见图任务；节点采纳后本地 `pipeline run --name` 运行存储的 graph。旧节点读到含 graph 的集合文档会按「不可读」拒绝并保留在跑集合（p37b 的混版安全路径）。
 - **view**：`pipeline view --file <graph-doc>` 输出 `topology:"general-dag"` 的 JSON：节点带 `id`/`role`/`kind`/`capability`/`detail`/`runnable`（merge 节点为 `merge-runner`、`merge: union`），边带 `kind:"route"` 与可选 `when`，并带 `on_no_match`（drop/dead_letter）；线性 view 模型不变（无 `topology` 键）。
 - **校验**：plan/apply 用宿主 mbel 前端（`@transform.compile_record`）校验边 `when`；非法表达式按 `graph edge rejected: $.spec.graph.edges[i].when: invalid edge condition: ...` 拒绝且不落盘；B1 结构校验（环/悬空/可达/merge schema/上限等）继续生效。
-- **契约**：`p172` 钉住线性与 opt-in graph 两条声明，并继续拒绝 `exactly_once`/`transactions`/`delivery.exactly_once`/`leader_epoch`/`nodes`/`edges`/`branches`；`p214` 更新为 plan 接受合法 graph、环路按路径拒绝；`e2e-p217` 覆盖暴露面。`parse_spec` 仍拒绝 graph，`--engine columnar` 仍按名拒绝 graph。
-- **边界**：不含跨分支/多 sink 原子（C5）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染、分布化/列式图执行；merge 的 keyed/barrier 模式见 §9（仍至少一次、跨分支不原子）；MCP 只暴露 plan/apply（不做图编辑/渲染、不含远程/`--replace/--set/--points`）；集群 plan 的 `--points` 与本地 plan 的 `--set`/`--replace` 不做，部署期 traps 只在 apply 写日志；no-hit 默认 drop、可 opt-in DLQ（至少一次，重试可能重复）；默认至少一次。
+- **契约**：`p172` 钉住线性与 opt-in graph 两条声明，并继续拒绝 `exactly_once`/`transactions`/`delivery.exactly_once`/`leader_epoch`/`nodes`/`edges`/`branches`；`p214` 更新为 plan 接受合法 graph、环路按路径拒绝；`e2e-p217` 覆盖暴露面。`parse_spec` 仍拒绝 graph；列式图仅支持子集（§10），子集外图形按名拒绝或回退行式。
+- **边界**：不含跨分支/多 sink 原子（C5）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染、图级分布化/并行；merge 的 keyed/barrier 模式见 §9，列式图子集与回退见 §10（仍至少一次、跨分支不原子）；MCP 只暴露 plan/apply（不做图编辑/渲染、不含远程/`--replace/--set/--points`）；集群 plan 的 `--points` 与本地 plan 的 `--set`/`--replace` 不做，部署期 traps 只在 apply 写日志；no-hit 默认 drop、可 opt-in DLQ（至少一次，重试可能重复）；默认至少一次。
 
 ## 7. 统一 Plan 内核与集群侧 plan/diff（README 332）
 
@@ -111,5 +111,15 @@
 - **状态格式与提交**：状态键为 `__moonflux_host__/graph_merge/<base_scope>/<node index>/<base64(record key)>`，值为该轮按入边索引的 JSON 桶；每条记录保存 key/value/timestamp/headers 的原字节（base64/字符串）。经 `StateContext::stage_host` 在 sink flush 后与同批状态一起提交，启动时由 `GraphRuntime::build` 恢复；损坏状态、入边数量变化或超过每 key 上限按名 fail-closed。`MOONFLUX_STATE_KEYS` 上限由 `stage_host` 在写入前检查。
 - **EOF**：`finish` 时未完成的轮次不伪造输出、也不丢弃：保留在状态主题中供后续运行完成；stderr 报 `graph: barrier merge pending <records> record(s) in <keys> key(s) at finish (nodes: <id>=<records>/<keys>)`；`MOONFLUX_TELEMETRY` 的 `pipeline_batch` JSON 增 `barrier_pending:[{node,index,keys,records}]`（图批次始终带空数组或明细）。不完整 key 无 TTL/自动过期。
 - **呈现**：plan 打印 `m [merge(keyed)]`/`[merge(barrier)]`；view 节点 detail 为 `merge: <mode>`；graph diff 显示模式变化（`~ node m: [merge(keyed)] -> [merge(barrier)]`）。
-- **边界**：这是 merge 的 keyed/barrier 语义，不是通用 keyed/barrier join（无时间窗口、多侧匹配、内外连接输出）；barrier 整组释放不是跨 sink/状态的原子事务（仍至少一次，崩溃重放可能重复）；无 idle/超时关闭未完成 barrier；图路径仍只走行式引擎。
+- **边界**：这是 merge 的 keyed/barrier 语义，不是通用 keyed/barrier join（无时间窗口、多侧匹配、内外连接输出）；barrier 整组释放不是跨 sink/状态的原子事务（仍至少一次，崩溃重放可能重复）；无 idle/超时关闭未完成 barrier；列式图执行拒绝 barrier merge（§10）。
 - **门禁**：`scripts/e2e-p223-dag-keyed-barrier-merge.sh` 5/5；`scripts/e2e-p216-dag-merge.sh` 3/3；`core/pipeline` 白盒 30/30。
+
+## 10. 列式图执行（README 335）
+
+- **入口**：`pipeline run --engine auto|row|columnar`（默认 auto）。行式图运行时仍是语义权威；auto 在数据批上先尝试列式图计划/执行器，计划拒绝或运行期拒绝时在暂存任何状态之前整批回退行式；`--engine columnar` 遇到拒绝即 `engine columnar: ...`，不静默回退；EOF/finish 控制批与空拉取留在行式。实现见 `apps/columnar-batch/graph_stream.mbt`（`plan_graph_stream`/`run_graph_stream`）与 `apps/moonflux/pipeline.mbt` 的 `columnar_graph_plan`/`try_columnar_graph_batch`。
+- **支持子集**：至少一个 transform；列式子集的 `mbel-record`（filter/project/key/数组表达式同线性列式；不允许 unnest、函数集、`on_error!=fail`）或受支持的状态内置算子（`std.analytic` lag/acc_sum、`std.timeseries` alpha EWMA `epoch_ms`、`std.aggregate` count 窗口滚动/stats-free，同一内核与状态快照）；`merge` 的 `union`/`keyed`；`edge_routing` first-match/all 且边 `when` 可由列式布尔表达式求值；`on_no_match=drop`（计数器完整）；多个 sink。
+- **字节保真规则**：行式对 filter/key-only `mbel-record` 保留原始 value 字节，列式输出从类型化列重建 JSON；计划要求每条源→sink 路径至少经过一个重建值的 transform（带 `project` 的 `mbel-record` 或受支持的状态内置算子），否则整图留在行式（auto 回退；columnar 按名拒绝）。因此 auto 不改变既有输出字节（filter-only 图仍走行式）。
+- **执行对齐**：按图拓扑序；源记录转类型化列；边条件列式求值后按 first-match/all 生成各边子表；union merge 拼接入边表（要求非空入边表列名/列类型一致，否则运行时拒绝回退）；keyed merge 按首见 key 重排；`dropped`/`dropped_by_node`/`edge_matches`/`edge_rejections`/`edge_drops`、`node_ms`（每 transform 一项）、状态命名空间（`{base_scope}/dag/{node_id}`，`op_state_prefix(scope, 0)`）、状态主题 key/value 均与行式对齐；状态更新在整图成功后暂存，随后由既有 sink-first 路径提交；telemetry 字段结构不变。
+- **回退/拒绝边界**：join/as-of/wasm/callout/regex/scalar、`merge(barrier)`（宿主持久状态）、`on_no_match=dead_letter`（DLQ 保留原始字节）、无 transform 的 source→sink 图、配置 watermark.idle_ms/eof_flush/event_time 的图、pass-through 到 sink 的图均不在列式子集；实际列形状不同的分支在运行时拒绝并回退；不支持的数据列（非 JSON/不兼容列类型）回退；`--engine columnar` 按名拒绝且不写输出/状态。
+- **边界**：仍至少一次、跨分支/多 sink 不原子；无图级并行/分区/分布式执行；离线 `pipeline batch` 仍是 file→file 线性；不声明性能数字。
+- **门禁**：`scripts/e2e-p224-columnar-graph.sh` 5/5；`scripts/e2e-p215-dag-branch.sh` 5/5（合格图 columnar 对拍 + barrier 拒绝）；`scripts/e2e-p188-columnar-streaming.sh` 7 腿。

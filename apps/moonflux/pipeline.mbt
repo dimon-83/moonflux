@@ -3247,6 +3247,8 @@ priv struct BatchDelivery {
   engine : String
   mut stream_planned : Bool
   mut stream_plan : @columnar_batch.StreamPlan?
+  mut graph_stream_planned : Bool
+  mut graph_stream_plan : @columnar_batch.GraphStreamPlan?
   sink_retries : Array[RetryState]
   mut last_activity_ms : Int64
   outbox_enabled : Bool
@@ -3323,6 +3325,8 @@ fn BatchDelivery::new(
     engine,
     stream_planned: false,
     stream_plan: None,
+    graph_stream_planned: false,
+    graph_stream_plan: None,
     sink_retries: retries,
     last_activity_ms: now_ms(),
     outbox_enabled: applied.spec.outbox,
@@ -3747,6 +3751,158 @@ fn BatchDelivery::try_columnar_batch(
 }
 
 ///|
+/// Plans the columnar graph path lazily (once per run). `Ok(None)` means the
+/// graph is outside the columnar subset and the row graph runtime should run
+/// it (auto mode); an explicit `--engine columnar` run reports the refusal.
+fn BatchDelivery::columnar_graph_plan(
+  self : BatchDelivery,
+) -> Result[@columnar_batch.GraphStreamPlan?, String] {
+  if self.engine == "row" {
+    return Ok(None)
+  }
+  if self.graph_stream_planned {
+    return Ok(self.graph_stream_plan)
+  }
+  let graph = match self.applied.graph {
+    Some(graph) => graph
+    None => {
+      self.graph_stream_planned = true
+      return Ok(None)
+    }
+  }
+  match @columnar_batch.plan_graph_stream(self.applied.spec, graph) {
+    Ok(plan) => {
+      self.graph_stream_plan = Some(plan)
+      self.graph_stream_planned = true
+      Ok(Some(plan))
+    }
+    Err(e) =>
+      if self.engine == "columnar" {
+        Err("engine columnar: \{e}")
+      } else {
+        self.graph_stream_plan = None
+        self.graph_stream_planned = true
+        Ok(None)
+      }
+  }
+}
+
+///|
+/// Reads one stateful graph node's rows under its per-node namespace. The
+/// row graph runtime uses `{base_scope}/dag/{node_id}` as the state scope and
+/// chain index 0, so the columnar plan's node index maps to the same rows.
+fn graph_columnar_load_state(
+  state : StateContext?,
+  scopes : Array[String],
+  node_idx : Int32,
+  keys : Array[String],
+) -> Result[Array[@operator.StateEntry], String] {
+  match state {
+    None => Err("columnar graph stateful node needs a state topic")
+    Some(ctx) =>
+      if node_idx < 0 || node_idx >= scopes.length() {
+        Err("columnar graph state lookup for an unknown graph node")
+      } else if scopes[node_idx].length() == 0 {
+        Err("columnar graph state lookup for a non-transform graph node")
+      } else {
+        Ok(ctx.entries_for_scoped(keys, op_state_prefix(scopes[node_idx], 0)))
+      }
+  }
+}
+
+///|
+/// Tries the columnar graph executor for one data batch. Auto mode runs the
+/// whole graph on the columnar path only when it succeeds; any refusal or
+/// runtime error returns `Ok(None)` before any state is staged, so the caller
+/// re-runs the same batch on the row graph runtime (the semantic authority).
+/// The EOF/finish control batch and empty watermark ticks stay on the row
+/// engine; stateful staging happens only after a successful columnar run and
+/// a staging error is returned rather than silently falling back.
+fn BatchDelivery::try_columnar_graph_batch(
+  self : BatchDelivery,
+  pulled : Array[@protocol.Record],
+  finish : Bool,
+  timed : Bool,
+) -> Result[GraphAppliedBatch?, String] {
+  if finish || pulled.length() == 0 {
+    return Ok(None)
+  }
+  let plan = match self.columnar_graph_plan() {
+    Ok(Some(plan)) => plan
+    Ok(None) => return Ok(None)
+    Err(e) => return Err(e)
+  }
+  let scopes : Array[String] = match self.applied.graph_runtime {
+    Some(runtime) => runtime.scopes
+    None => []
+  }
+  let state_for_env = self.state
+  let scopes_for_env = scopes
+  let env = @columnar_batch.StreamEnv::{
+    load_state: fn(node_idx, keys) {
+      graph_columnar_load_state(state_for_env, scopes_for_env, node_idx, keys)
+    },
+    op_batch_records: op_batch_records(),
+  }
+  let gb = match @columnar_batch.run_graph_stream(plan, pulled, env, timed) {
+    Ok(gb) => gb
+    Err(e) =>
+      if self.engine == "columnar" {
+        return Err("engine columnar: \{e}")
+      } else {
+        return Ok(None)
+      }
+  }
+  let staged : Array[@operator.StateEntry] = []
+  if gb.state_updates.length() > 0 {
+    let ctx = match self.state {
+      Some(ctx) => ctx
+      None =>
+        if self.engine == "columnar" {
+          return Err(
+            "engine columnar: columnar graph stateful node needs a state topic",
+          )
+        } else {
+          return Ok(None)
+        }
+    }
+    for update in gb.state_updates {
+      if update.node_index < 0 ||
+        update.node_index >= scopes.length() ||
+        scopes[update.node_index].length() == 0 {
+        return Err("columnar graph state update for an unknown graph node")
+      }
+      match
+        ctx.stage_scoped(
+          update.entries,
+          op_state_prefix(scopes[update.node_index], 0),
+        ) {
+        Ok(entries) =>
+          for entry in entries {
+            staged.push(entry)
+          }
+        Err(e) => return Err(e)
+      }
+    }
+  }
+  Ok(
+    Some(GraphAppliedBatch::{
+      sink_records: gb.sink_records,
+      staged,
+      dead_letters: [],
+      node_ms: gb.node_ms,
+      dropped: gb.dropped,
+      dropped_by_node: gb.dropped_by_node,
+      dropped_records: [],
+      edge_matches: gb.edge_matches,
+      edge_rejections: gb.edge_rejections,
+      edge_drops: gb.edge_drops,
+      barrier_pending: [],
+    }),
+  )
+}
+
+///|
 /// Computes the next event-time watermark without committing it. The returned
 /// `(new_max, watermark)` is applied only after the batch's sinks flush and
 /// its state commits; a failed delivery must not advance the host's event-time
@@ -3828,7 +3984,12 @@ fn BatchDelivery::apply_graph_batch(
   match self.applied.graph_runtime {
     None => Err("internal: graph batch without a graph runtime")
     Some(runtime) =>
-      runtime.apply(pulled, rights, finish, timed, watermark, self.state)
+      match self.try_columnar_graph_batch(pulled, finish, timed) {
+        Ok(Some(batch)) => Ok(batch)
+        Ok(None) =>
+          runtime.apply(pulled, rights, finish, timed, watermark, self.state)
+        Err(e) => Err(e)
+      }
   }
 }
 
@@ -4307,11 +4468,6 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     if want != applied.pipeline {
       fail("applied pipeline is '\{applied.pipeline}', not '\{want}'")
     }
-  }
-  if applied.graph is Some(_) && engine == "columnar" {
-    fail(
-      "pipeline run: graph pipelines use the row engine; --engine columnar is refused for a DAG (auto also uses row)",
-    )
   }
   // dynamic rule chain: compiled once for this run (P1 capability),
   // with this data dir's function sets resolved for the referenced ones

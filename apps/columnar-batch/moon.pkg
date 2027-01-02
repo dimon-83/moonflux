@@ -19,6 +19,7 @@ import {
   "dimon-83/moonflux/apps/operator-timeseries-logic" @ts_logic,
   "dimon-83/moonflux/apps/transform",
   "dimon-83/moonflux/core/operator",
+  "dimon-83/moonflux/core/pipeline",
   "dimon-83/moonflux/core/protocol",
   "dimon-83/moonflux/core/spec",
 }

@@ -108,15 +108,17 @@ moonflux.exe consume --topic events --remote 127.0.0.1:19420
 
 ### 流式列式路径（`pipeline run --engine`，决策 292）
 
-`pipeline run --engine auto|row|columnar` 选择转换链执行引擎；**默认 `auto`**：链与数据落在受支持子集时走列式流式引擎，否则整批回退行式引擎（行式仍是语义权威）。`--engine row` 强制行式（用于对拍/排障），`--engine columnar` 要求列式，计划或运行期不支持时按名报错而不是回退。
+`pipeline run --engine auto|row|columnar` 选择转换链/图执行引擎；**默认 `auto`**：链或图与数据落在受支持子集时走列式引擎，否则整批回退行式引擎（行式仍是语义权威）。`--engine row` 强制行式（用于对拍/排障），`--engine columnar` 要求列式，计划或运行期不支持时按名报错而不是回退。
 
 **受支持子集（auto 自动启用，其余回退）**
 
 - 首个 transform 必须是 `mbel-record`（作为 prelude：直接 `payload.<path>` unnest + 标量投影走列式快路径，其他形状自动用行引擎 prelude）；后续 `mbel-record` 支持 batch 的数值栈标量表达式与数组/高阶表达式（`let`、切片/下标、`mean/sum/max/min/abs/sqrt`、`map/filter/count/find/findIndex/all/any/none/one`、`#` 谓词、比较/三元/`nil`；filter 仍须布尔比较/三元；字符串仅直接透传/字面量；不支持函数集、`on_error=dead_letter`、布尔/容器 project、`median` 等未覆盖函数——遇到不支持形状时 auto 回退行式）。
 - 内置算子仅 `std.analytic@1.0.0` 的 lag（`ignore_null=false`）/acc_sum、`std.timeseries@1.0.0` 的 alpha EWMA（仅 `time_format="epoch_ms"`）、`std.aggregate@1.0.0` 的 count 窗口聚合：支持 `collect` 数组 + 标量滚动分支（`span` 或 mad/mse/slope/argmax/argmin/lag），以及 stats-free 的 `collect/last_value/count` 直接输出；非滚动统计 count 分支暂回退行式。
 - 链中至少含一个受支持状态算子，并声明 `state.topic`；状态从状态主题按行式命名空间恢复，更新按行式 call-piece 顺序（`MOONFLUX_OP_BATCH_RECORDS`）与首见 key 顺序产生，在整链成功后、sink flush 成功后随既有 sink-first 路径提交。
-- 以下一律回退行式（`--engine columnar` 则按名拒绝）：wasm/join/as-of/callout/regex/scalar、非 count/滑动/时间窗聚合、`late:drop`、iso8601 timeseries、watermark/idle/EOF 配置、不支持的数组表达式（如 `median`、`arr[.expr]`、`#acc`、reduce/sortBy/groupBy）、非滚动统计 count 分支、状态解析失败、乱序事件时间、非数值字段等。`auto` 下运行期拒绝会把同一批原样交给行式，因此错误文本、DLQ、状态与输出语义保持不变（例如 timeseries 乱序仍按行式报错且不提交状态/输出）。
+- 以下一律回退行式（`--engine columnar` 则按名拒绝）：wasm/join/as-of/callout/regex/scalar、非 count/滑动/时间窗聚合、`late:drop`、iso8601 timeseries、watermark/idle/EOF 配置、不支持的数组表达式（如 `median`、`arr[.expr]`、`#acc`、reduce/sortBy/groupBy）、非滚动统计 count 分支、状态解析失败、乱序事件时间、非数值字段等。图的额外限制与字节保真规则见下方“列式图执行”。`auto` 下运行期拒绝会把同一批原样交给行式，因此错误文本、DLQ、状态与输出语义保持不变（例如 timeseries 乱序仍按行式报错且不提交状态/输出）。
 - 列式路径不改变至少一次、sink-first、batch 事务边界、outbox、cursors、watermark 与 telemetry 结构（`node_ms` 仍每节点一项）；不静默关闭 fsync。性能数字只报告、不作门禁（P17）。
+
+**列式图执行（决策 335）**：`spec.graph` 在 `--engine auto` 下对数据批尝试列式图计划，`--engine columnar` 强制要求；行式图运行时仍是语义权威。支持子集：至少一个 transform；列式子集的 `mbel-record`（filter/project/key/数组表达式；不允许 unnest、函数集、`on_error!=fail`）与 `std.analytic`/`std.timeseries`/`std.aggregate` 的同一线性列式子集；`merge` 的 `union`/`keyed`；`edge_routing` first-match/all 且边 `when` 可列式求值；`on_no_match=drop`；多个 sink。**字节保真**：每条源→sink 路径至少经过一个重建值的 transform（带 `project` 的 `mbel-record` 或受支持的状态内置算子），否则整图留在行式，因此 filter/key-only 分支保留原始记录字节给行式输出。join/as-of/wasm/callout/regex/scalar、`merge(barrier)`（宿主持久状态）、`on_no_match=dead_letter`（DLQ 原始字节）、无 transform 的 source→sink 图、watermark/idle/EOF/event-time 控制的图、实际列形状不同的收敛分支均回退行式（`--engine columnar` 按名拒绝且不写输出/状态）；EOF/finish 与空拉取由行式处理；运行期拒绝在暂存状态之前回退。列式图的输出/状态 key-value/边与节点计数器/`node_ms` 与行式对拍；仍至少一次、跨分支不原子，无图级并行/分布化。
 
 **实测（Apple M5 Pro、release、1250 根日线 → 1191 行 × 27 因子、1.17MB）**：P1 17-transform 默认 `pipeline run` 中位 **32.55ms**（0.1.7 行式 103.4ms；apply 10ms vs 84ms），P0 合并 collect 流水线 **48.22ms**（0.1.7 145ms；apply 26ms），factors 阶段单独 **48.79ms**（0.1.7 127.1ms）；输出与 0.1.5 参考逐字节一致，state topic 的 key/value 在 `MOONFLUX_OP_BATCH_RECORDS=2/17/50` 下与行式逐字节一致（P1 与 P4-3 合成 collect 链均对拍）。门禁 `scripts/e2e-p188-columnar-streaming.sh`（7 腿：auto/row/columnar 输出+状态对拍、批大小、拆段续算、空输入、三类回退形状、乱序拒绝、telemetry 结构）与 `scripts/e2e-p190-collect-array.sh`（collect/数组表达式、直接数组输出、批大小、续算、`--stages` 合并、回退/拒绝）。六段旧 collect 链路的阶段合并入口与最终数字见上节与 [`columnar-streaming-plan.md`](columnar-streaming-plan.md) §9.3。
 
