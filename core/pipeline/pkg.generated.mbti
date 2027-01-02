@@ -57,6 +57,7 @@ pub(all) struct Graph {
   routing : GraphRouting
   nodes : Array[GraphNode]
   edges : Array[GraphEdge]
+  on_no_match : GraphNoMatchPolicy
 }
 
 #derive(Eq, Show, @debug.Debug)
@@ -70,6 +71,12 @@ pub(all) struct GraphEdge {
   from : String
   to : String
   when : String?
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) enum GraphNoMatchPolicy {
+  Drop
+  DeadLetter
 }
 
 #derive(Eq, Show, @debug.Debug)

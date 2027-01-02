@@ -35,6 +35,16 @@ pub(all) enum GraphRouting {
 }
 
 ///|
+/// What happens to a record that matches no outgoing edge of a routing node.
+/// `Drop` (the default) keeps the B2 behaviour (count + stderr report).
+/// `DeadLetter` writes it to `spec.dead_letter.topic` with the original bytes.
+#derive(Debug, Eq, Show)
+pub(all) enum GraphNoMatchPolicy {
+  Drop
+  DeadLetter
+}
+
+///|
 /// One graph node: the virtual source, a transform, a union merge, or a
 /// sink. Node order is declaration order; ids are stable lookups.
 #derive(Debug, Eq, Show)
@@ -70,6 +80,7 @@ pub(all) struct Graph {
   routing : GraphRouting
   nodes : Array[GraphNode]
   edges : Array[GraphEdge]
+  on_no_match : GraphNoMatchPolicy
 }
 
 ///|
@@ -126,7 +137,7 @@ pub fn graph_from_legacy(spec : @spec.PipelineSpec) -> Graph {
     }
   }
   let routing = if spec.sinks.length() > 1 { All } else { FirstMatch }
-  Graph::{ routing, nodes, edges, }
+  Graph::{ routing, nodes, edges, on_no_match: Drop, }
 }
 
 ///|
@@ -465,7 +476,7 @@ pub fn parse_graph_document(
   reject_graph_keys(
     "$.spec.graph",
     graph_obj,
-    ["edge_routing", "nodes", "edges"],
+    ["edge_routing", "on_no_match", "nodes", "edges"],
     errors,
   )
   let routing = match graph_obj.get("edge_routing") {
@@ -489,6 +500,29 @@ pub fn parse_graph_document(
         ),
       )
       FirstMatch
+    }
+  }
+  let on_no_match = match graph_obj.get("on_no_match") {
+    None => Drop
+    Some(String("drop")) => Drop
+    Some(String("dead_letter")) => DeadLetter
+    Some(String(other)) => {
+      errors.push(
+        graph_error(
+          "$.spec.graph.on_no_match",
+          "bad-value",
+          "unsupported on_no_match '\{other}' (supported: drop, dead_letter)",
+        ),
+      )
+      Drop
+    }
+    Some(_) => {
+      errors.push(
+        graph_error(
+          "$.spec.graph.on_no_match", "bad-type", "on_no_match must be a string (drop or dead_letter)",
+        ),
+      )
+      Drop
     }
   }
   let raw_nodes : Array[RawGraphNode] = []
@@ -703,6 +737,16 @@ pub fn parse_graph_document(
       return Err(mapped)
     }
   }
+  if on_no_match is DeadLetter && base_spec.dead_letter is None {
+    errors.push(
+      graph_error(
+        "$.spec.graph.on_no_match", "bad-value", "on_no_match 'dead_letter' requires spec.dead_letter.topic",
+      ),
+    )
+  }
+  if !errors.is_empty() {
+    return Err(errors)
+  }
   let nodes : Array[GraphNode] = [
     GraphNode::{ id: GRAPH_SOURCE_ID, kind: Source, },
   ]
@@ -724,7 +768,7 @@ pub fn parse_graph_document(
     }
     nodes.push(GraphNode::{ id: raw.id, kind, })
   }
-  let graph = Graph::{ routing, nodes, edges, }
+  let graph = Graph::{ routing, nodes, edges, on_no_match, }
   let graph_errors = validate_graph(graph)
   if !graph_errors.is_empty() {
     return Err(graph_errors)

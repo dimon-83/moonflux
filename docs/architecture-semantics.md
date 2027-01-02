@@ -127,14 +127,14 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 
 - **spec/IR**：opt-in `spec.graph`（`edge_routing=first-match|all`、`$source`、`transform`/`merge(mode:"union")`/`sink` 节点与有向边）；旧线性 spec 由 `graph_from_legacy` 编成同一 IR；`parse_spec` 仍拒绝 graph，线性路径不变。
 - **编译期**：环、悬空边、重名、不可达、无 sink/无入边/死端、重复边、节点/边上限、保守 merge schema 按名拒绝；边 `when` 用宿主 mbel 前端校验，错误回指 `$.spec.graph.edges[i].when`；plan 与 apply 都执行边条件校验（README 330）。
-- **运行期**：Kahn 拓扑执行；按记录条件路由（first-match 首个真边、all 全部真边）；无命中丢弃在 stderr 按路由节点计数并暴露 `moonflux_pipeline_dropped_total` 与 telemetry 的 `dropped`/`dropped_total`；逐节点 state scope `{state_scope}/dag/{node_id}`（join/as-of 已有专项门禁 `e2e-p218`）；每节点 watermark/finish；按 sink 的 outbox/重试与幂等键 `{pipeline}:{seq}:sink-{i}`；union 汇合按边声明顺序拼接、显式重复保留；`--engine columnar` 对图按名拒绝。
-- **暴露**：`pipeline plan` 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported` 并列出节点/边（带 `when`）；`apply`/`list`/`--set`/`run --name`/`view` 与图 diff；graph↔linear 同名任务切换输出 `topology switch: ... (full replace)`；集群 `apply --remote`（单 spec 与 `--set`）/`list --remote`/节点采纳/本地 `run --name` 同样接受 graph，SC 与节点校验边条件；`p172` 钉住线性 + opt-in graph 两条声明；`p214`–`p219` 为功能门禁。
+- **运行期**：Kahn 拓扑执行；按记录条件路由（first-match 首个真边、all 全部真边）；无命中默认 drop（计数 + stderr 按路由节点报告 + telemetry `dropped_by_node`），可 opt-in `on_no_match=dead_letter` 写入 `spec.dead_letter.topic`（需 `spec.dead_letter.topic`；v1 信封 + `task`/`node`/`reason`/`graph-route#<idx>`，原字节保留；至少一次，重试可能重复）；`/metrics` 提供 `moonflux_pipeline_dropped_total` 与闭集索引标签的 node dropped、edge matched/rejected/dropped，以及 sink 重试/恢复计数；逐节点 state scope `{state_scope}/dag/{node_id}`（join/as-of 已有专项门禁 `e2e-p218`）；每节点 watermark/finish；按 sink 的 outbox/重试与幂等键 `{pipeline}:{seq}:sink-{i}`；union 汇合按边声明顺序拼接、显式重复保留；`--engine columnar` 对图按名拒绝。
+- **暴露**：`pipeline plan` 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported` 并列出节点/边（带 `when`），`on_no_match=dead_letter` 时增 `graph policy:`；`apply`/`list`/`--set`/`run --name`/`view` 与图 diff（含 `~ policy:`）；graph↔linear 同名任务切换输出 `topology switch: ... (full replace)`；集群 `apply --remote`（单 spec 与 `--set`）/`list --remote`/节点采纳/本地 `run --name` 同样接受 graph，SC 与节点校验边条件；`p172` 钉住线性 + opt-in graph 两条声明；`p214`–`p220` 为功能门禁。
 
 仍不等价/未做：
 
 - **跨分支/多 sink 原子提交**：分支 A 成功、B 失败时 A 可能重放；`dag_atomicity=unsupported`，属 C5，依赖 C4。
 - **keyed/barrier join**：`merge` 只支持 `union`；keyed/barrier 模式按名拒绝，需要独立设计（窗口、水位、重复顺序）。
-- 集群侧 plan/diff 未做（`apply --remote`/`list --remote`/节点采纳已支持 graph，plan 仍只对比本机 data dir）；无 per-edge dropped 标签或分支级重试指标（no-hit 已有总数计数器与按节点 stderr 报告）。
+- 集群侧 plan/diff 未做（`apply --remote`/`list --remote`/节点采纳已支持 graph，plan 仍只对比本机 data dir）；per-node/edge drop/matched/rejected 与 sink 重试指标已落地（闭集索引标签），但无 histogram/跨进程聚合，transform/边错误是终止性 fail-closed（无 node retry）。
 - FlowSpec DAG 与 MCP/编辑器 graph 渲染未做；图路径只走行式引擎，整图在单进程内按拓扑序逐批执行。
 - 单 task 内任意 join 重排、CBO、环（仍拒绝）、跨分区全局顺序不做。
 
@@ -142,7 +142,7 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 
 - **跨分支原子**：若要声明“分支汇合/多 sink 原子提交”，必须建立在第 2 节的事务原语上，走 C4/C5 门禁；不能在 DAG 层伪造。
 - **keyed/barrier join**：定义 key/窗口/水位、两侧到达顺序、重复与背压、状态恢复、失败语义，并补拒绝/实现门禁。
-- **可观测性**：per-edge dropped 标签、分支级重试计数；集群侧 plan/diff。
+- **可观测性**：更细的 per-edge 指标与跨进程聚合、per-branch（非 sink）重试语义（若改变当前整批 fail-closed）；集群侧 plan/diff。
 - **FlowSpec/编辑器**：若接入同一 IR，需保证旧 spec 逐字节兼容、编译器/plan/view 同源、编辑器不私自拼图。
 - **资源与后端**：全目标编译矩阵、节点/边上限与背压、单线程事件循环下无饿死；图执行的分布化/并行调度与列式路径另立。
 
@@ -152,7 +152,7 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 
 - 通用静态 DAG 的非原子范围（B1–B4）与后续收口（plan 边校验/跨形态、图内 join/as-of/DLQ、no-hit 指标）已落地；剩余“跨分支/多 sink 原子提交”依赖 EOS 原语（C5），keyed/barrier join、集群侧 plan/diff、FlowSpec DAG、MCP/编辑器渲染未做，按需另立。
 - 若 EOS 与 leader epoch 都立项，优先把各自的第一步帧/元数据版本决策写清楚；不要把两个协议版本混在一个补丁里，否则无法判断失败来自哪条语义。
-- 任何未实现能力开工前先写独立的 README 决策和功能门禁；p172 只是**声明与拒绝的守门**，EOS/epoch 的功能证据见各自门禁，DAG 的功能证据见 p214–p219。
+- 任何未实现能力开工前先写独立的 README 决策和功能门禁；p172 只是**声明与拒绝的守门**，EOS/epoch 的功能证据见各自门禁，DAG 的功能证据见 p214–p220。
 - 不要做：给 connector 加 `exactly_once=true`、在应用层打补丁冒充事务、只加 epoch 字段却不改选举/截断、用 sink fanout 或 union 汇合冒充原子提交、用 keyed join 需求模糊地扩大 `merge` 语义。这些都会把未实现的语义伪装成已支持。
 
 ## 6. 当前可执行的契约
@@ -171,6 +171,6 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 
   随后打印 `graph: routing=...; nodes=N; edges=M`、逐节点与逐边（带 `when`）列表。`extra_sources` 是 join 附加源数量，`sinks` 是配置的 sink 数量；`outbox=on` 只表示启用了每 sink 的进度/幂等键，**不改变**前面的至少一次/无事务结论；`dag_atomicity=unsupported` 明确跨分支/多 sink 不原子。
 
-- 上述两条声明由 `scripts/e2e-p172-architecture-semantics.sh` 钉住；该门禁同时确认线性单 sink、两 sink + outbox（`sinks=2; outbox=on`）仍打印旧线性行，opt-in graph 打印图行并在 apply 后存储，且两者都继续在 `pipeline apply` 时拒绝 `exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches`（`unknown-field`）。graph 的 plan/apply 都校验边条件；同名 graph↔linear 切换在 plan 中以 `topology switch: ... (full replace)` 表示。
+- 上述两条声明由 `scripts/e2e-p172-architecture-semantics.sh` 钉住；该门禁同时确认线性单 sink、两 sink + outbox（`sinks=2; outbox=on`）仍打印旧线性行，opt-in graph 打印图行并在 apply 后存储，且两者都继续在 `pipeline apply` 时拒绝 `exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches`（`unknown-field`）。graph 的 plan/apply 都校验边条件；同名 graph↔linear 切换在 plan 中以 `topology switch: ... (full replace)` 表示；`spec.graph.on_no_match` 默认 drop，`dead_letter` 时必须配置 `spec.dead_letter.topic`（plan/apply 按 `$.spec.graph.on_no_match` 拒绝），DLQ 仍是至少一次而非事务。
 - 图的结构校验与暴露由 `e2e-p214`（plan 接受合法图、环路按路径拒绝）、`e2e-p217`（暴露面与非法边）、`e2e-p215`/`p216`（运行期与 union 汇合）补充功能证据；`p172` 本身仍只是声明与拒绝的守门。
 - 这里的“拒绝”是现状的 fail-closed：相关字段不是被解析后忽略，也不是隐藏的兼容别名；无法表达的能力会明确报错。若未来要实现跨分支原子、keyed/barrier join、FlowSpec DAG、EOS 或 leader epoch，必须新增决策、扩协议/编译器并补充功能门禁，同时更新本契约与 p172。

@@ -28,6 +28,17 @@ priv enum GraphRuntimeNode {
 }
 
 ///|
+/// One record dropped because no outgoing edge matched, kept for the optional
+/// dead-letter policy. It carries the routing node and its branch scope so
+/// the DLQ envelope can identify the branch.
+priv struct GraphDroppedRecord {
+  node_index : Int32
+  node_id : String
+  node_scope : String
+  record : @protocol.Record
+}
+
+///|
 priv struct GraphAppliedBatch {
   /// One record array per graph sink node, in graph-node declaration order.
   sink_records : Array[Array[@protocol.Record]]
@@ -38,8 +49,18 @@ priv struct GraphAppliedBatch {
   /// Records dropped because no outgoing edge matched (first-match or all).
   dropped : Int64
   /// The same drops grouped by the node that routed them, in graph-node
-  /// declaration order; nodes with no drops are omitted.
-  dropped_by_node : Array[(String, Int64)]
+  /// declaration order; nodes with no drops are omitted. The tuple is
+  /// (node index, node id, count).
+  dropped_by_node : Array[(Int32, String, Int64)]
+  /// The dropped records themselves when on_no_match=dead_letter (empty
+  /// otherwise: the default drop mode keeps no extra copies).
+  dropped_records : Array[GraphDroppedRecord]
+  /// Per-edge routing counters, aligned with graph.edges: conditions that
+  /// matched, conditions evaluated false, and (for no-hit records only)
+  /// each outgoing edge that failed to select the record.
+  edge_matches : Array[Int64]
+  edge_rejections : Array[Int64]
+  edge_drops : Array[Int64]
 }
 
 ///|
@@ -59,6 +80,9 @@ priv struct GraphRuntime {
   order : Array[Int32]
   sink_count : Int32
   eof_flush : Bool
+  /// Pipeline/state scope used to derive `{base_scope}/dag/{node}` for every
+  /// node (same string as transform state scopes, and the graph DLQ scope).
+  base_scope : String
 }
 
 ///|
@@ -209,6 +233,7 @@ fn GraphRuntime::build(
     order,
     sink_count,
     eof_flush,
+    base_scope,
   })
 }
 
@@ -254,6 +279,19 @@ fn GraphRuntime::apply(
   let node_ms : Array[Int64] = []
   let mut dropped = 0L
   let dropped_counts : Array[Int64] = Array::make(n, 0L)
+  let dropped_records : Array[GraphDroppedRecord] = []
+  let edge_match_counts : Array[Int64] = Array::make(
+    self.graph.edges.length(),
+    0L,
+  )
+  let edge_rejection_counts : Array[Int64] = Array::make(
+    self.graph.edges.length(),
+    0L,
+  )
+  let edge_drop_counts : Array[Int64] = Array::make(
+    self.graph.edges.length(),
+    0L,
+  )
   let finish_windows = finish && self.eof_flush
   for current in self.order {
     let input : Array[@protocol.Record] = []
@@ -321,22 +359,38 @@ fn GraphRuntime::apply(
         }
         if matches {
           matched = true
+          edge_match_counts[edge_index] = edge_match_counts[edge_index] + 1L
           edge_records[edge_index].push(record)
           if self.graph.routing is FirstMatch {
             break
           }
+        } else {
+          edge_rejection_counts[edge_index] = edge_rejection_counts[edge_index] +
+            1L
         }
       }
       if !matched {
         dropped += 1L
         dropped_counts[current] = dropped_counts[current] + 1L
+        for edge_index in self.outgoing[current] {
+          edge_drop_counts[edge_index] = edge_drop_counts[edge_index] + 1L
+        }
+        if self.graph.on_no_match is DeadLetter {
+          let node_id = self.graph.nodes[current].id
+          dropped_records.push(GraphDroppedRecord::{
+            node_index: current,
+            node_id,
+            node_scope: "\{self.base_scope}/dag/\{node_id}",
+            record,
+          })
+        }
       }
     }
   }
-  let dropped_by_node : Array[(String, Int64)] = []
+  let dropped_by_node : Array[(Int32, String, Int64)] = []
   for i, count in dropped_counts {
     if count > 0L {
-      dropped_by_node.push((self.graph.nodes[i].id, count))
+      dropped_by_node.push((i, self.graph.nodes[i].id, count))
     }
   }
   Ok(GraphAppliedBatch::{
@@ -346,5 +400,9 @@ fn GraphRuntime::apply(
     node_ms,
     dropped,
     dropped_by_node,
+    dropped_records,
+    edge_matches: edge_match_counts,
+    edge_rejections: edge_rejection_counts,
+    edge_drops: edge_drop_counts,
   })
 }

@@ -2,11 +2,11 @@
 
 > **定位**：本文件是独立 worktree `feature/rules-roadmap` 在已交付的「缺失/超时 + FlowSpec watermark」「Kafka 多分区源」「timeout 键 TTL」之后，对用户追加的高价值能力的**设计与门禁计划**。它是设计稿，不是能力声明：下列尚未实现的项在代码与 `pipeline plan` 中仍保持原有拒绝/声明（`general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`），不得用新字段冒充已实现。实现每个切片前必须先有独立门禁与 README 决策。
 >
-> **2027-01-01 更新，2027-01-02 追加 C0/C1/B1–B4 及收口**：用户已拍板 `1=C`（重开 DAG 与内部 EOS、分片立项）、`2=A`（EOS 首期窄闭环）、`4=B`（FlowSpec 算子可达性独立立项）、`5=A`（只做状态增分区护栏），C0 推荐项已成文（README 322），C1 主路径（serve 与 SC/数据节点集群幂等生产）已落地（README 323/324），B1 图 IR/编译器、B2/B3 图运行时（分支/状态/outbox/union merge）与 B4 通用静态图暴露（plan/apply/task set/view）与后续收口（plan 边校验/跨形态、图内 join/as-of/DLQ、no-hit 指标）已落地（README 325–330）；见 README 决策 318–330。**执行顺序与最新范围以 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、拍板说明 [`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)、EOS 说明 [`eos-primer.md`](eos-primer.md)、C0/C1 设计 [`eos-c0-design.md`](eos-c0-design.md)、B1 设计 [`dag-b1-design.md`](dag-b1-design.md)、B2–B4 运行时 [`dag-b2-runtime.md`](dag-b2-runtime.md) 与 E2 设计 [`flow-operator-step-design.md`](flow-operator-step-design.md) 为准**；本文件保留为设计稿，其中未实现项仍不是能力声明。
+> **2027-01-01 更新，2027-01-02 追加 C0/C1/B1–B4 及收口**：用户已拍板 `1=C`（重开 DAG 与内部 EOS、分片立项）、`2=A`（EOS 首期窄闭环）、`4=B`（FlowSpec 算子可达性独立立项）、`5=A`（只做状态增分区护栏），C0 推荐项已成文（README 322），C1 主路径（serve 与 SC/数据节点集群幂等生产）已落地（README 323/324），B1 图 IR/编译器、B2/B3 图运行时（分支/状态/outbox/union merge）与 B4 通用静态图暴露（plan/apply/task set/view）与后续收口（plan 边校验/跨形态、图内 join/as-of/DLQ、no-hit 指标与 no-hit DLQ/标签/重试指标）已落地（README 325–331）；见 README 决策 318–331。**执行顺序与最新范围以 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、拍板说明 [`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)、EOS 说明 [`eos-primer.md`](eos-primer.md)、C0/C1 设计 [`eos-c0-design.md`](eos-c0-design.md)、B1 设计 [`dag-b1-design.md`](dag-b1-design.md)、B2–B4 运行时 [`dag-b2-runtime.md`](dag-b2-runtime.md) 与 E2 设计 [`flow-operator-step-design.md`](flow-operator-step-design.md) 为准**；本文件保留为设计稿，其中未实现项仍不是能力声明。
 
 ## 1. 通用 DAG / 条件路由
 
-**现状**：线性 `PipelineSpec` 仍是「主源 + join 附加源 → 线性变换链 → sink fanout」；opt-in 的 `spec.graph` 已实现通用静态无环节点/边图（条件路由、union 汇合、逐分支状态/outbox、plan/apply/view 暴露，README 325–330、[`dag-b2-runtime.md`](dag-b2-runtime.md)），**不含跨分支/多 sink 原子与 keyed/barrier join**。FlowSpec 多规则仍是独立任务、经 topic 接力，不是单任务 DAG（决策 260）。**决策 260 的「不做」不会因本设计稿自动改变**——要走 DAG，必须先有新的独立 README 决策和可证伪门禁。
+**现状**：线性 `PipelineSpec` 仍是「主源 + join 附加源 → 线性变换链 → sink fanout」；opt-in 的 `spec.graph` 已实现通用静态无环节点/边图（条件路由、union 汇合、逐分支状态/outbox、plan/apply/view 暴露与 no-hit DLQ/标签/重试指标，README 325–331、[`dag-b2-runtime.md`](dag-b2-runtime.md)），**不含跨分支/多 sink 原子与 keyed/barrier join**。FlowSpec 多规则仍是独立任务、经 topic 接力，不是单任务 DAG（决策 260）。**决策 260 的「不做」不会因本设计稿自动改变**——要走 DAG，必须先有新的独立 README 决策和可证伪门禁。
 
 **建议的最小切片（先做，不碰通用 DAG）**：
 

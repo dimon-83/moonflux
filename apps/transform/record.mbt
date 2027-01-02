@@ -300,6 +300,52 @@ pub fn dead_letter_record(
 }
 
 ///|
+/// Builds the dead-letter record for a graph record that matched no outgoing
+/// edge (on_no_match=dead_letter). The envelope keeps the DLQ v1 fields and
+/// adds task/node/reason so a receiver can tell a routing drop from a
+/// transform error without parsing the error string. `pipeline` stays the
+/// branch scope (`{task}/dag/{node}`), matching the graph transform DLQ.
+pub fn graph_route_dead_letter_record(
+  task : String,
+  node : String,
+  node_scope : String,
+  node_index : Int32,
+  error : String,
+  record : @protocol.Record,
+) -> @protocol.Record {
+  let headers : Array[Json] = []
+  for pair in record.headers {
+    let (k, v) = pair
+    headers.push(
+      Json::array([
+        Json::string(@mbel_builtin.encode64_bytes(k)),
+        Json::string(@mbel_builtin.encode64_bytes(v)),
+      ]),
+    )
+  }
+  let rec : Map[String, Json] = {}
+  rec["key_b64"] = Json::string(@mbel_builtin.encode64_bytes(record.key))
+  rec["timestamp"] = Json::number(record.timestamp.to_double())
+  rec["headers"] = Json::array(headers)
+  rec["value_b64"] = Json::string(@mbel_builtin.encode64_bytes(record.value))
+  let m : Map[String, Json] = {}
+  m["version"] = Json::number(1.0)
+  m["pipeline"] = Json::string(node_scope)
+  m["task"] = Json::string(task)
+  m["node"] = Json::string(node)
+  m["transform"] = Json::string("graph-route#\{node_index}")
+  m["reason"] = Json::string("no_matching_edge")
+  m["error"] = Json::string(bounded(error))
+  m["record"] = Json::object(rec)
+  @protocol.Record::{
+    timestamp: record.timestamp,
+    key: record.key,
+    value: @utf8.encode(Json::object(m).stringify()),
+    headers: record.headers,
+  }
+}
+
+///|
 fn eval_record_expr(
   t : Transform,
   ctx : @ast.Value,

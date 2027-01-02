@@ -216,7 +216,7 @@
 - **当前契约**：线性 spec 的 `pipeline plan` 打印 `semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=N; sinks=N; outbox=on|off`；opt-in `spec.graph`（B1–B4 及收口，决策 325–330）打印 `topology=general-dag; branching=edge-routing; edge_routing=<first-match|all>; general_dag=supported; dag_atomicity=unsupported; ...`。`p172` 钉住两条声明。声明是现状，不是开关。图路径只走行式引擎（`--engine columnar` 按名拒绝），默认语义仍至少一次，跨分支/多 sink 不原子。
 - **不得以 connector/spec 参数冒充**：`exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches` 等字段在 apply 期按 `unknown-field` 拒绝；通用静态图只通过 `spec.graph` 表达（独立 `parse_graph_document`，`parse_spec` 仍拒绝 graph）。outbox（决策 166）是至少一次下的崩溃恢复/接收端幂等，不是事务；sink fanout（决策 162）是同一批输出的 fanout，不是通用 DAG；topic 接力是任务边界，不是单 task DAG。
 - **leader epoch 仍不存在**：租约自围栏（决策 167）不是 epoch；不得在复制/ACK/截断/客户端里假设 epoch，也不得为了“像 Kafka”引入半套字段。若立项，按 [`docs/architecture-semantics.md`](docs/architecture-semantics.md) 同时定义元数据/协议/选举/截断/持久化/混合版本，并新增功能门禁。
-- **EOS/事务、跨分支/多 sink 原子提交、keyed/barrier join、FlowSpec DAG 未实现**；通用静态无环图已在 B1–B4 非原子范围内落地（IR/编译、条件路由、逐分支状态/outbox、union 汇合、plan/apply/task set/view 暴露）。继续扩展（原子、keyed/barrier join、FlowSpec/编辑器图接入）前先写独立 README 决策和可证伪门禁；p172 只是声明与拒绝的守门，功能证据见各功能门禁（p214–p219）。
+- **EOS/事务、跨分支/多 sink 原子提交、keyed/barrier join、FlowSpec DAG 未实现**；通用静态无环图已在 B1–B4 非原子范围内落地（IR/编译、条件路由、逐分支状态/outbox、union 汇合、plan/apply/task set/view 暴露）。继续扩展（原子、keyed/barrier join、FlowSpec/编辑器图接入）前先写独立 README 决策和可证伪门禁；p172 只是声明与拒绝的守门，图 no-hit 默认 drop、可 opt-in `spec.graph.on_no_match="dead_letter"`（需 `spec.dead_letter.topic`）；功能证据见各功能门禁（p214–p220）。
 
 ## 3. 目录与包结构（MoonBit 约定）
 

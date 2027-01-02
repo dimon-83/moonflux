@@ -441,6 +441,7 @@ test "host expression hook reports each invalid edge condition at its graph path
   let broken = Graph::{
     routing: graph.routing,
     nodes: graph.nodes,
+    on_no_match: graph.on_no_match,
     edges: [
       GraphEdge::{ from: "$source", to: "high", when: Some("bad syntax"), },
       GraphEdge::{
@@ -463,4 +464,36 @@ test "host expression hook reports each invalid edge condition at its graph path
   assert_eq(bad.length(), 1)
   assert_eq(bad[0].path, "$.spec.graph.edges[0].when")
   assert_true(bad[0].message.contains("unknown identifier"))
+}
+
+///|
+test "graph on_no_match defaults to drop and dead_letter requires a DLQ topic" {
+  let document = match parse_graph_document(valid_branch_graph()) {
+    Ok(document) => document
+    Err(errors) => abort("valid graph rejected: \{errors}")
+  }
+  assert_eq(document.graph.on_no_match, Drop)
+  assert_eq(graph_from_legacy(legacy_spec()).on_no_match, Drop)
+  let with_dlq = graph_doc(
+    "\"dead_letter\":{\"topic\":\"events.dlq\"},\"graph\":{\"on_no_match\":\"dead_letter\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+  )
+  match parse_graph_document(with_dlq) {
+    Ok(document) => assert_eq(document.graph.on_no_match, DeadLetter)
+    Err(errors) =>
+      abort("dead_letter policy with a DLQ topic rejected: \{errors}")
+  }
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"on_no_match\":\"dead_letter\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.on_no_match",
+    "requires spec.dead_letter.topic",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"dead_letter\":{\"topic\":\"events.dlq\"},\"graph\":{\"on_no_match\":\"park\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.on_no_match",
+    "unsupported on_no_match",
+  )
 }

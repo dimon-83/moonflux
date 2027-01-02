@@ -704,8 +704,13 @@ if [ "$MODE" != "fast" ]; then
   # state scope and restart persistence); graph dead-letter and fail-closed
   step "e2e-p218-dag-join-dlq.sh" scripts/e2e-p218-dag-join-dlq.sh
   # DAG no-hit observability: per-node drop report, dropped_total counter,
-  # batch telemetry fields, zero-drop baseline
+  # per-node/edge bounded labels, sink retry counters, batch telemetry fields,
+  # zero-drop baseline
   step "e2e-p219-dag-metrics.sh" scripts/e2e-p219-dag-metrics.sh
+  # DAG no-match dead-lettering: on_no_match=dead_letter requires a DLQ topic,
+  # plan/view/diff policy, default drop unchanged, envelope fields, combined
+  # transform+no-match DLQ
+  step "e2e-p220-dag-no-match-dlq.sh" scripts/e2e-p220-dag-no-match-dlq.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

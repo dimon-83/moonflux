@@ -130,6 +130,41 @@ let pipeline_metrics_surface : PipelineMetricsSurface = PipelineMetricsSurface::
 }
 
 ///|
+/// Per-batch graph routing detail carried to telemetry/metrics. Node and edge
+/// labels are indices into the declared graph (a bounded closed set), while
+/// node ids stay in stderr/telemetry for humans.
+priv struct GraphBatchTelemetry {
+  dropped_by_node : Array[(Int32, String, Int64)]
+  edge_matches : Array[Int64]
+  edge_rejections : Array[Int64]
+  edge_drops : Array[Int64]
+}
+
+///|
+fn note_sink_retry(sink_index : Int32) -> Unit {
+  match pipeline_metrics_surface.metrics {
+    Some(metrics) =>
+      metrics.inc_by(
+        "moonflux_pipeline_sink_retries_total{sink=\"\{sink_index}\"}",
+        1L,
+      )
+    None => ()
+  }
+}
+
+///|
+fn note_sink_retry_success(sink_index : Int32) -> Unit {
+  match pipeline_metrics_surface.metrics {
+    Some(metrics) =>
+      metrics.inc_by(
+        "moonflux_pipeline_sink_retry_success_total{sink=\"\{sink_index}\"}",
+        1L,
+      )
+    None => ()
+  }
+}
+
+///|
 fn pipeline_metrics_reset() -> Unit {
   pipeline_metric_state.batches_total = 0L
   pipeline_metric_state.records_in_total = 0L
@@ -175,6 +210,9 @@ fn pipeline_metrics_init(
   flags : Flags,
   data_dir : String,
   node_count : Int32,
+  sink_count : Int32,
+  graph_node_count : Int32,
+  graph_edge_count : Int32,
 ) -> Unit {
   let listener = match
     open_metrics_listener_announced(flags, data_dir, true, fn(msg) {
@@ -238,6 +276,33 @@ fn pipeline_metrics_init(
   })
   for i in 0..<node_count {
     register_pipeline_node_gauge(metrics, i)
+  }
+  for i in 0..<sink_count {
+    metrics.inc_by("moonflux_pipeline_sink_retries_total{sink=\"\{i}\"}", 0L)
+    metrics.inc_by(
+      "moonflux_pipeline_sink_retry_success_total{sink=\"\{i}\"}",
+      0L,
+    )
+  }
+  for i in 0..<graph_node_count {
+    metrics.inc_by(
+      "moonflux_pipeline_graph_node_dropped_total{node=\"\{i}\"}",
+      0L,
+    )
+  }
+  for i in 0..<graph_edge_count {
+    metrics.inc_by(
+      "moonflux_pipeline_graph_edge_matched_total{edge=\"\{i}\"}",
+      0L,
+    )
+    metrics.inc_by(
+      "moonflux_pipeline_graph_edge_rejected_total{edge=\"\{i}\"}",
+      0L,
+    )
+    metrics.inc_by(
+      "moonflux_pipeline_graph_edge_dropped_total{edge=\"\{i}\"}",
+      0L,
+    )
   }
   pipeline_metrics_surface.listener = Some(l)
   pipeline_metrics_surface.metrics = Some(metrics)
@@ -463,6 +528,14 @@ fn graph_routing_text(graph : @pipeline.Graph) -> String {
 }
 
 ///|
+fn graph_no_match_text(policy : @pipeline.GraphNoMatchPolicy) -> String {
+  match policy {
+    @pipeline.Drop => "drop"
+    @pipeline.DeadLetter => "dead_letter"
+  }
+}
+
+///|
 /// The graph contract. `general_dag=supported` is true for this spec, while
 /// `dag_atomicity=unsupported` says what the runtime does NOT provide:
 /// cross-branch/multi-sink atomic commit stays C5.
@@ -577,6 +650,11 @@ fn graph_diff_lines(
           Some(_) => ()
         }
       }
+      if old.on_no_match != new.on_no_match {
+        lines.push(
+          "~ policy: on_no_match \{graph_no_match_text(old.on_no_match)} -> \{graph_no_match_text(new.on_no_match)}",
+        )
+      }
     }
   }
   lines
@@ -615,6 +693,9 @@ fn pipeline_plan(argv : Array[String]) -> Unit {
       println(
         "graph: routing=\{graph_routing_text(graph)}; nodes=\{graph.nodes.length()}; edges=\{graph.edges.length()}",
       )
+      if graph.on_no_match is DeadLetter {
+        println("graph policy: on_no_match=dead_letter")
+      }
       println("nodes:")
       for node in graph.nodes {
         println(graph_node_text(node))
@@ -2985,6 +3066,9 @@ fn BatchDelivery::flush_sinks(
       }
       match (sink.flush)(payload) {
         Ok(_) => {
+          if self.sink_retries[i].failures > 0 {
+            note_sink_retry_success(i)
+          }
           self.sink_retries[i].recovered("sink \{sink.name}")
           if self.outbox_enabled {
             let entry = @operator.StateEntry::{
@@ -2999,8 +3083,10 @@ fn BatchDelivery::flush_sinks(
           done[i] = true
           remaining = remaining - 1
         }
-        Err(e) =>
+        Err(e) => {
+          note_sink_retry(i)
           self.sink_retries[i].wait("sink \{sink.name}", e, self.liveness)
+        }
       }
     }
   }
@@ -3016,11 +3102,40 @@ fn BatchDelivery::flush_sinks(
 /// One end-of-batch drop report for graph routing. Drops are expected for
 /// first-match/all edges whose conditions did not select a record; the report
 /// names the routing node(s) so an operator can tell which edge set is wrong.
+
+///|
+/// Builds the graph DLQ payloads for one batch: transform dead letters plus
+/// (when on_no_match=dead_letter) records that matched no outgoing edge. Both
+/// go to spec.dead_letter.topic in deterministic order.
+fn graph_dlq_records(
+  applied : Applied,
+  batch : GraphAppliedBatch,
+) -> Array[@protocol.Record] {
+  let out : Array[@protocol.Record] = []
+  for r in batch.dead_letters {
+    out.push(r)
+  }
+  for d in batch.dropped_records {
+    out.push(
+      @transform.graph_route_dead_letter_record(
+        applied.pipeline,
+        d.node_id,
+        d.node_scope,
+        d.node_index,
+        "record matched no outgoing edge",
+        d.record,
+      ),
+    )
+  }
+  out
+}
+
+///|
 fn warn_graph_dropped(batch : GraphAppliedBatch) -> Unit {
   if batch.dropped > 0L {
     let detail : Array[String] = []
     for item in batch.dropped_by_node {
-      let (node, count) = item
+      let (_, node, count) = item
       detail.push("\{node}=\{count}")
     }
     if detail.length() > 0 {
@@ -3101,6 +3216,9 @@ fn BatchDelivery::flush_graph_sinks(
       }
       match (sink.flush)(payloads[i]) {
         Ok(_) => {
+          if self.sink_retries[i].failures > 0 {
+            note_sink_retry_success(i)
+          }
           self.sink_retries[i].recovered("sink \{sink.name}")
           if self.outbox_enabled {
             let entry = @operator.StateEntry::{
@@ -3115,8 +3233,10 @@ fn BatchDelivery::flush_graph_sinks(
           done[i] = true
           remaining = remaining - 1
         }
-        Err(e) =>
+        Err(e) => {
+          note_sink_retry(i)
           self.sink_retries[i].wait("sink \{sink.name}", e, self.liveness)
+        }
       }
     }
   }
@@ -3258,6 +3378,7 @@ fn BatchDelivery::record_telemetry(
   dropped : Int64,
   apply_ms : Int64,
   node_ms : Array[Int64],
+  graph : GraphBatchTelemetry?,
 ) -> Unit {
   self.batches_total += 1L
   self.records_in_total += records_in
@@ -3301,6 +3422,36 @@ fn BatchDelivery::record_telemetry(
         metrics.inc_by("moonflux_pipeline_records_out_total", records_out)
         metrics.inc_by("moonflux_pipeline_dead_letters_total", dead_letters)
         metrics.inc_by("moonflux_pipeline_dropped_total", dropped)
+        match graph {
+          Some(g) => {
+            for item in g.dropped_by_node {
+              let (idx, _, count) = item
+              metrics.inc_by(
+                "moonflux_pipeline_graph_node_dropped_total{node=\"\{idx}\"}",
+                count,
+              )
+            }
+            for i, count in g.edge_matches {
+              metrics.inc_by(
+                "moonflux_pipeline_graph_edge_matched_total{edge=\"\{i}\"}",
+                count,
+              )
+            }
+            for i, count in g.edge_rejections {
+              metrics.inc_by(
+                "moonflux_pipeline_graph_edge_rejected_total{edge=\"\{i}\"}",
+                count,
+              )
+            }
+            for i, count in g.edge_drops {
+              metrics.inc_by(
+                "moonflux_pipeline_graph_edge_dropped_total{edge=\"\{i}\"}",
+                count,
+              )
+            }
+          }
+          None => ()
+        }
       }
       None => ()
     }
@@ -3315,8 +3466,47 @@ fn BatchDelivery::record_telemetry(
       node_json.write_string(ms.to_string())
     }
     node_json.write_string("]")
+    let graph_json = match graph {
+      Some(g) => {
+        let sb = StringBuilder::new()
+        sb.write_string(",\"dropped_by_node\":[")
+        for i, item in g.dropped_by_node {
+          let (idx, node, count) = item
+          if i > 0 {
+            sb.write_string(",")
+          }
+          sb.write_string("{\"node\":")
+          sb.write_string(Json::string(node).stringify())
+          sb.write_string(",\"index\":\{idx},\"count\":\{count}}")
+        }
+        sb.write_string("],\"edge_matches\":[")
+        for i, count in g.edge_matches {
+          if i > 0 {
+            sb.write_string(",")
+          }
+          sb.write_string(count.to_string())
+        }
+        sb.write_string("],\"edge_rejections\":[")
+        for i, count in g.edge_rejections {
+          if i > 0 {
+            sb.write_string(",")
+          }
+          sb.write_string(count.to_string())
+        }
+        sb.write_string("],\"edge_drops\":[")
+        for i, count in g.edge_drops {
+          if i > 0 {
+            sb.write_string(",")
+          }
+          sb.write_string(count.to_string())
+        }
+        sb.write_string("]")
+        sb.to_string()
+      }
+      None => ""
+    }
     warn(
-      "{\"event\":\"pipeline_batch\",\"pipeline\":\"\{self.applied.pipeline}\",\"batch_seq\":\{self.batch_seq},\"records_in\":\{records_in},\"records_out\":\{records_out},\"dead_letters\":\{dead_letters},\"dropped\":\{dropped},\"batches_total\":\{self.batches_total},\"records_in_total\":\{self.records_in_total},\"records_out_total\":\{self.records_out_total},\"dead_letters_total\":\{self.dead_letters_total},\"dropped_total\":\{self.dropped_total},\"outbox\":\{if self.outbox_enabled { "true" } else { "false" }},\"apply_ms\":\{apply_ms},\"node_ms\":\{node_json.to_string()},\"node_count\":\{self.chain.length()},\"state_keys\":\{state_keys},\"state_bytes\":\{state_bytes},\"watermark_ms\":\{self.last_watermark_ms},\"watermark_idle_ms\":\{watermark_idle}}\n",
+      "{\"event\":\"pipeline_batch\",\"pipeline\":\"\{self.applied.pipeline}\",\"batch_seq\":\{self.batch_seq},\"records_in\":\{records_in},\"records_out\":\{records_out},\"dead_letters\":\{dead_letters},\"dropped\":\{dropped},\"batches_total\":\{self.batches_total},\"records_in_total\":\{self.records_in_total},\"records_out_total\":\{self.records_out_total},\"dead_letters_total\":\{self.dead_letters_total},\"dropped_total\":\{self.dropped_total},\"outbox\":\{if self.outbox_enabled { "true" } else { "false" }},\"apply_ms\":\{apply_ms},\"node_ms\":\{node_json.to_string()},\"node_count\":\{self.chain.length()},\"state_keys\":\{state_keys},\"state_bytes\":\{state_bytes},\"watermark_ms\":\{self.last_watermark_ms},\"watermark_idle_ms\":\{watermark_idle}\{graph_json}}\n",
     )
   }
   pipeline_alerts_observe(self.applied.pipeline, AlertValues::{
@@ -3680,13 +3870,15 @@ fn BatchDelivery::deliver_graph(
     Err(e) => return Err("transform: \{e}")
   }
   let apply_ms = if timed { now_ms() - apply_started } else { 0L }
-  if batch.dead_letters.length() > 0 {
+  let dlq_records = graph_dlq_records(self.applied, batch)
+  let dead_letter_count = dlq_records.length().to_int64()
+  if dlq_records.length() > 0 {
     let dlq = match self.applied.spec.dead_letter {
       Some(topic) => topic
       None =>
         return Err("internal: dead-letter records without spec.dead_letter")
     }
-    match self.plane.write_dead_letters(dlq, batch.dead_letters) {
+    match self.plane.write_dead_letters(dlq, dlq_records) {
       Ok(_) => ()
       Err(e) => return Err("dead_letter: \{e}")
     }
@@ -3734,10 +3926,16 @@ fn BatchDelivery::deliver_graph(
   self.record_telemetry(
     pulled.length().to_int64(),
     total_out,
-    batch.dead_letters.length().to_int64(),
+    dead_letter_count,
     batch.dropped,
     apply_ms,
     batch.node_ms,
+    Some(GraphBatchTelemetry::{
+      dropped_by_node: batch.dropped_by_node,
+      edge_matches: batch.edge_matches,
+      edge_rejections: batch.edge_rejections,
+      edge_drops: batch.edge_drops,
+    }),
   )
   Ok(true)
 }
@@ -3833,6 +4031,7 @@ fn BatchDelivery::deliver(
     0L,
     apply_ms,
     batch.node_ms,
+    None,
   )
   pipeline_trace_batch(
     self.applied.pipeline,
@@ -3932,6 +4131,7 @@ fn BatchDelivery::maybe_idle_watermark(
     0L,
     apply_ms,
     batch.node_ms,
+    None,
   )
   Ok(true)
 }
@@ -3968,13 +4168,15 @@ fn BatchDelivery::maybe_idle_watermark_graph(
     Err(e) => return Err("transform: \{e}")
   }
   let apply_ms = if timed { now_ms() - apply_started } else { 0L }
-  if batch.dead_letters.length() > 0 {
+  let dlq_records = graph_dlq_records(self.applied, batch)
+  let dead_letter_count = dlq_records.length().to_int64()
+  if dlq_records.length() > 0 {
     let dlq = match self.applied.spec.dead_letter {
       Some(topic) => topic
       None =>
         return Err("internal: dead-letter records without spec.dead_letter")
     }
-    match self.plane.write_dead_letters(dlq, batch.dead_letters) {
+    match self.plane.write_dead_letters(dlq, dlq_records) {
       Ok(_) => ()
       Err(e) => return Err("dead_letter: \{e}")
     }
@@ -4007,10 +4209,16 @@ fn BatchDelivery::maybe_idle_watermark_graph(
   self.record_telemetry(
     0L,
     total_out,
-    batch.dead_letters.length().to_int64(),
+    dead_letter_count,
     batch.dropped,
     apply_ms,
     batch.node_ms,
+    Some(GraphBatchTelemetry::{
+      dropped_by_node: batch.dropped_by_node,
+      edge_matches: batch.edge_matches,
+      edge_rejections: batch.edge_rejections,
+      edge_drops: batch.edge_drops,
+    }),
   )
   Ok(true)
 }
@@ -4113,7 +4321,18 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       Err(e) => fail("transform rejected: \{e}")
     }
   }
-  pipeline_metrics_init(flags, data_dir, chain.length())
+  let (graph_node_count, graph_edge_count) = match applied.graph {
+    Some(graph) => (graph.nodes.length(), graph.edges.length())
+    None => (0, 0)
+  }
+  pipeline_metrics_init(
+    flags,
+    data_dir,
+    chain.length(),
+    applied.spec.sinks.length(),
+    graph_node_count,
+    graph_edge_count,
+  )
   // 1. source: pull until it is exhausted (P19). A one-shot source
   //    yields its records once and then says so; a subscription source
   //    says `Quiet` while it waits, and this loop keeps serving it —

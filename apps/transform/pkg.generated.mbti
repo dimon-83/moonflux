@@ -53,6 +53,8 @@ pub fn compile_with(String, Array[RuleFunction]) -> Result[Transform, String]
 
 pub fn dead_letter_record(String, Int32, String, @protocol.Record) -> @protocol.Record
 
+pub fn graph_route_dead_letter_record(String, String, String, Int32, String, @protocol.Record) -> @protocol.Record
+
 pub fn join_collect_updates(JoinTransform, JoinState, String, Int32) -> Result[Array[(String, Bytes)], String]
 
 pub fn join_finish(JoinTransform, JoinState) -> Result[Array[@protocol.Record], String]
