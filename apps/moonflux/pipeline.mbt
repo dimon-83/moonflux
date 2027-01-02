@@ -519,10 +519,11 @@ fn load_run_spec_doc(
 fn pipeline_semantics_text(spec : @spec.PipelineSpec) -> String {
   let outbox = if spec.outbox { "on" } else { "off" }
   if spec.transactional {
-    // C4: only the parser-accepted narrow closed loop can carry this flag
-    // (topic/group source, row transforms, one internal topic sink); the
-    // default (flag absent) keeps the at-least-once line above unchanged.
-    "semantics: delivery=transactional; exactly_once=supported; transactions=supported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=0; sinks=1; outbox=off"
+    // C4/C5a: only the parser-accepted narrow closed loop can carry this
+    // flag (topic/group source, row transforms, one or more internal topic
+    // sinks); the default (flag absent) keeps the at-least-once line above
+    // unchanged.
+    "semantics: delivery=transactional; exactly_once=supported; transactions=supported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=0; sinks=\{spec.sinks.length()}; outbox=off"
   } else {
     "semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=\{spec.sources.length()}; sinks=\{spec.sinks.length()}; outbox=\{outbox}"
   }
@@ -545,15 +546,86 @@ fn graph_no_match_text(policy : @pipeline.GraphNoMatchPolicy) -> String {
 }
 
 ///|
-/// The graph contract. `general_dag=supported` is true for this spec, while
-/// `dag_atomicity=unsupported` says what the runtime does NOT provide:
-/// cross-branch/multi-sink atomic commit stays C5.
+/// The graph contract. Without the flag the graph stays at-least-once and
+/// `dag_atomicity=unsupported` (branch/sink outputs are flushed per sink).
+/// C5a: the opt-in transactional graph declares delivery=transactional and
+/// `dag_atomicity=supported` for its narrow closure (row graph runtime,
+/// internal topic sinks, single lane, no DLQ).
 fn pipeline_semantics_text_graph(
   spec : @spec.PipelineSpec,
   graph : @pipeline.Graph,
 ) -> String {
   let outbox = if spec.outbox { "on" } else { "off" }
-  "semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=general-dag; branching=edge-routing; edge_routing=\{graph_routing_text(graph)}; general_dag=supported; dag_atomicity=unsupported; extra_sources=\{spec.sources.length()}; sinks=\{spec.sinks.length()}; outbox=\{outbox}"
+  if spec.transactional {
+    "semantics: delivery=transactional; exactly_once=supported; transactions=supported; leader_epoch=absent; topology=general-dag; branching=edge-routing; edge_routing=\{graph_routing_text(graph)}; general_dag=supported; dag_atomicity=supported; extra_sources=0; sinks=\{spec.sinks.length()}; outbox=off"
+  } else {
+    "semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=general-dag; branching=edge-routing; edge_routing=\{graph_routing_text(graph)}; general_dag=supported; dag_atomicity=unsupported; extra_sources=\{spec.sources.length()}; sinks=\{spec.sinks.length()}; outbox=\{outbox}"
+  }
+}
+
+///|
+/// Source wording shared by the transactional plan detail line (linear and
+/// graph forms).
+fn transactional_source_text(spec : @spec.PipelineSpec) -> String {
+  match spec.source {
+    @spec.TopicSource(name, _) =>
+      "topic:\{name} (resume progress in the state topic)"
+    @spec.GroupSource(name, group) =>
+      "group \{group} on topic:\{name} (offsets in the transaction coordinator)"
+    _ => "unsupported"
+  }
+}
+
+///|
+fn transactional_state_text(spec : @spec.PipelineSpec) -> String {
+  match spec.state {
+    Some(topic) => "topic:\{topic} (1 partition)"
+    None => "(none)"
+  }
+}
+
+///|
+/// `topic:a,topic:b` in declaration order (the plan keeps the C4 singular
+/// `sink=` wording for a one-sink linear spec).
+fn transactional_sinks_text(spec : @spec.PipelineSpec) -> String {
+  let parts : Array[String] = []
+  for s in spec.sinks {
+    match s {
+      @spec.TopicSink(name) => parts.push("topic:\{name}")
+      _ => parts.push("unsupported")
+    }
+  }
+  parts.join(",")
+}
+
+///|
+/// C4/C5a opt-in detail line for a linear transactional task. The one-sink
+/// wording is byte-identical to C4; multiple sinks switch to `sinks=` and say
+/// all sinks commit in the one transaction.
+fn transactional_detail_line(spec : @spec.PipelineSpec) -> String {
+  let source_text = transactional_source_text(spec)
+  let state_text = transactional_state_text(spec)
+  if spec.sinks.length() == 1 {
+    let sink_text = transactional_sinks_text(spec)
+    "transactional: opt-in; source=\{source_text}; sink=\{sink_text}; state=\{state_text}; engine=row; outcome visible only at the commit marker (read_committed); progress/state/sink committed in one transaction"
+  } else {
+    let sinks_text = transactional_sinks_text(spec)
+    "transactional: opt-in; source=\{source_text}; sinks=\{sinks_text}; state=\{state_text}; engine=row; outcome visible only at the commit marker (read_committed); progress/state/all sinks committed in one transaction"
+  }
+}
+
+///|
+/// C5a opt-in detail line for a transactional graph task: the row graph
+/// runtime routes per branch/merge, and every non-empty sink plus state and
+/// progress/offsets commits in the one transaction.
+fn transactional_graph_detail_line(
+  spec : @spec.PipelineSpec,
+  graph : @pipeline.Graph,
+) -> String {
+  let source_text = transactional_source_text(spec)
+  let state_text = transactional_state_text(spec)
+  let sinks_text = transactional_sinks_text(spec)
+  "transactional: opt-in; topology=general-dag; edge_routing=\{graph_routing_text(graph)}; source=\{source_text}; sinks=\{sinks_text}; state=\{state_text}; engine=row; outcome visible only at the commit marker (read_committed); progress/branches/state/all sinks committed in one transaction"
 }
 
 ///|

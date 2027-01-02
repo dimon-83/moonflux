@@ -681,3 +681,71 @@ test "C4: MCP semantics JSON agrees with the transactional plan text" {
   assert_true(plain.contains("\"transactions\":\"unsupported\""))
   assert_true(plain.contains("delivery=at-least-once"))
 }
+
+///|
+test "C5a: multi-sink and graph transactional plans declare the single transaction" {
+  let linear = match
+    @spec.parse_spec(
+      "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sinks\":[{\"type\":\"topic\",\"name\":\"out-a\"},{\"type\":\"topic\",\"name\":\"out-b\"}],\"delivery\":{\"transactional\":true}}}",
+    ) {
+    Ok(spec) => spec
+    Err(errors) => abort("multi-sink spec rejected: \{errors}")
+  }
+  assert_eq(
+    pipeline_semantics_text(linear),
+    "semantics: delivery=transactional; exactly_once=supported; transactions=supported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=0; sinks=2; outbox=off",
+  )
+  assert_eq(
+    transactional_detail_line(linear),
+    "transactional: opt-in; source=topic:src (resume progress in the state topic); sinks=topic:out-a,topic:out-b; state=topic:st (1 partition); engine=row; outcome visible only at the commit marker (read_committed); progress/state/all sinks committed in one transaction",
+  )
+  // one sink keeps the C4 singular wording byte-identical
+  let single = match
+    @spec.parse_spec(
+      "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
+    ) {
+    Ok(spec) => spec
+    Err(errors) => abort("single-sink spec rejected: \{errors}")
+  }
+  assert_eq(
+    transactional_detail_line(single),
+    "transactional: opt-in; source=topic:src (resume progress in the state topic); sink=topic:out; state=topic:st (1 partition); engine=row; outcome visible only at the commit marker (read_committed); progress/state/sink committed in one transaction",
+  )
+  let graph_text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"all\",\"nodes\":[{\"id\":\"hi\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x >= 2\"}},{\"id\":\"sink-a\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-a\"}},{\"id\":\"sink-b\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-b\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"hi\",\"when\":\"payload.x >= 2\"},{\"from\":\"hi\",\"to\":\"sink-a\"},{\"from\":\"$source\",\"to\":\"sink-b\"}]}}}"
+  let doc = match @pipeline.parse_graph_document(graph_text) {
+    Ok(doc) => doc
+    Err(errors) => abort("transactional graph rejected: \{errors}")
+  }
+  assert_eq(
+    pipeline_semantics_text_graph(doc.pipeline, doc.graph),
+    "semantics: delivery=transactional; exactly_once=supported; transactions=supported; leader_epoch=absent; topology=general-dag; branching=edge-routing; edge_routing=all; general_dag=supported; dag_atomicity=supported; extra_sources=0; sinks=2; outbox=off",
+  )
+  assert_eq(
+    transactional_graph_detail_line(doc.pipeline, doc.graph),
+    "transactional: opt-in; topology=general-dag; edge_routing=all; source=topic:src (resume progress in the state topic); sinks=topic:out-a,topic:out-b; state=topic:st (1 partition); engine=row; outcome visible only at the commit marker (read_committed); progress/branches/state/all sinks committed in one transaction",
+  )
+  let graph_json = pipeline_semantics_graph_json(doc.pipeline, doc.graph).stringify()
+  assert_true(graph_json.contains("\"delivery\":\"transactional\""))
+  assert_true(graph_json.contains("\"exactly_once\":\"supported\""))
+  assert_true(graph_json.contains("\"transactions\":\"supported\""))
+  assert_true(graph_json.contains("\"dag_atomicity\":\"supported\""))
+  assert_true(graph_json.contains("\"sinks\":2"))
+  assert_true(graph_json.contains("dag_atomicity=supported"))
+  // a non-transactional graph keeps the at-least-once declaration
+  let plain_text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-plain\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"topic\":{\"name\":\"t\"},\"graph\":{\"edge_routing\":\"all\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}}}"
+  let plain_doc = match @pipeline.parse_graph_document(plain_text) {
+    Ok(doc) => doc
+    Err(errors) => abort("plain graph rejected: \{errors}")
+  }
+  let plain_json = pipeline_semantics_graph_json(
+    plain_doc.pipeline,
+    plain_doc.graph,
+  ).stringify()
+  assert_true(plain_json.contains("\"delivery\":\"at-least-once\""))
+  assert_true(plain_json.contains("\"dag_atomicity\":\"unsupported\""))
+  assert_true(plain_json.contains("\"transactions\":\"unsupported\""))
+  // the linear MCP JSON counts every sink too
+  let linear_json = pipeline_semantics_json(linear).stringify()
+  assert_true(linear_json.contains("\"delivery\":\"transactional\""))
+  assert_true(linear_json.contains("\"sinks\":2"))
+}

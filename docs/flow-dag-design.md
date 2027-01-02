@@ -4,9 +4,9 @@
 >
 > **范围**：① E2 —— FlowSpec 新增通用 `kind:"operator"` 规则，把 catalog 中的键控有状态算子（并声明 TTL 能力）接进 FlowSpec，并暴露 `key_ttl`；② W3 FlowSpec DAG —— 多规则/多结果 FlowSpec 可选顶层 `dag`，把多条规则编译成**一个** `spec.graph` 任务（单任务静态 DAG），支持分支、边条件、合流（多入边 union）、规则串联与多结果 sink。旧 FlowSpec（单规则 `steps`、多规则无 `dag`）逐字节不变。
 >
-> **不做**：跨分支/多 sink 原子提交（C5）、FlowSpec DAG 的 `result_bus`、图分区 lane、图 DAG 跨 stage 分布、FlowSpec DSL 的浏览器渲染/编译（PipelineSpec graph 文档可由编辑器 load-spec 只读渲染，见 README 339；无图编辑/布局引擎）、任意 wasm 路径、非 catalog 算子、非键控/无 TTL 能力算子、改变四种子规则路径。
+> **不做**：默认（非事务）路径的跨分支/多 sink 原子提交（C5；**C5a 起 opt-in `delivery.transactional: true` 的单 lane 事务图在窄闭包内落地，但 FlowSpec `dag` 不表达 `delivery.transactional`、不随之获得原子性**）、FlowSpec DAG 的 `result_bus`、图分区 lane、图 DAG 跨 stage 分布、FlowSpec DSL 的浏览器渲染/编译（PipelineSpec graph 文档可由编辑器 load-spec 只读渲染，见 README 339；无图编辑/布局引擎）、任意 wasm 路径、非 catalog 算子、非键控/无 TTL 能力算子、改变四种子规则路径。
 
-**与 PipelineSpec graph 的关系**：FlowSpec `dag` 只是把 DSL 编译到既有的 opt-in `spec.graph` 图 IR/行式图运行时，不新增图语义，也不替代手写 `spec.graph`；`dag_atomicity=unsupported` 与 `p172` 的两条声明（线性 + opt-in graph）保持不变。FlowSpec `dag` 不是 EOS/原子能力，也不是新的语义 token。无 `dag` 的多规则 FlowSpec 仍是每规则一个任务、经结果 topic 接力（任务边界即至少一次边界）。
+**与 PipelineSpec graph 的关系**：FlowSpec `dag` 只是把 DSL 编译到既有的 opt-in `spec.graph` 图 IR/行式图运行时，不新增图语义，也不替代手写 `spec.graph`；默认 `dag_atomicity=unsupported` 与 `p172` 的两条默认声明（线性 + opt-in graph）保持不变（**C5a 起仅 `delivery.transactional: true` + `spec.graph` 的 opt-in 窄闭包声明 `dag_atomicity=supported`；FlowSpec 不表达 `delivery.transactional`，其 `dag` 仍是至少一次**）。FlowSpec `dag` 不是 EOS/原子能力，也不是新的语义 token。无 `dag` 的多规则 FlowSpec 仍是每规则一个任务、经结果 topic 接力（任务边界即至少一次边界）。
 
 ## 1. E2：`kind:"operator"` 规则
 
@@ -87,7 +87,7 @@
 
 ## 5. 边界与仍未做
 
-- 仍至少一次；跨分支/多 sink/跨 lane 不原子（`dag_atomicity=unsupported`），`dag` 不改变这一点。
+- 仍至少一次；跨分支/多 sink/跨 lane 不原子（默认 `dag_atomicity=unsupported`；**C5a 的 opt-in 事务图闭包仅适用于手写 `spec.graph` + `delivery.transactional: true`，FlowSpec `dag` 不表达该字段、不随之获得原子性**），`dag` 不改变这一点。
 - 不做：`dag` + `result_bus`、`dag` + `steps`、FlowSpec DAG 的分区 lane（无 `partitions`/`partition_by` 字段）、DAG 跨 stage 分布、FlowSpec DSL 浏览器渲染/编译（PipelineSpec graph 文档的编辑器只读渲染见 README 339；无图编辑/布局引擎）、`on_no_match` 以外的图策略、非主源规则输入、任意 wasm 路径/模块文件、非 catalog 算子、非键控或无 `state.ttl` 能力的算子、四种子规则改道通用 operator 路径。
 - 无 `dag` 的多规则 flow 保持任务级接力（`<flow-id>-r<i>`、派生 `-r<i>` 状态/DLQ topic）；只有显式 `dag` 才是单任务图。
 - 不声明性能数字；`std.keyfield` 让 FlowSpec DAG 首版总是走行式（`--engine auto` 回退行式）。

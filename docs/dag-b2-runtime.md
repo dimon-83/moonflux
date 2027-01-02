@@ -7,9 +7,9 @@
 - **B2**：单任务静态图运行期。`pipeline run --spec` 识别 `spec.graph`，走 `load_run_spec_doc` + `GraphRuntime`；旧线性 spec 继续走原 `BatchDelivery`。
 - **B3**：`merge` 节点 `mode:"union"` 的运行时语义；`keyed`/`barrier` 模式见 §9（README 334）。
 - **B4**：`pipeline plan`/`apply`/`view`、task set、`run --name` 与集群 `apply --remote`/`list --remote`/节点采纳对 graph 的接受；图语义声明、图 diff 与 view model（§5）。
-- **不包含**：跨分支/多 sink 原子提交（C5）、通用 keyed/barrier join（另立；merge 的 keyed/barrier 模式见 §9）、环/CBO/任意 join 重排、FlowSpec 规则改成 DAG（W3 以 FlowSpec 顶层 `dag` 编译到本图运行时，见 §13；无 `dag` 的多规则 FlowSpec 仍是任务级 topic 接力）、编辑器图编辑/布局引擎（graph 渲染已由 README 339（§14）落地：load-spec、render-only）、图 DAG 的跨 stage 分布与单进程物理并发调度（分区 lane 语义见 §11，列式图见 §10；线性 pipeline 的分布式 stage 见 §12）；集群侧 plan/diff 已由 `README 332`（§7）落地，MCP plan/apply 已由 `README 333`（§8）落地。
+- **不包含**：默认（非事务）路径的跨分支/多 sink 原子提交（**C5a 起 opt-in `delivery.transactional: true` 的单 lane 事务图在独立窄闭包内把非空 sink/state/progress 放进同一事务，见 README 343；默认路径仍不原子**）、通用 keyed/barrier join（另立；merge 的 keyed/barrier 模式见 §9）、环/CBO/任意 join 重排、FlowSpec 规则改成 DAG（W3 以 FlowSpec 顶层 `dag` 编译到本图运行时，见 §13；无 `dag` 的多规则 FlowSpec 仍是任务级 topic 接力）、编辑器图编辑/布局引擎（graph 渲染已由 README 339（§14）落地：load-spec、render-only）、图 DAG 的跨 stage 分布与单进程物理并发调度（分区 lane 语义见 §11，列式图见 §10；线性 pipeline 的分布式 stage 见 §12）；集群侧 plan/diff 已由 `README 332`（§7）落地，MCP plan/apply 已由 `README 333`（§8）落地。
 - **执行器**：行式图运行时是语义权威；`--engine auto`（默认）在数据批上先尝试列式图执行器，计划/运行期拒绝时在暂存状态之前整批回退行式；`--engine columnar` 要求列式图子集（§10），`row` 强制行式；分区图（`partitions > 1`）只在行式图运行时执行（auto 回退行式，`--engine columnar` 按名拒绝，§11）；旧线性路径的列式优化保持不变。
-- **默认语义**：至少一次。分支 A 的 sink 成功、分支 B 失败时可能重放 A（`delivery.outbox` 可让 A 跳过）；不宣称跨分支原子。
+- **默认语义**：至少一次。分支 A 的 sink 成功、分支 B 失败时可能重放 A（`delivery.outbox` 可让 A 跳过）；默认路径不宣称跨分支原子（**C5a 起 opt-in `delivery.transactional: true` 的单 lane 图在窄闭包内提交非空 sink/state/progress/offsets，`dag_atomicity=supported` 仅该闭包，见 README 343**）。
 
 ## 2. 运行语义
 
@@ -43,7 +43,7 @@
 - **集群 plan/diff**：已由 README 332（§7）落地：`pipeline plan --remote <sc> -f <spec> [--set|--replace]` 只读对比 SC 已存任务集，`apply --remote --plan-id` 可钉住计划；边界是不支持 `--points` 机群计划、本地 plan 仍只 upsert、不声明原子/CAS。
 - **观测收口（README 331）**：`on_no_match` 默认 drop，可 opt-in `dead_letter`（需 `spec.dead_letter.topic`）；`/metrics` 有 `moonflux_pipeline_dropped_total`、`moonflux_pipeline_graph_node_dropped_total{node}`、`moonflux_pipeline_graph_edge_matched_total{edge}`、`_edge_rejected_total{edge}`、`_edge_dropped_total{edge}`、`moonflux_pipeline_sink_retries_total{sink}`、`_sink_retry_success_total{sink}`（均为闭集索引标签）；telemetry 带节点/边明细。sink 重试是当前真实的重试粒度（outbox 跳过已完成 sink）；transform/边求值错误终止性 fail-closed，没有 node retry 计数。无 histogram、无跨进程聚合。
 - **执行形态**：未分区图在单个 `pipeline run` 进程内按拓扑序逐批执行；分区图按 lane 顺序在单进程内逐 lane 执行（lane 彼此独立、可并行调度，但本切片不启用 OS 线程/子进程物理并行）；线性 pipeline 可经 `pipeline stages` 拆成多个 stage 任务在 worker 进程上经 topic 继电执行（§12）；图 DAG 的跨 stage 分布未做。
-- **跨分支原子**：属于 C5，依赖 C4。不要把本文件的 union/fanout 当成事务原子性；graph 的 plan 明确声明 `dag_atomicity=unsupported`。
+- **跨分支原子**：默认（非事务）路径属于 C5，依赖 C4；**C5a 起 opt-in `delivery.transactional: true` 的单 lane 事务图（内部 topic sink、union/keyed merge、无 DLQ/持久 barrier/多 lane/外部 sink 节点）在同一闭包内落地（README 343；`dag_atomicity=supported` 仅该闭包）**。不要把本文件的 union/fanout 当成事务原子性；默认 graph 的 plan 仍明确声明 `dag_atomicity=unsupported`。
 - **通用 keyed/barrier join**：未实现（无窗口/多侧匹配/内外连接输出）；`merge` 的 `keyed`/`barrier` 模式已实现（§9），但不要把 merge 当 join。
 
 ## 4. 验证
@@ -75,7 +75,7 @@
 - **view**：`pipeline view --file <graph-doc>` 输出 `topology:"general-dag"` 的 JSON：`edge_routing`（`first-match`/`all`，README 339 加法，与 `topology`/`on_no_match`/`partitioning` 并列）、节点带 `id`/`role`/`kind`/`capability`/`detail`/`runnable`（merge 节点为 `merge-runner`、`merge: union|keyed|barrier`）、边带 `kind:"route"` 与可选 `when`，并带 `on_no_match`（drop/dead_letter）与（`partitions>1` 时）`partitioning`；`VIEW_MODEL_VERSION` 仍为 1；线性 view 模型不变（无 `topology` 键）。编辑器 `mf_editor_view`/`mf_editor_validate` 用同一 `graph_view_model_text` 模型（§14）。
 - **校验**：plan/apply 用宿主 mbel 前端（`@transform.compile_record`）校验边 `when`；非法表达式按 `graph edge rejected: $.spec.graph.edges[i].when: invalid edge condition: ...` 拒绝且不落盘；B1 结构校验（环/悬空/可达/merge schema/上限等）继续生效。
 - **契约**：`p172` 钉住线性与 opt-in graph 两条声明，并继续拒绝 `exactly_once`/`transactions`/`delivery.exactly_once`/`leader_epoch`/`nodes`/`edges`/`branches`；`p214` 更新为 plan 接受合法 graph、环路按路径拒绝；`e2e-p217` 覆盖暴露面。`parse_spec` 仍拒绝 graph；列式图仅支持子集（§10），子集外图形按名拒绝或回退行式。
-- **边界**：不含跨分支/多 sink 原子（C5）、通用 keyed/barrier join、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布、编辑器图编辑/布局引擎（PipelineSpec graph 的 load-spec 只读渲染已由 §14 落地）、图级分布化/并行（FlowSpec `dag` 已编译到本运行时，见 §13）；merge 的 keyed/barrier 模式见 §9，列式图子集与回退见 §10（仍至少一次、跨分支不原子）；MCP 只暴露 plan/apply（不做图编辑/渲染、不含远程/`--replace/--set/--points`）；集群 plan 的 `--points` 与本地 plan 的 `--set`/`--replace` 不做，部署期 traps 只在 apply 写日志；no-hit 默认 drop、可 opt-in DLQ（至少一次，重试可能重复）；默认至少一次。
+- **边界**：不含默认（非事务）路径的跨分支/多 sink 原子（**C5a opt-in 事务图在独立窄闭包内落地，见 README 343；默认路径仍不原子**）、通用 keyed/barrier join、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布、编辑器图编辑/布局引擎（PipelineSpec graph 的 load-spec 只读渲染已由 §14 落地）、图级分布化/并行（FlowSpec `dag` 已编译到本运行时，见 §13）；merge 的 keyed/barrier 模式见 §9，列式图子集与回退见 §10（仍至少一次、跨分支不原子）；MCP 只暴露 plan/apply（不做图编辑/渲染、不含远程/`--replace/--set/--points`）；集群 plan 的 `--points` 与本地 plan 的 `--set`/`--replace` 不做，部署期 traps 只在 apply 写日志；no-hit 默认 drop、可 opt-in DLQ（至少一次，重试可能重复）；默认至少一次。
 
 ## 7. 统一 Plan 内核与集群侧 plan/diff（README 332）
 
@@ -124,7 +124,7 @@
 - **字节保真规则**：行式对 filter/key-only `mbel-record` 保留原始 value 字节，列式输出从类型化列重建 JSON；计划要求每条源→sink 路径至少经过一个重建值的 transform（带 `project` 的 `mbel-record` 或受支持的状态内置算子），否则整图留在行式（auto 回退；columnar 按名拒绝）。因此 auto 不改变既有输出字节（filter-only 图仍走行式）。
 - **执行对齐**：按图拓扑序；源记录转类型化列；边条件列式求值后按 first-match/all 生成各边子表；union merge 拼接入边表（要求非空入边表列名/列类型一致，否则运行时拒绝回退）；keyed merge 按首见 key 重排；`dropped`/`dropped_by_node`/`edge_matches`/`edge_rejections`/`edge_drops`、`node_ms`（每 transform 一项）、状态命名空间（`{base_scope}/dag/{node_id}`，`op_state_prefix(scope, 0)`）、状态主题 key/value 均与行式对齐；状态更新在整图成功后暂存，随后由既有 sink-first 路径提交；telemetry 字段结构不变。
 - **回退/拒绝边界**：join/as-of/wasm/callout/regex/scalar、`merge(barrier)`（宿主持久状态）、`on_no_match=dead_letter`（DLQ 保留原始字节）、无 transform 的 source→sink 图、配置 watermark.idle_ms/eof_flush/event_time 的图、pass-through 到 sink 的图均不在列式子集；实际列形状不同的分支在运行时拒绝并回退；不支持的数据列（非 JSON/不兼容列类型）回退；`--engine columnar` 按名拒绝且不写输出/状态。
-- **边界**：仍至少一次、跨分支/多 sink 不原子；列式图不实现分区 lane（`partitions > 1` 的图只在行式执行，auto 回退、columnar 按名拒绝，§11）；无物理并发/分布式执行；离线 `pipeline batch` 仍是 file→file 线性；不声明性能数字。
+- **边界**：默认仍至少一次、跨分支/多 sink 不原子（C5a opt-in 事务图闭包除外，见 README 343；该闭包只用行式图运行时）；列式图不实现分区 lane（`partitions > 1` 的图只在行式执行，auto 回退、columnar 按名拒绝，§11）；无物理并发/分布式执行；离线 `pipeline batch` 仍是 file→file 线性；不声明性能数字。
 - **门禁**：`scripts/e2e-p224-columnar-graph.sh` 5/5；`scripts/e2e-p215-dag-branch.sh` 5/5（合格图 columnar 对拍 + barrier 拒绝）；`scripts/e2e-p188-columnar-streaming.sh` 7 腿。
 
 ## 11. 分区/并行图执行（README 336）
@@ -166,4 +166,4 @@
 - **页面（`web/editor/index.html`）**：load-spec 面板（`#spec-load`、load / back-to-builder、模式指示）加载已有 `PipelineSpec`（线性或 `spec.graph`），由内核 validate/view；builder 编辑自动回 builder 模式。图渲染器按 `model.topology==="general-dag"` 渲染元信息（topology/routing/on_no_match/partitioning）、按模型顺序的每个节点（merge union/keyed/barrier 细节）与每条路由边（挂 source 下、含 `when`）；线性链渲染不变；页面只按模型边做邻接列举，不推导拓扑。`window.moonfluxEditor` 增 `view()`/`loadSpec()`/`clearLoadedSpec()` 与 `loaded`/`loadedGraph`/`activeName`/`activeTopic`。
 - **render-only 边界**：加载的线性 spec 仍可部署/运行/消费；加载的 `spec.graph` 在编辑器内只读渲染——deploy/run/consume 禁用并带 guard（提示 `pipeline apply --file` / `pipeline run --name`），`serve apply` 仍线性、图任务经 `pipeline run`/`flow run`。拖拽 builder 仍只产线性；无图编辑/布局引擎；浏览器不渲染/编译 FlowSpec DSL（FlowSpec DAG 由 CLI/MCP 编译成 PipelineSpec graph 任务，其 graph 文档可经 load-spec 渲染）；无编辑器侧 mbel 边校验；MCP 不变（只 plan/apply）。
 - **门禁/测试**：`scripts/e2e-p228-editor-graph-render.sh` **3 passes**（① kernel view 与 CLI view 逐字节一致 + 模型/validate/坏图坏 JSON；② 页面自己的渲染函数 + DOM stub 对真实内核模型断言节点/边/`when`/元信息/merge 细节/线性链不变；③ 页面集成静态检查 + `node --check` + 页面/内核 ABI == 6；注册在 p39 之后）；编辑器 JS 测试 **17/17**（+3）；`gates.sh fast` **19/19**（native 708/708、wasm-gc 490/490、js 17/17）；回归 p39 5/5、p40 5/5、p53 4/4、p217 9/9、p172 4/4；CI 由推送后的 `fast`（GitHub Actions）运行 `scripts/gates.sh fast`。
-- **边界**：渲染切片，不是图编辑器——不做图编辑/改边/加节点、不做布局引擎/像素门禁（DOM stub + 人工浏览器阶段）、不渲染/编译 FlowSpec DSL、不做编辑器侧 mbel 边校验、不支持从编辑器部署/消费 graph；`p172` 两条声明与至少一次/非原子边界不变。
+- **边界**：渲染切片，不是图编辑器——不做图编辑/改边/加节点、不做布局引擎/像素门禁（DOM stub + 人工浏览器阶段）、不渲染/编译 FlowSpec DSL、不做编辑器侧 mbel 边校验、不支持从编辑器部署/消费 graph；默认 `p172` 两条声明与至少一次/非原子边界不变（**C5a 后仅 `delivery.transactional: true` + `spec.graph` 的 opt-in 事务图声明 `dag_atomicity=supported`；默认图仍 `unsupported`**）。

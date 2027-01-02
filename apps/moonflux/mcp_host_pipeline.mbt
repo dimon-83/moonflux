@@ -114,15 +114,40 @@ fn pipeline_semantics_graph_json(
   graph : @pipeline.Graph,
 ) -> Json {
   let map : Map[String, Json] = {}
-  map["delivery"] = Json::string("at-least-once")
-  map["exactly_once"] = Json::string("unsupported")
-  map["transactions"] = Json::string("unsupported")
+  let transactional = spec.transactional
+  map["delivery"] = Json::string(
+    if transactional {
+      "transactional"
+    } else {
+      "at-least-once"
+    },
+  )
+  map["exactly_once"] = Json::string(
+    if transactional {
+      "supported"
+    } else {
+      "unsupported"
+    },
+  )
+  map["transactions"] = Json::string(
+    if transactional {
+      "supported"
+    } else {
+      "unsupported"
+    },
+  )
   map["leader_epoch"] = Json::string("absent")
   map["topology"] = Json::string("general-dag")
   map["branching"] = Json::string("edge-routing")
   map["edge_routing"] = Json::string(graph_routing_text(graph))
   map["general_dag"] = Json::string("supported")
-  map["dag_atomicity"] = Json::string("unsupported")
+  map["dag_atomicity"] = Json::string(
+    if transactional {
+      "supported"
+    } else {
+      "unsupported"
+    },
+  )
   map["extra_sources"] = Json::number(spec.sources.length().to_double())
   map["sinks"] = Json::number(spec.sinks.length().to_double())
   map["outbox"] = Json::boolean(spec.outbox)

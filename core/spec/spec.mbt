@@ -2009,9 +2009,11 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
           })
         }
         if transactional {
-          // C4 narrow closed loop: topic/group source -> row transforms ->
-          // one internal topic sink. Everything outside it is refused by
-          // name here, before an apply or a plan can accept it.
+          // C4/C5a narrow closed loop: topic/group source -> row transforms
+          // -> one or more internal topic sinks (linear fan-out or a graph
+          // whose branches/merges end in internal topic sinks). Everything
+          // outside it is refused by name here, before an apply or a plan can
+          // accept it.
           let txn_err = fn(message : String) {
             errors.push(SpecError::{
               path: "$.spec.delivery.transactional",
@@ -2029,26 +2031,55 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
               None
             }
           }
-          if sinks.length() != 1 {
+          // C5a: one or more internal topic sinks; they are distinct and
+          // distinct from the source and state topics. The same transformed
+          // batch is fanned out to every sink (linear) or routed per sink
+          // node (graph); all of them join the one transaction.
+          if sinks.length() == 0 {
             txn_err(
-              "transactional mode supports exactly one internal topic sink; this spec declares \{sinks.length()} sink(s)",
+              "transactional mode requires at least one internal topic sink",
             )
           } else {
-            match sink {
-              TopicSink(name) =>
-                match src_topic {
-                  Some(src) =>
-                    if src == name {
-                      txn_err(
-                        "transactional mode cannot read and write the same topic ('\{name}'): the input and sink topics must differ",
-                      )
-                    }
-                  None => ()
+            let sink_names : Array[String] = []
+            for s in sinks {
+              match s {
+                TopicSink(name) => {
+                  sink_names.push(name)
+                  match src_topic {
+                    Some(src) =>
+                      if src == name {
+                        txn_err(
+                          "transactional mode cannot read and write the same topic ('\{name}'): the input and sink topics must differ",
+                        )
+                      }
+                    None => ()
+                  }
                 }
-              _ =>
-                txn_err(
-                  "transactional mode supports only a single internal topic sink (sink.type = \"topic\"); external/file/stdout/MQTT/WS/Kafka/result sinks are not transactional",
-                )
+                _ =>
+                  txn_err(
+                    "transactional mode supports only internal topic sinks (sink.type = \"topic\"); external/file/stdout/MQTT/WS/Kafka/result sinks are not transactional",
+                  )
+              }
+            }
+            for i = 0; i < sink_names.length(); i = i + 1 {
+              for j = i + 1; j < sink_names.length(); j = j + 1 {
+                if sink_names[i] == sink_names[j] {
+                  txn_err(
+                    "transactional mode requires distinct sink topics; '\{sink_names[i]}' is declared more than once",
+                  )
+                }
+              }
+            }
+            match state {
+              Some(state_topic) =>
+                for name in sink_names {
+                  if state_topic == name {
+                    txn_err(
+                      "transactional mode requires the state topic and sink topic to differ ('\{state_topic}')",
+                    )
+                  }
+                }
+              None => ()
             }
           }
           if sources.length() > 0 {
@@ -2094,15 +2125,6 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
                 )
               _ => ()
             }
-          }
-          match (state, sinks) {
-            (Some(state_topic), [TopicSink(sink_topic)]) =>
-              if state_topic == sink_topic {
-                txn_err(
-                  "transactional mode requires the state topic and sink topic to differ ('\{state_topic}')",
-                )
-              }
-            _ => ()
           }
           match (state, src_topic) {
             (Some(state_topic), Some(src)) =>

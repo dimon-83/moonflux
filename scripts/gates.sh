@@ -705,6 +705,10 @@ if [ "$MODE" != "fast" ]; then
   # matrix, cluster group source RF=2 with coordinator offsets, rebalance
   # fence, SC restart + leader move recovery, and the legacy semantics guard
   step "e2e-p231-eos-transactional-pipeline.sh" scripts/e2e-p231-eos-transactional-pipeline.sh
+  # C5a: opt-in transactional multi-sink fan-out and single-lane transactional
+  # graph (DAG branches/merges atomic with state/progress/offsets; new fault
+  # points after-first-output/after-first-marker; cluster RF=2 DAG recovery)
+  step "e2e-p232-eos-transactional-multi-sink-dag.sh" scripts/e2e-p232-eos-transactional-multi-sink-dag.sh
   # B1 static DAG IR/compiler: goldens, validation, host expression hook;
   # B4 plan exposure + cycle refusal; legacy semantics unchanged
   step "e2e-p214-dag-compile.sh" scripts/e2e-p214-dag-compile.sh

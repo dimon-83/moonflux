@@ -664,19 +664,53 @@ test "graph_partition_of is deterministic FNV-1a modulo lanes and pins the empty
 }
 
 ///|
-test "C4: a graph document carrying delivery.transactional is refused by name" {
-  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"first-match\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-topic\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}}}"
-  match parse_graph_document(text) {
-    Err(errors) => {
-      assert_eq(errors.length(), 1)
-      assert_eq(errors[0].path, "$.spec.delivery.transactional")
-      assert_eq(errors[0].code, "unsupported-transactional")
-      assert_true(
-        errors[0].message.contains(
-          "transactional mode supports linear pipelines only",
-        ),
-      )
+test "C5a: a graph document carrying delivery.transactional parses inside the closed loop" {
+  let one = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"first-match\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-topic\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}}}"
+  match parse_graph_document(one) {
+    Ok(document) => {
+      assert_true(document.pipeline.transactional)
+      assert_eq(document.pipeline.sinks.length(), 1)
+      assert_true(document.graph.routing is FirstMatch)
     }
-    Ok(_) => abort("a graph document with delivery.transactional was accepted")
+    Err(errors) => abort("valid transactional graph rejected: \{errors}")
   }
+  // C5a: several internal topic sinks on one graph (fan-out branches + merge).
+  let multi = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn-multi\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"all\",\"nodes\":[{\"id\":\"hi\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x >= 2\"}},{\"id\":\"merge\",\"kind\":\"merge\",\"mode\":\"union\"},{\"id\":\"sink-a\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-a\"}},{\"id\":\"sink-b\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-b\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"hi\",\"when\":\"payload.x >= 2\"},{\"from\":\"hi\",\"to\":\"sink-a\"},{\"from\":\"hi\",\"to\":\"merge\"},{\"from\":\"merge\",\"to\":\"sink-b\"}]}}}"
+  match parse_graph_document(multi) {
+    Ok(document) => {
+      assert_true(document.pipeline.transactional)
+      assert_eq(document.pipeline.sinks.length(), 2)
+      assert_true(document.graph.routing is All)
+    }
+    Err(errors) =>
+      abort("valid multi-sink transactional graph rejected: \{errors}")
+  }
+  // graph-only shapes outside the closure are refused by name
+  let dlq = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn-dlq\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"all\",\"on_no_match\":\"dead_letter\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-topic\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}}}"
+  expect_graph_error(
+    dlq, "$.spec.graph.on_no_match", "does not write dead letters",
+  )
+  // with a declared DLQ topic the linear closure refuses the dead-letter
+  // write first, still by name
+  let dlq_topic = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn-dlq2\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"dead_letter\":{\"topic\":\"dlq\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"all\",\"on_no_match\":\"dead_letter\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-topic\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}}}"
+  expect_graph_error(
+    dlq_topic, "$.spec.delivery.transactional", "does not include dead-letter writes",
+  )
+  let lanes = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn-lanes\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"all\",\"partitions\":2,\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-topic\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}}}"
+  expect_graph_error(
+    lanes, "$.spec.graph.partitions", "single-lane graphs only",
+  )
+  // external sinks and joins stay outside the transactional closure
+  let stdout = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn-stdout\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"all\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}}}"
+  expect_graph_error(
+    stdout, "$.spec.delivery.transactional", "supports only internal topic sinks",
+  )
+  let joined = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn-join\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"sources\":{\"lookup\":{\"type\":\"topic\",\"name\":\"lookup-topic\",\"from\":\"beginning\"}},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"all\",\"nodes\":[{\"id\":\"join\",\"kind\":\"transform\",\"transform\":{\"type\":\"join\",\"right\":\"lookup\",\"how\":\"inner\",\"on\":\"left.payload.id == right.payload.id\",\"window_ms\":1000,\"left_key\":\"payload.id\",\"right_key\":\"payload.id\",\"left_time_field\":\"ts\",\"right_time_field\":\"ts\",\"time_format\":\"epoch_ms\"}},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-topic\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"join\"},{\"from\":\"join\",\"to\":\"out\"}]}}}"
+  expect_graph_error(
+    joined, "$.spec.delivery.transactional", "does not support extra sources/joins",
+  )
+  // persistent barrier merges stay outside the transactional closure (union
+  // and keyed merges are allowed; a barrier keeps pending rounds across runs)
+  let barrier = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn-barrier\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"all\",\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x >= 0\"}},{\"id\":\"b\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x < 0\"}},{\"id\":\"merge\",\"kind\":\"merge\",\"mode\":\"barrier\"},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-topic\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"$source\",\"to\":\"b\"},{\"from\":\"a\",\"to\":\"merge\"},{\"from\":\"b\",\"to\":\"merge\"},{\"from\":\"merge\",\"to\":\"out\"}]}}}"
+  expect_graph_error(barrier, "$.spec.graph.nodes", "persistent barrier merges")
 }

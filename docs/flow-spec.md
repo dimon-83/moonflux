@@ -18,7 +18,7 @@
 | `dag` | 单任务规则图（W3，可选） | 仅多规则/多结果形态（省略 `steps`）：`{routing:"all"|"first-match", on_no_match:"drop"|"dead_letter", edges:[{from:"$source"|"<rule>", to:"<rule>", when?}]}`；把多条规则编译为**一个** `<flow-id>` `spec.graph` 任务（多入边 union 合流、多出边分支、结果 sink 自动）；见 §2.9。与 `steps`、`result_bus` 互斥 |
 | `steps` | 计算步骤 | 恰好一个 `{id, rule}`；步骤 id 是结果名 |
 | `results` | 结果结构、保存与事件 | 键必须等于步骤 id；`schema/key`；`store` 恰好一个 `{type:"topic",name}`（**append-only 结果日志**）；`subscriptions[]` 仅 `{on:"transition",to:{type:"webhook",url,headers?,ca?}}` |
-| `delivery` | 投递语义（可选） | `{"outbox": <bool>}`；`outbox:true` 启用每 sink 的 outbox/幂等进度（仍在至少一次语义下，要求接收端幂等；需要 `execution.state.topic`）；未知字段拒绝，`exactly_once` 等不在本对象；**`transactional` 不属于 FlowSpec DSL**（`delivery.transactional: true` 仅属于 PipelineSpec/CLI `pipeline run` 的 C4 opt-in 窄闭环，FlowSpec 与编辑器不表达/不渲染） |
+| `delivery` | 投递语义（可选） | `{"outbox": <bool>}`；`outbox:true` 启用每 sink 的 outbox/幂等进度（仍在至少一次语义下，要求接收端幂等；需要 `execution.state.topic`）；未知字段拒绝，`exactly_once` 等不在本对象；**`transactional` 不属于 FlowSpec DSL**（`delivery.transactional: true` 仅属于 PipelineSpec/CLI `pipeline run` 的 C4 opt-in 窄闭环；**C5a 的单 lane 事务图同样仅适用于手写 `spec.graph` + `delivery.transactional: true`，FlowSpec `dag` 不表达该字段、不随之获得原子性**；FlowSpec 与编辑器不表达/不渲染） |
 | `execution` | 运行语义 | `state.topic` 必填；必须与数据主题、结果主题不同 |
 | `result_bus` | Result Bus 投影（R1，可选） | `env`/`tenant`/`mqtt{url,ca?,topic_prefix?}`/`policy{include,exclude,default,on_policy_change}`/`event{...}`/`ledger_topic?`；开启后计算任务末尾追加 `result-event` 变换（结果日志存 `moonflux.result.v1`），每个计算任务生成一个投影任务 `<flow-id>-p<i>`（`topic` 源 + `result-projection` 汇）+ 账本 topic；要求每个计算任务恰好一个结果输出；**不支持与 `dag` 同用**（`result_bus` 路径按名拒绝，一条 DAG 任务有多个结果 sink，首版不生成投影任务）；完整语义见 [`result-bus.md`](result-bus.md) |
 

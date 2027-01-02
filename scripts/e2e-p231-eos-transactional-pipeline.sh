@@ -14,8 +14,9 @@
 #   1. standalone pipeline: transactional plan/apply/run for a topic source,
 #      one transaction per batch, read_committed output/state/progress, old
 #      read unchanged, no-op re-run, appended input -> next transaction, a
-#      stateful builtin operator, and runtime refusals (row engine only,
-#      --resume/state required, single-partition source/sink/state).
+#      stateful builtin operator, an mbel-record transform, and runtime
+#      refusals (row engine only, --resume/state required, single-partition
+#      source/sink/state).
 #   2. local crash matrix: fault injection at after-output, after-state,
 #      before-commit (open transaction hidden -> restart aborts it and
 #      replays), after-commit (decision durable, no marker -> restart only
@@ -38,7 +39,10 @@
 #      transactional plan declares delivery=transactional and the opt-in
 #      detail line; every unsupported shape is refused by name at parse time
 #      with [unsupported-transactional] (and an unsupported spec is never
-#      applied); a graph document carrying the flag is refused too.
+#      applied). C5a later opened multiple internal topic sinks and the
+#      single-lane transactional graph (see e2e-p232): this guard now refuses
+#      the remaining shapes (external sinks, duplicate sink topics, graph
+#      dead-letter/lanes), while the C4 single-sink plan lines stay exact.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -1041,7 +1045,9 @@ w("legacy", legacy)
 d = copy.deepcopy(base); d["spec"]["source"] = {"type": "file", "path": work + "/in.txt"}; w("file-src", d)
 d = copy.deepcopy(base); d["spec"]["sink"] = {"type": "stdout"}; w("stdout-sink", d)
 d = copy.deepcopy(base); d["spec"].pop("sink"); d["spec"]["sinks"] = [
-    {"type": "topic", "name": "gout"}, {"type": "topic", "name": "gout2"}]; w("two-sinks", d)
+    {"type": "topic", "name": "gout"}, {"type": "topic", "name": "gout"}]; w("dup-sinks", d)
+d = copy.deepcopy(base); d["spec"].pop("sink"); d["spec"]["sinks"] = [
+    {"type": "topic", "name": "gout"}, {"type": "stdout"}]; w("mixed-sinks", d)
 d = copy.deepcopy(base); d["spec"]["sources"] = {"side": {"type": "file", "path": work + "/in.txt"}}; w("extra-sources", d)
 d = copy.deepcopy(base); d["spec"]["source"] = {"type": "file", "path": work + "/in.txt", "cursor": {"mode": "offset"}}; w("cursors", d)
 d = copy.deepcopy(base); d["spec"]["dead_letter"] = {"topic": "gdlq"}; w("dlq", d)
@@ -1071,11 +1077,21 @@ d = copy.deepcopy(base); d["spec"]["delivery"] = {"transactional": "yes"}; w("no
 d = copy.deepcopy(base)
 d["spec"].pop("sink")
 d["spec"]["graph"] = {
-    "edge_routing": "first-match",
+    "edge_routing": "all",
+    "on_no_match": "dead_letter",
     "nodes": [{"id": "out", "kind": "sink", "sink": {"type": "topic", "name": "gout"}}],
     "edges": [{"from": "$source", "to": "out"}],
 }
-w("graph", d)
+w("graph-dlq", d)
+d = copy.deepcopy(base)
+d["spec"].pop("sink")
+d["spec"]["graph"] = {
+    "edge_routing": "all",
+    "partitions": 2,
+    "nodes": [{"id": "out", "kind": "sink", "sink": {"type": "topic", "name": "gout"}}],
+    "edges": [{"from": "$source", "to": "out"}],
+}
+w("graph-lanes", d)
 PY
 
 # The legacy plan line is byte-identical (C4 did not touch the default path).
@@ -1107,8 +1123,9 @@ check_refusal() { # case needle [pathcode]
     fail "6: $case_name refusal did not name '$needle': $(cat "$WORK/guard/$case_name.plan")"
 }
 check_refusal file-src "transactional mode supports only a topic or group source"
-check_refusal stdout-sink "transactional mode supports only a single internal topic sink"
-check_refusal two-sinks "transactional mode supports exactly one internal topic sink; this spec declares 2 sink(s)"
+check_refusal stdout-sink "transactional mode supports only internal topic sinks"
+check_refusal mixed-sinks "transactional mode supports only internal topic sinks"
+check_refusal dup-sinks "transactional mode requires distinct sink topics"
 check_refusal extra-sources "transactional mode does not support extra sources/joins"
 check_refusal cursors "transactional mode does not support source cursors"
 check_refusal dlq "transactional mode does not include dead-letter writes"
@@ -1119,7 +1136,8 @@ check_refusal join "transactional mode does not support join transforms"
 check_refusal asof "transactional mode does not support as-of transforms"
 check_refusal state-sink "transactional mode requires the state topic and sink topic to differ"
 check_refusal source-sink "transactional mode cannot read and write the same topic"
-check_refusal graph "transactional mode supports linear pipelines only; delivery.transactional cannot be combined with spec.graph"
+check_refusal graph-dlq "does not write dead letters; graph on_no_match must be drop" '$.spec.graph.on_no_match: [unsupported-transactional]'
+check_refusal graph-lanes "supports single-lane graphs only; graph.partitions must be 1" '$.spec.graph.partitions: [unsupported-transactional]'
 check_refusal nonbool "transactional must be a boolean" '$.spec.delivery.transactional: [bad-type]'
 check_refusal state-source "state topic must differ from the data topic" '$.spec.state.topic: [bad-value]'
 
@@ -1132,6 +1150,6 @@ grep -qF "[unsupported-transactional]" "$WORK/guard/apply.out" ||
   fail "6: apply refusal did not carry the transactional code: $(cat "$WORK/guard/apply.out")"
 [ ! -e "$WORK/guard/apply-data/topology.json" ] ||
   fail "6: a refused transactional apply wrote topology.json"
-pass "6. contract guard: legacy semantics line unchanged; transactional plan declared; every unsupported shape refused by name at parse time; refused specs never apply"
+pass "6. contract guard: legacy semantics line unchanged; transactional plan declared; every remaining unsupported shape refused by name at parse time; refused specs never apply"
 
 echo "E2E-P231-EOS-TRANSACTIONAL-PIPELINE: $PASS passed"

@@ -66,7 +66,7 @@
 - [ ] 交付：关键 sink 启用 `delivery.outbox:true` 并要求接收端按幂等键去重；window 业务按需设置 `watermark.eof_flush`/`idle_ms`（FlowSpec 目前需在 PipelineSpec 配置）
 - [ ] 状态：多个 stateful 节点共享状态主题时避免撞 key，或暂按单状态算子/已分桶 key 部署；实施前复核 §3.16
 - [ ] 调优：按负载调大生产批（吞吐 ↔ fsync 成本）；配置 `MOONFLUX_RETAIN_*`/`MOONFLUX_COMPACT_*`；窗口/outbox 状态主题容量预留
-- [ ] 已知接受项（书面化）：**自有协议不压缩**（P25 边界）、SASL 未做（token-over-TLS 替代）、默认至少一次；内部 EOS 已落地 C1 幂等生产 + C2 事务协调者/分区标记/LSO 视图 + C3 `read_committed`/LSO 读可见性与状态重放 + C4 事务化流水线窄闭环（opt-in，首个可对外说明的 EOS 窄闭环；仅声明窄闭包），C5 多 sink/跨分支原子与 Kafka/外部 sink EOS、多分区/多 state 分片未实现（决策 318/323/324/340/341/342；C3 是 opt-in 可见性、不改旧读；C4 仅 opt-in 窄闭包、默认仍至少一次；outbox+幂等键为 opt-in，不是 EOS）、无跨集群镜像/多区域（决策 78）、无多租户资源配额、组随 SC 停机冻结、升级 = 停机重启（同版本协议 v2）
+- [ ] 已知接受项（书面化）：**自有协议不压缩**（P25 边界）、SASL 未做（token-over-TLS 替代）、默认至少一次；内部 EOS 已落地 C1 幂等生产 + C2 事务协调者/分区标记/LSO 视图 + C3 `read_committed`/LSO 读可见性与状态重放 + C4 事务化流水线窄闭环（opt-in，首个可对外说明的 EOS 窄闭环；仅声明窄闭包）+ C5a 多内部 topic sink + 单 lane 事务图（同一 opt-in 闭包；`dag_atomicity=supported` 仅该闭包；p232 14 passes），C5b 的 Kafka 事务 API/外部 sink EOS、跨系统 2PC、多分区/多 state 分片、分布式/并行图 lane、leader epoch 与通用 EOS 未实现（决策 318/323/324/340/341/342/343；C3 是 opt-in 可见性、不改旧读；C4/C5a 仅 opt-in 窄闭包、默认仍至少一次；outbox+幂等键为 opt-in，不是 EOS）、无跨集群镜像/多区域（决策 78）、无多租户资源配额、组随 SC 停机冻结、升级 = 停机重启（同版本协议 v2）
 
 ## 5. 评估方法与局限
 

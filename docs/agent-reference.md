@@ -198,21 +198,30 @@ the `state` object carries `ttl`).
   mode and no transactional pipeline runner; default `moonflux_pipeline_plan`
   still reports `exactly_once=unsupported; transactions=unsupported`. C1
   idempotent produce, C2 transaction coordinator + partition markers, C3 opt-in
-  read_committed visibility and C4 opt-in transactional pipeline narrow loop
+  read_committed visibility, C4 opt-in transactional pipeline narrow loop and
+  C5a multi-sink + single-lane transactional graph
   (`delivery.transactional: true`, CLI `pipeline run` only) are internal
   protocol/CLI primitives (`scripts/idempotent_probe.py`, `scripts/txn_probe.py`;
   `consume --read-committed`), not MCP tools. C3 only filters the opt-in read path
   (its two fetch commands, `consume --read-committed` and state replay); legacy
   uncommitted and `--committed` (HW-bounded) reads still expose open/committed/
   aborted transactional data, and there is no `read_committed` surface in
-  pipeline/FlowSpec/MCP/editor. C4 is the opt-in narrow loop only (topic/group
-  source → row transforms → one internal topic sink + optional single-partition
-  state; default paths stay at-least-once) and its runner is the CLI
+  pipeline/FlowSpec/MCP/editor. C4/C5a are the opt-in narrow loop only: C4
+  accepts topic/group source → row transforms → one internal topic sink +
+  optional single-partition state; C5a extends the same loop to 1..N internal
+  topic sinks and a single-lane `spec.graph` transactional graph (row graph
+  runtime, `graph.partitions` must be 1, `partition_by` refused; union/keyed
+  merge; persistent barrier/DLQ/external sink nodes/join-as-of/callout/watermark/
+  outbox refused; transactional graph plans report `dag_atomicity=supported` for
+  this closure only, the default graph stays `unsupported`); default paths stay
+  at-least-once and default plan lines are unchanged. Their runner is the CLI
   `pipeline run` (local or `--control`/`--cluster-data`); SC-scheduled/runner-
   hosted execution of transactional specs is fail-closed unsupported, and
-  FlowSpec/editor do not express or render `delivery.transactional`. C5
-  cross-branch/multi-sink atomicity plus Kafka/external sink EOS are not
-  implemented.
+  FlowSpec/editor do not express or render `delivery.transactional`. C5b
+  (Kafka transaction APIs/Kafka sink EOS, external HTTP/MQTT/WS/file/DB sink
+  atomicity, cross-system 2PC, multi-partition state/sinks/sources,
+  distributed/parallel graph lanes, leader epoch, FlowSpec/editor/MCP
+  transactional execution) is not implemented.
 - MCP is not a data-plane protocol: no MFS command, data-path semantics, or
   browser editor change.
 - Local, bounded, deterministic: one server instance owns one data directory;

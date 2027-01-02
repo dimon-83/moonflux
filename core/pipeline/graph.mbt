@@ -851,14 +851,39 @@ pub fn parse_graph_document(
     }
   }
   if base_spec.transactional {
-    // C4: transactional mode is the linear closed loop only. A graph document
-    // carrying delivery.transactional is refused by name here, before an
-    // apply can store a flag the graph runtime never honors.
-    errors.push(
-      graph_error(
-        "$.spec.delivery.transactional", "unsupported-transactional", "transactional mode supports linear pipelines only; delivery.transactional cannot be combined with spec.graph",
-      ),
-    )
+    // C5a: transactional mode accepts a graph inside the same closed loop:
+    // row graph runtime, internal topic sinks, no dead letters and no
+    // partition lanes. The linear closure in parse_spec already refused
+    // extra sources/joins, external sinks, callouts, DLQ, outbox, watermark
+    // and cursors; these are the graph-only shapes left.
+    if on_no_match is DeadLetter {
+      errors.push(
+        graph_error(
+          "$.spec.graph.on_no_match", "unsupported-transactional", "transactional mode does not write dead letters; graph on_no_match must be drop",
+        ),
+      )
+    }
+    if partitions > 1 {
+      errors.push(
+        graph_error(
+          "$.spec.graph.partitions", "unsupported-transactional", "transactional mode supports single-lane graphs only; graph.partitions must be 1",
+        ),
+      )
+    }
+    let mut barrier_merge = false
+    for raw in raw_nodes {
+      match raw.kind {
+        RawMerge("barrier") => barrier_merge = true
+        _ => ()
+      }
+    }
+    if barrier_merge {
+      errors.push(
+        graph_error(
+          "$.spec.graph.nodes", "unsupported-transactional", "transactional mode does not include persistent barrier merges; use union or keyed merge",
+        ),
+      )
+    }
   }
   if on_no_match is DeadLetter && base_spec.dead_letter is None {
     errors.push(

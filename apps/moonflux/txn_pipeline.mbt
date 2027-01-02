@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-// C4: the transactional pipeline closed loop.
+// C4/C5a: the transactional pipeline closed loop.
 //
 // Narrow shape only (validated by the spec parser and again at startup):
 //   topic source (--resume, progress in the state topic) OR group source
-//   -> row transforms (stateless or stateful) -> one internal topic sink,
+//   -> row transforms, either a linear chain (fan-out to every sink) or a
+//      single-lane spec.graph (branches/merges, row graph runtime)
+//   -> one or more internal topic sinks,
 //   with an optional single-partition state topic.
 //
 // One input batch is one transaction:
-//   1. begin(txn_id) @ coordinator, AddPartitions(output[0], state[0])
-//   2. write output records + state/progress records as MFB v2 DATA batches
+//   1. begin(txn_id) @ coordinator, AddPartitions(one entry per non-empty
+//      sink partition, plus state[0] when state/progress is written)
+//   2. write every sink's output records, then the state/progress records, as
+//      MFB v2 DATA batches
 //   3. commit (for a group source this carries the next offsets and the
 //      member/generation fence; the coordinator decision is durable first)
 //   4. write commit markers to every participant partition
-// Only after the commit marker does read_committed expose the batch. A crash
+// Only after its commit marker does read_committed expose a partition's
+// records. The commit decision is one; recovery finishes any markers a crash
+// left unwritten, so every participant ends up exposed together. A crash
 // before the commit decision leaves an open transaction whose data is hidden;
 // the next run lists its own owner's transactions, aborts open ones, and
 // finishes markers for committed/aborted decisions. Group offsets are read
@@ -36,16 +42,28 @@ struct TxnRunner {
   mut generation : Int64
   mut producer_id : Int64
   mut producer_epoch : Int32
-  mut seq_sink : Int32
+  seq_sinks : Array[Int32]
   mut seq_state : Int32
-  sink_topic : String
+  sink_topics : Array[String]
   state_topic : String?
   source_topic : String
   source_kind : String
   source_from : String
   resume_flag : Bool
   mut state : StateContext?
+  mut graph_runtime : GraphRuntime?
   mut cursor : Int64
+}
+
+///|
+/// What one transactional batch produced: one record array per sink in
+/// declaration order (a linear spec fans the same batch out to every sink; a
+/// graph routes per sink node), the state entries to stage, and any transform
+/// dead letters (which the transactional closure refuses to write).
+priv struct TxnOutcome {
+  sink_records : Array[Array[@protocol.Record]]
+  staged : Array[@operator.StateEntry]
+  dead_letters : Array[@protocol.Record]
 }
 
 ///|
@@ -486,7 +504,7 @@ fn TxnRunner::write_data(
   partition : Int32,
   records : Array[@protocol.Record],
   txn_id : String,
-  is_state : Bool,
+  seq_slot : Int32,
 ) -> Result[(Int64, Int32), (Int32, String)] {
   if records.length() == 0 {
     return Ok((-1L, 0))
@@ -497,7 +515,11 @@ fn TxnRunner::write_data(
       Ok(log) => log
       Err(e) => return Err((@client.ERR_STORAGE, "open \{topic}: \{e}"))
     }
-    let seq = if is_state { self.seq_state } else { self.seq_sink }
+    let seq = if seq_slot < 0 {
+      self.seq_state
+    } else {
+      self.seq_sinks[seq_slot]
+    }
     match
       log.append_transactional(
         records,
@@ -507,10 +529,10 @@ fn TxnRunner::write_data(
         txn_bytes,
       ) {
       Ok(@log.IdempotentAppend::Appended(base)) => {
-        if is_state {
+        if seq_slot < 0 {
           self.seq_state += records.length()
         } else {
-          self.seq_sink += records.length()
+          self.seq_sinks[seq_slot] += records.length()
         }
         Ok((base, records.length()))
       }
@@ -553,7 +575,11 @@ fn TxnRunner::write_data(
               continue
             }
           }
-          let seq = if is_state { self.seq_state } else { self.seq_sink }
+          let seq = if seq_slot < 0 {
+            self.seq_state
+          } else {
+            self.seq_sinks[seq_slot]
+          }
           match
             producer.attach_idempotent(
               self.producer_id,
@@ -572,10 +598,10 @@ fn TxnRunner::write_data(
           producer.close()
           match sent {
             Ok((base, count)) => {
-              if is_state {
+              if seq_slot < 0 {
                 self.seq_state += count
               } else {
-                self.seq_sink += count
+                self.seq_sinks[seq_slot] += count
               }
               return Ok((base, count))
             }
@@ -791,28 +817,60 @@ fn txn_state_records(
 }
 
 ///|
-/// Applies one local batch through the same row chain the at-least-once runner
-/// uses. Columnar is deliberately not used: a transactional batch is one
-/// transaction and row is the semantic authority.
-fn TxnRunner::apply_records(
+/// Applies one local batch through the same row runtime the at-least-once
+/// runner uses. Columnar is deliberately not used: a transactional batch is
+/// one transaction and row is the semantic authority. A linear spec fans the
+/// transformed batch out to every sink; a graph routes each record to its
+/// sink nodes and returns one record array per sink in declaration order.
+fn TxnRunner::apply_batch(
   self : TxnRunner,
   records : Array[@protocol.Record],
-) -> Result[AppliedBatch, String] {
-  match
-    apply_nodes_watermark(
-      self.chain,
-      records,
-      self.state,
-      None,
-      false,
-      self.pipeline,
-      state_scope_of(self.applied),
-      None,
-      false,
-      false,
-    ) {
-    Ok(batch) => Ok(batch)
-    Err(e) => Err(e)
+) -> Result[TxnOutcome, String] {
+  match self.graph_runtime {
+    Some(runtime) => {
+      let rights : Map[String, Array[@protocol.Record]] = Map([])
+      match runtime.apply(records, rights, false, false, None, self.state) {
+        Ok(batch) => {
+          let sink_records : Array[Array[@protocol.Record]] = []
+          for recs in batch.sink_records {
+            sink_records.push(recs)
+          }
+          Ok(TxnOutcome::{
+            sink_records,
+            staged: batch.staged,
+            dead_letters: batch.dead_letters,
+          })
+        }
+        Err(e) => Err(e)
+      }
+    }
+    None =>
+      match
+        apply_nodes_watermark(
+          self.chain,
+          records,
+          self.state,
+          None,
+          false,
+          self.pipeline,
+          state_scope_of(self.applied),
+          None,
+          false,
+          false,
+        ) {
+        Ok(batch) => {
+          let sink_records : Array[Array[@protocol.Record]] = []
+          for _ in self.sink_topics {
+            sink_records.push(batch.records)
+          }
+          Ok(TxnOutcome::{
+            sink_records,
+            staged: batch.staged,
+            dead_letters: batch.dead_letters,
+          })
+        }
+        Err(e) => Err(e)
+      }
   }
 }
 
@@ -1091,6 +1149,10 @@ fn TxnRunner::abort_open(
 /// One input batch as one transaction. Returns Ok(progressed). A failure before
 /// the durable commit decision aborts and hides everything; a failure after it
 /// leaves the committed decision for the next run's recovery to finish markers.
+/// C5a: every non-empty sink output (linear fan-out or graph branches), the
+/// staged state, the topic-source progress and the group offsets are decided
+/// by one commit; each participant exposes its records at its own commit
+/// marker, and recovery completes the remaining markers.
 fn TxnRunner::deliver_batch(
   self : TxnRunner,
   records : Array[@protocol.Record],
@@ -1100,7 +1162,7 @@ fn TxnRunner::deliver_batch(
     Some(ctx) => Some(txn_snapshot_view(ctx))
     None => None
   }
-  let batch = match self.apply_records(records) {
+  let batch = match self.apply_batch(records) {
     Ok(batch) => batch
     Err(e) => {
       self.rollback_state(snap)
@@ -1111,6 +1173,12 @@ fn TxnRunner::deliver_batch(
     self.rollback_state(snap)
     return Err(
       "transactional mode does not write dead letters; a transform produced one",
+    )
+  }
+  if batch.sink_records.length() != self.sink_topics.length() {
+    self.rollback_state(snap)
+    return Err(
+      "internal: batch produced \{batch.sink_records.length()} sink output(s) for \{self.sink_topics.length()} sink(s)",
     )
   }
   let state_entries : Array[@operator.StateEntry] = []
@@ -1126,17 +1194,21 @@ fn TxnRunner::deliver_batch(
     })
   }
   let participants : Array[TxnPartition] = []
-  if batch.records.length() > 0 {
-    participants.push(TxnPartition::{ topic: self.sink_topic, partition: 0, })
+  for i, recs in batch.sink_records {
+    if recs.length() > 0 {
+      participants.push(TxnPartition::{
+        topic: self.sink_topics[i],
+        partition: 0,
+      })
+    }
   }
   if state_entries.length() > 0 {
     match self.state_topic {
       Some(topic) => participants.push(TxnPartition::{ topic, partition: 0, })
-      None =>
-        return {
-          self.rollback_state(snap)
-          Err("internal: state entries without a state topic")
-        }
+      None => {
+        self.rollback_state(snap)
+        return Err("internal: state entries without a state topic")
+      }
     }
   }
   let offsets : Array[TxnOffset] = if self.group.length() > 0 {
@@ -1174,12 +1246,19 @@ fn TxnRunner::deliver_batch(
       }
     }
   }
-  if batch.records.length() > 0 {
-    match self.write_data(self.sink_topic, 0, batch.records, txn_id, false) {
-      Ok(_) => ()
-      Err((_code, msg)) => {
-        let _ = self.abort_open(txn_id, participants, snap)
-        return Err("output write: \{msg}")
+  let mut wrote_any = false
+  for i, recs in batch.sink_records {
+    if recs.length() > 0 {
+      match self.write_data(self.sink_topics[i], 0, recs, txn_id, i) {
+        Ok(_) => ()
+        Err((_code, msg)) => {
+          let _ = self.abort_open(txn_id, participants, snap)
+          return Err("output write \{self.sink_topics[i]}: \{msg}")
+        }
+      }
+      if !wrote_any {
+        wrote_any = true
+        txn_fault("after-first-output")
       }
     }
   }
@@ -1190,7 +1269,7 @@ fn TxnRunner::deliver_batch(
       None => ""
     }
     match
-      self.write_data(topic, 0, txn_state_records(state_entries), txn_id, true) {
+      self.write_data(topic, 0, txn_state_records(state_entries), txn_id, -1) {
       Ok(_) => ()
       Err((_code, msg)) => {
         let _ = self.abort_open(txn_id, participants, snap)
@@ -1220,6 +1299,7 @@ fn TxnRunner::deliver_batch(
   // The durable decision exists from here on: do not abort, do not restore the
   // view. Missing markers are finished by recovery on the next run.
   txn_fault("after-commit")
+  let mut first_marker = true
   for p in participants {
     match self.write_marker(p.topic, p.partition, txn_id, true) {
       Ok(_) => ()
@@ -1227,6 +1307,10 @@ fn TxnRunner::deliver_batch(
         return Err(
           "commit marker \{p.topic}[\{p.partition}] txn \{txn_id}: \{msg} (the decision is durable; restart finishes the marker)",
         )
+    }
+    if first_marker {
+      first_marker = false
+      txn_fault("after-first-marker")
     }
   }
   txn_fault("after-markers")
@@ -1257,9 +1341,6 @@ fn txn_pipeline_run(
   }
   let drain = flags.get("drain") is Some(_)
   let link = peer_link(flags)
-  if applied.graph is Some(_) {
-    fail("transactional mode supports linear pipelines only (no spec.graph)")
-  }
   match (control, cluster_data) {
     (Some(_), false) =>
       fail(
@@ -1297,12 +1378,18 @@ fn txn_pipeline_run(
       )
     }
   }
-  let sink_topic = match applied.spec.sink {
-    @spec.TopicSink(name) => name
-    _ =>
-      fail(
-        "transactional mode supports only an internal topic sink (the parser should have refused this spec)",
-      )
+  let sink_topics : Array[String] = []
+  for s in applied.spec.sinks {
+    match s {
+      @spec.TopicSink(name) => sink_topics.push(name)
+      _ =>
+        fail(
+          "transactional mode supports only internal topic sinks (the parser should have refused this spec)",
+        )
+    }
+  }
+  if sink_topics.length() == 0 {
+    fail("transactional mode requires at least one internal topic sink")
   }
   let state_topic = applied.spec.state
   let runner = TxnRunner::{
@@ -1318,15 +1405,16 @@ fn txn_pipeline_run(
     generation: 0L,
     producer_id: 0L,
     producer_epoch: 0,
-    seq_sink: 0,
+    seq_sinks: Array::make(sink_topics.length(), 0),
     seq_state: 0,
-    sink_topic,
+    sink_topics,
     state_topic,
     source_topic,
     source_kind,
     source_from,
     resume_flag,
     state: None,
+    graph_runtime: None,
     cursor: 0L,
   }
   // The narrow closure is single-partition per topic. Check against the real
@@ -1341,14 +1429,18 @@ fn txn_pipeline_run(
       "transactional mode requires a single-partition source topic; \{source_topic} has \{source_parts} partition(s)",
     )
   }
-  let sink_parts = match runner.topic_partitions(sink_topic) {
-    Ok(n) => n
-    Err(e) => fail("transactional mode: sink \{sink_topic}: \{e}")
-  }
-  if sink_parts > 1 || (control is Some(_) && sink_parts != 1) {
-    fail(
-      "transactional mode requires a single-partition internal sink topic; \{sink_topic} has \{sink_parts} partition(s)",
-    )
+  // C5a: every sink in the closure is its own single-partition internal
+  // topic; a multi-partition sink is still refused by name.
+  for sink_topic in runner.sink_topics {
+    let sink_parts = match runner.topic_partitions(sink_topic) {
+      Ok(n) => n
+      Err(e) => fail("transactional mode: sink \{sink_topic}: \{e}")
+    }
+    if sink_parts > 1 || (control is Some(_) && sink_parts != 1) {
+      fail(
+        "transactional mode requires a single-partition internal sink topic; \{sink_topic} has \{sink_parts} partition(s)",
+      )
+    }
   }
   match state_topic {
     Some(topic) => {
@@ -1373,6 +1465,23 @@ fn txn_pipeline_run(
   match runner.open_state_ctx() {
     Ok(_) => ()
     Err(e) => fail(e)
+  }
+  // C5a: a transactional graph runs on the row graph runtime with the same
+  // compiled chain/state view (single lane; parse-guaranteed partitions=1).
+  match runner.applied.graph {
+    Some(graph) =>
+      match
+        GraphRuntime::build(
+          graph,
+          [runner.chain],
+          runner.state,
+          state_scope_of(runner.applied),
+          runner.applied.spec.watermark_eof_flush,
+        ) {
+        Ok(runtime) => runner.graph_runtime = Some(runtime)
+        Err(e) => fail("graph runtime: \{e}")
+      }
+    None => ()
   }
   match runner.init_producer() {
     Ok(_) => ()

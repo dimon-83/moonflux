@@ -1895,6 +1895,17 @@ test "C4 delivery.transactional parses the narrow loop and refuses other shapes 
     Ok(spec) => assert_true(spec.transactional)
     Err(errors) => abort("valid transactional group spec rejected: \{errors}")
   }
+  // C5a: several internal topic sinks are one transaction (linear fan-out or
+  // a graph); they are distinct and distinct from source/state.
+  let multi = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sinks\":[{\"type\":\"topic\",\"name\":\"out-a\"},{\"type\":\"topic\",\"name\":\"out-b\"}],\"delivery\":{\"transactional\":true}}}"
+  match parse_spec(multi) {
+    Ok(spec) => {
+      assert_true(spec.transactional)
+      assert_eq(spec.sinks.length(), 2)
+    }
+    Err(errors) =>
+      abort("valid multi-sink transactional spec rejected: \{errors}")
+  }
   let legacy = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
   match parse_spec(legacy) {
     Ok(spec) => assert_true(!spec.transactional)
@@ -1925,15 +1936,29 @@ test "C4 delivery.transactional parses the narrow loop and refuses other shapes 
     "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
     "supports only a topic or group source",
   )
-  // an external sink
+  // an external sink (single or mixed with topic sinks)
   check(
     "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"stdout\"},\"delivery\":{\"transactional\":true}}}",
-    "supports only a single internal topic sink",
+    "supports only internal topic sinks",
   )
-  // more than one sink
   check(
-    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sinks\":[{\"type\":\"topic\",\"name\":\"out\"},{\"type\":\"topic\",\"name\":\"out2\"}],\"delivery\":{\"transactional\":true}}}",
-    "supports exactly one internal topic sink",
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sinks\":[{\"type\":\"topic\",\"name\":\"out-a\"},{\"type\":\"stdout\"}],\"delivery\":{\"transactional\":true}}}",
+    "supports only internal topic sinks",
+  )
+  // duplicate sink topics
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sinks\":[{\"type\":\"topic\",\"name\":\"out\"},{\"type\":\"topic\",\"name\":\"out\"}],\"delivery\":{\"transactional\":true}}}",
+    "requires distinct sink topics",
+  )
+  // any sink equal to the source
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sinks\":[{\"type\":\"topic\",\"name\":\"out-a\"},{\"type\":\"topic\",\"name\":\"src\"}],\"delivery\":{\"transactional\":true}}}",
+    "cannot read and write the same topic",
+  )
+  // any sink equal to the state topic
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"out-b\"},\"sinks\":[{\"type\":\"topic\",\"name\":\"out-a\"},{\"type\":\"topic\",\"name\":\"out-b\"}],\"delivery\":{\"transactional\":true}}}",
+    "requires the state topic and sink topic to differ",
   )
   // extra sources
   check(

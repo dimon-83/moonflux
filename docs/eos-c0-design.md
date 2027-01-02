@@ -1,8 +1,8 @@
 # EOS C0 设计稿：首期内部窄闭环事务
 
-> **状态**：C0 决策已成文；C1 主路径（MFB v2 + 能力协商 + serve/SC/数据节点幂等生产）已实现（2027-01-02，README 决策 323/324），**C2 事务协调者 + 分区标记 + LSO 视图已实现（README 决策 340）**，**C3 `read_committed`/LSO 读可见性与状态重放已提交视图已实现（README 决策 341；同批补 C2 零记录 marker 复制，commit `882c245`）——C2/C3 都是原语，不是 EOS**；**C4 事务化流水线窄闭环已实现（README 决策 342，opt-in；首个可对外说明的 EOS 窄闭环）**；C5 未实现。配套：[`eos-primer.md`](eos-primer.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、[`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)。
+> **状态**：C0 决策已成文；C1 主路径（MFB v2 + 能力协商 + serve/SC/数据节点幂等生产）已实现（2027-01-02，README 决策 323/324），**C2 事务协调者 + 分区标记 + LSO 视图已实现（README 决策 340）**，**C3 `read_committed`/LSO 读可见性与状态重放已提交视图已实现（README 决策 341；同批补 C2 零记录 marker 复制，commit `882c245`）——C2/C3 都是原语，不是 EOS**；**C4 事务化流水线窄闭环已实现（README 决策 342，opt-in；首个可对外说明的 EOS 窄闭环）**，**C5a 多内部 topic sink + 单 lane 事务图已实现（README 决策 343，同一 opt-in 窄闭环；`dag_atomicity=supported` 仅限该闭包）——仍不是通用 EOS**；C5b（Kafka 事务 API/外部 sink/多分区/并行 lane/leader epoch 等）未实现。配套：[`eos-primer.md`](eos-primer.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)、[`rules-roadmap-ii-decisions.md`](rules-roadmap-ii-decisions.md)。
 >
-> **范围（已拍板 A）**：`group/topic 源 → 有/无状态算子 → 单个内部 topic sink`；消费 offset + 状态 + 输出同一事务；先单状态分片/单分区；其余组合按名拒绝。**C1/C2/C3 已落幂等生产、事务协调/标记与读侧可见性原语；C4 已落 opt-in 的事务化流水线窄闭环（仅声明范围：topic/group 源 → 行式 transforms → 单内部 topic sink + 可选单分区 state）**；默认路径仍至少一次，**默认 `pipeline plan` 仍写 `exactly_once=unsupported; transactions=unsupported`**；C5 与通用 EOS 未做，`p172` 仍钉住默认声明（5 passes，C4 起 `delivery.transactional` 不再是 unknown-field）。
+> **范围（已拍板 A）**：`group/topic 源 → 有/无状态算子 → 单个内部 topic sink`；消费 offset + 状态 + 输出同一事务；先单状态分片/单分区；其余组合按名拒绝。**C1/C2/C3 已落幂等生产、事务协调/标记与读侧可见性原语；C4 已落 opt-in 的事务化流水线窄闭环（声明范围：topic/group 源 → 行式 transforms → 单内部 topic sink + 可选单分区 state）；C5a 已把同一 opt-in 闭包扩到 1..N 个内部 topic sink 与单 lane `spec.graph` 事务图（README 343）**；默认路径仍至少一次，**默认 `pipeline plan` 仍写 `exactly_once=unsupported; transactions=unsupported`**；C5b 与通用 EOS 未做，`p172` 仍钉住默认声明（5 passes，C4 起 `delivery.transactional` 不再是 unknown-field）。
 >
 > 本文是 C0 的工作稿：把必须回答的问题、推荐选择与门禁列清楚，供实现前评审；不把设计稿当能力声明。
 
@@ -13,8 +13,8 @@
 1. **协议版本**：`HELLO`/`WELCOME` 追加可选能力尾段（旧对端忽略尾段，新端只在双方协商后使用事务能力）；数据批引入 **MFB v2**（显式 `version=2`，携带 `producer_id`/`producer_epoch`/`base_sequence` 与事务属性位；旧节点见 v2 按 `UnsupportedVersion` 拒绝；新节点继续读 v1）。事务命令用新 CMD；旧节点按未知命令拒绝。
 2. **协调者位置**：首期 SC/serve 宿主协调者，事务状态持久化到独立状态文档（原子写 + fsync；active 租约/见证围栏，与 `groups.json` 同一套 HA 模型）；提交决定先持久化，再补写分区标记。**不新增 leader epoch**作为首期前提；依赖 active SC 租约 + partition leader 租约自围栏 + producer/事务 epoch。C1/C2 必须证明旧协调者/旧 leader 不能提交；若证明失败，**暂停 C1/C4 并单独立项 leader epoch/fencing**，不半套加入。
 3. **offset**：首期 **T1**——事务协调者持有已提交 offset；组协调者从事务型管道读取 TC 的已提交 offset；非事务组继续用 `groups.json`。T2（内部 offset 日志）作为跨 SC/多成员演进；不采纳 T3 缩小已拍板范围。
-4. **首期配置/范围**：事务模式 opt-in；**C4 已定稿**为 `delivery.transactional: true`（只接受窄闭包；不支持形态按 `[unsupported-transactional]` 按名拒绝）；只支持 topic/group 源 → 行式 transforms → 单个内部 topic sink + 可选单分区 state；DLQ/callout/outbox/watermark/额外 sources/cursors/join/as-of/外部 sink/多 sink/多 state 分片/多分区/graph/graph 组合按名拒绝。默认 `pipeline plan` 保持 `transactions=unsupported`；只有被接受的事务 spec 打印 `delivery=transactional; exactly_once=supported; transactions=supported` + detail 行（见 §6）。
-5. **范围外**：Kafka 标准消费组互操作（D3）本期延后；在线键空间再均衡延后；Kafka 源/汇、外部 sink 的 EOS 另按 C5/各自边界处理。
+4. **首期配置/范围**：事务模式 opt-in；**C4 已定稿**为 `delivery.transactional: true`（只接受窄闭包；不支持形态按 `[unsupported-transactional]` 按名拒绝）；只支持 topic/group 源 → 行式 transforms → 单个内部 topic sink + 可选单分区 state；DLQ/callout/outbox/watermark/额外 sources/cursors/join-as-of/外部 sink/多 state 分片/多分区按名拒绝。默认 `pipeline plan` 保持 `transactions=unsupported`；只有被接受的事务 spec 打印 `delivery=transactional; exactly_once=supported; transactions=supported` + detail 行（见 §6）。**C5a 补注（README 343）**：该 opt-in 闭包已扩到 1..N 个内部 topic sink 与单 lane `spec.graph` 事务图（merge 仅 union/keyed、无 DLQ、外部 sink/join-as-of/callout/watermark/outbox/额外 sources/cursors/持久 barrier/多 lane 仍拒）；C4 单 sink 行为与 plan 行不变；Kafka/外部 sink/多分区/并行 lane/leader epoch 归 C5b。
+5. **范围外**：Kafka 标准消费组互操作（D3）本期延后；在线键空间再均衡延后；Kafka 源/汇、外部 sink 的 EOS 另按 C5b/各自边界处理。
 
 ## 1. 当前事实（设计起点）
 
@@ -106,7 +106,7 @@
 - 追加后应答前 kill、截断/对抗性换主、混版节点二进制矩阵、SC-HA 专项 producer 门禁（HA 保存前复检已接线，但未由 p213 覆盖）。
 - producer 状态快照/回收；当前恢复靠扫描日志、保护靠跳过 compaction/拒绝 retention，长期空间回收待设计。
 - 性能口径：`serve` 每个 v2 批读 `producers.json`，集群 leader 每个 v2 批同步查询一次 SC；首期优先正确性，未做缓存/推送/批量化，也未引入 leader epoch。
-- C3 `read_committed`/LSO 读可见性与状态重放已提交视图已落地（README 341，见 §5）；C4 offset/状态/输出同事务与 `delivery.transactional` 已落地为 opt-in 窄闭环（README 342，见 §6）；仍剩多 sink/DAG 原子与外部边界（C5），见 §6 / §9。
+- C3 `read_committed`/LSO 读可见性与状态重放已提交视图已落地（README 341，见 §5）；C4 offset/状态/输出同事务与 `delivery.transactional` 已落地为 opt-in 窄闭环（README 342，见 §6）；**C5a 多内部 topic sink + 单 lane 事务图已落地（README 343，见 §6.4）**；仍剩 C5b 的 Kafka 事务 API/外部 sink/多分区/并行 lane/leader epoch，见 §6 / §9。
 
 这是实现状态，不是 EOS 能力声明；C1 剩余门禁见 [`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md)。
 
@@ -160,12 +160,12 @@
 **明确未做/后续**：
 - C3：`read_committed` / LSO 读过滤与状态重放可见性——**C2 当时不做读过滤**；**C3 已由 README 341/§5 落地**（opt-in 新命令/CLI/状态重放），但旧读路径（含旧二进制）仍能读到 open/committed/aborted 事务的数据（aborted 数据仍可读）；marker 不会作为用户记录出现。
 - C4：消费 offset/算子状态/输出同一事务、`delivery.transactional` 与 pipeline opt-in——**C4 已由 README 342 落地为 opt-in 窄闭环（见 §6）**；`delivery.transactional` 不再是 unknown-field，不支持形态按 `[unsupported-transactional]` 按名拒绝。
-- C5：多 sink/DAG 跨分支原子、Kafka/外部 sink EOS。
+- C5a：多内部 topic sink + 单 lane 事务图——**C5a 已由 README 343/§6.4 落地**；C5b：Kafka 事务 API/Kafka sink EOS、外部 sink、多分区/并行 lane、leader epoch 仍未做。
 - 无 leader epoch；无 SC-HA leader-move/旧 leader 接管专项门禁（p229 只覆盖 SC 重启与旧 producer epoch 围栏；p230 覆盖 RF=2 marker 复制与两次换主，但不是 SC-HA leader-move/旧协调者接管；沿用 C1 租约/围栏）；**marker 传播是 follower-pull；leader 提升本身不做 marker 补拉握手——未到达新 leader 的 marker 由生产者重发 `CMD_TXN_MARKER` 幂等补完；marker 复制需升级后的 leader+follower（旧 follower 忽略 marker-only 窗口、旧 leader 不在 LEO 返回 marker）**；协调者不做每写入点崩溃注入矩阵（仅关键恢复路径在 p229/p230）；无后台超时定时器；C2 本身无 CLI 动词；参与者上限 64、事务 id 十进制。
 
 ## 5. read_committed 与状态可见性（C3，已实现，README 341）
 
-**这是读侧可见性原语，不是 EOS 能力声明**；`pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`，`p172` 不变；C4（offset/状态/输出同事务）与 C5 未实现。
+**这是读侧可见性原语，不是 EOS 能力声明**；默认 `pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`（C4/C5a opt-in 事务 spec 打印 supported + detail 行），`p172` 不变；C4（offset/状态/输出同事务）已落地（README 342），C5a 已落内部多 sink + 单 lane 事务图（README 343）；C5b 未实现。
 
 **已实现**：
 - 协议/客户端：`CMD_FETCH_READ_COMMITTED=63`、`CMD_FETCH_PARTITION_READ_COMMITTED=64`（载荷/应答同旧 fetch；旧命令与帧逐字节不变；旧节点按未知命令拒绝）；`HELLO_CAP_READ_COMMITTED=4`，serve/SC/数据节点 `caps=7`（C2 时 3）；客户端 `Consumer` 记录 caps，新增 `supports_read_committed()` 与 `fetch_read_committed(_window)`/`fetch_partition_read_committed(_window)`，服务端无 bit2 时按结构化 Protocol 错误 fail-closed。两条命令是数据读（Node 不允许、handler 内 topic 读授权），metrics 预注册，SC 返回 `ERR_WRONG_ROLE`；CLI 唯一新增开关 `consume --read-committed`。
@@ -182,7 +182,7 @@
 
 **明确未做/限制**：
 - C4：offset/算子状态/输出同一事务、`delivery.transactional`、pipeline/FlowSpec opt-in、组 offset 事务化——**C4 已由 README 342 落地为 opt-in 窄闭环（见 §6）**；非事务 pipeline/FlowSpec/MCP/编辑器读面与通用 EOS 仍不做。
-- C5：多 sink/DAG 跨分支原子、Kafka/外部 sink EOS。
+- C5a 已由 README 343/§6.4 落地内部多 sink + 单 lane 事务图；C5b：Kafka 事务 API/Kafka sink EOS、外部 sink、多分区/并行 lane、leader epoch 仍未做。
 - 旧未提交读与 HW 上界 `--committed` 读保持原语义并仍暴露 open/committed/aborted 事务数据（旧二进制亦然）；C3 不给旧命令/旧二进制加读过滤。
 - 无 FlowSpec/编辑器/MCP/pipeline 读面；无 leader epoch；无新超时行为。
 - 无 marker 索引：每次 read_committed fetch 扫描分区日志求事务状态（无性能声明）。
@@ -190,9 +190,9 @@
 - 混版：客户端对无 bit2 服务器结构化拒绝、旧节点对 63/64 按未知命令拒绝，因此集群尚有旧数据节点时状态重放 fail-closed 直到节点升级。
 - 损坏事务状态把存储 floor 降到 0；C1 仍拒绝/跳过 v2 段的 retention/compaction。
 
-## 6. offset / 进度进入同一事务（C4，已实现，README 342）
+## 6. offset / 进度进入同一事务（C4 已实现，README 342；C5a 扩展见 §6.4）
 
-**C4 已实现为首个可对外说明的 EOS 窄闭环（opt-in）**：只接受 `delivery.transactional: true` 的窄闭包（topic/group 源 → 行式 transforms → 单个内部 topic sink + 可选单分区 state）；默认路径仍至少一次，默认 `pipeline plan` 语义行不变；**C5 与通用 EOS 未做**。实现状态见 §6.1，门禁见 §6.2，范围/拒绝见 §6.3。
+**C4 已实现为首个可对外说明的 EOS 窄闭环（opt-in）**：只接受 `delivery.transactional: true` 的窄闭包（topic/group 源 → 行式 transforms → 单个内部 topic sink + 可选单分区 state）；默认路径仍至少一次，默认 `pipeline plan` 语义行不变；**C5a（README 343）把同一 opt-in 闭包扩到 1..N 个内部 topic sink 与单 lane `spec.graph` 事务图（不是通用 EOS）；C5b 与通用 EOS 未做**。实现状态见 §6.1（C4）/§6.4（C5a），门禁见 §6.2/§6.4，范围/拒绝见 §6.3。
 
 这是「窄闭环」真正的难点。不同源不能混为一谈：
 
@@ -212,7 +212,7 @@
 
 **事务化流水线的批次边界**：
 - 每批（或一个明确的子批）一个事务；批内状态可见性/批间提交顺序、失败重试、背压与 liveness 泵都要纳入设计。C4 实现：一批输入 = 一个事务；空批（无输出/状态/offset）不建事务。
-- C4 首期只接受单分区 source/sink/state（多分区运行时按名拒绝）；多分区/多 shard 事务留 C5。
+- C4 首期只接受单分区 source/sink/state（多分区运行时按名拒绝）；多分区/多 shard 事务留 C5b。
 - DLQ、callout、outbox、watermark、额外 sources、cursors、join/as-of 首期不纳入事务：解析期按 `[unsupported-transactional]` 按名拒绝；外部接收端只能走 outbox/幂等。
 - 默认路径不变：事务模式 opt-in；不支持的源/汇/state 分片按名拒绝。
 
@@ -221,14 +221,14 @@
 **C4 是 opt-in 窄闭环，不是通用 EOS**；默认 `pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`；仅被接受的事务 spec 打印 `delivery=transactional; exactly_once=supported; transactions=supported; ...` + `transactional: opt-in; ...` detail 行。
 
 **已实现**：
-- **opt-in 与窄闭包**：`delivery.transactional: true` 仅接受 topic/group 源 → 行式 transforms（无状态内置/mbel/有状态内置）→ 单个内部 topic sink + 可选单分区 state；source/sink/state 两两不同且各单分区；解析期 `[unsupported-transactional]` 按名拒绝所有其它形态（非 topic/group 源、非 topic sink、≠1 sink、`sources`、`cursors`、`dead_letter`、与 `outbox` 同用、任何 `watermark`、callout/join/as-of、state==sink、source==sink；state==source 由通用 `bad-value` 规则），非布尔 `[bad-type]`；`spec.graph` 携带该标记在 graph 解析期按名拒绝（“transactional mode supports linear pipelines only; delivery.transactional cannot be combined with spec.graph”）。运行期启动前拒绝：`--engine columnar`、topic 源无 `--resume`/无 state、`--control` + 本地 `--data-dir` 但无 `--cluster-data`、多分区 source/sink/state、group 源无控制面；被拒绝 spec 永不 apply。
+- **opt-in 与窄闭包（C4 口径；C5a 已扩到 1..N 内部 topic sink + 单 lane 事务图，见 §6.4；C4 单 sink 行为/行不变）**：`delivery.transactional: true` 仅接受 topic/group 源 → 行式 transforms（无状态内置/mbel/有状态内置）→ 单个内部 topic sink + 可选单分区 state；source/sink/state 两两不同且各单分区；解析期 `[unsupported-transactional]` 按名拒绝所有其它形态（非 topic/group 源、非 topic sink、≠1 sink、`sources`、`cursors`、`dead_letter`、与 `outbox` 同用、任何 `watermark`、callout/join/as-of、state==sink、source==sink；state==source 由通用 `bad-value` 规则），非布尔 `[bad-type]`；`spec.graph` 携带该标记在 graph 解析期按名拒绝（“transactional mode supports linear pipelines only; delivery.transactional cannot be combined with spec.graph”——**C4 口径；C5a 已取代，见 §6.4**）。运行期启动前拒绝：`--engine columnar`、topic 源无 `--resume`/无 state、`--control` + 本地 `--data-dir` 但无 `--cluster-data`、多分区 source/sink/state、group 源无控制面；被拒绝 spec 永不 apply。
 - **语义与 plan/apply**：`pipeline apply` 在 topology.json 存 `"transactional": true`，支持 `--name` 运行；默认 semantics 行逐字节不变；`p172` 5 passes（新增第 5 段：`delivery.transactional` 不再是 unknown-field，不支持形态按名拒绝；默认语义行保持 at-least-once）；`p229`/`p230` 契约守门改为按名拒绝（pass 数不变）。
 - **一批一事务（机制）**：`begin(owner=pipeline:<name>)` → `AddPartitions(output[0], state[0] if 有状态/进度记录)` → 输出与状态（topic 源另含 `__moonflux_progress__`）以 MFB v2 DATA 帧写入 → `commit`（group 源携带 `group`/`member`/`generation` + `offsets`，协调者持久提交前先做 group fence）→ 各参与者写 commit marker；输出/状态/进度/offset 一起在 commit marker 处对 `read_committed` 可见；旧读仍见原始帧；提交前失败 abort + 恢复内存 state 快照；提交后失败绝不 abort。
 - **协调者扩展（T1）**：`TxnRecord` 增 `owner`/`group`/`offsets`（JSON 可选，旧 `transactions.json` 以 `""`/`[]` 加载）；`txn_begin_owned`、`txn_commit_with_offsets`（有 offsets 必须命名 group、每个 offset 的 group 匹配、≤256 offsets、重复 `(topic,partition)` 拒绝、只有 offsets 且 `participants=[]` 合法；每 `(group,topic,partition)` 已提交 offset 单调，回退 `ERR_SEQUENCE`；已提交重复但 offsets/group 不同拒绝）、`txn_list_owned(data_dir, owner, state all|open|committed|aborted)`、`txn_offsets_for_group(group)`；新命令 `CMD_TXN_LIST=65`/`CMD_TXN_OFFSET_FETCH=66`、能力位 `HELLO_CAP_TXN_PIPELINE=8`（serve/SC/数据节点与客户端 HELLO `caps=15`）；两命令 ReadWrite（不按租户隔离），数据节点返回 `ERR_WRONG_ROLE`；group fence 失败 `ERR_GROUP=8`（“generation moved”）。
 - **group 源**：加入 `source_topic` 的 group（恰好一个被分配分区，否则 fail-closed）；初始游标来自协调者已提交 offset（无则 0）；每批前心跳（generation/assignment 变化 fail-closed）；`--drain` 离开 group；被杀成员保留席位至存活清扫（`NODE_TIMEOUT_MS=3000ms`）；单写者/owner 独占（不支持同 owner 并发）；`groups.json` 对事务组只留成员/世代（`committed: []`）；`group list` 仍显示组，但 T1 offset 不在 `group describe`/`--committed` 读到的 `groups.json` 里。
 - **启动恢复/故障注入**：启动时（打开 state/分配新 producer id 之前）列出本 owner 事务——committed/aborted 幂等补写等价 markers；open 用旧 producer 身份 abort + 写 abort markers；每次运行分配新 producer id。`MOONFLUX_TXN_FAULT=<after-output|after-state|before-commit|after-commit|after-markers>` 是测试钩子（stderr `txn-fault: <point> (waiting for the harness)` + sleep 8s；非生产特性）。
 - **运行路径边界**：C4 runner 是 CLI `pipeline run`（本地 `--data-dir`，或 group 源 `--control <sc>` + `--cluster-data`）。SC task-set 的 plan/apply 复用同一解析器，会接受并保存被接受的事务 spec（`pipeline plan --remote` 打印 transactional 语义 + detail 行，p231 ③ 验证）；但 `runner` 以普通任务 spawn `pipeline run --name ... --data-dir ...`（不带 `--resume`），事务 topic 源任务在启动时 fail-closed（`transactional topic source needs --resume`），group 源任务除非 worker 形状带 `--cluster-data` 也会失败——**SC 调度/runner 托管执行 transactional spec 不是 C4 声明（fail-closed，不支持）**；`pipeline apply --remote` 存下 spec 不等于调度器能运行它。
-- **门禁/测试**：`scripts/e2e-p231-eos-transactional-pipeline.sh` **13 passes**（注册在 p230 之后；legs 见 §6.2）；native **731/731**（`apps/moonflux` 152、`core/client` 36、`core/spec` 57、`core/pipeline` 34）；p172 5 passes；p229/p230 pass 数不变；`gates.sh fast` **19/19**（native **731/731**、wasm-gc **502/502**、js 17/17）；CI 推送即跑 `fast`（GitHub Actions 运行 `scripts/gates.sh fast`）。
+- **门禁/测试**：`scripts/e2e-p231-eos-transactional-pipeline.sh` **13 passes**（注册在 p230 之后；legs 见 §6.2）；native **731/731**（`apps/moonflux` 152、`core/client` 36、`core/spec` 57、`core/pipeline` 34）；p172 5 passes；p229/p230 pass 数不变；`gates.sh fast` **19/19**（native **731/731**、wasm-gc **502/502**、js 17/17）；CI 推送即跑 `fast`（GitHub Actions 运行 `scripts/gates.sh fast`）。**（C5a 后：native 732/732、wasm-gc 502/502、js 17/17，p231 仍 13 passes、新增 p232 14 passes；见 §6.4。）**
 
 ### 6.2 C4 门禁（已落地，README 342）
 
@@ -236,11 +236,28 @@
 
 ### 6.3 C4 明确拒绝/边界
 
-- 仅 opt-in 窄闭包：默认至少一次路径不变；C5 多 sink/DAG 跨分支原子、Kafka 源/汇与外部 sink EOS 未做；无 leader epoch；无跨 topic/分支事务。
-- 多状态分片/多分区 state、DLQ、callout、outbox（与 transactional 同用）、watermark、额外 sources、cursors、join/as-of、非 topic sink、`spec.graph`、columnar 引擎：解析期或启动期按名拒绝。
-- 非事务 pipeline/FlowSpec/MCP/编辑器仍无 `read_committed` 读面；FlowSpec 与编辑器不表达/渲染 `delivery.transactional`；MCP 的 `pipeline plan` 机器可读 semantics 与文本一致（事务 spec 报 `delivery=transactional`、`exactly_once`/`transactions=supported`），但 MCP 没有事务 runner 或 `read_committed` 读面，仍不是 C4 执行面。
+- 仅 opt-in 窄闭包：默认至少一次路径不变；C5 多 sink/DAG 跨分支原子、Kafka 源/汇与外部 sink EOS 未做；无 leader epoch；无跨 topic/分支事务。**（C5a 补注：内部 1..N topic sink 与单 lane 事务图已由 C5a/§6.4 落地；Kafka 事务 API/外部 sink/多分区/并行 lane/leader epoch 留 C5b。）**
+- 多状态分片/多分区 state、DLQ、callout、outbox（与 transactional 同用）、watermark、额外 sources、cursors、join-as-of、非 topic sink、columnar 引擎：解析期或启动期按名拒绝；**`spec.graph` 在 C4 按名拒绝，C5a 起接受单 lane 事务图（merge 仅 union/keyed、无 DLQ、无外部 sink 节点；持久 barrier/多 lane 按名拒绝）**。
+- 非事务 pipeline/FlowSpec/MCP/编辑器仍无 `read_committed` 读面；FlowSpec 与编辑器不表达/渲染 `delivery.transactional`；MCP 的 `pipeline plan` 机器可读 semantics 与文本一致（事务 spec 报 `delivery=transactional`、`exactly_once`/`transactions=supported`），但 MCP 没有事务 runner 或 `read_committed` 读面，仍不是 C4/C5a 执行面；**C5a 起 MCP 图 JSON 对事务图报 `delivery=transactional`/`exactly_once`/`transactions`/`dag_atomicity=supported`，线性 MCP JSON 事务 spec 报 `delivery=transactional` 且 `sinks=N`（默认路径不变）**。
 - C4 运行路径仅 CLI `pipeline run`；SC 调度/runner 托管执行 fail-closed 不支持；`apply --remote` 存 spec 不等于可调度运行。
 - `CMD_TXN_LIST`/`CMD_TXN_OFFSET_FETCH` 为 ReadWrite 且不按租户隔离；单写者/owner 独占；被杀 group 成员保留席位至存活清扫；`groups.json` 不保存事务组 offset；SC-HA leader-move/旧协调者接管专项与每写入点崩溃矩阵非 C4 门禁覆盖对象。
+
+### 6.4 C5a 实现状态（2027-01-02，README 决策 343；多内部 topic sink + 单 lane 事务图）
+
+**C5a 是同一 opt-in 窄闭环内的内部多 sink + 单 lane 事务图原子性，不是通用 EOS**；默认 `pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`；仅被接受的事务 spec 打印 transactional 行（默认 semantics 行逐字节不变，默认图仍 `dag_atomicity=unsupported`）。
+
+**已实现**：
+- **闭包（线性）**：`delivery.transactional: true` 接受 **1..N 个内部 `topic` sink**（`sink` 或 `sinks` 数组，全部 `{"type":"topic"}`），同一批变换后记录 fan-out 到每个 sink；sink 彼此不同且与 source、state 不同。按名拒绝：外部/file/stdout/MQTT/WS/Kafka/result sink（单独或混合；“transactional mode supports only internal topic sinks (sink.type = "topic"); external/file/stdout/MQTT/WS/Kafka/result sinks are not transactional”）、重复 sink（“transactional mode requires distinct sink topics; '<name>' is declared more than once”）、0 个 sink（“requires at least one internal topic sink”）、source==sink（“cannot read and write the same topic”）、state==sink（“requires the state topic and sink topic to differ”）；仍只接受 topic/group 源，仍拒绝额外 `sources`、join/as-of、callout、`cursors`、`dead_letter`、`outbox` 同用、任何 `watermark`。
+- **闭包（图）**：`spec.graph` + `delivery.transactional: true` 被接受（**C4 的“graph 携带该标记一律拒绝”被 C5a 取代**）：行式图运行时、**仅单 lane**（`graph.partitions` 必须为 1，`partition_by` 拒绝；`$.spec.graph.partitions: [unsupported-transactional]`“transactional mode supports single-lane graphs only; graph.partitions must be 1”）、`edge_routing` first-match/all、merge 仅 **union 与 keyed**（**持久 barrier merge 拒绝**：`$.spec.graph.nodes: [unsupported-transactional]`“transactional mode does not include persistent barrier merges; use union or keyed merge”）、`on_no_match=dead_letter` 拒绝（`$.spec.graph.on_no_match: [unsupported-transactional]`“transactional mode does not write dead letters; graph on_no_match must be drop”；若同时设 `dead_letter.topic`，闭包先在 `$.spec.delivery.transactional` 以“does not include dead-letter writes”拒绝）、外部 sink 节点/join-as-of/callout/watermark/outbox 仍按原有规则拒绝。
+- **运行期闭包**：每个 sink 主题单分区（“transactional mode requires a single-partition internal sink topic; <topic> has <N> partition(s)”）、source/state 单分区、`--engine columnar` 拒绝、topic 源需 `--resume`+state、group 源需 `--control`+`--cluster-data`、`--control` + 本地 `--data-dir` 但无 `--cluster-data` 拒绝；有状态事务图无 state topic 在创建任何事务前 fail-closed（`needs a state topic`）；无状态图允许无 state（group 源可运行）。非事务线性/图行为与 semantics 行逐字节不变。
+- **plan/apply/MCP 词汇**：事务线性 N>1 打印 `semantics: ...; sinks=<N>; outbox=off` + detail `transactional: opt-in; source=<src>; sinks=topic:<a>,topic:<b>; state=<state>; engine=row; outcome visible only at the commit marker (read_committed); progress/state/all sinks committed in one transaction`；**C4 单 sink 行逐字节不变**（`sink=topic:<name>`、`progress/state/sink committed in one transaction`）。事务图打印 `semantics: delivery=transactional; exactly_once=supported; transactions=supported; leader_epoch=absent; topology=general-dag; branching=edge-routing; edge_routing=<all|first-match>; general_dag=supported; dag_atomicity=supported; extra_sources=0; sinks=<N>; outbox=off` + detail `transactional: opt-in; topology=general-dag; edge_routing=<...>; source=<src>; sinks=topic:<a>,...; state=<state>; engine=row; outcome visible only at the commit marker (read_committed); progress/branches/state/all sinks committed in one transaction`；`dag_atomicity=supported` 仅对该 opt-in 闭包声明。`pipeline plan --remote <sc>` 也打印事务图两行（p232 ⑤）。MCP `pipeline_semantics_graph_json` 对事务图报 `delivery=transactional`、`exactly_once`/`transactions`/`dag_atomicity=supported`；线性 MCP JSON 事务 spec 报 `delivery=transactional` 且 `sinks=N`；MCP 仍无事务 runner/`read_committed` 读面。
+- **runner 语义**：线性整批 fan-out 到每个 sink；图由行式运行时按分支/合并产出**按 `spec.sinks` 对齐**的每 sink 记录（sink 节点声明序）；**只有非空 sink 输出成为参与者**（只命中 hi 分支的追加记录不让 lo sink 进该事务）；union 合并按 merge 入边/记录序；keyed merge 在 p232 ③d 验证（两分支汇入一个 keyed merge → 一个 sink；输出 `{"x":1},{"x":2},{"x":1},{"x":2}`；进度 2；参与者 out-a:0+st:0）。参与者顺序：非空 sink 按声明序，然后 state（若有 state 记录）。topic 源把进度行 `__moonflux_progress__` 写入 state；group 源**没有**进度 state 行（只有 offsets）。`begin(owner=pipeline:<name>)` → `AddPartitions`（每个非空 sink 分区 + 有 state 记录时 state[0]）→ 每个 sink 的 DATA 按序（每个 sink 各自的生产者序号槽、state 独立槽）→ state DATA → `commit`（group 源携带 group/member/generation+offsets）→ 按序 commit markers。**原子性精度**：只有一个持久提交决定；每个参与者在自己 commit marker 处暴露记录；markers 顺序写，中途崩溃令较早 sink 已可见、较晚 sink/state 仍隐藏，直到下次运行恢复幂等补完剩余 markers；open 事务对所有参与者写 abort markers；任何参与者都不暴露决定未提交的数据；提交前失败恢复内存 state 快照，提交后绝不 abort。C4 不变量全部沿用（T1 offset 在协调者、group fence `ERR_GROUP=8`、owner 独占恢复、单写者、被杀成员存活清扫、`groups.json` 对事务组 `committed: []`、`read_committed` 按分区可见、旧读不变）。
+- **故障注入**：`MOONFLUX_TXN_FAULT` 新增 `after-first-output`（首个非空 sink 写入之后）与 `after-first-marker`（首个 commit marker 之后）；既有 `after-output`（现在在所有 sink 写入之后）/`after-state`/`before-commit`/`after-commit`/`after-markers` 覆盖全部 sink；仍为 stderr `txn-fault: <point> (waiting for the harness)` + sleep 8s 的测试钩子，非生产特性。
+- **门禁/测试**：`scripts/e2e-p232-eos-transactional-multi-sink-dag.sh` **14 passes**（注册在 p231 之后）；`scripts/e2e-p231` 更新为 **13 passes**（契约守门允许内部多 topic sink + 事务图；仍拒外部/混合 sink、重复 sink、图 DLQ、图 lane；C4 单 sink 行精确）；`p172` 5 passes、`p229` 5、`p230` 6 实质不变；native **732/732**（`apps/moonflux` 153、`core/client` 36、`core/spec` 57、`core/pipeline` 34）、wasm-gc **502/502**、js **17/17**；`gates.sh fast` **19/19**（native **732/732**、wasm-gc **502/502**、js 17/17）；CI 推送即跑 `fast`（GitHub Actions 运行 `scripts/gates.sh fast`）。
+
+**p232 14 passes**：1 线性多 sink（plan/apply/run、两 sink 在 read_committed 可见、state/progress、参与者、plan 声明 `sinks=2`）；1b 空跑不提交、追加输入是下一事务并到达两 sink；1c 有状态算子 fan-out 的 output/算子状态/进度同事务；1d 多 sink 运行期拒绝（逐个检查单分区；`out-b` 有 2 分区被拒）；2 多 sink 崩溃矩阵（after-first-output 部分写、after-state、before-commit、after-first-marker 部分 marker、after-commit、after-markers）；3 事务 DAG 分支过滤 + union merge 写每 sink 输出、三个 sink 与 state 同事务可见；3b DAG 空跑不提交、追加输入下一事务、只有非空 sink 是参与者；3c 有状态事务 DAG（逐分支计数 state、每 sink 与进度同事务）；3d 事务 DAG + keyed merge（两分支汇入一个 keyed merge → 一个 sink；输出 `{"x":1},{"x":2},{"x":1},{"x":2}`；进度 2；参与者 out-a:0、st:0）；4 DAG 崩溃矩阵（after-first-output、before-commit、after-first-marker、after-commit，含状态回滚/重放一次）；5 集群 RF=2 有状态 DAG group 源（提交三 sink + state + offset 2；after-commit + SC 重启 + 四次换主后恢复补完所有 markers、不重处理、事务数仍 1；追加 x=3 → offset 3，`gout-a` `1,1`、`gout-b` `1`、`gout-c` `1,1,1`、state `1,1,1`），并验证远程 plan 打印事务图两行；5b 无 state 的无状态事务 DAG（只有三个 sink 主题进事务；group offset 提交到 2）；5c 有状态事务 DAG 无 state 在创建任何事务前 fail-closed、sink 不变；6 契约守门（默认线性/图行逐字节不变；C4 单 sink 行精确；多 sink/DAG 行精确；graph-only 闭包拒绝（DLQ、lane、外部 sink、join、callout、watermark、outbox）与多 sink 区分性按名拒绝；被拒 spec 永不 apply）。
+
+**6.4 边界（C5b 仍未做）**：C5a = opt-in 窄闭环内的内部多 sink + 单 lane 事务图原子性，**不是通用 EOS**；默认路径仍至少一次。仍未做：Kafka 事务 API + Kafka sink EOS；外部 HTTP/MQTT/WS/file/DB sink 原子性（仍只有 outbox + 接收端幂等）；跨系统 2PC；多分区 state/sink/source；分布式/并行图 lane（`graph.partitions>1` 拒绝）；分布式 stage 改动；join/as-of/额外 sources、callout、DLQ、outbox、watermark、cursors、持久 barrier merge、列式引擎、leader epoch；FlowSpec/编辑器/MCP 的事务执行/`read_committed` 读面；SC 调度/runner 托管执行（fail-closed；runner 不带 `--resume` spawn，group 源任务需 worker 带 `--cluster-data`）。可见性按分区在 commit markers 处达成、恢复补完缺失 markers，**不是**并发读者视角的瞬时跨分区快照；无 marker 索引/性能声明。仍单写者/owner 独占 group 源；T1 offset 在协调者；`CMD_TXN_LIST`/`CMD_TXN_OFFSET_FETCH` 为 ReadWrite 且不按租户隔离。**无新协议命令/能力位/CLI 动词**；版本仍 0.1.9，本项尚未 bump/发版。
 
 ## 7. 恢复、围栏与截断（C0 必须给结论）
 
@@ -258,14 +275,14 @@
 
 - Kafka 源/汇的端到端事务（Kafka offset 在 broker、Kafka 事务是另一套系统）。
 - 外部 HTTP/MQTT/WS/file/stdout/DB sink 的原子性；它们只能用 outbox + 接收端幂等。
-- 多 sink、DAG 多分支原子（C5）。
-- 多状态分片/多分区 state（首期按名拒绝；C5 评估）。
+- 多分区/多 shard state、分布式/并行图 lane（`graph.partitions>1`）与分布式 stage 改动、Kafka 事务 API/外部 sink（C5b）。**C5a 已把内部 1..N topic sink 与单 lane 事务图纳入 opt-in 窄闭环（§6.4）；C5b 的外部边界/Kafka/多分区/并行 lane 仍未做**。
+- 多状态分片/多分区 state（首期按名拒绝；C5b 评估）。
 - DLQ/callout 等额外副作用（首期拒绝事务模式或另定义）。
 - 旧读模式保持原语义（未提交读与 `--committed` HW 上界仍暴露事务数据）；`read_committed` 是 C3 已交付的 opt-in 可见性；**C4 事务流水线内部以自己的窄闭环使用它**，非事务 pipeline/FlowSpec/MCP/编辑器仍不 opt-in。
-- **C4 明确不覆盖**：多 sink/DAG 跨分支原子（C5）、Kafka 源/汇、外部 sink、多状态分片/多分区 state（首期按名拒绝）、DLQ/callout/outbox/watermark/额外 sources/cursors/join/as-of（解析期按名拒绝）、`spec.graph`、columnar 引擎、跨 topic/分支事务；**SC 调度/runner 托管执行 transactional spec 不是 C4 声明（fail-closed 不支持）**；FlowSpec 与编辑器不表达/渲染 `delivery.transactional`。
+- **C4 明确不覆盖（C4 记录；C5a 补注如下）**：多 sink/DAG 跨分支原子（C5）、Kafka 源/汇、外部 sink、多状态分片/多分区 state（首期按名拒绝）、DLQ/callout/outbox/watermark/额外 sources/cursors/join/as-of（解析期按名拒绝）、`spec.graph`、columnar 引擎、跨 topic/分支事务；**SC 调度/runner 托管执行 transactional spec 不是 C4 声明（fail-closed 不支持）**；FlowSpec 与编辑器不表达/渲染 `delivery.transactional`。**C5a 已把内部 1..N topic sink 与单 lane `spec.graph` 事务图纳入同一 opt-in 闭包（README 343；§6.4）；仍不覆盖：Kafka 事务 API/外部 sink、多分区 state/sink/source、并行图 lane、DLQ、持久 barrier merge、列式引擎、跨 lane/stage 事务、leader epoch、FlowSpec/编辑器/MCP 事务执行/`read_committed` 读面、SC 调度/runner 托管执行（fail-closed）**。
 - 跨分区全局顺序、跨集群镜像、DB 原生事务。
 
-## 9. C1–C4 门禁与交付顺序（草案）
+## 9. C1–C4/C5a 门禁与交付顺序（草案）
 
 | 阶段 | 交付 | 核心门禁 |
 | :--- | :--- | :--- |
@@ -273,8 +290,10 @@
 | C2（已实现 2027-01-02，README 340；marker 复制补口 commit `882c245`；原语非 EOS） | 事务协调者、begin/add/commit/abort/status、分区标记（follower-pull 复制）、LSO 视图、恢复 | `e2e-p229` 5 passes（**RF=1，不证明 marker 复制**）：serve/集群协调者、事务数据与幂等 marker、超时/abort/冲突/伪造 marker/旧 epoch、重启恢复、损坏状态拒绝、旧读路径回归；`e2e-p230` 第 4 段（RF=2）验证 marker 复制 + 两次换主 + 提升期 `CMD_TXN_MARKER` 补完；**仍缺**：SC-HA leader-move 专项、每写入点 kill -9 矩阵、提升期 marker 自动补拉 |
 | C3（已实现 2027-01-02，README 341；读侧可见性原语，非 EOS） | `CMD_FETCH_READ_COMMITTED`/`CMD_FETCH_PARTITION_READ_COMMITTED`（63/64）+ caps=7；`consume --read-committed`；`read_committed_bounded`（LSO 下可见集、`scan_end` 跨 hidden）；状态重放已提交视图；retention/compaction floor 降到 LSO | `e2e-p230` **6 passes**：open 隐藏 / commit 可见（marker 后）/ abort 跳过、LSO 与窗口前进、旧读回归、重启、换主（RF=2 marker 复制 + 提升期 marker 补完）、并发读者、状态重放 dry-run、retention floor、契约守门；**仍缺**：marker 索引/性能声明、非事务 pipeline/FlowSpec/MCP/editor 读面（C4 只在其事务流水线内部使用）、组 offset 事务化（C4 事务组 T1 已落地；非事务组仍 groups.json） |
 | C4（已实现 2027-01-02，README 342；**首个可对外说明的 EOS 窄闭环，opt-in**） | `delivery.transactional: true` 窄闭包（topic/group 源 → 行式 transforms（含 `mbel-record` 投影，p231 ①e）→ 单内部 topic sink + 可选单分区 state）；一批一事务（output/state/progress/offsets 在 commit marker 处对 `read_committed` 可见）；T1 offset 在协调者（`owner`/`group`/`offsets`、`CMD_TXN_LIST=65`/`CMD_TXN_OFFSET_FETCH=66`、`HELLO_CAP_TXN_PIPELINE=8`、caps=15）；启动恢复/abort+markers；group fence `ERR_GROUP=8`；`MOONFLUX_TXN_FAULT` 测试钩子 | `e2e-p231` **13 passes**：topic 源闭环（plan/apply/run、空跑、有状态、运行期拒绝）；本地崩溃矩阵（after-output/after-state/before-commit/after-commit/after-markers）；集群 RF=2 group 源与有状态 group；再平衡 fence（清扫/竞争成员）；仅存活清扫 fence；SC 重启 + 换主恢复；open txn 集群恢复；契约守门；`p172` 5 passes；`p229`/`p230` 守门更新为按名拒绝；**仍缺**：SC-HA leader-move/旧协调者接管专项、每写入点 kill -9 矩阵（SC 重启+换主恢复由 p231 ⑤ 覆盖）、SC 调度/runner 托管执行（fail-closed 不支持） |
+| C5a（已实现 2027-01-02，README 343；同一 opt-in 窄闭环；**非通用 EOS**） | 线性 1..N 内部 topic sink（`sink`/`sinks` fan-out，彼此与 source/state 不同）；单 lane `spec.graph` 事务图（行式图运行时、`graph.partitions` 必须为 1、`partition_by` 拒绝、edge_routing first-match/all、merge union/keyed、持久 barrier/DLQ/外部 sink/join-as-of/callout/watermark/outbox 拒绝）；`dag_atomicity=supported` 仅该闭包；`transactional_detail_line`/`transactional_graph_detail_line`；MCP 图 JSON 事务化（仍无事务 runner/读面）；runner：每 sink 独立生产者序号槽、只有非空 sink 是参与者、按序 commit markers、`after-first-output`/`after-first-marker` 故障点；C4 单 sink 行不变 | `e2e-p232` **14 passes**：线性多 sink/空跑/有状态/运行期拒绝；多 sink 崩溃矩阵；DAG 分支过滤+union merge、**keyed merge（3d）**、有状态 DAG、DAG 崩溃矩阵；集群 RF=2 有状态 DAG（SC 重启 + 四次换主恢复、offset 2→3）、无 state 无状态 DAG、有状态无 state fail-closed；契约守门；`e2e-p231` 13 passes（契约守门更新）；native **732/732**（`apps/moonflux` 153、`core/client` 36、`core/spec` 57、`core/pipeline` 34）、wasm-gc **502/502**、js 17/17；`gates.sh fast` 19/19；CI 推送即跑 `fast`（GitHub Actions 运行 `scripts/gates.sh fast`）；**仍缺**：Kafka 事务 API/外部 sink/多分区/并行 lane/leader epoch/SC 调度（C5b） |
+| C5b（未实现） | Kafka 事务 API + Kafka sink EOS；外部 HTTP/MQTT/WS/file/DB sink 原子性（或 outbox+接收端幂等）；跨系统 2PC；多分区 state/sink/source；分布式/并行图 lane（`graph.partitions>1`）；leader epoch；FlowSpec/编辑器/MCP 事务执行/`read_committed` 读面；SC 调度/runner 托管执行 | 待独立立项与可证伪门禁；不得以 C5a 措辞暗示通用 EOS |
 
-C1/C2/C3 已落地（内部原语；C3 是读侧可见性原语）；**C4 已实现为首个可对外说明的 EOS 窄闭环（仅声明范围：opt-in 的 `delivery.transactional: true` 窄闭包）**；C5 与通用 EOS 未做；默认 `pipeline plan` 仍保持 `exactly_once=unsupported; transactions=unsupported`（只有被接受的事务 spec 打印 supported + detail 行）。
+C1/C2/C3 已落地（内部原语；C3 是读侧可见性原语）；**C4 已实现为首个可对外说明的 EOS 窄闭环（仅声明范围：opt-in 的 `delivery.transactional: true` 窄闭包）**；**C5a 已把同一 opt-in 闭包扩到 1..N 内部 topic sink 与单 lane `spec.graph` 事务图（README 343；`dag_atomicity=supported` 仅该闭包）**；C5b 与通用 EOS 未做；默认 `pipeline plan` 仍保持 `exactly_once=unsupported; transactions=unsupported`（只有被接受的事务 spec 打印 supported + detail 行）。
 
 ## 10. C0 已决定与后续仍需落细的项
 
@@ -283,18 +302,18 @@ C1/C2/C3 已落地（内部原语；C3 是读侧可见性原语）；**C4 已实
 1. 协议：能力协商 + MFB v2（§3.3）；旧节点按 `UnsupportedVersion`/未知命令拒绝，绝不降级。
 2. 协调者：SC/serve + 持久事务状态 + 租约/见证与 producer/事务 epoch；首期不引入 leader epoch，但 C1/C2 门禁必须证明旧协调者/旧 leader 不能提交；否则暂停并另立 leader epoch/fencing 项目。
 3. offset：T1（TC 持已提交 offset），T2 留作演进；不用 T3 缩小范围。
-4. 首期范围/配置：`delivery.transactional: true`（C4 定稿），仅 group/topic 源 + 状态 + 单个内部 topic sink + 单状态分片/单分区；其余按名拒绝；C4 前 `pipeline plan` 仍 unsupported（C4 已落：默认仍 unsupported，仅被接受的事务 spec 打印 supported + detail 行；见 §6）。
-5. Kafka D3 与在线键空间再均衡延后；Kafka 源/汇、外部 sink 另按 C5/各自边界。
+4. 首期范围/配置：`delivery.transactional: true`（C4 定稿），仅 group/topic 源 + 状态 + 单状态分片/单分区；其余按名拒绝；C4 前 `pipeline plan` 仍 unsupported（C4 已落：默认仍 unsupported，仅被接受的事务 spec 打印 supported + detail 行；见 §6）。**C5a 已把闭包扩到 1..N 个内部 topic sink + 单 lane `spec.graph` 事务图（README 343；见 §6.4）；C5b 仍未做**。
+5. Kafka D3 与在线键空间再均衡延后；Kafka 源/汇、外部 sink 另按 C5b/各自边界。
 
-**C1/C2/C3/C4 已落细（README 323/324/340/341/342）与仍待落细项**：
+**C1/C2/C3/C4/C5a 已落细（README 323/324/340/341/342/343）与仍待落细项**：
 
 1. ~~producer 状态与去重窗口的持久化/复制/回收；截断后的恢复语义（§3.2/§3.3）~~ **C1 已落**（producer 状态从日志 v2 帧重建；窗口=每分区 5 批；**回收/快照仍待**）。
 2. ~~LSO 与 `Committed=HW`、retention/compaction 的精确关系（§4.3/§5）~~ **已落**：C2 的 LSO 视图（min(open 首偏移, LEO)，纯帧推导）+ C3 的 `read_committed` 可见集与 retention/compaction floor 降到 LSO（`read_committed_storage_floor`，状态不可读 fail-closed 到 0）；**仍待**：marker 索引/回收与更精细的保留策略。
 3. ~~事务状态文档的具体格式、fsync 时序、协调者故障恢复与 HA 接管步骤（§4.2）~~ **C2 已落格式/fsync 时序/重启恢复**（`transactions.json`，`@fs.write_file` fsync + rename，决定先于 marker）；**SC-HA leader-move / 旧协调者接管专项门禁仍待**。
-4. 事务模式配置定稿与 `pipeline plan` 词汇——**C4 已落**：`delivery.transactional: true` 定稿为 opt-in 窄闭包；事务 spec 打印 `delivery=transactional; exactly_once=supported; transactions=supported` + `transactional: opt-in; ...` detail 行；默认 semantics 行不变；不支持形态解析期 `[unsupported-transactional]` 按名拒绝（`p172` 5 passes）。
+4. 事务模式配置定稿与 `pipeline plan` 词汇——**C4 已落**：`delivery.transactional: true` 定稿为 opt-in 窄闭包；事务 spec 打印 `delivery=transactional; exactly_once=supported; transactions=supported` + `transactional: opt-in; ...` detail 行；默认 semantics 行不变；不支持形态解析期 `[unsupported-transactional]` 按名拒绝（`p172` 5 passes）。**C5a 已落**：闭包扩到 1..N 内部 topic sink（`sinks=<N>`）与单 lane 事务图（`dag_atomicity=supported` 仅该闭包）；C4 单 sink 行逐字节不变；图-only 闭包不做 DLQ/持久 barrier/多 lane/外部 sink 节点，按名拒绝（§6.4）。
 5. 混版兼容窗口与回滚策略：旧二进制遇到 v2 帧/事务命令/事务状态/配置按 `UnsupportedVersion`/未知命令/按名拒绝——**C1/C2/C3/C4 的 v2 与命令边界已由协议/门禁钉住**；**marker 复制补口需升级后的 leader+follower**（旧 follower 忽略 marker-only 窗口、旧 leader 不在 LEO 返回 marker；提升期未到达的 marker 由重发 `CMD_TXN_MARKER` 补完）；**C4 需升级后的协调者与数据节点**（旧协调者无 `HELLO_CAP_TXN_PIPELINE`、对 `CMD_TXN_LIST=65`/`CMD_TXN_OFFSET_FETCH=66` 按未知命令拒绝；`txn_commit_with_offsets`/`owner`/`group`/`offsets` 字段旧版不认）；**旧二进制读事务数据仍无可见性保护**（C3 是 opt-in 新命令/CLI/状态重放，不改旧读）；**旧 reader 的 group offset 仍看 groups.json**（事务组不在其中）——完整混版矩阵与回滚策略仍未做。
-6. **C4 落细（README 342）**：`delivery.transactional: true` opt-in 窄闭环、T1 offset、若干批量/崩溃/恢复/group fence 见 §6；**仍待**：SC-HA leader-move/旧协调者接管专项、每写入点 kill -9 矩阵、SC 调度/runner 托管执行（fail-closed 不支持）、C5 多 sink/DAG 与外部边界。
+6. **C4 落细（README 342）**：`delivery.transactional: true` opt-in 窄闭环、T1 offset、若干批量/崩溃/恢复/group fence 见 §6；**C5a 落细（README 343）**：1..N 内部 topic sink、单 lane 事务图、keyed/union merge、按 sink 独立序号槽、非空 sink 参与者、`after-first-output`/`after-first-marker` 故障点与 p232 14 passes 见 §6.4；**仍待**：SC-HA leader-move/旧协调者接管专项、每写入点 kill -9 矩阵、SC 调度/runner 托管执行（fail-closed 不支持）、C5b 的 Kafka 事务 API/外部 sink/多分区/并行 lane/leader epoch 与 FlowSpec/编辑器/MCP 事务执行/读面。
 
 ---
 
-**一句话总结**：C0 的结论是——首期把事务限制在「group/topic 源 + 单状态分片 + 单内部 topic sink + offset」这个闭环；先把 producer 身份、协调者/标记、read_committed、offset 入事务和恢复围栏分别做成可证伪的原语；任何需要 leader epoch 或 offset 存储迁移的决定，先显式立项，不用事务补丁掩盖。
+**一句话总结**：C0 的结论是——首期把事务限制在「group/topic 源 + 单状态分片 + 单内部 topic sink + offset」这个闭环（**C5a 已把 opt-in 闭包扩到多内部 topic sink 与单 lane 事务图，README 343/§6.4**）；先把 producer 身份、协调者/标记、read_committed、offset 入事务和恢复围栏分别做成可证伪的原语；任何需要 leader epoch 或 offset 存储迁移的决定，先显式立项，不用事务补丁掩盖。
