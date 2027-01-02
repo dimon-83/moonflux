@@ -127,7 +127,7 @@ fn usage() -> Unit {
   println("  function-set create|get|list|delete ...")
   println("  operator verify|describe|list ...")
   println(
-    "  pipeline apply|plan|run|list|delete|batch -f spec.json ... (run: --metrics-listen host:port, --alert-rules FILE, --otlp-endpoint URL [--trace-sample 0..100] [--otlp-timeout-ms N]; batch --spec spec.json [--trace] [--no-fsync])",
+    "  pipeline apply|plan|run|list|delete|batch|stages -f spec.json ... (run: --metrics-listen host:port, --alert-rules FILE, --otlp-endpoint URL [--trace-sample 0..100] [--otlp-timeout-ms N]; batch --spec spec.json [--trace] [--no-fsync]; stages --stages N [--targets a,b] [--data-plane local|cluster] [--format plan|set]; runner --cluster-data)",
   )
   println(
     "  observe  serve|sc|spu|runner|pipeline run accept --log-otlp-endpoint URL [--log-otlp-timeout-ms N] (OTLP/HTTP JSON diagnostics)",
@@ -193,6 +193,9 @@ fn flag_is_boolean(name : String) -> Bool {
   // `--resume --state-remote X` would have read "resume=--state-remote" and
   // dropped the address (the P18 lesson, which this list exists to keep)
   name == "resume" ||
+  // cluster-data data plane on a worker that still keeps a local task set and
+  // run log: a switch, not a value
+  name == "cluster-data" ||
   // the produce ack/wait pair: without this entry `--wait-committed`
   // would swallow the following `--wait-ms`
   name == "wait-committed" ||

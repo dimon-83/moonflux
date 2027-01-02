@@ -153,6 +153,7 @@ fn spawn_task(
   control : String?,
   link : PeerLink,
   drain : Bool,
+  cluster_data : Bool,
 ) -> Int32 {
   let parts : Array[String] = [
     "pipeline", "run", "--name", name, "--data-dir", data_dir,
@@ -161,6 +162,12 @@ fn spawn_task(
     // a scheduled batch must end at the target's high watermark (group
     // source) instead of staying subscribed forever
     parts.push("--drain")
+  }
+  if cluster_data {
+    // Worker tasks whose data path is the cluster (topics/state) while the
+    // task set and run log stay in the worker's local data dir. Only valid
+    // with a control plane; `pipeline run` refuses it without one.
+    parts.push("--cluster-data")
   }
   let argv_parts = match control {
     None => parts
@@ -461,6 +468,12 @@ fn cmd_runner(argv : Array[String]) -> Unit {
   // the policy its own task-set document declares (default on-failure)
   let flag_restart = flags.get("restart")
   let control = flags.get("control")
+  let cluster_data = flags.get("cluster-data") is Some(_)
+  if cluster_data && control is None {
+    fail(
+      "runner: --cluster-data needs --control <sc>; without a control plane the data path is the local data dir",
+    )
+  }
   let want = flags.get("name")
   // `--worker <id>` is the scheduling half: the runner runs the tasks whose
   // `target` is this id (or "any"/absent). Without it, a runner runs everything
@@ -622,7 +635,15 @@ fn cmd_runner(argv : Array[String]) -> Unit {
           sched_states[task.name] = st
         }
         None => {
-          let pid = spawn_task(cli, task.name, data_dir, control, link, false)
+          let pid = spawn_task(
+            cli,
+            task.name,
+            data_dir,
+            control,
+            link,
+            false,
+            cluster_data,
+          )
           if pid <= 0 {
             fail("runner: could not spawn task \{task.name}")
           }
@@ -915,6 +936,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                   control,
                   link,
                   true,
+                  cluster_data,
                 )
                 if pid >= 0 {
                   metrics.inc("moonflux_runner_spawns_total")
@@ -960,6 +982,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                   control,
                   link,
                   false,
+                  cluster_data,
                 )
                 if pid >= 0 {
                   metrics.inc("moonflux_runner_spawns_total")
@@ -1039,6 +1062,7 @@ fn cmd_runner(argv : Array[String]) -> Unit {
                 control,
                 link,
                 true,
+                cluster_data,
               )
               if pid >= 0 {
                 metrics.inc("moonflux_runner_spawns_total")
@@ -1139,7 +1163,15 @@ fn cmd_runner(argv : Array[String]) -> Unit {
             stop_sent_ms: 0L,
           }
         } else if c.schedule is None && should_restart(c.restart, code) {
-          let pid = spawn_task(cli, c.name, data_dir, control, link, false)
+          let pid = spawn_task(
+            cli,
+            c.name,
+            data_dir,
+            control,
+            link,
+            false,
+            cluster_data,
+          )
           if pid > 0 {
             metrics.inc("moonflux_runner_spawns_total")
             metrics.inc("moonflux_runner_restarts_total")

@@ -21,6 +21,7 @@ fn cmd_pipeline(argv : Array[String]) -> Unit {
     "list" => pipeline_list(argv[1:argv.length()].to_owned())
     "run" => pipeline_run(argv[1:argv.length()].to_owned())
     "batch" => pipeline_batch(argv[1:argv.length()].to_owned())
+    "stages" => pipeline_stages(argv[1:argv.length()].to_owned())
     _ => usage()
   }
 }
@@ -4570,7 +4571,18 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   // is what a supervised task does today); WITHOUT it the data path IS the
   // cluster. Absence of the flag is the signal, because its default
   // (".moonflux-data") would otherwise silently mean "somewhere on disk".
-  let cluster_data = flags.get("data-dir") is None && control is Some(_)
+  //
+  // `--cluster-data` is the explicit opt-in for the worker shape: keep the
+  // local data dir for the adopted task set/logs, but read/write topics and
+  // state on the cluster. It always needs a control plane.
+  let cluster_data_flag = flags.get("cluster-data") is Some(_)
+  if cluster_data_flag && control is None {
+    fail(
+      "pipeline run: --cluster-data needs --control <sc> (the cluster data plane is addressed through the control plane)",
+    )
+  }
+  let cluster_data = cluster_data_flag ||
+    (flags.get("data-dir") is None && control is Some(_))
   let revision = match load_task_set(data_dir).revision {
     Some(revision) => revision
     None => 0L

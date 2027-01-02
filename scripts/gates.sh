@@ -730,6 +730,12 @@ if [ "$MODE" != "fast" ]; then
   # aggregated counters/telemetry, plan/view/diff/MCP/cluster exposure and
   # refusals; partitioned graphs fall back to the row engine under auto
   step "e2e-p225-graph-partitioned-parallel.sh" scripts/e2e-p225-graph-partitioned-parallel.sh
+  # distributed stages: linear pipeline -> N stage tasks over internal topics
+  # (local shared-data-dir or cluster data plane with group-resumed stages),
+  # static target placement, per-stage state topics, validation/refusals;
+  # p226 also proves a stage-1 worker restart resumes at its committed group
+  # offset without replaying old output
+  step "e2e-p226-cluster-stages.sh" scripts/e2e-p226-cluster-stages.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

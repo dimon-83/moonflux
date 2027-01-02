@@ -2,7 +2,7 @@
 
 > **定位**：项目的**进度管理**单一真相——分阶段路线图、每阶段的交付物与门禁证据、已达成的里程碑清单与后续排期。**规约依据**：AGENTS.md §2（阶段与门禁，工程纪律口径）；**边界声明**：README 只保留路线图**摘要**并链接到这里（2026-09-17 文档重构，决策 37）；阶段推进的门禁必须可证伪、可复现，"看起来能跑"不计数（AGENTS.md §2）。
 >
-> **日期**：2027-01-02 · 状态：P0–P29、FlowSpec 后续、v0.1.9（通用 DAG B1–B4 非原子范围、内部 EOS C1 幂等生产、E1/A0 护栏）、Result Bus 与 MCP/Skill 已落地；**规则能力二期（DAG / 完整 CEP / 内部 EOS）已立项**（决策 318–336）；其中 E1 状态护栏、A0 事件时间水位、C1 主路径（serve + SC/数据节点集群幂等生产）、B1 图 IR/编译器、B2/B3 图运行时（分支/状态/outbox/union merge）、B4 通用静态图暴露（plan/apply/task set/view + 契约演进）、DAG 收口（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁、no-hit 指标）、DAG 观测收口（no-hit DLQ、per-node/edge 指标、sink 重试指标）、统一 Plan 内核/集群 plan/diff 与 MCP graph 与 W2 keyed/barrier merge 与 W2 列式图执行与 W2 分区/并行图执行已落地，C0 决策与 E2 设计已成文，C1 剩余故障/混版/SC-HA 门禁、E2 代码与 EOS 本体未实现；跨分支/多 sink 原子（C5）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染、单进程内物理并行调度与分布式 stage 未做（分区 lane 语义已落） · 门禁步数以 `scripts/gates.sh` 为准 · CI 已接线（`fast` Linux 随推送；`full` macOS 与 `full-linux` ubuntu 手动触发，`full-linux` 跑完整 `gates.sh`）
+> **日期**：2027-01-02 · 状态：P0–P29、FlowSpec 后续、v0.1.9（通用 DAG B1–B4 非原子范围、内部 EOS C1 幂等生产、E1/A0 护栏）、Result Bus 与 MCP/Skill 已落地；**规则能力二期（DAG / 完整 CEP / 内部 EOS）已立项**（决策 318–337）；其中 E1 状态护栏、A0 事件时间水位、C1 主路径（serve + SC/数据节点集群幂等生产）、B1 图 IR/编译器、B2/B3 图运行时（分支/状态/outbox/union merge）、B4 通用静态图暴露（plan/apply/task set/view + 契约演进）、DAG 收口（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁、no-hit 指标）、DAG 观测收口（no-hit DLQ、per-node/edge 指标、sink 重试指标）、统一 Plan 内核/集群 plan/diff 与 MCP graph 与 W2 keyed/barrier merge 与 W2 列式图执行与 W2 分区/并行图执行与 W2 分布式 stage 已落地，C0 决策与 E2 设计已成文，C1 剩余故障/混版/SC-HA 门禁、E2 代码与 EOS 本体未实现；跨分支/多 sink 原子（C5）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染、单进程内物理并行调度、图 DAG 跨 stage 分布与 SC 调度 stage 任务未做（分区 lane 与线性分布式 stage 已落） · 门禁步数以 `scripts/gates.sh` 为准 · CI 已接线（`fast` Linux 随推送；`full` macOS 与 `full-linux` ubuntu 手动触发，`full-linux` 跑完整 `gates.sh`）
 
 ## AI 交互面：MCP 服务器与 Skill 目录（2027-01-01，决策 296）
 
@@ -139,7 +139,7 @@
 
 ## 3. 待办与排期
 
-- [ ] **规则能力二期（2027-01-01 立项）**：见上节；已拍板 `1=C / 2=A / 4=B / 5=A`，Kafka 标准消费组互操作待定。E1/A0、C1 主路径、B1–B4 DAG（IR/编译器、分支运行时、union 汇合、通用图暴露）、DAG 收口（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁）与 DAG 观测收口（no-hit DLQ、per-node/edge 指标、sink 重试指标）、统一 Plan 内核/集群 plan/diff、MCP graph、W2 keyed/barrier merge、W2 列式图执行与 W2 分区/并行图执行已落地（`e2e-p209`–`p225`）；C0 决策已成文（README 322），E2 设计草案已出；下一步是 C1 剩余故障/混版/SC-HA 门禁与 E2 实现；跨分支/多 sink 原子（C5）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染、单进程内物理并行调度与分布式 stage 按独立里程碑处理（分区 lane 语义已由决策 336 落地）。
+- [ ] **规则能力二期（2027-01-01 立项）**：见上节；已拍板 `1=C / 2=A / 4=B / 5=A`，Kafka 标准消费组互操作待定。E1/A0、C1 主路径、B1–B4 DAG（IR/编译器、分支运行时、union 汇合、通用图暴露）、DAG 收口（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁）与 DAG 观测收口（no-hit DLQ、per-node/edge 指标、sink 重试指标）、统一 Plan 内核/集群 plan/diff、MCP graph、W2 keyed/barrier merge、W2 列式图执行、W2 分区/并行图执行与 W2 分布式 stage 已落地（`e2e-p209`–`p226`）；C0 决策已成文（README 322），E2 设计草案已出；下一步是 C1 剩余故障/混版/SC-HA 门禁与 E2 实现；跨分支/多 sink 原子（C5）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染、单进程内物理并行调度、图 DAG 跨 stage 分布与 SC 调度 stage 任务按独立里程碑处理（分区 lane 与线性分布式 stage 已由决策 336/337 落地）。
 
 **P34（用户裁定，2026-10-11）**：① 控制面 HA 与备份/恢复 ✅（决策 74，门禁 `e2e-p34-sc-ha.sh` 12 腿）；② Linux 全量门禁 + macOS 真落盘 ✅（决策 75，CI `full-linux` + `F_FULLFSYNC` + `moonflux doctor`）；③ metrics + 健康端点 ✅（决策 76，门禁 `e2e-p35-metrics.sh` 10 腿）；④ 跨节点状态迁移与续算 ✅（决策 77，`docs/state-migration.md` + 门禁 8 腿；**跨节点键空间再均衡仍未立项**）；⑤ 镜像/多区域与恰好一次/事务的显式决策 ✅（决策 78：明确不做，导出替代；见 README）。ticket：`.scratch/moonflux-p34/issues/00-overview.md`。
 
