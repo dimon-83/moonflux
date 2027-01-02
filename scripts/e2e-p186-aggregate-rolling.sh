@@ -206,7 +206,10 @@ assert len(state_lines) >= 2, state_lines
 parts = state_lines[-1].rstrip("\n").split("\t")
 assert len(parts) == 3, parts
 value = json.loads(parts[2])
-assert value["v"] == 5 and value["mode"] == "count", value
+# Decision 310 raised the aggregate state to v6 (adds last_ts for event-time
+# key TTL); count windows still carry no TTL policy, so the version is the
+# only expected change. v5 was stale here since that decision.
+assert value["v"] == 6 and value["mode"] == "count", value
 sig = value["sig"]
 for needle in [
     "|ext|count::rows",
