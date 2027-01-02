@@ -671,6 +671,44 @@ moonflux.exe cluster metadata restore --data-dir sc-new  --in metadata-snapshot.
 - `sc --ha` 是共享目录上的租约 active/standby，**默认无 quorum**；可选 `--ha-witness DIR1,DIR2,...` 多数派见证锁（决策 240：需 `len/2+1` 个见证目录排他锁才能持租约；暂停的 holder 保留锁，接管要等进程退出）。使用 `--ha-witness` 时，每次元数据保存还会先把快照原子写入多数 witness 目录的 `sc-metadata.json`，多数接受后才写共享的 `metadata.json`；接管时会采用多数 witness 持有的最高版本快照（决策 250）。这仍是**最新快照的多数派提交**，不是复制日志/共识，也没有 fsync/落后见证自动修复。**无虚拟地址**：VIP/LB 由外部提供；也可以把两个端点写成逗号分隔列表交给客户端和节点（`--remote host1:port1,host2:port2`、`spu --sc host1:port1,host2:port2`）——调用按序尝试，active 失效后由接管者继续服务（代价是每次调用可能多等一个死端点的连接超时）；或运行 `moonflux gateway --listen <固定地址> --ha-dir <共享 SC 数据目录>`（决策 249）：网关读取租约并转发到当前 active，holder 变化时关闭现有连接，客户端重连即可到新 active。它是应用层稳定 TCP 入口，不是内核 VIP，不解析 MFS/TLS、不认证；上游连接是阻塞 connect，且网关必须能读到共享 HA 目录。SC 重启期间消费组冻结、无新提名、不能建主题，但已放置的数据面继续服务。
 - 明确的非目标：多区域/跨集群镜像、整站数据面备份恢复（决策 78）。
 
+### 7.3 EOS C2：事务协调者与分区标记（决策 340）
+
+> **边界先说清**：C2 是内部 EOS 的**写入侧原语，不是 EOS**。C1（幂等生产，README 323/324）与 C2（事务协调者 + 分区标记 + LSO 视图，README 340）已落地；**C3 `read_committed`/LSO 读过滤与状态重放可见性、C4 消费 offset/状态/输出同一事务与 `delivery.transactional`、C5 跨分支/多 sink 原子与 Kafka/外部 sink EOS 均未实现**。`pipeline plan` 仍打印 `exactly_once=unsupported; transactions=unsupported`，`p172` 不变；**没有新 CLI 动词**——事务面目前只走协议命令与独立探针 `scripts/txn_probe.py`。**C2 不改变旧读路径**：`consume`/`pipeline run` 仍会读到进行中、已提交、已中止事务的数据（读过滤是 C3），marker 也不会被当作数据记录返回。
+
+**协调者位置与状态文档**：standalone `serve` 或集群 `sc` 持有协调者。事务状态原子写入 `<data-dir>/transactions.json`（临时文件经 `@fs.write_file` fsync 后 rename），字段 `next_id` 与 `transactions[{txn_id, producer_id, producer_epoch, txn_epoch, state, timeout_ms, created_ms, updated_ms, reason, partitions:[{topic,partition}]}]`；`state` 为 `open`/`committed`/`aborted`，`reason` 为 `""`/`"explicit"`/`"timeout"`。文件缺失视为空；**损坏、重复 `txn_id`、`next_id` 复用、非法 state/reason 或未知字段按 `ERR_STORAGE`（`TxnStorage`）拒绝，绝不重置**。协调者只持久决定与参与者，不持久首偏移/marker——分区日志是数据与 marker 的唯一真相。
+
+**命令面（JSON 载荷，`HELLO_CAP_TRANSACTIONS=2`）**：`serve`/`sc`/数据节点在 `HELLO`/`WELCOME` 宣告 `caps=3`（幂等 bit 0 | 事务 bit 1）。7 条命令：`CMD_TXN_BEGIN=56`、`CMD_TXN_ADD_PARTITIONS=57`、`CMD_TXN_COMMIT=58`、`CMD_TXN_ABORT=59`、`CMD_TXN_STATUS=60`、`CMD_TXN_MARKER=61`、`CMD_TXN_LOG_STATE=62`。
+
+- `BEGIN {producer_id, producer_epoch, timeout_ms?}` 返回十进制 `txn_id`；`ADD_PARTITIONS {txn_id, producer_id, producer_epoch, partitions:[{topic,partition}]}` 幂等、最多 64 个参与者、非 open 事务拒绝；`COMMIT`/`ABORT {txn_id, producer_id, producer_epoch}` 重复调用幂等，非法转换（commit 已中止/超时、abort 已提交）拒绝。
+- **决定先于 marker**：commit/abort 先把状态持久化到 `transactions.json`，再由生产者经分区 leader 写 marker；`COMMIT` 要求参与者非空。
+- **超时**：默认 60000ms，`timeout_ms` 允许 1..3600000（0 = 默认）；**没有后台定时器**——下一个协调者命令或 `STATUS` 观察并持久化超时（按 `updated_ms` 起算；`ADD_PARTITIONS` 会刷新 `updated_ms`）。超时中止后不能再 commit。
+- **producer epoch 围栏**：复用 `producers.json`；未知/未签发/旧 epoch 拒绝（`ERR_SEQUENCE`）；重新 init 立即围栏旧 epoch；新 epoch 不能接管旧 epoch 的事务，旧 epoch 的 open 事务只由超时退役。
+
+**分区标记与 `CMD_TXN_LOG_STATE`**：marker 是分区末端偏移处的**零记录 MFB v2 帧**（`MFB_TXN_FLAG_COMMIT=2` / `ABORT=4`；事务数据 `MFB_TXN_FLAG_DATA=1`，带 `txn_id`，flag 与 `txn_id` 都在 CRC 覆盖内）。marker **不消耗偏移**（LEO 不变）、不是用户记录、旧读路径自然跳过，并沿用 C1 对 v2 段的 retention/compaction 保护。`CMD_TXN_MARKER {topic,partition,txn_id,kind}` 发往分区 leader（`serve` 或数据节点）：校验主题写权限、leader 角色、参与者身份与协调者已持久化的决定（open 拒绝；对 aborted 写 commit marker 或对 committed 写 abort marker 拒绝；未登记分区拒绝）；同 kind 重放幂等（返回原偏移），反向 marker 拒绝。`CMD_TXN_LOG_STATE {topic,partition}` 返回 `{topic,partition,leo,lso,markers:[{txn_id,kind,offset}],open:[{txn_id,first_offset,last_offset,producer_id,producer_epoch}]}`；**`LSO = min(open 事务首偏移, LEO)`**（无 open 事务时为 LEO），完全由分区日志帧推导，重启后自动重建。
+
+**角色与权限**：`serve` 本地处理全部 7 条；`sc` 处理协调者命令并以 `producer_fence` 校验，对 `MARKER`/`LOG_STATE` 返回 `ERR_WRONG_ROLE`；数据节点拒绝协调者命令，只按分区 leader 处理 `MARKER`/`LOG_STATE`；**协调者不可达时 fail-closed**（数据面返回 `ERR_STORAGE`，不猜测事务状态）。权限：`BEGIN`/`ADD`/`COMMIT`/`ABORT`/`MARKER` 需 ReadWrite；`LOG_STATE` 需数据读；`STATUS` 为 Node（兼 Root）——绑定租户的 Node 凭据不能查。7 条命令已预注册到指标。
+
+**事务数据写入**：`CMD_PRODUCE`/`CMD_PRODUCE_PARTITION` 的 v2 帧 `txn_flags=1`（`DATA`）要求正 `producer_id`、`txn_id`（1..256 字节、十进制协调者 id）、epoch/sequence 与参与者登记；leader 向协调者确认事务 open 且 producer/epoch 匹配、分区是参与者后，复用 C1 的按分区去重/epoch/sequence 状态机（精确重试返回原 base/count）。`flags=0` 仍是 C1 幂等生产；在 produce 路径带 marker 位/未知位、`flags=0` 却带非空 `txn_id`、对已提交/已中止事务再写数据、未登记分区都被按名拒绝（`ERR_BAD_PAYLOAD`/`ERR_SEQUENCE`）。v1 路径不变。
+
+**恢复**：协调者重启读回 `transactions.json`（open 事务保留；已决定但尚未写 marker 的事务之后经 `MARKER`/`LOG_STATE` 补完——LSO 依据帧重建）；损坏状态拒绝且不覆写；producer epoch 由 `producers.json` 恢复；数据节点/旧 leader 仍由既有租约自围栏。**没有 leader epoch**；`e2e-p229` 覆盖 SC 重启与旧 epoch 围栏，**不含 SC-HA leader-move/旧 leader 接管专项**。
+
+**门禁与证据**：`scripts/e2e-p229-eos-transactions.sh` 注册在 `p213` 之后，**5 passes**——① 两参与者提交、幂等 commit/标记、marker 不可见、LSO 前进；② 超时/显式中止、冲突、伪造 marker、旧 epoch、未登记分区、produce 带 marker 位、严格 JSON 拒绝、旧读路径仍见 aborted+committed、C1 v2 回归；③ 重启后 open 存活、已决定未标记可补完、LSO 回到 LEO、损坏 `transactions.json` 拒绝且不重写；④ 集群 SC 协调者 + 数据节点校验、角色边界、SC 下线 fail-closed、SC 重启保留 open/committed、旧 epoch 围栏；⑤ 契约守门：`pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`、`delivery.transactional` 仍 `unknown-field`。单测 `apps/moonflux/txn_wbtest.mbt` 6 条、`core/protocol` 19/19、`core/log_test` 36/36；回归 `e2e-p212`/`p213` 各 3/3、`p172` 4/4；`gates.sh fast` **19/19**（native 716/716、wasm-gc 492/492、js 17/17）；CI 由推送后的 `fast`（GitHub Actions）运行 `scripts/gates.sh fast`。
+
+**探针用法**（独立于 MoonBit 客户端，直接断言服务端字节；`--request-caps 0` 可模拟旧客户端）：
+
+```bash
+# 先拿一个 producer 身份（C1，serve 或 SC）；下文以返回 producer_id=1、epoch=0 为例
+python3 scripts/idempotent_probe.py init 127.0.0.1:19420
+# begin → add → 事务数据 → commit → 每个参与者写 marker → 查 LSO
+python3 scripts/txn_probe.py begin   127.0.0.1:19420 --producer-id 1 --epoch 0
+python3 scripts/txn_probe.py add     127.0.0.1:19420 --txn-id 1 --producer-id 1 --epoch 0 --part events:0
+python3 scripts/txn_probe.py produce 127.0.0.1:19420 --topic events --partition 0 --values a,b --producer-id 1 --epoch 0 --sequence 0 --txn-id 1
+python3 scripts/txn_probe.py commit  127.0.0.1:19420 --txn-id 1 --producer-id 1 --epoch 0
+python3 scripts/txn_probe.py marker  127.0.0.1:19420 --topic events --partition 0 --txn-id 1 --kind commit
+python3 scripts/txn_probe.py logstate 127.0.0.1:19420 --topic events --partition 0
+# 还有 status / abort 子命令；集群里协调者命令发 SC 控制端口，marker/logstate 发持有该分区 leader 的数据节点端口
+```
+
 ## 8. Web 编辑器
 
 ```bash
@@ -1001,6 +1039,7 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 | MCP 服务器与 Skill 目录（stdio / Write path / HTTP+认证） | `scripts/e2e-p191-mcp-stdio.sh` · `scripts/e2e-p192-mcp-skills.sh` · `scripts/e2e-p193-mcp-http.sh` · `scripts/mcp_probe.py --selftest` |
 | FlowSpec 通用算子规则与单任务 DAG（`kind:"operator"`、顶层 `dag`、`state.ttl`） | `scripts/e2e-p227-flow-dag-operator.sh`（**6 腿**）；能力查询 `operator describe --operator <id>` |
 | 编辑器 graph 渲染（load-spec / `spec.graph` 只读渲染 / ABI 6） | `scripts/e2e-p228-editor-graph-render.sh`（3 passes）· `scripts/e2e-p39-console.sh` · `scripts/e2e-p40-panels.sh` |
+| 内部 EOS C2（事务协调者、begin/commit/abort、零记录 marker、`LOG_STATE`/LSO、重启/损坏恢复、角色/围栏） | `scripts/e2e-p229-eos-transactions.sh`（**5 passes**）· `scripts/txn_probe.py`（`hello`/`begin`/`add`/`commit`/`abort`/`status`/`marker`/`logstate`/`produce`）；C1：`e2e-p212`/`e2e-p213`（各 3/3）· `scripts/idempotent_probe.py` |
 | Kafka 消费源 / 生产汇（含最小测试 broker） | `scripts/e2e-p20-kafka.sh` · `scripts/kafka_test_broker.py` |
 | 消费组 | `scripts/e2e-p9-groups.sh` |
 | 安全面 | `scripts/e2e-p12-security.sh` |
@@ -1019,4 +1058,5 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 - 排查表按"真实踩到"增补（一行一个症状 + 一个原因），不预设。
 - FlowSpec 规则/DAG 变更（新 `kind`、`kind:"operator"` 可接算子、`dag` 字段/路由/状态布局）同步本文 §5 与 [`flow-spec.md`](flow-spec.md)、[`flow-dag-design.md`](flow-dag-design.md)、[`flow-operator-step-design.md`](flow-operator-step-design.md)；`dag` 只编译到 `spec.graph`，不得另造图执行器；`kind:"operator"` 只接 catalog 键控且 `state.ttl=true` 的算子。
 - 编辑器渲染（§8）变更（内核 ABI、load-spec、view 模型字段、graph 渲染器）同步本文 §8、[`dag-b2-runtime.md`](dag-b2-runtime.md) §14 与 README 339；页面只渲染内核 view 模型（不得推导拓扑/拼装 spec），加载的 graph 文档保持 render-only，图编辑/布局引擎与 FlowSpec DSL 浏览器渲染未做前不得开放。
+- EOS/事务变更同步本文 §7.3、[`eos-c0-design.md`](eos-c0-design.md)、[`eos-primer.md`](eos-primer.md) 与 README 340；C2 是原语不是 EOS，C3/C4/C5 未做前保持 `pipeline plan` 的 `exactly_once=unsupported; transactions=unsupported` 与 `delivery.transactional` 的 `unknown-field` 拒绝，不得用文档措辞暗示已支持 EOS。
 - 行为语义的验证状态不在本文维护——见 [`compatibility-matrix.md`](compatibility-matrix.md) 与 [`feature-matrix.md`](feature-matrix.md)。

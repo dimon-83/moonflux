@@ -26,7 +26,7 @@
 
 Moonflux 当前是**至少一次**：`delivery.outbox`、Kafka sink 的 `?idempotent=true`、接收端幂等键都能减少或吸收重复，但它们都不是 EOS。
 
-> **2027-01-02 进展**：C1 主路径已落到 standalone `serve` 与 SC/数据节点集群（MFB v2 + 能力协商 + `InitProducerId` + 分区去重窗口 + 协调者即时 epoch 校验；见 README 323/324 与 [`eos-c0-design.md`](eos-c0-design.md) §3.4）。它是「同一 producer 的同一批重试不重复追加」的内部原语，**不改变默认至少一次**，也还没有把输出、状态、offset 放进同一事务；C2–C4 仍未实现，C1 的追加后应答前崩溃、截断/混版/SC-HA 门禁与性能优化仍待补。
+> **2027-01-02 进展**：C1 主路径已落到 standalone `serve` 与 SC/数据节点集群（MFB v2 + 能力协商 + `InitProducerId` + 分区去重窗口 + 协调者即时 epoch 校验；见 README 323/324 与 [`eos-c0-design.md`](eos-c0-design.md) §3.4）。**C2 事务协调者 + 分区标记 + LSO 视图亦已落地**（README 340；`transactions.json`、`CMD_TXN_*` 7 条命令、零记录 commit/abort marker、`LSO=min(open 首偏移, LEO)`；`e2e-p229` 5 passes）。两者都是内部原语，**不改变默认至少一次**，也还没有把输出、状态、offset 放进同一事务；**C3 read_committed、C4 事务化流水线与 C5 多 sink/外部边界仍未实现**（C2 不做读过滤）；C1 的追加后应答前崩溃、截断/混版/SC-HA 门禁与性能优化仍待补。
 
 - **outbox**（决策 166）：每个 sink 成功后记一笔进度/幂等键；sink 成功但标记尚未提交时崩溃仍会重试，需要接收端按幂等键去重。
 - **Kafka idempotent producer**（决策 307）：只在「同一个 Kafka producer 的同一批重试」上由 broker 去重；不覆盖 Moonflux 状态、消费 offset、多 sink，而且当前 producer id 不跨进程持久化。
@@ -63,6 +63,7 @@ Moonflux 当前是**至少一次**：`delivery.outbox`、Kafka sink 的 `?idempo
 - 重试同一个 sequence 时，分区 leader 识别「这是已经写过的批」，返回原 base offset，不追加第二条记录。
 - 旧的 epoch 继续写会被拒绝；这样旧实例/僵尸 producer 不能覆盖新实例。
 - **只做幂等生产，不宣称事务**：它解决「同一 producer 重试导致重复写入」，不解决输出、状态、offset 的原子性。
+- **现状**：C1 主路径已实现（`serve` + SC/数据节点；README 323/324；`e2e-p212`/`p213` 各 3/3）。
 
 ### 4.2 事务协调者与提交/中止
 
@@ -70,12 +71,13 @@ Moonflux 当前是**至少一次**：`delivery.outbox`、Kafka sink 的 `?idempo
 - **事务标记（commit/abort marker）**写入分区日志；提交标记是可见性点：提交之前，事务内的数据记录都不能被 `read_committed` 读到。
 - 协调者要持久记录事务状态，支持超时 abort、协调者重启、换主、重复提交/中止，以及失败路径不复活已中止事务。
 - 事务可以跨多个分区；跨分区原子性由协调者 + 每个分区的标记共同实现，而不是靠单机锁。
+- **现状（C2 已实现，README 340）**：`serve`/SC 持有协调者，事务状态原子写入 `<data-dir>/transactions.json`（fsync + rename；损坏/未知字段按 `ERR_STORAGE` 拒绝、绝不重置）；`begin`/`add-partitions`/`commit`/`abort`/`status` + 分区 `marker`/`log-state` 共 7 条协议命令；**决定先持久化、再写零记录 commit/abort marker**（marker 不消耗偏移、不是用户记录）；无后台超时定时器（下一条协调者命令/STATUS 观察并持久化 timeout abort）；producer epoch 由 `producers.json` 围栏，新 epoch 不能接管旧 epoch 的事务。**C2 只是写入侧原语**：不提供 `read_committed`/LSO 读过滤（C3）、不把 offset/状态/输出放进同一事务（C4）、不做多 sink/DAG 原子（C5）；无 leader epoch、无 SC-HA leader-move 专项门禁。
 
 ### 4.3 read_committed / LSO（读侧可见性）
 
 - 只有 `read_committed` 消费者能保证不读未提交/已中止记录；旧的 `Uncommitted`/`Committed(HW)` 读模式必须保持原语义，不能静默改变旧读者。
 - **LSO（Last Stable Offset）**是可见性上界：一般取「最早未决事务的起始偏移」；没有未决事务时为 LEO（具体口径由 C0 定义）。`read_committed` 只返回 LSO 以下已提交的记录，并跳过已中止事务的记录。
-- 标记、事务元数据本身不是用户记录；消费者不能把它们当数据读走。
+- 标记、事务元数据本身不是用户记录；消费者不能把它们当数据读走。**C2 已保证** marker 永不出现在用户记录里，并提供 `CMD_TXN_LOG_STATE` 只读视图（`leo`/`lso`/`markers`/`open`；LSO 纯帧推导、重启可恢复）；**C2 不做读过滤**——旧读路径仍返回 open/committed/aborted 事务的数据（aborted 数据仍可读），`read_committed` 与状态重放可见性仍待 C3。
 - 状态主题也要遵守事务可见性：**宿主重放状态时不能读到未提交/已中止的状态**，否则会把回滚掉的状态算进来。C4 必须把这一点写进门禁。
 
 ### 4.4 输出 + 状态 + 进度同一事务边界
@@ -153,13 +155,14 @@ commit T   ← 可见性点：以上三者一起可见
 6. **DAG 与多 sink 的接口**：首期只一个 sink；后续多 sink/DAG 的原子性必须复用同一协调者，不然会出现两套事务语义。
 7. **性能与资源**：每个批/事务的额外持久化、marker、协调 RPC、去重状态和读侧过滤；不能用墙钟通过/失败做门禁。
 
-这也解释了为什么计划把 EOS 拆成 C0（设计）→ C1（幂等生产）→ C2（协调者/标记）→ C3（read_committed）→ C4（事务化流水线）→ C5（多 sink/Kafka/外部）。**C1–C3 是原语，C4 才是第一个可用且诚实的端到端 EOS。**
+这也解释了为什么计划把 EOS 拆成 C0（设计）→ C1（幂等生产）→ C2（协调者/标记）→ C3（read_committed）→ C4（事务化流水线）→ C5（多 sink/Kafka/外部）。**C1/C2 已落地（内部原语），C3 是读侧原语且未实现，C4 才是第一个可用且诚实的端到端 EOS。**
 
 ## 7. 对用户和 `pipeline plan` 的影响
 
 - **默认不变**：不开启事务的管道仍是至少一次；`outbox` 仍按原语义工作；旧读模式仍是旧语义。
 - **声明分层**：C4 之前，`pipeline plan` 继续写 `exactly_once=unsupported; transactions=unsupported`。C4 门禁通过后，只在「支持的源/汇/状态/读模式组合且 opt-in」时显示事务能力；不支持的组合按名拒绝，不能悄悄退回至少一次。
 - **用户要做什么**：选择 opt-in 的事务模式；消费者如需要「不读未提交」要使用 `read_committed`；不要把外部 HTTP/DB 的恰好一次写进承诺。
+- **C2 的现状**：事务协议与探针（`scripts/txn_probe.py`）已可用，`serve`/SC 的 `transactions.json` 是协调者真相、分区日志是数据/marker 真相；但**没有新 CLI 动词、没有 pipeline/spec opt-in**（`delivery.transactional` 仍按 `unknown-field` 拒绝）、`pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`；旧读路径不因事务存在而改变。
 - **DAG 的关系**：单任务分支图可以先以至少一次交付；**跨分支/多 sink 原子提交必须等 C4/C5**，不能靠 DAG 层伪造。
 
 ## 8. 术语表

@@ -491,6 +491,13 @@ pub fn preregister_server_counters(metrics : Metrics) -> Unit {
       @client.CMD_FETCH_PARTITION,
       @client.CMD_INIT_PRODUCER,
       @client.CMD_PRODUCER_EPOCH,
+      @client.CMD_TXN_BEGIN,
+      @client.CMD_TXN_ADD_PARTITIONS,
+      @client.CMD_TXN_COMMIT,
+      @client.CMD_TXN_ABORT,
+      @client.CMD_TXN_STATUS,
+      @client.CMD_TXN_MARKER,
+      @client.CMD_TXN_LOG_STATE,
       @client.CMD_AUTH,
     ] {
     metrics.inc_by(command_counter(cmd), 0L)

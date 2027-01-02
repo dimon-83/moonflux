@@ -332,3 +332,54 @@ test "traceparent validation accepts the W3C example and rejects malformed forms
     !valid_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0"),
   )
 }
+
+///|
+test "C2 v2 transaction data and marker frames round-trip" {
+  let rec = Record::{ timestamp: 5L, key: b"k", value: b"v", headers: [], }
+  let data = encode_transactional_frame(7L, [rec], 3L, 1, 4, b"t-1")
+  let batch = match decode_frame_strict(data) {
+    Ok(batch) => batch
+    Err(_) => abort("transactional frame did not decode")
+  }
+  assert_eq(batch.version, 2)
+  assert_eq(batch.base_offset, 7L)
+  assert_eq(batch.records.length(), 1)
+  assert_eq(batch.producer_id, 3L)
+  assert_eq(batch.producer_epoch, 1)
+  assert_eq(batch.base_sequence, 4)
+  assert_eq(batch.txn_flags, MFB_TXN_FLAG_DATA)
+  assert_eq(batch.txn_id, b"t-1")
+  assert_eq(batch.records[0].value, b"v")
+  // A v1 idempotent frame still carries flags=0 and an empty txn id.
+  let plain = encode_idempotent_frame(0L, [rec], 3L, 0, 0)
+  let plain_batch = match decode_frame_strict(plain) {
+    Ok(batch) => batch
+    Err(_) => abort("idempotent frame did not decode")
+  }
+  assert_eq(plain_batch.txn_flags, 0)
+  assert_eq(plain_batch.txn_id, b"")
+  // Commit and abort markers are zero-record frames; the flag says which.
+  for commit in [true, false] {
+    let marker = encode_txn_marker_frame(9L, commit, b"t-2")
+    let decoded = match decode_frame_strict(marker) {
+      Ok(batch) => batch
+      Err(_) => abort("marker frame did not decode")
+    }
+    assert_eq(decoded.version, 2)
+    assert_eq(decoded.base_offset, 9L)
+    assert_eq(decoded.records.length(), 0)
+    assert_eq(decoded.producer_id, -1L)
+    assert_eq(
+      decoded.txn_flags,
+      if commit {
+        MFB_TXN_FLAG_COMMIT
+      } else {
+        MFB_TXN_FLAG_ABORT
+      },
+    )
+    assert_eq(decoded.txn_id, b"t-2")
+  }
+  // CRC covers the transaction fields: flipping txn_id breaks the frame.
+  let tampered = flip_byte(data, data.length() - 4, b'X')
+  assert_true(decode_frame_strict(tampered) is Err(_))
+}

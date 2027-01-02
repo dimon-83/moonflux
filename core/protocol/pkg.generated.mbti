@@ -19,6 +19,12 @@ pub const MAX_RECORDS_PER_BATCH : Int32 = 100000
 
 pub const MAX_RECORD_BYTES : Int32 = 4194304
 
+pub const MFB_TXN_FLAG_ABORT : Int32 = 4
+
+pub const MFB_TXN_FLAG_COMMIT : Int32 = 2
+
+pub const MFB_TXN_FLAG_DATA : Int32 = 1
+
 pub fn batch_fit(Array[Record], Int32) -> Int32
 
 pub fn batch_wire_size(Array[Record]) -> Int32
@@ -32,6 +38,12 @@ pub fn decode_frame_strict(Bytes) -> Result[DecodedBatch, ProtocolError]
 pub fn encode_frame(Int64, Array[Record]) -> Bytes
 
 pub fn encode_idempotent_frame(Int64, Array[Record], Int64, Int32, Int32) -> Bytes
+
+pub fn encode_transactional_frame(Int64, Array[Record], Int64, Int32, Int32, Bytes) -> Bytes
+
+pub fn encode_txn_marker_frame(Int64, Bool, Bytes) -> Bytes
+
+pub fn encode_v2_frame(Int64, Array[Record], Int64, Int32, Int32, Int32, Bytes) -> Bytes
 
 pub fn frame_identity(Bytes) -> Result[(Int64, Int64, UInt32), String]
 

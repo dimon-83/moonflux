@@ -1,14 +1,14 @@
 # 架构级语义：恰好一次/事务、leader epoch 与通用 DAG
 
-> 定位：记录恰好一次/事务、leader epoch 两项**尚未实现**的架构级语义，以及 B1–B4 已落地的通用静态 DAG（非原子范围）、后续收口、集群侧 plan/diff、MCP graph、keyed/barrier merge、列式图执行、分区/并行图执行、分布式 stage、FlowSpec E2/单任务 DAG 与编辑器 graph 渲染的当前边界、剩余差距与重审条件（README 决策 260、325–339）。
+> 定位：记录恰好一次/事务、leader epoch 两项**尚未实现**的架构级语义，以及 B1–B4 已落地的通用静态 DAG（非原子范围）、后续收口、集群侧 plan/diff、MCP graph、keyed/barrier merge、列式图执行、分区/并行图执行、分布式 stage、FlowSpec E2/单任务 DAG、编辑器 graph 渲染与内部 EOS C1/C2 原语的当前边界、剩余差距与重审条件（README 决策 260、325–340）。
 > 规约依据：[`AGENTS.md`](../AGENTS.md) 的 P3/P9/P13/P19 纪律、README 决策 18/32/78/162/166/167/325–338。
-> 边界：当前投递语义是**至少一次**，数据面**没有 leader epoch**；线性 pipeline 是**线性链 + sink fanout**，opt-in `spec.graph` 提供通用静态无环图（条件路由、union 汇合、逐分支状态/outbox，**跨分支/多 sink 不原子**）；FlowSpec 多规则带顶层 `dag` 时编译为**一个** `spec.graph` 任务，走同一图运行时与同一非原子边界（无 `dag` 时仍是任务间 topic 接力）。编辑器按内核 view 模型只读渲染 PipelineSpec 线性与 `spec.graph` 文档（load-spec，render-only；无图编辑/布局引擎，不渲染/编译 FlowSpec DSL）。本文记录现状与未实现项的开工条件；未实现能力必须先有独立决策、协议/编译/运行期设计与可证伪门禁。
+> 边界：当前投递语义是**至少一次**，数据面**没有 leader epoch**；线性 pipeline 是**线性链 + sink fanout**，opt-in `spec.graph` 提供通用静态无环图（条件路由、union 汇合、逐分支状态/outbox，**跨分支/多 sink 不原子**）；FlowSpec 多规则带顶层 `dag` 时编译为**一个** `spec.graph` 任务，走同一图运行时与同一非原子边界（无 `dag` 时仍是任务间 topic 接力）。编辑器按内核 view 模型只读渲染 PipelineSpec 线性与 `spec.graph` 文档（load-spec，render-only；无图编辑/布局引擎，不渲染/编译 FlowSpec DSL）。C1 幂等生产与 C2 事务协调者/分区标记/LSO 视图已落地为内部原语，但**仍不改变默认至少一次**、不做读过滤、也没有 pipeline opt-in。本文记录现状与未实现项的开工条件；未实现能力必须先有独立决策、协议/编译/运行期设计与可证伪门禁。
 
 ## 0. 本轮结论
 
 | 能力 | 当前语义 | 本轮交付 | 明确未实现 |
 | :--- | :--- | :--- | :--- |
-| 恰好一次 / 事务 | 至少一次、投递无缺口；重试和崩溃可重复 | `pipeline plan` 声明 `exactly_once=unsupported`/`transactions=unsupported`；p172 钉住声明并拒绝相关字段 | 事务性 produce、读已提交、幂等生产者序号、消费偏移入事务、外部副作用事务 |
+| 恰好一次 / 事务 | 至少一次、投递无缺口；重试和崩溃可重复；**C1 幂等生产 + C2 事务协调者/标记/LSO 视图已落地为内部原语**，但旧读路径不做事务可见性过滤、无 pipeline opt-in | C1（README 323/324；MFB v2 + 能力协商 + producer 去重/epoch 围栏）、C2（README 340；`CMD_TXN_*` 7 条、`transactions.json`、零记录 commit/abort marker、`LSO=min(open 首偏移, LEO)` 视图；`e2e-p229` 5 passes）；`pipeline plan` 仍声明 `exactly_once=unsupported`/`transactions=unsupported`；p172 钉住声明并拒绝相关字段 | C3 读已提交/LSO 读过滤与状态重放可见性；C4 消费偏移/状态/输出同事务与 `delivery.transactional`；C5 多 sink/DAG 原子与外部副作用事务；无 leader epoch |
 | leader epoch | 数据面无 epoch；新 leader 的 LEO 是截断唯一权威 | 声明 `leader_epoch=absent`；p172 钉住并拒绝 `leader_epoch` 字段；文档列出门禁形态 | epoch 元数据/线协议/选举递增/截断比较/跨版本兼容 |
 | 通用 DAG / 分支 | 线性链 + sink fanout；B1–B4 起 opt-in `spec.graph` 支持通用静态无环图（条件路由、union/keyed/barrier merge 汇合、逐分支状态/outbox；非原子）；W2 起可选 key 分区 lane（`partitions`/`partition_by`；独立状态命名空间；行式执行）；W2 起线性 pipeline 可拆成多个 stage 任务经内部 topic 跨 worker 执行（`pipeline stages`；local/cluster 数据面）；W3 起 FlowSpec 多规则/多结果带顶层 `dag` 时编译为一个 `<flow-id>` `spec.graph` 任务（规则链/边条件/union 合流/分支/结果 sink；无 `dag` 多规则仍是任务级 topic 接力）；W3 item 9 起编辑器可 load-spec 只读渲染 PipelineSpec 线性与 `spec.graph` 文档（render-only；view 模型加法 `edge_routing`） | 线性声明旧行；graph 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported`；p172 钉住两条，p214–p228 为功能门禁（p227 FlowSpec E2/单任务 DAG，p228 编辑器 graph 渲染 3 passes）；FlowSpec `dag` 不新增语义 token | 跨分支/多 sink 原子提交（C5）、通用 keyed/barrier join、编辑器图编辑/布局引擎、FlowSpec DSL 浏览器渲染/编译、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布、图 DAG 的跨 stage 分布、SC task-set 调度 stage 任务、单进程内物理并行（分区 lane 与线性分布式 stage 已落，见 README 336/337） |
 
@@ -23,6 +23,7 @@
 - 可选 `delivery.outbox` 需要 `spec.state.topic`：它把每个 sink 的批交付进度放进状态主题，并给接收端一个稳定幂等键。这改善崩溃后的续传与去重条件，但**要求接收端幂等**；它不是事务，也不把外部副作用、状态主题与消费偏移变成一个提交（决策 166）。
 - MQTT/WS 等外部源在交给 pipeline 前可能已经应答；Kafka 生产者当前 `producer_id = -1`，没有幂等序号或事务；消费组在失去分配或重新平衡时允许重放（README 决策 254–258、Kafka 消费组边界）。
 - topic 接力（一个 task 写结果主题，另一个 task 读）在边界上仍是至少一次；重复出现在第二个 task 的输入侧，不会因为“结果写成主题”自动消失。
+- **C1/C2 原语不改变投递口径**：幂等生产只抑制同一 producer 的重试重复追加；C2 的协调者/marker/LSO 视图是写入侧原语，**C2 不做读过滤**——旧读路径（含旧二进制）仍能读到 open/committed/aborted 事务的数据（aborted 数据仍可读），marker 不作为用户记录出现；`pipeline run`/spec 仍无事务 opt-in（`delivery.transactional` 按 `unknown-field` 拒绝）。`pipeline plan`/`p172` 仍声明 `exactly_once=unsupported; transactions=unsupported`，直到 C4 门禁通过。
 
 ### 1.2 leader epoch：刻意缺席
 
@@ -61,19 +62,21 @@ sinks（1..N，同一批输出的 fanout）
 
 | 原语 | 作用 | 当前状态 |
 | :--- | :--- | :--- |
-| 生产者的稳定身份 + 单调序号（`producer_id` + `producer_epoch`，每分区序号） | broker 识别重试与旧生产者，去重重复批 | 无；Kafka 客户端 `producer_id=-1`；自有协议无这些字段 |
-| 事务开始/提交/中止与事务协调状态 | 让跨分区结果要么全可见、要么全不可见；旧 epoch 被围栏 | 无 |
-| 读已提交隔离 | 消费者不读到进行中/已中止事务的记录；定义 LSO/可见性 | 当前读的是日志中已复制的内容；无事务可见性 |
-| 消费偏移与结果同一事务 | 源→变换→汇在内部真正原子，避免“sink 成功但偏移未提交” | 无；组提交是至少一次 |
+| 生产者的稳定身份 + 单调序号（`producer_id` + `producer_epoch`，每分区序号） | broker 识别重试与旧生产者，去重重复批 | **C1 已实现**：MFB v2 显式批（`producer_id`/`producer_epoch`/`base_sequence`）、`producers.json` 原子发身份、每分区 5 批去重窗口、旧 epoch 立即围栏、从 v2 帧恢复（README 323/324；`e2e-p212`/`p213` 各 3/3）；Kafka 客户端仍 `producer_id=-1`（另有 opt-in Kafka 幂等 producer） |
+| 事务开始/提交/中止与事务协调状态 | 让跨分区结果要么全可见、要么全不可见；旧 epoch 被围栏 | **C2 已实现（写入侧原语）**：serve/SC 协调者 + `<data-dir>/transactions.json`（fsync+rename）、`CMD_TXN_BEGIN`/`ADD_PARTITIONS`/`COMMIT`/`ABORT`/`STATUS` + 分区 `MARKER`/`LOG_STATE`、零记录 commit/abort marker、决定先于 marker、重复 commit/abort 幂等、超时按需观测、旧 producer epoch 围栏（README 340；`e2e-p229` 5 passes）；**无 leader epoch、无 SC-HA leader-move/旧 leader 接管专项门禁** |
+| 读已提交隔离 | 消费者不读到进行中/已中止事务的记录；定义 LSO/可见性 | **未实现（C3）**：当前读的是日志中已复制的内容；C2 只提供 `CMD_TXN_LOG_STATE` 的 LSO 视图（`min(open 首偏移, LEO)`），**不做读过滤**——旧读路径仍见 open/committed/aborted 数据 |
+| 消费偏移与结果同一事务 | 源→变换→汇在内部真正原子，避免“sink 成功但偏移未提交” | **未实现（C4）**；组提交是至少一次；`delivery.transactional` 仍按 `unknown-field` 拒绝 |
 | 状态/outbox 与结果同一提交 | 崩溃后状态、结果和进度不分裂 | 状态提交与 sink flush 分离；outbox 只是可选进度记录 |
 | 外部副作用的处理 | 外部系统（HTTP/MQTT/Kafka/文件/DB）无法随内部事务回滚 | 无两阶段提交；可用幂等接收端/幂等键，但需接收端配合 |
 
-结论：**没有以上原语，就不能对外承诺 exactly-once**。特别是给 `pipeline plan` 或 spec 增加一个 `exactly_once: true` 开关是最坏的做法：调用方会按一个没有实现的保证去设计下游。
+结论：**没有以上原语，就不能对外承诺 exactly-once**。C1/C2 只补齐了「幂等生产」与「协调/标记/LSO 写入侧原语」两项的一部分；读已提交（C3）、偏移/状态/输出同事务（C4）、多 sink/DAG 原子与外部边界（C5）仍缺，所以现在对外仍是至少一次。特别是给 `pipeline plan` 或 spec 增加一个 `exactly_once: true` 开关是最坏的做法：调用方会按一个没有实现的保证去设计下游。
 
 ### 2.2 若立项，建议的切片
 
-1. **先做协议级生产者身份**：把 `producer_id`/`producer_epoch` 和每分区序号纳入自有协议的显式帧版本；先证明同一生产者重试不会产生第二条，再谈事务。（这与决策 78 的触发条件一致。）
-2. **再做事务协调与提交/中止**：跨分区原子可见、epoch 围栏、事务超时与恢复；定义未提交事务在重启、截断、副本追赶中的行为。
+> **进展（2027-01-02）**：第 1 片 C1 主路径已落地（README 323/324）；第 2 片 C2 写入侧原语已落地（README 340；协调者/marker/LSO 视图，仍不做读过滤）；第 3 片 read_committed 是 C3，第 4 片 offset/状态/输出同事务是 C4，均未实现。
+
+1. **先做协议级生产者身份**：把 `producer_id`/`producer_epoch` 和每分区序号纳入自有协议的显式帧版本；先证明同一生产者重试不会产生第二条，再谈事务。（这与决策 78 的触发条件一致。）**C1 已实现**。
+2. **再做事务协调与提交/中止**：跨分区原子可见、epoch 围栏、事务超时与恢复；定义未提交事务在重启、截断、副本追赶中的行为。**C2 已实现写入侧原语**（决定先于 marker、零记录 marker、LSO 视图、按需超时、producer epoch 围栏）；**跨分区可见性读过滤仍归 C3**，SC-HA leader-move 专项未覆盖。
 3. **读已提交**：为消费者引入事务可见边界；明确与现有 committed/HW 读取模式的关系，不能静默改变旧读者的语义。
 4. **把消费偏移和/或状态提交拉入同一事务**：先选一个有明确来源/汇的闭环，别一次覆盖所有连接器。
 5. **外部 connector 单独定级**：HTTP/MQTT/Kafka/WS/文件端到端最多只能做到“内部原子 + 接收端幂等”；若要求外部恰好一次，需要接收端事务/幂等协议与失败恢复，不得冒充已交付。
@@ -158,9 +161,9 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 
 ## 5. 推进顺序与不要做的事
 
-- 通用静态 DAG 的非原子范围（B1–B4）、后续收口（plan 边校验/跨形态、图内 join/as-of/DLQ、no-hit 指标）、集群 plan/diff（决策 332）、MCP graph（决策 333）、keyed/barrier merge（决策 334）、列式图执行（决策 335）、分区/并行图执行（决策 336：分区 lane 语义）、分布式 stage（决策 337：线性 pipeline 的 stage 拆分与跨 worker topic 接力）、FlowSpec E2 通用算子规则 + W3 单任务 DAG（决策 338：DSL 编译到同一图运行时）与编辑器 graph 渲染（决策 339：load-spec、render-only、ABI 6、p228 3 passes）已落地；剩余“跨分支/多 sink 原子提交”依赖 EOS 原语（C5），单进程内物理并行调度、图 DAG 的跨 stage 分布/SC 调度 stage 任务、通用 keyed/barrier join、编辑器图编辑/布局引擎、FlowSpec DSL 浏览器渲染/编译、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布未做，按需另立。
+- 通用静态 DAG 的非原子范围（B1–B4）、后续收口（plan 边校验/跨形态、图内 join/as-of/DLQ、no-hit 指标）、集群 plan/diff（决策 332）、MCP graph（决策 333）、keyed/barrier merge（决策 334）、列式图执行（决策 335）、分区/并行图执行（决策 336：分区 lane 语义）、分布式 stage（决策 337：线性 pipeline 的 stage 拆分与跨 worker topic 接力）、FlowSpec E2 通用算子规则 + W3 单任务 DAG（决策 338：DSL 编译到同一图运行时）、编辑器 graph 渲染（决策 339：load-spec、render-only、ABI 6、p228 3 passes）与内部 EOS C1/C2 原语（决策 323/324/340：幂等生产、事务协调者/分区标记/LSO 视图；p229 5 passes；**原语非 EOS**）已落地；剩余“跨分支/多 sink 原子提交”依赖 EOS 原语（C5），C3 read_committed/LSO 读过滤与状态重放可见性、C4 offset/状态/输出同事务与 `delivery.transactional`、单进程内物理并行调度、图 DAG 的跨 stage 分布/SC 调度 stage 任务、通用 keyed/barrier join、编辑器图编辑/布局引擎、FlowSpec DSL 浏览器渲染/编译、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布未做，按需另立。
 - 若 EOS 与 leader epoch 都立项，优先把各自的第一步帧/元数据版本决策写清楚；不要把两个协议版本混在一个补丁里，否则无法判断失败来自哪条语义。
-- 任何未实现能力开工前先写独立的 README 决策和功能门禁；p172 只是**声明与拒绝的守门**，EOS/epoch 的功能证据见各自门禁，DAG、集群 plan、MCP graph、keyed/barrier merge、列式图执行、分区/并行图执行、分布式 stage 与 FlowSpec E2/单任务 DAG 的功能证据见 p214–p227。
+- 任何未实现能力开工前先写独立的 README 决策和功能门禁；p172 只是**声明与拒绝的守门**，EOS 的功能证据见 p212/p213（C1）与 p229（C2），epoch 仍是 `absent`；DAG、集群 plan、MCP graph、keyed/barrier merge、列式图执行、分区/并行图执行、分布式 stage 与 FlowSpec E2/单任务 DAG 的功能证据见 p214–p228。
 - 不要做：给 connector 加 `exactly_once=true`、在应用层打补丁冒充事务、只加 epoch 字段却不改选举/截断、用 sink fanout 或 union 汇合冒充原子提交、用 keyed join 需求模糊地扩大 `merge` 语义。这些都会把未实现的语义伪装成已支持。
 
 ## 6. 当前可执行的契约
@@ -183,4 +186,5 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 - 图的结构校验与暴露由 `e2e-p214`（plan 接受合法图、环路按路径拒绝）、`e2e-p217`（暴露面与非法边）、`e2e-p215`/`p216`（运行期与 union 汇合）补充功能证据；`p172` 本身仍只是声明与拒绝的守门。
 - 这里的“拒绝”是现状的 fail-closed：相关字段不是被解析后忽略，也不是隐藏的兼容别名；无法表达的能力会明确报错。若未来要实现跨分支原子、通用 keyed/barrier join、编辑器图编辑/布局引擎、FlowSpec DSL 浏览器渲染/编译、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布、EOS 或 leader epoch，必须新增决策、扩协议/编译器并补充功能门禁，同时更新本契约与 p172。
 - **FlowSpec `dag` 不改变本契约**：带顶层 `dag` 的 FlowSpec 编译为一个 `<flow-id>` 的 `spec.graph` 任务，它的 `pipeline plan`/`view` 打印的仍是上面第二条 graph 声明（`general_dag=supported`、`dag_atomicity=unsupported`）；`p172` 的两条声明与拒绝字段不变，不新增 `semantics` token。无 `dag` 的 FlowSpec 多规则仍是任务级 topic 接力，不是单 task DAG。功能证据由 `e2e-p227-flow-dag-operator.sh`（6 腿，all pass）提供，`p172` 仍只是声明与拒绝的守门。
+- **C1/C2 原语不改变本契约**：`pipeline plan` 的两条声明都仍打印 `exactly_once=unsupported; transactions=unsupported`；`pipeline apply` 继续拒绝 `exactly_once`/`transactions`/`delivery.exactly_once`/`delivery.transactional`（`unknown-field`；`e2e-p229` 第 5 段守门）。C2 的协调者、`transactions.json`、`CMD_TXN_*` 7 条命令、零记录 commit/abort marker 与 `LSO=min(open 首偏移, LEO)` 视图是**内部写入侧原语**：不做读过滤（C3）、不把 offset/状态/输出放进同一事务（C4）、不做多 sink/DAG 原子（C5）；无 leader epoch；p229 不含 SC-HA leader-move/旧 leader 接管专项。`p172` 不变，p229 提供 C2 功能证据。
 - **view 模型与编辑器渲染（决策 339）**：graph view 模型（`core/pipeline/view.mbt`）加法 `edge_routing`（`first-match`|`all`），`VIEW_MODEL_VERSION=1` 不变、线性 view 不变；`pipeline view` 与编辑器 `mf_editor_view` 共用同一模型（`p228` 断言逐字节一致）。编辑器内核 ABI 6 的 `mf_editor_view`/`mf_editor_validate` 用与 CLI 相同的解析器接受线性与 `spec.graph`；页面 load-spec 只读渲染（graph 文档 render-only：deploy/run/consume 禁用，`serve apply` 仍线性）；边 `when` 仍由节点/CLI 在 apply 用 mbel 校验，浏览器内核不校验表达式；无图编辑/布局引擎、不渲染/编译 FlowSpec DSL。`p172` 两条声明不变。

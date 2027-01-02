@@ -35,13 +35,29 @@
 //  28   8  producer_id: i64
 //  36   4  producer_epoch: i32
 //  40   4  base_sequence: i32
-//  44   1  txn_flags: u8 (C2 reserves bit 0; C1 only accepts 0)
-//  45   …  txn_id: uleb128 length + bytes (C1 only accepts empty)
+//  44   1  txn_flags: u8 (bit0 transactional data; bit1 commit marker; bit2 abort marker; 0 = non-transactional)
+//  45   …  txn_id: uleb128 length + bytes (0 bytes when flags=0)
 //  …    N  records blob (same record format as v1)
 //
 // A v1 decoder sees version 2 and returns UnsupportedVersion(2); a v2
 // decoder still reads v1 and maps it to a non-idempotent batch. Old
 // nodes never mistake a v2 batch for an ordinary one.
+
+///|
+/// C2 transaction attribute bits in the v2 `txn_flags` byte. A v2 batch
+/// carrying bit 0 is transactional data (`txn_id` non-empty, producer
+/// identity/sequence required); a marker batch carries bit 1 (commit) or
+/// bit 2 (abort) and no records. Markers consume no offset: they are
+/// zero-record frames at the partition's current end offset, so old read
+/// paths skip them naturally and the marker's base offset is the LSO
+/// boundary of that transaction.
+pub const MFB_TXN_FLAG_DATA : Int32 = 1
+
+///|
+pub const MFB_TXN_FLAG_COMMIT : Int32 = 2
+
+///|
+pub const MFB_TXN_FLAG_ABORT : Int32 = 4
 
 ///|
 /// Upper bound for one batch frame, including all headers (16 MiB).
@@ -177,9 +193,11 @@ pub(all) struct DecodedBatch {
   producer_epoch : Int32
   /// -1 for a non-idempotent batch.
   base_sequence : Int32
-  /// Reserved for C2. C1 only writes and accepts 0.
+  /// C2 transaction attribute bits (`MFB_TXN_FLAG_*`); 0 for a C1
+  /// idempotent or v1 batch. The broker validates which combinations are
+  /// accepted where (data on produce, markers through CMD_TXN_MARKER).
   txn_flags : Int32
-  /// Reserved for C2. C1 only writes and accepts empty.
+  /// C2 transaction id bytes; empty when `txn_flags` is 0.
   txn_id : Bytes
 }
 
@@ -257,17 +275,38 @@ pub fn encode_frame(base_offset : Int64, records : Array[Record]) -> Bytes {
 }
 
 ///|
-/// Encodes a **v2** idempotent batch. `txn_flags` and `txn_id` are
-/// reserved for C2; C1 only produces non-transactional batches
-/// (`txn_flags = 0`, empty `txn_id`), so those fields are fixed here.
-/// The producer id/epoch/sequence are explicit on the wire; the broker
-/// assigns `base_offset` later, exactly as for v1.
+/// Encodes a **v2** idempotent batch (the C1 shape): `txn_flags = 0` and an
+/// empty `txn_id`. Transactional data and markers use `encode_v2_frame` /
+/// `encode_transactional_frame` / `encode_txn_marker_frame`; this helper
+/// stays fixed to the non-transactional batch C1 shipped so old producers and
+/// tests keep the same bytes. The producer id/epoch/sequence are explicit on
+/// the wire; the broker assigns `base_offset` later, exactly as for v1.
 pub fn encode_idempotent_frame(
   base_offset : Int64,
   records : Array[Record],
   producer_id : Int64,
   producer_epoch : Int32,
   base_sequence : Int32,
+) -> Bytes {
+  encode_v2_frame(
+    base_offset, records, producer_id, producer_epoch, base_sequence, 0, b"",
+  )
+}
+
+///|
+/// Encodes a v2 frame with explicit transaction attributes. C2 uses this for
+/// transactional data (`txn_flags = MFB_TXN_FLAG_DATA`, non-empty `txn_id`)
+/// and for zero-record commit/abort markers (`MFB_TXN_FLAG_COMMIT` /
+/// `MFB_TXN_FLAG_ABORT`, empty records, producer fields unused). The layout
+/// is the C1 v2 frame; only the transaction attributes vary.
+pub fn encode_v2_frame(
+  base_offset : Int64,
+  records : Array[Record],
+  producer_id : Int64,
+  producer_epoch : Int32,
+  base_sequence : Int32,
+  txn_flags : Int32,
+  txn_id : Bytes,
 ) -> Bytes {
   let blob = @buffer.Buffer::Buffer()
   for r in records {
@@ -279,20 +318,64 @@ pub fn encode_idempotent_frame(
   crc_input.write_int64_be(producer_id)
   crc_input.write_uint_be(producer_epoch.reinterpret_as_uint())
   crc_input.write_uint_be(base_sequence.reinterpret_as_uint())
-  crc_input.write_byte(b'\x00')
-  crc_input.write_leb128(0)
+  crc_input.write_byte(txn_flags.to_byte())
+  write_len_bytes(crc_input, txn_id)
   crc_input.write_bytes(blob.to_bytes()[0:blob.length()])
   let crc = @codec.crc32(crc_input.to_bytes())
   let out = @buffer.Buffer::Buffer()
   out.write_bytes(b"MFB"[0:3])
   out.write_byte(b'\x02')
-  // 8 (base_offset) + 4 (crc) + fixed v2 body (25 bytes) + empty txn_id
-  let batch_length = 38 + blob.length()
+  // 8 (base_offset) + 4 (crc) + crc_input (count..records)
+  let batch_length = 12 + crc_input.length()
   out.write_uint_be(batch_length.reinterpret_as_uint())
   out.write_int64_be(base_offset)
   out.write_uint_be(crc)
   out.write_bytes(crc_input.to_bytes()[0:crc_input.length()])
   out.to_bytes()
+}
+
+///|
+/// Encodes a transactional data batch (bit 0 set, non-empty `txn_id`).
+pub fn encode_transactional_frame(
+  base_offset : Int64,
+  records : Array[Record],
+  producer_id : Int64,
+  producer_epoch : Int32,
+  base_sequence : Int32,
+  txn_id : Bytes,
+) -> Bytes {
+  encode_v2_frame(
+    base_offset,
+    records,
+    producer_id,
+    producer_epoch,
+    base_sequence,
+    MFB_TXN_FLAG_DATA,
+    txn_id,
+  )
+}
+
+///|
+/// Encodes a zero-record commit or abort marker for `txn_id` at `base_offset`.
+/// `commit` selects `MFB_TXN_FLAG_COMMIT`, otherwise `MFB_TXN_FLAG_ABORT`.
+pub fn encode_txn_marker_frame(
+  base_offset : Int64,
+  commit : Bool,
+  txn_id : Bytes,
+) -> Bytes {
+  encode_v2_frame(
+    base_offset,
+    [],
+    -1L,
+    0,
+    -1,
+    if commit {
+      MFB_TXN_FLAG_COMMIT
+    } else {
+      MFB_TXN_FLAG_ABORT
+    },
+    txn_id,
+  )
 }
 
 ///|

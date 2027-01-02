@@ -691,6 +691,11 @@ if [ "$MODE" != "fast" ]; then
   # C1 cluster slice: SC-issued producer identity, node v2 produce, leader
   # move recovery, coordinator restart and immediate epoch fencing
   step "e2e-p213-cluster-idempotent-producer.sh" scripts/e2e-p213-cluster-idempotent-producer.sh
+  # C2 transaction coordinator + markers (serve and sc/data node): begin/add/
+  # commit/abort/status, transactional MFB v2 data, idempotent commit/abort
+  # markers, LSO read view, timeout/conflict/forged-marker/epoch fencing,
+  # restart and corrupt-state recovery, fail-closed coordinator lookup
+  step "e2e-p229-eos-transactions.sh" scripts/e2e-p229-eos-transactions.sh
   # B1 static DAG IR/compiler: goldens, validation, host expression hook;
   # B4 plan exposure + cycle refusal; legacy semantics unchanged
   step "e2e-p214-dag-compile.sh" scripts/e2e-p214-dag-compile.sh

@@ -373,7 +373,7 @@ fn dispatch_session_frame(
         payload: @client.encode_hello_caps(
           1,
           0,
-          @client.HELLO_CAP_IDEMPOTENT_PRODUCER,
+          @client.HELLO_CAP_IDEMPOTENT_PRODUCER | @client.HELLO_CAP_TRANSACTIONS,
         ),
       }
     }
@@ -420,6 +420,7 @@ fn dispatch_session_frame(
         identity,
         true,
         Some(fn(producer_id) { current_producer_epoch(data_dir, producer_id) }),
+        Some(serve_txn_check(data_dir)),
       )
       reply_frame(frame.rid, code, payload)
     }
@@ -440,6 +441,7 @@ fn dispatch_session_frame(
         identity,
         true,
         Some(fn(producer_id) { current_producer_epoch(data_dir, producer_id) }),
+        Some(serve_txn_check(data_dir)),
       )
       reply_frame(frame.rid, code, payload)
     }
@@ -459,6 +461,177 @@ fn dispatch_session_frame(
                   allocation.producer_epoch,
                 ),
               )
+          }
+      }
+    @client.CMD_TXN_BEGIN =>
+      match parse_txn_begin_request(frame.payload) {
+        Err((code, msg)) => err_frame(frame.rid, code, msg)
+        Ok((producer_id, producer_epoch, timeout_ms)) =>
+          match
+            txn_begin(
+              data_dir,
+              producer_id,
+              producer_epoch,
+              timeout_ms,
+              now_ms(),
+              fn() { Ok(()) },
+            ) {
+            Ok(record) =>
+              reply_frame(frame.rid, @client.CMD_OK, txn_record_reply(record))
+            Err(e) => {
+              let (code, msg) = txn_error_reply(e)
+              err_frame(frame.rid, code, msg)
+            }
+          }
+      }
+    @client.CMD_TXN_ADD_PARTITIONS =>
+      match parse_txn_add_partitions_request(frame.payload) {
+        Err((code, msg)) => err_frame(frame.rid, code, msg)
+        Ok((txn_id, producer_id, producer_epoch, partitions)) =>
+          match
+            txn_add_partitions(
+              data_dir,
+              txn_id,
+              producer_id,
+              producer_epoch,
+              partitions,
+              now_ms(),
+              fn() { Ok(()) },
+            ) {
+            Ok(record) =>
+              reply_frame(frame.rid, @client.CMD_OK, txn_record_reply(record))
+            Err(e) => {
+              let (code, msg) = txn_error_reply(e)
+              err_frame(frame.rid, code, msg)
+            }
+          }
+      }
+    @client.CMD_TXN_COMMIT =>
+      match parse_txn_decide_request(frame.payload) {
+        Err((code, msg)) => err_frame(frame.rid, code, msg)
+        Ok((txn_id, producer_id, producer_epoch)) =>
+          match
+            txn_commit(
+              data_dir,
+              txn_id,
+              producer_id,
+              producer_epoch,
+              now_ms(),
+              fn() { Ok(()) },
+            ) {
+            Ok(record) =>
+              reply_frame(frame.rid, @client.CMD_OK, txn_record_reply(record))
+            Err(e) => {
+              let (code, msg) = txn_error_reply(e)
+              err_frame(frame.rid, code, msg)
+            }
+          }
+      }
+    @client.CMD_TXN_ABORT =>
+      match parse_txn_decide_request(frame.payload) {
+        Err((code, msg)) => err_frame(frame.rid, code, msg)
+        Ok((txn_id, producer_id, producer_epoch)) =>
+          match
+            txn_abort(data_dir, txn_id, producer_id, producer_epoch, now_ms(), fn() {
+              Ok(())
+            }) {
+            Ok(record) =>
+              reply_frame(frame.rid, @client.CMD_OK, txn_record_reply(record))
+            Err(e) => {
+              let (code, msg) = txn_error_reply(e)
+              err_frame(frame.rid, code, msg)
+            }
+          }
+      }
+    @client.CMD_TXN_STATUS =>
+      match parse_txn_status_request(frame.payload) {
+        Err((code, msg)) => err_frame(frame.rid, code, msg)
+        Ok(txn_id) =>
+          match txn_status(data_dir, txn_id, now_ms(), fn() { Ok(()) }) {
+            Ok(record) =>
+              reply_frame(frame.rid, @client.CMD_OK, txn_record_reply(record))
+            Err(e) => {
+              let (code, msg) = txn_error_reply(e)
+              err_frame(frame.rid, code, msg)
+            }
+          }
+      }
+    @client.CMD_TXN_MARKER =>
+      match parse_txn_marker_request(frame.payload) {
+        Err((code, msg)) => err_frame(frame.rid, code, msg)
+        Ok((topic, partition, txn_id, commit)) =>
+          match
+            authorize_data_command(
+              identity,
+              data_dir,
+              topic,
+              true,
+              @client.CMD_TXN_MARKER,
+            ) {
+            Err((code, msg)) => err_frame(frame.rid, code, msg)
+            Ok(_) =>
+              match txn_status(data_dir, txn_id, now_ms(), fn() { Ok(()) }) {
+                Err(e) => {
+                  let (code, msg) = txn_error_reply(e)
+                  err_frame(frame.rid, code, msg)
+                }
+                Ok(record) =>
+                  match
+                    txn_validate_marker(
+                      record, txn_id, topic, partition, commit,
+                    ) {
+                    Err((code, msg)) => err_frame(frame.rid, code, msg)
+                    Ok(_) =>
+                      match open_partition_log(data_dir, topic, partition) {
+                        Err(e) =>
+                          err_frame(
+                            frame.rid,
+                            @client.ERR_STORAGE,
+                            "open partition log: \{e}",
+                          )
+                        Ok(log) =>
+                          match txn_append_marker(log, txn_id, commit) {
+                            Err((code, msg)) => err_frame(frame.rid, code, msg)
+                            Ok(offset) =>
+                              reply_frame(
+                                frame.rid,
+                                @client.CMD_OK,
+                                txn_marker_reply(txn_id, commit, offset),
+                              )
+                          }
+                      }
+                  }
+              }
+          }
+      }
+    @client.CMD_TXN_LOG_STATE =>
+      match parse_txn_log_state_request(frame.payload) {
+        Err((code, msg)) => err_frame(frame.rid, code, msg)
+        Ok((topic, partition)) =>
+          match
+            authorize_data_command(
+              identity,
+              data_dir,
+              topic,
+              false,
+              @client.CMD_TXN_LOG_STATE,
+            ) {
+            Err((code, msg)) => err_frame(frame.rid, code, msg)
+            Ok(_) =>
+              match open_partition_log(data_dir, topic, partition) {
+                Err(e) =>
+                  err_frame(
+                    frame.rid,
+                    @client.ERR_STORAGE,
+                    "open partition log: \{e}",
+                  )
+                Ok(log) =>
+                  match txn_log_state_bytes(log, topic, partition) {
+                    Err((code, msg)) => err_frame(frame.rid, code, msg)
+                    Ok(payload) =>
+                      reply_frame(frame.rid, @client.CMD_OK, payload)
+                  }
+              }
           }
       }
     @client.CMD_FETCH_PARTITION => {
@@ -922,6 +1095,10 @@ fn dispatch_produce(
   identity : @auth.Identity?,
   allow_idempotent : Bool,
   epoch_check : ((Int64) -> Result[Int32?, String])?,
+  txn_check : ((String, Int64, Int32, String, Int32) -> Result[
+    Unit,
+    (Int32, String),
+  ])?,
 ) -> (Int32, Bytes) {
   let reader = @codec.Reader::new(payload)
   let topic = match read_topic_name(reader) {
@@ -947,7 +1124,9 @@ fn dispatch_produce(
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, e)
   }
   let (base, count) = match
-    append_produced_batch(log, data_dir, batch, allow_idempotent, epoch_check) {
+    append_produced_batch(
+      log, data_dir, batch, allow_idempotent, epoch_check, topic, 0, txn_check,
+    ) {
     Ok(result) => result
     Err((code, message)) => return err_reply(code, message)
   }
@@ -998,16 +1177,43 @@ fn producer_refusal(error : @log.ProducerError) -> (Int32, String) {
 }
 
 ///|
+/// Standalone `serve` is its own transaction coordinator: a produce batch (or
+/// marker) validates against the local durable transaction record, observing
+/// and persisting a timeout abort on the way.
+fn serve_txn_check(
+  data_dir : String,
+) -> (String, Int64, Int32, String, Int32) -> Result[Unit, (Int32, String)] {
+  fn(txn_id, producer_id, producer_epoch, topic, partition) {
+    let record = match txn_status(data_dir, txn_id, now_ms(), fn() { Ok(()) }) {
+      Ok(record) => record
+      Err(e) => return Err(txn_error_reply(e))
+    }
+    txn_validate_data(
+      record, txn_id, producer_id, producer_epoch, topic, partition,
+    )
+  }
+}
+
+///|
 /// Appends one decoded batch. A v1 batch keeps the original at-least-once
-/// path. A v2 batch is accepted only where C1 idempotent production is
-/// enabled, only with the C1 field set (no transaction bits yet), and
-/// goes through the partition log's producer state machine.
+/// path. A v2 batch is accepted only where C1 idempotent production is enabled:
+/// `txn_flags=0` is the C1 idempotent batch, `MFB_TXN_FLAG_DATA` is a C2
+/// transactional batch (validated against the coordinator's durable record and
+/// appended through the same producer state machine), and marker/unknown flags
+/// are refused here because markers are written through `CMD_TXN_MARKER` on the
+/// partition leader.
 fn append_produced_batch(
   log : @log.SegmentedLog,
   data_dir : String,
   batch : @protocol.DecodedBatch,
   allow_idempotent : Bool,
   epoch_check : ((Int64) -> Result[Int32?, String])?,
+  topic : String,
+  partition : Int32,
+  txn_check : ((String, Int64, Int32, String, Int32) -> Result[
+    Unit,
+    (Int32, String),
+  ])?,
 ) -> Result[(Int64, Int32), (Int32, String)] {
   if batch.version == 1 {
     return match log.append(batch.records) {
@@ -1023,11 +1229,36 @@ fn append_produced_batch(
       ),
     )
   }
-  if batch.txn_flags != 0 || batch.txn_id.length() != 0 {
+  let is_txn_data = batch.txn_flags == @protocol.MFB_TXN_FLAG_DATA
+  if batch.txn_flags != 0 && !is_txn_data {
     return Err(
       (
         @client.ERR_BAD_PAYLOAD,
-        "MFB v2 transactional attributes are reserved for C2 and are not accepted (txn_flags=\{batch.txn_flags}, txn_id_len=\{batch.txn_id.length()})",
+        "MFB v2 txn_flags=\{batch.txn_flags}: commit/abort markers are written through CMD_TXN_MARKER on the partition leader, not as produce batches",
+      ),
+    )
+  }
+  if !is_txn_data && batch.txn_id.length() != 0 {
+    return Err(
+      (
+        @client.ERR_BAD_PAYLOAD,
+        "MFB v2 txn_id is set on a non-transactional batch (txn_flags=0); set MFB_TXN_FLAG_DATA or leave txn_id empty",
+      ),
+    )
+  }
+  let txn_id = if is_txn_data {
+    match txn_id_from_bytes(batch.txn_id) {
+      Ok(id) => id
+      Err(e) => return Err(e)
+    }
+  } else {
+    ""
+  }
+  if is_txn_data && batch.producer_id <= 0L {
+    return Err(
+      (
+        @client.ERR_BAD_PAYLOAD,
+        "transactional MFB v2 batch requires a positive producer_id (InitProducerId)",
       ),
     )
   }
@@ -1068,6 +1299,36 @@ fn append_produced_batch(
         }
       }
   }
+  if is_txn_data {
+    let check = match txn_check {
+      Some(check) => check
+      None =>
+        return Err(
+          (
+            @client.ERR_BAD_PAYLOAD,
+            "transactional produce is not enabled on this host",
+          ),
+        )
+    }
+    match
+      check(txn_id, batch.producer_id, batch.producer_epoch, topic, partition) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    return match
+      log.append_transactional(
+        batch.records,
+        batch.producer_id,
+        batch.producer_epoch,
+        batch.base_sequence,
+        batch.txn_id,
+      ) {
+      Ok(@log.IdempotentAppend::Appended(base)) =>
+        Ok((base, batch.records.length()))
+      Ok(@log.IdempotentAppend::Duplicate(base, count)) => Ok((base, count))
+      Err(e) => Err(producer_refusal(e))
+    }
+  }
   match
     log.append_idempotent(
       batch.records,
@@ -1091,6 +1352,10 @@ fn dispatch_produce_partition(
   identity : @auth.Identity?,
   allow_idempotent : Bool,
   epoch_check : ((Int64) -> Result[Int32?, String])?,
+  txn_check : ((String, Int64, Int32, String, Int32) -> Result[
+    Unit,
+    (Int32, String),
+  ])?,
 ) -> (Int32, Bytes) {
   let (topic, partition, frame) = match
     @client.decode_partitioned_produce(payload) {
@@ -1117,7 +1382,9 @@ fn dispatch_produce_partition(
     Err(e) => return err_reply(@client.ERR_BAD_PAYLOAD, e)
   }
   let (base, count) = match
-    append_produced_batch(log, data_dir, batch, allow_idempotent, epoch_check) {
+    append_produced_batch(
+      log, data_dir, batch, allow_idempotent, epoch_check, topic, partition, txn_check,
+    ) {
     Ok(result) => result
     Err((code, message)) => return err_reply(code, message)
   }

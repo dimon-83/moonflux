@@ -129,6 +129,14 @@ pub fn permit(role : Role, cmd : Int32) -> Bool {
       // A producer identity is a write-capability resource: read-only
       // credentials must not allocate epochs.
       cmd == @client.CMD_INIT_PRODUCER ||
+      // C2 transaction control: starting/deciding a transaction and writing
+      // its partition markers are write capabilities; read-only credentials
+      // may inspect partition log state but not begin/commit/abort.
+      cmd == @client.CMD_TXN_BEGIN ||
+      cmd == @client.CMD_TXN_ADD_PARTITIONS ||
+      cmd == @client.CMD_TXN_COMMIT ||
+      cmd == @client.CMD_TXN_ABORT ||
+      cmd == @client.CMD_TXN_MARKER ||
       cmd == @client.CMD_COMPACT ||
       is_group_member_command(cmd)
     ReadOnly => is_data_read(cmd)
@@ -156,7 +164,12 @@ fn is_data_read(cmd : Int32) -> Bool {
   cmd == @client.CMD_RUN_LIST ||
   // the scheduling table is the same kind of read: desired against actual,
   // which an operator watching a cluster is entitled to see (P37-5b)
-  cmd == @client.CMD_SCHEDULE_LIST
+  cmd == @client.CMD_SCHEDULE_LIST ||
+  // C2 partition transaction view (LEO/LSO/markers/open transactions):
+  // topic-level read authorization still applies in the handler, exactly
+  // like CMD_FETCH_PARTITION. Transaction STATUS is not here: coordinator
+  // state spans topics and is a Node/operator lookup.
+  cmd == @client.CMD_TXN_LOG_STATE
 }
 
 ///|
@@ -202,6 +215,9 @@ pub fn is_node_command(cmd : Int32) -> Bool {
   // a data node asks the coordinator for a producer's current epoch
   // before accepting an idempotent v2 batch
   cmd == @client.CMD_PRODUCER_EPOCH ||
+  // a partition leader asks the coordinator for a transaction's durable
+  // decision/participants before accepting transactional data or a marker
+  cmd == @client.CMD_TXN_STATUS ||
   cmd == @client.CMD_CONFIRM ||
   cmd == @client.CMD_LEADER ||
   cmd == @client.CMD_CLUSTER_PIPELINE_FETCH ||
@@ -222,6 +238,9 @@ pub fn is_cluster_node_infrastructure_command(cmd : Int32) -> Bool {
   cmd == @client.CMD_SYNC_DIGEST ||
   cmd == @client.CMD_SYNC_SURVIVOR ||
   cmd == @client.CMD_PRODUCER_EPOCH ||
+  // coordinator transaction status is a cluster-internal lookup (it spans
+  // topics); a tenant-bound Node credential must not query it
+  cmd == @client.CMD_TXN_STATUS ||
   cmd == @client.CMD_CONFIRM ||
   cmd == @client.CMD_LEADER
 }

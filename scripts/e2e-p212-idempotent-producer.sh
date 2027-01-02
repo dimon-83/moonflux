@@ -88,8 +88,8 @@ start_serve
 
 # ---- 1. dedup, ordering, epoch fence, v1 regression ----------------------
 HELLO="$(python3 "$PROBE" hello "$SERVE")" || fail "hello probe failed"
-[ "$(json_num "$HELLO" caps)" = "1" ] ||
-  fail "serve did not advertise the idempotent-producer capability: $HELLO"
+[ $(( $(json_num "$HELLO" caps) & 1 )) -eq 1 ] ||
+  fail "serve did not advertise the idempotent-producer capability (bit 0): $HELLO"
 INIT="$(python3 "$PROBE" init "$SERVE")" || fail "init probe failed"
 expect_ok "init" "$INIT"
 [ "$(json_num "$INIT" producer_id)" = "1" ] || fail "first producer id was not 1: $INIT"

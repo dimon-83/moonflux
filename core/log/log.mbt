@@ -63,6 +63,43 @@ pub(all) enum IdempotentAppend {
 }
 
 ///|
+/// One transaction marker observed in a partition log. `commit` true is a
+/// commit marker, false an abort marker. Markers are zero-record C2 frames;
+/// `offset` is the partition end offset at which the marker was written.
+#derive(Debug, Eq)
+pub(all) struct TxnMarkerInfo {
+  txn_id : Bytes
+  commit : Bool
+  offset : Int64
+}
+
+///|
+/// One open transaction observed in a partition log, with the offsets of its
+/// data frames and the producer identity carried by them.
+#derive(Debug, Eq)
+pub(all) struct TxnOpenInfo {
+  txn_id : Bytes
+  first_offset : Int64
+  mut last_offset : Int64
+  mut producer_id : Int64
+  mut producer_epoch : Int32
+}
+
+///|
+/// The transaction view of one partition log, derived purely from its frames:
+/// the log end, the last stable offset (the first open transaction's first
+/// offset, or LEO when none is open), the markers in log order, and the open
+/// transactions in first-appearance order. C3's read_committed path builds on
+/// this; C2 exposes it for inspection and gate evidence.
+#derive(Debug, Eq)
+pub(all) struct TxnLogState {
+  leo : Int64
+  lso : Int64
+  markers : Array[TxnMarkerInfo]
+  open : Array[TxnOpenInfo]
+}
+
+///|
 /// Why an idempotent batch was refused. Every case is named so a
 /// producer learns which identity/sequence rule it violated; none of
 /// these silently rewrite or append.
@@ -1298,6 +1335,69 @@ pub fn SegmentedLog::append_idempotent(
   producer_epoch : Int32,
   base_sequence : Int32,
 ) -> Result[IdempotentAppend, ProducerError] {
+  self.append_v2_frame_inner(
+    records, producer_id, producer_epoch, base_sequence, 0, b"",
+  )
+}
+
+///|
+/// Appends one **transactional** data batch (MFB v2 with bit 0 set and a
+/// non-empty `txn_id`). Producer epoch/sequence rules and the dedup window are
+/// the same as C1 idempotent batches: the producer/sequence space is shared,
+/// and a retry of the same batch returns the original base offset. The
+/// coordinator's open-transaction/participant checks and the marker writes
+/// live on the host side; this is the log's durable data primitive.
+pub fn SegmentedLog::append_transactional(
+  self : SegmentedLog,
+  records : Array[@protocol.Record],
+  producer_id : Int64,
+  producer_epoch : Int32,
+  base_sequence : Int32,
+  txn_id : Bytes,
+) -> Result[IdempotentAppend, ProducerError] {
+  self.append_v2_frame_inner(
+    records,
+    producer_id,
+    producer_epoch,
+    base_sequence,
+    @protocol.MFB_TXN_FLAG_DATA,
+    txn_id,
+  )
+}
+
+///|
+fn SegmentedLog::append_v2_frame_inner(
+  self : SegmentedLog,
+  records : Array[@protocol.Record],
+  producer_id : Int64,
+  producer_epoch : Int32,
+  base_sequence : Int32,
+  txn_flags : Int32,
+  txn_id : Bytes,
+) -> Result[IdempotentAppend, ProducerError] {
+  if txn_flags == 0 {
+    if txn_id.length() > 0 {
+      return Err(
+        Invalid("non-transactional idempotent batch must not carry a txn_id"),
+      )
+    }
+  } else if txn_flags == @protocol.MFB_TXN_FLAG_DATA {
+    if txn_id.length() == 0 {
+      return Err(Invalid("transactional batch requires a non-empty txn_id"))
+    }
+    if records.length() == 0 {
+      return Err(Invalid("transactional batch must carry at least one record"))
+    }
+    if txn_id.length() > 256 {
+      return Err(Invalid("txn_id is longer than 256 bytes"))
+    }
+  } else {
+    return Err(
+      Invalid(
+        "unsupported v2 transaction flags \{txn_flags}; markers are written through append_txn_marker",
+      ),
+    )
+  }
   if producer_id <= 0L {
     return Err(
       Invalid(
@@ -1369,8 +1469,8 @@ pub fn SegmentedLog::append_idempotent(
       }
     }
   }
-  let frame = @protocol.encode_idempotent_frame(
-    base, records, producer_id, producer_epoch, base_sequence,
+  let frame = @protocol.encode_v2_frame(
+    base, records, producer_id, producer_epoch, base_sequence, txn_flags, txn_id,
   )
   if frame.length() > @protocol.MAX_BATCH_BYTES {
     return Err(
@@ -1431,6 +1531,160 @@ pub fn SegmentedLog::append_idempotent(
     }
   }
   Ok(Appended(base))
+}
+
+///|
+/// Appends a commit or abort marker for `txn_id` at the partition's current
+/// end offset. Markers consume no offset: the frame is a zero-record v2 batch
+/// with the commit/abort flag. Writing the same kind twice is idempotent and
+/// returns the original offset without appending; a conflicting marker for the
+/// same transaction is refused by name. Markers are v2 frames, so the C1
+/// retention/compaction guards protect them together with producer state.
+pub fn SegmentedLog::append_txn_marker(
+  self : SegmentedLog,
+  txn_id : Bytes,
+  commit : Bool,
+) -> Result[Int64, ProducerError] {
+  if txn_id.length() == 0 {
+    return Err(Invalid("transaction marker requires a non-empty txn_id"))
+  }
+  if txn_id.length() > 256 {
+    return Err(Invalid("txn_id is longer than 256 bytes"))
+  }
+  for seg in self.segments {
+    let bytes = match (seg.file.read)(0, seg.size) {
+      Ok(bytes) => bytes
+      Err(e) =>
+        return Err(StorageFailure("marker scan could not read a segment: \{e}"))
+    }
+    let reader = @codec.Reader::new(bytes)
+    while reader.remaining() > 0 {
+      let batch = match @protocol.decode_frame(reader) {
+        Ok(batch) => batch
+        Err(e) =>
+          return Err(StorageFailure("marker scan met a corrupt frame: \{e}"))
+      }
+      if batch.version == 2 &&
+        (
+          batch.txn_flags == @protocol.MFB_TXN_FLAG_COMMIT ||
+          batch.txn_flags == @protocol.MFB_TXN_FLAG_ABORT
+        ) &&
+        batch.txn_id == txn_id {
+        let existing_commit = batch.txn_flags == @protocol.MFB_TXN_FLAG_COMMIT
+        if existing_commit == commit {
+          return Ok(batch.base_offset)
+        }
+        let existing = if existing_commit { "commit" } else { "abort" }
+        let requested = if commit { "commit" } else { "abort" }
+        return Err(
+          Invalid(
+            "transaction already has a \{existing} marker at offset \{batch.base_offset}; a \{requested} marker was refused",
+          ),
+        )
+      }
+    }
+  }
+  let base = self.next_offset
+  let frame = @protocol.encode_txn_marker_frame(base, commit, txn_id)
+  match self.roll_if_full() {
+    Ok(_) => ()
+    Err(e) => return Err(StorageFailure("roll: \{e}"))
+  }
+  let seg = self.active()
+  let new_size = match (seg.file.append)(frame) {
+    Ok(size) => size
+    Err(e) => return Err(StorageFailure("append: \{e}"))
+  }
+  seg.size = new_size
+  // A marker consumes no offset and has no producer sequence footprint:
+  // next_offset and the producer window stay exactly where they were.
+  match (seg.file.flush)() {
+    Ok(_) => Ok(base)
+    Err(e) => Err(StorageFailure("flush: \{e}"))
+  }
+}
+
+///|
+/// Derives the transaction view of this partition log from its frames: open
+/// transactions and their data offsets, markers in log order, and the last
+/// stable offset (min first offset of open transactions, else LEO). Zero-
+/// record markers do not enter `read_bounded` at all, so existing read paths
+/// and offsets are unchanged by C2.
+pub fn SegmentedLog::txn_log_state(
+  self : SegmentedLog,
+) -> Result[TxnLogState, LogError] {
+  let markers : Array[TxnMarkerInfo] = []
+  let open : Array[TxnOpenInfo] = []
+  for seg in self.segments {
+    let bytes = match (seg.file.read)(0, seg.size) {
+      Ok(bytes) => bytes
+      Err(e) => return Err(e)
+    }
+    let reader = @codec.Reader::new(bytes)
+    while reader.remaining() > 0 {
+      let batch = match @protocol.decode_frame(reader) {
+        Ok(batch) => batch
+        Err(_) => return Err(CorruptFrame)
+      }
+      if batch.version != 2 {
+        continue
+      }
+      let flags = batch.txn_flags
+      if flags == @protocol.MFB_TXN_FLAG_DATA {
+        if batch.txn_id.length() == 0 || batch.records.length() == 0 {
+          return Err(CorruptFrame)
+        }
+        let mut found = false
+        for entry in open {
+          if entry.txn_id == batch.txn_id {
+            entry.last_offset = batch.base_offset +
+              batch.records.length().to_int64()
+            entry.producer_id = batch.producer_id
+            entry.producer_epoch = batch.producer_epoch
+            found = true
+          }
+        }
+        if !found {
+          open.push(TxnOpenInfo::{
+            txn_id: batch.txn_id,
+            first_offset: batch.base_offset,
+            last_offset: batch.base_offset + batch.records.length().to_int64(),
+            producer_id: batch.producer_id,
+            producer_epoch: batch.producer_epoch,
+          })
+        }
+      } else if flags == @protocol.MFB_TXN_FLAG_COMMIT ||
+        flags == @protocol.MFB_TXN_FLAG_ABORT {
+        if batch.txn_id.length() == 0 || batch.records.length() != 0 {
+          return Err(CorruptFrame)
+        }
+        markers.push(TxnMarkerInfo::{
+          txn_id: batch.txn_id,
+          commit: flags == @protocol.MFB_TXN_FLAG_COMMIT,
+          offset: batch.base_offset,
+        })
+        let kept : Array[TxnOpenInfo] = []
+        for entry in open {
+          if entry.txn_id != batch.txn_id {
+            kept.push(entry)
+          }
+        }
+        open.clear()
+        for entry in kept {
+          open.push(entry)
+        }
+      } else if flags != 0 {
+        return Err(CorruptFrame)
+      }
+    }
+  }
+  let mut lso = self.next_offset
+  for entry in open {
+    if entry.first_offset < lso {
+      lso = entry.first_offset
+    }
+  }
+  Ok(TxnLogState::{ leo: self.next_offset, lso, markers, open, })
 }
 
 ///|

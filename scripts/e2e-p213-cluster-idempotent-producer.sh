@@ -140,11 +140,11 @@ LEADER="$(wait_leader)" || { cat "$WORK/sc.log" >&2; fail "setup: eos has no lea
 
 # ---- 1. coordinator identity, dedup, gap, immediate epoch fence ----------
 SC_HELLO="$(python3 "$PROBE" hello "$SC")" || fail "SC hello failed"
-[ "$(json_num "$SC_HELLO" caps)" = "1" ] ||
-  fail "SC did not advertise the idempotent-producer capability: $SC_HELLO"
+[ $(( $(json_num "$SC_HELLO" caps) & 1 )) -eq 1 ] ||
+  fail "SC did not advertise the idempotent-producer capability (bit 0): $SC_HELLO"
 NODE_HELLO="$(python3 "$PROBE" hello "$LEADER")" || fail "node hello failed"
-[ "$(json_num "$NODE_HELLO" caps)" = "1" ] ||
-  fail "data node did not advertise the idempotent-producer capability: $NODE_HELLO"
+[ $(( $(json_num "$NODE_HELLO" caps) & 1 )) -eq 1 ] ||
+  fail "data node did not advertise the idempotent-producer capability (bit 0): $NODE_HELLO"
 
 NODE_INIT="$(python3 "$PROBE" init "$LEADER")" || fail "node-init probe failed"
 expect_err "node InitProducerId" "$NODE_INIT" 7 "control plane"

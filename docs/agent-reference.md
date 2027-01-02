@@ -193,6 +193,16 @@ the `state` object carries `ttl`).
 - No arbitrary DAG beyond the opt-in static `spec.graph` accepted by `moonflux_pipeline_plan`/`apply` and the FlowSpec top-level `dag` accepted by `moonflux_flow_plan`/`apply` (which compiles to one `spec.graph` task); no editor graph editing/layout engine or FlowSpec DSL rendering/compilation in the browser (the editor renders PipelineSpec documents — linear or `spec.graph` via load-spec — and loaded graph specs are render-only), no FlowSpec DAG partitions/stage distribution/`result_bus` with `dag`, SQL, join template, or operator upload.
 - No MySQL/Postgres/Kafka/MQTT calls from the MCP server; those stay in
   PipelineSpec connectors executed by the CLI.
+- No transaction/EOS tools: the server exposes no `CMD_TXN_*` commands
+  (begin/add-partitions/commit/abort/status/marker/log-state) and no
+  read-committed mode. C1 idempotent produce and C2 transaction coordinator +
+  partition markers are internal protocol/probe primitives
+  (`scripts/idempotent_probe.py`, `scripts/txn_probe.py`); C2 does not filter
+  reads, and C3 read_committed/LSO read filtering, C4 offsets/state/output in
+  one transaction (`delivery.transactional` is still refused as
+  `unknown-field`), and C5 cross-branch/multi-sink atomicity plus Kafka/external
+  sink EOS are not implemented. `moonflux_pipeline_plan` still reports
+  `exactly_once=unsupported; transactions=unsupported`.
 - MCP is not a data-plane protocol: no MFS command, data-path semantics, or
   browser editor change.
 - Local, bounded, deterministic: one server instance owns one data directory;

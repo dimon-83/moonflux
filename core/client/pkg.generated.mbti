@@ -138,6 +138,20 @@ pub const CMD_TOPIC_DELETE : Int32 = 17
 
 pub const CMD_TOPIC_LIST : Int32 = 16
 
+pub const CMD_TXN_ABORT : Int32 = 59
+
+pub const CMD_TXN_ADD_PARTITIONS : Int32 = 57
+
+pub const CMD_TXN_BEGIN : Int32 = 56
+
+pub const CMD_TXN_COMMIT : Int32 = 58
+
+pub const CMD_TXN_LOG_STATE : Int32 = 62
+
+pub const CMD_TXN_MARKER : Int32 = 61
+
+pub const CMD_TXN_STATUS : Int32 = 60
+
 pub const CMD_WELCOME : Int32 = 2
 
 pub const CMD_WORKER_HEARTBEAT : Int32 = 40
@@ -169,6 +183,8 @@ pub const ERR_WRONG_ROLE : Int32 = 7
 pub const FETCH_WINDOW_BYTES : Int32 = 16777216
 
 pub const HELLO_CAP_IDEMPOTENT_PRODUCER : Int32 = 1
+
+pub const HELLO_CAP_TRANSACTIONS : Int32 = 2
 
 pub const LEADER_MOVE_CANCEL : Int32 = 2
 

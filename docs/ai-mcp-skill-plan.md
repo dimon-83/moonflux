@@ -161,6 +161,7 @@ scripts/e2e-p191/192/193-*.sh    三组门禁
 - **认证轮转**：MCP HTTP 启动时读一次 `auth.json`；未接 P24 的 mtime 热重载（与现有 server 的 rotation 机制可后续复用）。
 - **多实例/多租户全局持锁**：单进程单 `--data-dir`；多进程共享同一 data-dir 的写并发不在本切片。
 - **指标**：MCP 未暴露 `/metrics` 或按工具计数。
+- **EOS/事务面**：MCP 不暴露事务工具（无 `CMD_TXN_*` begin/add/commit/abort/status/marker/log-state，无 read_committed 选项）；`moonflux_pipeline_plan` 仍返回 `exactly_once=unsupported; transactions=unsupported`。内部 EOS 目前只落地 C1 幂等生产与 C2 事务协调者 + 分区标记 + LSO 视图两片原语（README 323/324/340），走协议命令与独立探针（`scripts/txn_probe.py`）；C3 read_committed/LSO 读过滤、C4 offset/状态/输出同事务与 `delivery.transactional`（仍 `unknown-field` 拒绝）、C5 多 sink/跨分支原子与 Kafka/外部 sink EOS 未实现。
 
 ## 12. 决策与证据索引
 

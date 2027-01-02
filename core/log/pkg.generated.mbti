@@ -187,6 +187,8 @@ pub struct SegmentedLog {
 pub fn SegmentedLog::append(Self, Array[@protocol.Record]) -> Result[Int64, LogError]
 pub fn SegmentedLog::append_idempotent(Self, Array[@protocol.Record], Int64, Int32, Int32) -> Result[IdempotentAppend, ProducerError]
 pub fn SegmentedLog::append_raw(Self, Bytes, Int32) -> Result[Unit, LogError]
+pub fn SegmentedLog::append_transactional(Self, Array[@protocol.Record], Int64, Int32, Int32, Bytes) -> Result[IdempotentAppend, ProducerError]
+pub fn SegmentedLog::append_txn_marker(Self, Bytes, Bool) -> Result[Int64, ProducerError]
 pub fn SegmentedLog::apply_compaction(Self, Int64, Int64, CompactionPolicy) -> Result[CompactionReport, LogError]
 pub fn SegmentedLog::apply_retention(Self, Int64, Int64, RetentionPolicy) -> Result[RetainReport, LogError]
 pub fn SegmentedLog::first_offset(Self) -> Int64
@@ -204,11 +206,36 @@ pub fn SegmentedLog::skip_to(Self, Int64) -> Result[Int64, LogError]
 pub fn SegmentedLog::tail_anchor(Self) -> Result[(Int64, Int64, UInt32)?, LogError]
 pub fn SegmentedLog::truncate_to(Self, Int64) -> Result[TruncateReport, LogError]
 pub fn SegmentedLog::truncate_to_boundary(Self, Int64) -> Result[TruncateReport, LogError]
+pub fn SegmentedLog::txn_log_state(Self) -> Result[TxnLogState, LogError]
 
 #derive(Eq, Show, @debug.Debug)
 pub(all) struct TruncateReport {
   dropped_records : Int32
   dropped_bytes : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TxnLogState {
+  leo : Int64
+  lso : Int64
+  markers : Array[TxnMarkerInfo]
+  open : Array[TxnOpenInfo]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TxnMarkerInfo {
+  txn_id : Bytes
+  commit : Bool
+  offset : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TxnOpenInfo {
+  txn_id : Bytes
+  first_offset : Int64
+  mut last_offset : Int64
+  mut producer_id : Int64
+  mut producer_epoch : Int32
 }
 
 // Type aliases

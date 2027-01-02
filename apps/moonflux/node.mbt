@@ -110,6 +110,38 @@ fn control_call_secure(
 }
 
 ///|
+/// A control-call failure that keeps the peer's structured code. `Transport`
+/// errors have no peer answer; `Refused` carries the CMD_ERR code and message
+/// plus the phase prefix the legacy string form used. New callers that must
+/// distinguish "coordinator refused" from "coordinator unreachable" use this;
+/// the string helpers above remain the wording every older caller reads.
+#derive(Debug, Eq)
+enum ControlCallError {
+  ControlTransport(String)
+  ControlRefused(String, Int32, String)
+}
+
+///|
+fn control_call_error_text(error : ControlCallError) -> String {
+  match error {
+    ControlTransport(msg) => msg
+    ControlRefused(prefix, code, msg) => "\{prefix} (code \{code}): \{msg}"
+  }
+}
+
+///|
+/// Coded variant of `control_call_secure` for callers that map a coordinator
+/// refusal vs. an unreachable coordinator onto different wire codes.
+fn control_call_secure_coded(
+  addr : String,
+  cmd : Int32,
+  payload : Bytes,
+  link : PeerLink,
+) -> Result[Bytes, ControlCallError] {
+  control_call_full_coded(addr, cmd, payload, CONTROL_CALL_TIMEOUT_MS, link)
+}
+
+///|
 /// The peer-to-peer deadline. Shorter than the control plane's on
 /// purpose (P7): a node talks to *every* partition's leader each tick,
 /// and a busy peer must not hold this node's loop — the same "deadline,
@@ -135,32 +167,52 @@ fn control_call_full(
   timeout_ms : Int32,
   link : PeerLink,
 ) -> Result[Bytes, String] {
-  // A comma-separated endpoint list is the client-side stand-in for a VIP:
-  // try each control-plane endpoint in order and return the first answer.
-  // A single endpoint keeps exactly the old error string (gates and operators
-  // read "connect host:port: ..."), while a list reports the last failure.
+  match control_call_full_coded(addr, cmd, payload, timeout_ms, link) {
+    Ok(answer) => Ok(answer)
+    Err(e) => Err(control_call_error_text(e))
+  }
+}
+
+///|
+/// The coded endpoint loop: a comma-separated endpoint list is the client-side
+/// stand-in for a VIP; the first answer wins, a single endpoint keeps its own
+/// failure, and a list reports the last failure. The wording matches the
+/// string helper exactly (`gates and operators read "connect host:port: ..."`).
+fn control_call_full_coded(
+  addr : String,
+  cmd : Int32,
+  payload : Bytes,
+  timeout_ms : Int32,
+  link : PeerLink,
+) -> Result[Bytes, ControlCallError] {
   let endpoints = addr.split(",")
   let tried : Array[String] = []
   let mut last_err = ""
+  let mut last : ControlCallError = ControlTransport("")
   for piece in endpoints {
     let endpoint = piece.trim().to_owned()
     if endpoint.length() == 0 {
       continue
     }
     tried.push(endpoint)
-    match control_call_one(endpoint, cmd, payload, timeout_ms, link) {
+    match control_call_one_coded(endpoint, cmd, payload, timeout_ms, link) {
       Ok(answer) => return Ok(answer)
-      Err(e) => last_err = e
+      Err(e) => {
+        last_err = control_call_error_text(e)
+        last = e
+      }
     }
   }
   if tried.length() == 0 {
-    return Err("no control-plane endpoint in '\{addr}'")
+    return Err(ControlTransport("no control-plane endpoint in '\{addr}'"))
   }
   if tried.length() == 1 {
-    return Err(last_err)
+    return Err(last)
   }
   Err(
-    "all \{tried.length()} control-plane endpoints failed (\{tried.join(", ")}); last error: \{last_err}",
+    ControlTransport(
+      "all \{tried.length()} control-plane endpoints failed (\{tried.join(", ")}); last error: \{last_err}",
+    ),
   )
 }
 
@@ -172,6 +224,20 @@ fn control_call_one(
   timeout_ms : Int32,
   link : PeerLink,
 ) -> Result[Bytes, String] {
+  match control_call_one_coded(addr, cmd, payload, timeout_ms, link) {
+    Ok(answer) => Ok(answer)
+    Err(e) => Err(control_call_error_text(e))
+  }
+}
+
+///|
+fn control_call_one_coded(
+  addr : String,
+  cmd : Int32,
+  payload : Bytes,
+  timeout_ms : Int32,
+  link : PeerLink,
+) -> Result[Bytes, ControlCallError] {
   let (host, port) = parse_listen_addr(addr)
   // a deadline, not a wait: every node is a single-threaded loop, so
   // a busy peer must fail this call rather than block this node's
@@ -183,7 +249,7 @@ fn control_call_one(
     None =>
       match @native.tcp_with_timeout(host, port, timeout_ms) {
         Ok(conn) => conn
-        Err(e) => return Err("connect \{addr}: \{e}")
+        Err(e) => return Err(ControlTransport("connect \{addr}: \{e}"))
       }
     Some(options) =>
       match
@@ -197,10 +263,10 @@ fn control_call_one(
           timeout_ms,
         ) {
         Ok(conn) => conn
-        Err(e) => return Err("connect \{addr}: \{e}")
+        Err(e) => return Err(ControlTransport("connect \{addr}: \{e}"))
       }
   }
-  let result = control_call_on(conn, cmd, payload, link.token)
+  let result = control_call_on_coded(conn, cmd, payload, link.token)
   (conn.close)()
   result
 }
@@ -212,6 +278,19 @@ fn control_call_on(
   payload : Bytes,
   token : String?,
 ) -> Result[Bytes, String] {
+  match control_call_on_coded(conn, cmd, payload, token) {
+    Ok(answer) => Ok(answer)
+    Err(e) => Err(control_call_error_text(e))
+  }
+}
+
+///|
+fn control_call_on_coded(
+  conn : @client.Conn,
+  cmd : Int32,
+  payload : Bytes,
+  token : String?,
+) -> Result[Bytes, ControlCallError] {
   match
     conn.send_frame(@client.Frame::{
       cmd: @client.CMD_HELLO,
@@ -219,16 +298,17 @@ fn control_call_on(
       payload: @client.encode_hello(1, 0),
     }) {
     Ok(_) => ()
-    Err(e) => return Err("hello: \{e}")
+    Err(e) => return Err(ControlTransport("hello: \{e}"))
   }
   match conn.recv_frame() {
     Ok(Some(frame)) =>
       if frame.cmd == @client.CMD_ERR {
         let (code, msg) = @client.decode_error(frame.payload)
-        return Err("handshake rejected (code \{code}): \{msg}")
+        return Err(ControlRefused("handshake rejected", code, msg))
       }
-    Ok(None) => return Err("control plane closed during handshake")
-    Err(e) => return Err("handshake: \{e}")
+    Ok(None) =>
+      return Err(ControlTransport("control plane closed during handshake"))
+    Err(e) => return Err(ControlTransport("handshake: \{e}"))
   }
   // the credential, before the request (P12): a node with a token
   // authenticates on every call, because the peer may require it
@@ -241,34 +321,35 @@ fn control_call_on(
           payload: @utf8.encode(token[0:token.length()]),
         }) {
         Ok(_) => ()
-        Err(e) => return Err("auth: \{e}")
+        Err(e) => return Err(ControlTransport("auth: \{e}"))
       }
       match conn.recv_frame() {
         Ok(Some(frame)) =>
           if frame.cmd == @client.CMD_ERR {
             let (code, msg) = @client.decode_error(frame.payload)
-            return Err("authentication rejected (code \{code}): \{msg}")
+            return Err(ControlRefused("authentication rejected", code, msg))
           }
-        Ok(None) => return Err("peer closed during authentication")
-        Err(e) => return Err("auth: \{e}")
+        Ok(None) =>
+          return Err(ControlTransport("peer closed during authentication"))
+        Err(e) => return Err(ControlTransport("auth: \{e}"))
       }
     }
     None => ()
   }
   match conn.send_frame(@client.Frame::{ cmd, rid: 1, payload, }) {
     Ok(_) => ()
-    Err(e) => return Err("send: \{e}")
+    Err(e) => return Err(ControlTransport("send: \{e}"))
   }
   match conn.recv_frame() {
     Ok(Some(frame)) =>
       if frame.cmd == @client.CMD_ERR {
         let (code, msg) = @client.decode_error(frame.payload)
-        Err("rejected (code \{code}): \{msg}")
+        Err(ControlRefused("rejected", code, msg))
       } else {
         Ok(frame.payload)
       }
-    Ok(None) => Err("control plane closed before replying")
-    Err(e) => Err("reply: \{e}")
+    Ok(None) => Err(ControlTransport("control plane closed before replying"))
+    Err(e) => Err(ControlTransport("reply: \{e}"))
   }
 }
 
@@ -1636,7 +1717,11 @@ fn dispatch_control_frame(
       // handshake rather than a request, so it returns the frame itself
       return (
         @client.CMD_WELCOME,
-        @client.encode_hello_caps(1, 0, @client.HELLO_CAP_IDEMPOTENT_PRODUCER),
+        @client.encode_hello_caps(
+          1,
+          0,
+          @client.HELLO_CAP_IDEMPOTENT_PRODUCER | @client.HELLO_CAP_TRANSACTIONS,
+        ),
       )
     }
     @client.CMD_INIT_PRODUCER =>
@@ -2587,6 +2672,91 @@ fn dispatch_control_frame(
           )
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
       }
+    @client.CMD_TXN_BEGIN =>
+      match parse_txn_begin_request(frame.payload) {
+        Err(e) => Err(e)
+        Ok((producer_id, producer_epoch, timeout_ms)) =>
+          match
+            txn_begin(
+              data_dir,
+              producer_id,
+              producer_epoch,
+              timeout_ms,
+              now_ms(),
+              producer_fence,
+            ) {
+            Ok(record) => Ok(txn_record_reply(record))
+            Err(e) => Err(txn_error_reply(e))
+          }
+      }
+    @client.CMD_TXN_ADD_PARTITIONS =>
+      match parse_txn_add_partitions_request(frame.payload) {
+        Err(e) => Err(e)
+        Ok((txn_id, producer_id, producer_epoch, partitions)) =>
+          match
+            txn_add_partitions(
+              data_dir,
+              txn_id,
+              producer_id,
+              producer_epoch,
+              partitions,
+              now_ms(),
+              producer_fence,
+            ) {
+            Ok(record) => Ok(txn_record_reply(record))
+            Err(e) => Err(txn_error_reply(e))
+          }
+      }
+    @client.CMD_TXN_COMMIT =>
+      match parse_txn_decide_request(frame.payload) {
+        Err(e) => Err(e)
+        Ok((txn_id, producer_id, producer_epoch)) =>
+          match
+            txn_commit(
+              data_dir,
+              txn_id,
+              producer_id,
+              producer_epoch,
+              now_ms(),
+              producer_fence,
+            ) {
+            Ok(record) => Ok(txn_record_reply(record))
+            Err(e) => Err(txn_error_reply(e))
+          }
+      }
+    @client.CMD_TXN_ABORT =>
+      match parse_txn_decide_request(frame.payload) {
+        Err(e) => Err(e)
+        Ok((txn_id, producer_id, producer_epoch)) =>
+          match
+            txn_abort(
+              data_dir,
+              txn_id,
+              producer_id,
+              producer_epoch,
+              now_ms(),
+              producer_fence,
+            ) {
+            Ok(record) => Ok(txn_record_reply(record))
+            Err(e) => Err(txn_error_reply(e))
+          }
+      }
+    @client.CMD_TXN_STATUS =>
+      match parse_txn_status_request(frame.payload) {
+        Err(e) => Err(e)
+        Ok(txn_id) =>
+          match txn_status(data_dir, txn_id, now_ms(), producer_fence) {
+            Ok(record) => Ok(txn_record_reply(record))
+            Err(e) => Err(txn_error_reply(e))
+          }
+      }
+    @client.CMD_TXN_MARKER | @client.CMD_TXN_LOG_STATE =>
+      Err(
+        (
+          @client.ERR_WRONG_ROLE,
+          "transaction markers and partition log state belong to a partition leader (data node); the control plane only decides transactions",
+        ),
+      )
     @client.CMD_PRODUCE | @client.CMD_FETCH =>
       Err(
         (
@@ -4956,6 +5126,60 @@ fn lookup_coordinator_producer_epoch(
 }
 
 ///|
+/// Asks the control plane for one transaction's durable record (state,
+/// producer identity/epoch, participant partitions) while a partition leader
+/// decides whether to accept transactional data or a marker. An unreachable
+/// coordinator fails closed as storage; a coordinator refusal keeps its code
+/// (a bad transaction id is a bad payload, a corrupt document is storage).
+fn lookup_coordinator_txn(
+  sc_addr : String,
+  link : PeerLink,
+  txn_id : String,
+) -> Result[TxnRecord, (Int32, String)] {
+  if sc_addr.length() == 0 {
+    return Err(
+      (
+        @client.ERR_STORAGE,
+        "this data node has no control plane to validate a transaction",
+      ),
+    )
+  }
+  let payload = match
+    control_call_secure_coded(
+      sc_addr,
+      @client.CMD_TXN_STATUS,
+      txn_status_request_bytes(txn_id),
+      link,
+    ) {
+    Ok(payload) => payload
+    Err(ControlTransport(msg)) =>
+      return Err(
+        (@client.ERR_STORAGE, "transaction coordinator unreachable: \{msg}"),
+      )
+    Err(ControlRefused(_prefix, code, msg)) => return Err((code, msg))
+  }
+  parse_txn_record_reply(payload)
+}
+
+///|
+/// The leader's C2 check for a transactional batch: validate against the
+/// coordinator's durable record (open, matching producer/epoch, participant).
+fn data_node_txn_check(
+  sc_addr : String,
+  sc_link : PeerLink,
+) -> (String, Int64, Int32, String, Int32) -> Result[Unit, (Int32, String)] {
+  fn(txn_id, producer_id, producer_epoch, topic, partition) {
+    let record = match lookup_coordinator_txn(sc_addr, sc_link, txn_id) {
+      Ok(record) => record
+      Err(e) => return Err(e)
+    }
+    txn_validate_data(
+      record, txn_id, producer_id, producer_epoch, topic, partition,
+    )
+  }
+}
+
+///|
 /// One request against a data node. Data commands behave exactly as
 /// they do under `serve`; the replication commands are answered only
 /// by the node that is actually the leader for the partition, so a
@@ -4999,6 +5223,7 @@ fn dispatch_data_frame(
   let epoch_check = fn(producer_id) {
     lookup_coordinator_producer_epoch(sc_addr, sc_link, producer_id)
   }
+  let txn_check = data_node_txn_check(sc_addr, sc_link)
   match frame.cmd {
     @client.CMD_HELLO => {
       // the hub delivers the handshake frame to the same dispatcher the
@@ -5024,7 +5249,11 @@ fn dispatch_data_frame(
       }
       (
         @client.CMD_WELCOME,
-        @client.encode_hello_caps(1, 0, @client.HELLO_CAP_IDEMPOTENT_PRODUCER),
+        @client.encode_hello_caps(
+          1,
+          0,
+          @client.HELLO_CAP_IDEMPOTENT_PRODUCER | @client.HELLO_CAP_TRANSACTIONS,
+        ),
       )
     }
     @client.CMD_INIT_PRODUCER =>
@@ -5065,6 +5294,7 @@ fn dispatch_data_frame(
         identity,
         true,
         Some(epoch_check),
+        Some(txn_check),
       )
       // the append just moved this node's log end; the ledger is what
       // the watermark arithmetic reads
@@ -5162,6 +5392,7 @@ fn dispatch_data_frame(
         identity,
         true,
         Some(epoch_check),
+        Some(txn_check),
       )
       match hosts.get(ref.topic, ref.partition) {
         Some(fresh) => fresh.sync_leader_leo()
@@ -5617,6 +5848,124 @@ fn dispatch_data_frame(
           replicas: replicas.to_int64(),
         }),
       )
+    }
+    @client.CMD_TXN_BEGIN
+    | @client.CMD_TXN_ADD_PARTITIONS
+    | @client.CMD_TXN_COMMIT
+    | @client.CMD_TXN_ABORT
+    | @client.CMD_TXN_STATUS =>
+      (
+        @client.CMD_ERR,
+        @client.encode_error(
+          @client.ERR_WRONG_ROLE,
+          "transaction coordinator commands belong to the control plane (sc) or standalone serve, not a data node",
+        ),
+      )
+    @client.CMD_TXN_MARKER => {
+      let (topic, partition, txn_id, commit) = match
+        parse_txn_marker_request(frame.payload) {
+        Ok(parsed) => parsed
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+      }
+      match
+        authorize_data_command(
+          identity,
+          data_dir,
+          topic,
+          true,
+          @client.CMD_TXN_MARKER,
+        ) {
+        Ok(_) => ()
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+      }
+      let host = match host_or_error(hosts, sc_addr, topic, partition) {
+        Ok(host) => host
+        Err(reply) => return reply
+      }
+      match require_leader(host, topic, partition) {
+        Ok(_) => ()
+        Err(reply) => return reply
+      }
+      // markers are accepted only under the coordinator's durable decision:
+      // the leader asks the coordinator instead of trusting the sender
+      let record = match lookup_coordinator_txn(sc_addr, sc_link, txn_id) {
+        Ok(record) => record
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+      }
+      match txn_validate_marker(record, txn_id, topic, partition, commit) {
+        Ok(_) => ()
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+      }
+      let log = match open_partition_log(data_dir, topic, partition) {
+        Ok(log) => log
+        Err(e) =>
+          return (
+            @client.CMD_ERR,
+            @client.encode_error(
+              @client.ERR_STORAGE,
+              "open partition log: \{e}",
+            ),
+          )
+      }
+      match txn_append_marker(log, txn_id, commit) {
+        Ok(offset) => {
+          match hosts.get(topic, partition) {
+            Some(fresh) => fresh.sync_leader_leo()
+            None => ()
+          }
+          (@client.CMD_OK, txn_marker_reply(txn_id, commit, offset))
+        }
+        Err((code, message)) =>
+          (@client.CMD_ERR, @client.encode_error(code, message))
+      }
+    }
+    @client.CMD_TXN_LOG_STATE => {
+      let (topic, partition) = match
+        parse_txn_log_state_request(frame.payload) {
+        Ok(parsed) => parsed
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+      }
+      match
+        authorize_data_command(
+          identity,
+          data_dir,
+          topic,
+          false,
+          @client.CMD_TXN_LOG_STATE,
+        ) {
+        Ok(_) => ()
+        Err((code, message)) =>
+          return (@client.CMD_ERR, @client.encode_error(code, message))
+      }
+      let host = match host_or_error(hosts, sc_addr, topic, partition) {
+        Ok(host) => host
+        Err(reply) => return reply
+      }
+      match require_leader(host, topic, partition) {
+        Ok(_) => ()
+        Err(reply) => return reply
+      }
+      let log = match open_partition_log(data_dir, topic, partition) {
+        Ok(log) => log
+        Err(e) =>
+          return (
+            @client.CMD_ERR,
+            @client.encode_error(
+              @client.ERR_STORAGE,
+              "open partition log: \{e}",
+            ),
+          )
+      }
+      match txn_log_state_bytes(log, topic, partition) {
+        Ok(payload) => (@client.CMD_OK, payload)
+        Err((code, message)) =>
+          (@client.CMD_ERR, @client.encode_error(code, message))
+      }
     }
     @client.CMD_LEADER =>
       (

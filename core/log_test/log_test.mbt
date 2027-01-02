@@ -1369,3 +1369,99 @@ test "compaction skips a segment carrying idempotent state" {
   // every record is still readable; nothing was silently dropped
   assert_eq(offsets_of(read_all(log, 0L)), [0L, 1L, 2L, 3L])
 }
+
+///|
+test "C2 transactional append dedup, idempotent markers, and LSO by frames" {
+  let mem = @log.MemorySegment::new()
+  let log = match @log.SegmentedLog::open(mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("open: \{e}")
+  }
+  let _ = log.append([rec("legacy")])
+  let pair = [rec("a"), rec("b")]
+  assert_eq(log.append_transactional(pair, 7L, 0, 0, b"t1"), Ok(Appended(1L)))
+  assert_eq(
+    log.append_transactional(pair, 7L, 0, 0, b"t1"),
+    Ok(Duplicate(1L, 2)),
+  )
+  assert_eq(log.high_watermark(), 3L)
+  let before = match log.txn_log_state() {
+    Ok(state) => state
+    Err(e) => abort("txn state: \{e}")
+  }
+  assert_eq(before.leo, 3L)
+  assert_eq(before.lso, 1L)
+  assert_eq(before.markers.length(), 0)
+  assert_eq(before.open.length(), 1)
+  assert_eq(before.open[0].txn_id, b"t1")
+  assert_eq(before.open[0].first_offset, 1L)
+  assert_eq(before.open[0].last_offset, 3L)
+  assert_eq(before.open[0].producer_id, 7L)
+  // Commit marker at the partition end; repeating it is idempotent.
+  assert_eq(log.append_txn_marker(b"t1", true), Ok(3L))
+  assert_eq(log.append_txn_marker(b"t1", true), Ok(3L))
+  assert_eq(log.high_watermark(), 3L)
+  let after = match log.txn_log_state() {
+    Ok(state) => state
+    Err(e) => abort("txn state: \{e}")
+  }
+  assert_eq(after.lso, 3L)
+  assert_eq(after.open.length(), 0)
+  assert_eq(after.markers.length(), 1)
+  assert_eq(after.markers[0].txn_id, b"t1")
+  assert_eq(after.markers[0].commit, true)
+  assert_eq(after.markers[0].offset, 3L)
+  // A conflicting marker is refused by name and appends nothing.
+  match log.append_txn_marker(b"t1", false) {
+    Err(Invalid(msg)) =>
+      assert_true(msg.contains("already has a commit marker"))
+    other => abort("expected conflicting-marker Invalid, got \{other}")
+  }
+  // Markers are not records: existing reads and offsets are unchanged.
+  assert_eq(
+    log.read(0, 10),
+    Ok([entry(0L, "legacy"), entry(1L, "a"), entry(2L, "b")]),
+  )
+  // Data after a marker continues at the same offset (markers consume none).
+  let _ = log.append([rec("after")])
+  assert_eq(log.high_watermark(), 4L)
+  assert_eq(log.read(0, 10).unwrap().length(), 4)
+  // Empty/invalid txn ids are refused by the primitive.
+  match log.append_txn_marker(b"", true) {
+    Err(Invalid(_)) => ()
+    other => abort("expected empty txn marker Invalid, got \{other}")
+  }
+  match log.append_transactional(pair, 7L, 0, 2, b"") {
+    Err(Invalid(_)) => ()
+    other => abort("expected empty-txn transactional Invalid, got \{other}")
+  }
+  // A second transaction can interleave; LSO is the first open offset.
+  let _ = log.append_transactional([rec("c"), rec("d")], 8L, 0, 0, b"t2")
+  let inter = match log.txn_log_state() {
+    Ok(state) => state
+    Err(e) => abort("txn state: \{e}")
+  }
+  assert_eq(inter.leo, 6L)
+  assert_eq(inter.lso, 4L)
+  assert_eq(inter.open[0].txn_id, b"t2")
+  assert_eq(inter.open[0].first_offset, 4L)
+  assert_eq(log.append_txn_marker(b"t2", false), Ok(6L))
+  let aborted = match log.txn_log_state() {
+    Ok(state) => state
+    Err(e) => abort("txn state: \{e}")
+  }
+  assert_eq(aborted.lso, 6L)
+  assert_eq(aborted.markers[aborted.markers.length() - 1].commit, false)
+  // Reopening rebuilds the same transaction view from the frames.
+  let reopened = match @log.SegmentedLog::open(mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("reopen: \{e}")
+  }
+  let again = match reopened.txn_log_state() {
+    Ok(state) => state
+    Err(e) => abort("txn state after reopen: \{e}")
+  }
+  assert_eq(again.markers.length(), 2)
+  assert_eq(again.lso, 6L)
+  assert_eq(again.leo, 6L)
+}

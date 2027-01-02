@@ -119,6 +119,14 @@ pub const CMD_PRODUCER_EPOCH = 54
 pub const HELLO_CAP_IDEMPOTENT_PRODUCER : Int32 = 1
 
 ///|
+/// Additive HELLO/WELCOME capability: this host speaks the C2 transaction
+/// coordinator commands (begin/add-partitions/commit/abort/status, partition
+/// markers, partition log state) and accepts transactional MFB v2 data frames.
+/// Advertising it is not a claim of EOS: read_committed (C3), offsets in the
+/// transaction (C4) and pipeline opt-in are separate slices.
+pub const HELLO_CAP_TRANSACTIONS : Int32 = 2
+
+///|
 /// A candidate telling the control plane it has taken a partition.
 /// Authority still arrives only by nomination — the control plane
 /// advertises the nomination in its leader reply (see `PartitionView`)
@@ -2194,6 +2202,45 @@ pub const CMD_FUNCTION_SET_FETCH = 34
 /// omission from the non-root tables: the cluster task set is an operator
 /// surface, like apply/delete, and a plan must not widen who can see it.
 pub const CMD_CLUSTER_PIPELINE_PLAN = 55
+
+///|
+/// C2 transaction coordinator commands (JSON payloads; the coordinator is
+/// `serve` standalone or `sc` in a cluster). BEGIN persists a new open
+/// transaction, ADD_PARTITIONS registers participant topic/partitions, COMMIT
+/// and ABORT persist the decision before any partition marker is written.
+/// STATUS may observe and persist a timeout abort. BEGIN/ADD/COMMIT/ABORT are
+/// producer write capabilities (ReadWrite); STATUS is the data-node/operator
+/// lookup (Node/Root) a leader uses to validate transactional batches and
+/// markers.
+pub const CMD_TXN_BEGIN = 56
+
+///|
+pub const CMD_TXN_ADD_PARTITIONS = 57
+
+///|
+pub const CMD_TXN_COMMIT = 58
+
+///|
+pub const CMD_TXN_ABORT = 59
+
+///|
+pub const CMD_TXN_STATUS = 60
+
+///|
+/// Writes a commit or abort marker to one participant partition log, through
+/// that partition's leader. A leader accepts a marker only when the
+/// coordinator's durable decision matches it, the transaction lists the
+/// partition, and the transaction is not open. Markers are zero-record frames:
+/// they consume no offset and never appear as user records.
+pub const CMD_TXN_MARKER = 61
+
+///|
+/// Reads the C2 transaction view of one partition log: log end, last stable
+/// offset (first open transaction's first offset, or LEO when none is open),
+/// markers in log order, and open transactions. It is a read of the partition
+/// and never changes the log; C3's read_committed filter builds on the same
+/// scan.
+pub const CMD_TXN_LOG_STATE = 62
 
 ///|
 /// The control plane's dry-run plan reply: the revision the plan was computed
