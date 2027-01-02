@@ -2135,11 +2135,144 @@ pub fn SegmentedLog::read_raw_bounded(
 }
 
 ///|
-/// Identity of the last frame in the log's active (last) segment: (base
-/// offset, record count, frame CRC). Used by a follower to report the content
-/// anchor of the prefix it holds without rescanning earlier segments. `None`
-/// for an empty log. A torn/garbage tail is not repaired here (open already
-/// recovered the tail); scanning stops at the last decodable frame.
+/// The replication read: like `read_raw_bounded`, but **zero-record
+/// transaction markers are part of the window**. A marker does not advance
+/// offsets, so a follower caught up at LEO would never see it through the
+/// ordinary read (which starts at the next record). This reader includes:
+///   * marker frames at `base >= from` (including markers sitting exactly at
+///     the current end offset when `from == next_offset`);
+///   * normal data frames at/after `from`, as `read_raw_bounded` does;
+///   * markers that follow data in the same window.
+/// `record_count` counts data records only; `bytes` is the concatenation of
+/// whole frames (markers included). `max_records` bounds data records, and
+/// `max_bytes` bounds the encoded window once at least one data record is in
+/// it (the first frame and leading markers are always taken so progress is
+/// possible). The leader's SYNC_FETCH handler uses this window; old followers
+/// that only append when `record_count > 0` still ignore marker-only windows,
+/// so the wire shape is unchanged and mixed-version safe.
+pub fn SegmentedLog::read_replication_window(
+  self : SegmentedLog,
+  from : Int64,
+  max_records : Int32,
+  max_bytes : Int32,
+) -> Result[RawWindow, LogError] {
+  if from < 0L || from > self.next_offset || max_records < 0 {
+    return Err(OffsetOutOfRange)
+  }
+  if from < self.first_offset() {
+    return Err(OffsetOutOfRange)
+  }
+  let empty = RawWindow::{ base_offset: from, record_count: 0, bytes: b"", }
+  if max_records == 0 {
+    return Ok(empty)
+  }
+  let start = match self.segment_index_for(from) {
+    Some(i) => i
+    None => return Err(OffsetOutOfRange)
+  }
+  let collected = Buffer::Buffer()
+  let mut taken = 0
+  let mut window_base = from
+  let mut full = false
+  let mut started = false
+  for i = start; i < self.segments.length(); i = i + 1 {
+    if taken >= max_records || full {
+      break
+    }
+    let seg = self.segments[i]
+    let anchor = anchor_for(seg, from)
+    let bytes = match
+      (seg.file.read)(anchor.position, seg.size - anchor.position) {
+      Ok(bytes) => bytes
+      Err(e) => return Err(e)
+    }
+    let reader = @codec.Reader::new(bytes)
+    let mut expected = anchor.offset
+    let mut start_byte : Int32? = if started { Some(0) } else { None }
+    let mut end_byte = 0
+    while reader.remaining() > 0 {
+      let before = reader.position()
+      let batch = match @protocol.decode_frame(reader) {
+        Ok(batch) => batch
+        Err(_) => return Err(CorruptFrame)
+      }
+      let count = batch.records.length()
+      let base = batch.base_offset
+      if base < expected {
+        return Err(CorruptFrame)
+      }
+      let batch_end = base + count.to_int64()
+      if !started {
+        if count == 0 {
+          // zero-record frame: only markers belong to the replication window,
+          // and only when they sit at/after the requested offset
+          if base < from {
+            expected = batch_end
+            continue
+          }
+          started = true
+          window_base = base
+          start_byte = Some(before)
+        } else {
+          if batch_end <= from {
+            expected = batch_end
+            continue
+          }
+          if base < from {
+            // strictly inside a data frame: never slice a batch
+            return Err(OffsetOutOfRange)
+          }
+          started = true
+          window_base = base
+          start_byte = Some(before)
+        }
+      }
+      if started {
+        if taken > 0 && taken + count > max_records {
+          full = true
+          break
+        }
+        let from_this_segment = match start_byte {
+          Some(start_at) => collected.length() + end_byte - start_at
+          None => collected.length()
+        }
+        let frame_len = reader.position() - before
+        if taken > 0 &&
+          max_bytes > 0 &&
+          from_this_segment + frame_len > max_bytes {
+          full = true
+          break
+        }
+        taken += count
+        end_byte = reader.position()
+      }
+      expected = batch_end
+    }
+    match start_byte {
+      None => ()
+      Some(start_at) =>
+        if end_byte > start_at {
+          collected.write_bytes(bytes[start_at:end_byte].to_owned())
+        }
+    }
+  }
+  Ok(RawWindow::{
+    base_offset: window_base,
+    record_count: taken,
+    bytes: collected.to_bytes(),
+  })
+}
+
+///|
+/// Identity of the last record-bearing frame in the log's active (last)
+/// segment: (base offset, record count, frame CRC). Zero-record transaction
+/// markers are skipped: an anchor must cover records (base + records == LEO),
+/// and a marker at the tail must not hide the data frame that proves the
+/// prefix. Used by a follower to report the content anchor of the prefix it
+/// holds without rescanning earlier segments. `None` for an empty log (or a
+/// log that holds only zero-record frames). A torn/garbage tail is not
+/// repaired here (open already recovered the tail); scanning stops at the
+/// last decodable frame.
 pub fn SegmentedLog::tail_anchor(
   self : SegmentedLog,
 ) -> Result[(Int64, Int64, UInt32)?, LogError] {
@@ -2161,6 +2294,13 @@ pub fn SegmentedLog::tail_anchor(
     let batch = match @protocol.decode_frame(reader) {
       Ok(batch) => batch
       Err(_) => break
+    }
+    // A zero-record transaction marker is not a content anchor: the anchor
+    // contract requires records > 0 (base + records == LEO). Keep the last
+    // record-bearing frame so a marker at the tail does not freeze the
+    // watermark or hide the data prefix from the leader's anchor check.
+    if batch.records.length() == 0 {
+      continue
     }
     let frame_bytes = bytes[before:reader.position()].to_owned()
     let head = @codec.Reader::new(frame_bytes)
@@ -2247,6 +2387,117 @@ pub fn SegmentedLog::append_raw(
     }
   }
   if seen != record_count {
+    return Err(CorruptFrame)
+  }
+  Ok(())
+}
+
+///|
+/// Applies one replication window (from `read_replication_window`). Data
+/// frames append byte-identically through `append_raw`. Zero-record
+/// transaction markers are applied through `append_txn_marker`, which is
+/// idempotent by transaction id: a marker already present is skipped, a
+/// missing one is written at the current end offset, and a conflicting kind
+/// is refused. Windows may carry data, markers, or both — including
+/// marker-only windows at the follower's current LEO (markers do not advance
+/// offsets, so being caught up by offset does not mean the marker arrived).
+pub fn SegmentedLog::append_replicated_window(
+  self : SegmentedLog,
+  bytes : Bytes,
+  record_count : Int32,
+) -> Result[Unit, LogError] {
+  if record_count < 0 {
+    return Err(CorruptFrame)
+  }
+  if bytes.length() == 0 {
+    return if record_count == 0 { Ok(()) } else { Err(CorruptFrame) }
+  }
+  let reader = @codec.Reader::new(bytes)
+  let mut expected = self.next_offset
+  let mut seen = 0
+  let mut run_start : Int32? = None
+  let mut run_records = 0
+  let mut saw_any = false
+  while reader.remaining() > 0 {
+    let before = reader.position()
+    let batch = match @protocol.decode_frame(reader) {
+      Ok(batch) => batch
+      Err(_) => return Err(CorruptFrame)
+    }
+    saw_any = true
+    let is_marker = batch.version == 2 &&
+      batch.records.length() == 0 &&
+      (
+        batch.txn_flags == @protocol.MFB_TXN_FLAG_COMMIT ||
+        batch.txn_flags == @protocol.MFB_TXN_FLAG_ABORT
+      )
+    if is_marker {
+      // Flush the preceding data run first: its frames must line up and are
+      // appended as-is.
+      match run_start {
+        Some(st) =>
+          if run_records > 0 {
+            match self.append_raw(bytes[st:before].to_owned(), run_records) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+        None => ()
+      }
+      run_start = None
+      run_records = 0
+      if batch.txn_id.length() == 0 || batch.base_offset != self.next_offset {
+        return Err(OffsetOutOfRange)
+      }
+      let commit = batch.txn_flags == @protocol.MFB_TXN_FLAG_COMMIT
+      match self.append_txn_marker(batch.txn_id, commit) {
+        Ok(_) => ()
+        Err(StorageFailure(msg)) => return Err(Storage(msg))
+        Err(_) => return Err(CorruptFrame)
+      }
+      expected = expected + batch.records.length().to_int64()
+    } else {
+      if batch.base_offset != expected {
+        // A gap before this frame is a compaction hole on the leader. Apply
+        // the contiguous prefix first (the same partial application
+        // append_raw used to make), so the next replication round starts at
+        // the hole's edge and the caller adopts it with skip_to instead of
+        // retrying the same window forever.
+        match run_start {
+          Some(st) =>
+            if run_records > 0 {
+              match self.append_raw(bytes[st:before].to_owned(), run_records) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+          None => ()
+        }
+        return Err(OffsetOutOfRange)
+      }
+      match run_start {
+        None => {
+          run_start = Some(before)
+          run_records = batch.records.length()
+        }
+        Some(_) => run_records += batch.records.length()
+      }
+      seen += batch.records.length()
+      expected = expected + batch.records.length().to_int64()
+    }
+  }
+  match run_start {
+    Some(st) =>
+      if run_records > 0 {
+        match
+          self.append_raw(bytes[st:bytes.length()].to_owned(), run_records) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+    None => ()
+  }
+  if seen != record_count || !saw_any {
     return Err(CorruptFrame)
   }
   Ok(())

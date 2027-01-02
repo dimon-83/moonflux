@@ -1634,3 +1634,184 @@ test "C3 read_committed: windows advance across hidden/aborted records and honor
   assert_eq(log2.read_committed_bounded(99L, 10, 0), Err(OffsetOutOfRange))
   assert_eq(log2.read_committed_bounded(0L, -1, 0), Err(OffsetOutOfRange))
 }
+
+///|
+test "C3 replication windows carry zero-record markers and apply them idempotently" {
+  let leader_mem = @log.MemorySegment::new()
+  let leader = match @log.SegmentedLog::open(leader_mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("leader open: \{e}")
+  }
+  let _ = leader.append([rec("n0")])
+  let _ = leader.append_transactional([rec("a1"), rec("a2")], 7L, 0, 0, b"tA")
+  let _ = leader.append_txn_marker(b"tA", true)
+  // LEO is 3 and the marker sits at offset 3 without advancing it.
+  let full = match leader.read_replication_window(0L, 100, 0) {
+    Ok(w) => w
+    Err(e) => abort("leader window: \{e}")
+  }
+  assert_eq(full.record_count, 3)
+  assert_eq(full.base_offset, 0L)
+  // A follower that receives the data window (marker included at its tail)
+  // ends with the same records and the same marker.
+  let follower_mem = @log.MemorySegment::new()
+  let follower = match @log.SegmentedLog::open(follower_mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("follower open: \{e}")
+  }
+  assert_eq(
+    follower.append_replicated_window(full.bytes, full.record_count),
+    Ok(()),
+  )
+  assert_eq(follower.high_watermark(), 3L)
+  let follower_state = match follower.txn_log_state() {
+    Ok(state) => state
+    Err(e) => abort("follower state: \{e}")
+  }
+  assert_eq(follower_state.markers.length(), 1)
+  assert_eq(follower_state.markers[0].txn_id, b"tA")
+  assert_eq(follower_state.markers[0].commit, true)
+  assert_eq(follower_state.markers[0].offset, 3L)
+  assert_eq(follower_state.open.length(), 0)
+  // The content anchor is the last record-bearing frame, not the marker.
+  match follower.tail_anchor() {
+    Ok(Some((base, records, _crc))) => {
+      assert_eq(base, 1L)
+      assert_eq(records, 2L)
+    }
+    _ => abort("tail anchor did not skip the marker frame")
+  }
+
+  // A follower caught up by offset but missing the marker receives a
+  // marker-only window from LEO.
+  let caught_mem = @log.MemorySegment::new()
+  let caught = match @log.SegmentedLog::open(caught_mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("caught open: \{e}")
+  }
+  let _ = caught.append([rec("n0")])
+  let _ = caught.append_transactional([rec("a1"), rec("a2")], 7L, 0, 0, b"tA")
+  let marker_only = match leader.read_replication_window(3L, 100, 0) {
+    Ok(w) => w
+    Err(e) => abort("marker-only window: \{e}")
+  }
+  assert_eq(marker_only.record_count, 0)
+  assert_eq(marker_only.base_offset, 3L)
+  assert_true(marker_only.bytes.length() > 0)
+  assert_eq(caught.append_replicated_window(marker_only.bytes, 0), Ok(()))
+  let caught_state = match caught.txn_log_state() {
+    Ok(state) => state
+    Err(e) => abort("caught state: \{e}")
+  }
+  assert_eq(caught_state.markers.length(), 1)
+  assert_eq(caught_state.open.length(), 0)
+  let before_bytes = caught_mem.contents().length()
+  // Applying the same marker-only window again is idempotent: no duplicate
+  // frames and no offset growth.
+  assert_eq(caught.append_replicated_window(marker_only.bytes, 0), Ok(()))
+  assert_eq(caught_mem.contents().length(), before_bytes)
+  let caught_again = match caught.txn_log_state() {
+    Ok(state) => state
+    Err(e) => abort("caught state 2: \{e}")
+  }
+  assert_eq(caught_again.markers.length(), 1)
+  assert_eq(caught.high_watermark(), 3L)
+
+  // Marker then data at the same base: a follower at LEO 1 gets both frames
+  // in one window (marker first, data at offset 1).
+  let leader2_mem = @log.MemorySegment::new()
+  let leader2 = match @log.SegmentedLog::open(leader2_mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("leader2 open: \{e}")
+  }
+  let _ = leader2.append([rec("n0")])
+  let _ = leader2.append_txn_marker(b"tX", false)
+  let _ = leader2.append([rec("n1")])
+  let mixed = match leader2.read_replication_window(1L, 100, 0) {
+    Ok(w) => w
+    Err(e) => abort("mixed window: \{e}")
+  }
+  assert_eq(mixed.record_count, 1)
+  assert_eq(mixed.base_offset, 1L)
+  let follower2_mem = @log.MemorySegment::new()
+  let follower2 = match @log.SegmentedLog::open(follower2_mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("follower2 open: \{e}")
+  }
+  let _ = follower2.append([rec("n0")])
+  assert_eq(follower2.append_replicated_window(mixed.bytes, 1), Ok(()))
+  assert_eq(follower2.high_watermark(), 2L)
+  let f2_state = match follower2.txn_log_state() {
+    Ok(state) => state
+    Err(e) => abort("follower2 state: \{e}")
+  }
+  assert_eq(f2_state.markers.length(), 1)
+  assert_eq(f2_state.markers[0].txn_id, b"tX")
+  assert_eq(f2_state.markers[0].commit, false)
+  assert_eq(f2_state.markers[0].offset, 1L)
+  let f2_entries = match follower2.read(0L, 10) {
+    Ok(entries) => entries
+    Err(e) => abort("follower2 read: \{e}")
+  }
+  assert_eq(f2_entries.length(), 2)
+  assert_eq(encode_ascii_text(f2_entries[1].record.value), "n1")
+  // At LEO 2 there is no trailing marker to resend.
+  let at_end = match leader2.read_replication_window(2L, 100, 0) {
+    Ok(w) => w
+    Err(e) => abort("at end window: \{e}")
+  }
+  assert_eq(at_end.record_count, 0)
+  assert_eq(at_end.bytes.length(), 0)
+  // Refusals: start inside a data frame, past LEO, or with a malformed window.
+  assert_true(
+    leader.read_replication_window(2L, 100, 0) is Err(OffsetOutOfRange),
+  )
+  assert_true(
+    leader.read_replication_window(9L, 100, 0) is Err(OffsetOutOfRange),
+  )
+  assert_true(
+    leader.read_replication_window(0L, -1, 0) is Err(OffsetOutOfRange),
+  )
+  assert_true(
+    follower.append_replicated_window(b"not a frame", 1) is Err(CorruptFrame),
+  )
+  assert_true(follower.append_replicated_window(full.bytes, 0) is Err(_))
+}
+
+///|
+test "C3 replication window applies the contiguous prefix before a gap and resumes after skip_to" {
+  // The leader's compacted log has a hole at offset 1: frames at 0 and 2.
+  let frame0 = @protocol.encode_frame(0L, [rec("a")])
+  let frame2 = @protocol.encode_frame(2L, [rec("b")])
+  let joined = @buffer.Buffer::Buffer()
+  joined.write_bytes(frame0[0:frame0.length()])
+  joined.write_bytes(frame2[0:frame2.length()])
+  let mem = @log.MemorySegment::new()
+  let follower = match @log.SegmentedLog::open(mem.handle()) {
+    Ok(l) => l
+    Err(e) => abort("open: \{e}")
+  }
+  // First window: frame 0 lands (LEO becomes 1), then the hole is reported.
+  assert_eq(
+    follower.append_replicated_window(joined.to_bytes(), 2),
+    Err(OffsetOutOfRange),
+  )
+  assert_eq(follower.high_watermark(), 1L)
+  let first = match follower.read(0L, 10) {
+    Ok(entries) => entries
+    Err(e) => abort("read: \{e}")
+  }
+  assert_eq(first.length(), 1)
+  assert_eq(encode_ascii_text(first[0].record.value), "a")
+  // The next replication round starts at the hole's edge: skip_to adopts the
+  // hole and the remaining frame lands.
+  assert_eq(follower.skip_to(2L), Ok(1L))
+  assert_eq(follower.append_replicated_window(frame2, 1), Ok(()))
+  assert_eq(follower.high_watermark(), 3L)
+  let second = match follower.read(0L, 10) {
+    Ok(entries) => entries
+    Err(e) => abort("read 2: \{e}")
+  }
+  assert_eq(second.length(), 2)
+  assert_eq(encode_ascii_text(second[1].record.value), "b")
+}

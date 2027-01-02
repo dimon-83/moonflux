@@ -3082,11 +3082,17 @@ fn PartitionHost::remember_frames_tail(
   while reader.remaining() > 0 {
     let before = reader.position()
     match @protocol.decode_frame(reader) {
-      Ok(_) =>
-        match
-          @protocol.frame_identity(frames[before:reader.position()].to_owned()) {
-          Ok(identity) => last = Some(identity)
-          Err(_) => ()
+      Ok(batch) =>
+        if batch.records.length() > 0 {
+          // a zero-record transaction marker is not a content anchor (the
+          // anchor contract needs records > 0 so base + records == LEO)
+          match
+            @protocol.frame_identity(
+              frames[before:reader.position()].to_owned(),
+            ) {
+            Ok(identity) => last = Some(identity)
+            Err(_) => ()
+          }
         }
       Err(_) => break
     }
@@ -4027,7 +4033,11 @@ fn PartitionHost::replicate_once(
         return
       }
     }
-  } else if window.record_count > 0 {
+  } else if window.frames.length() > 0 {
+    // A window may carry data frames, zero-record transaction markers, or
+    // both. Markers do not advance offsets, so a follower at the leader's LEO
+    // still has to receive marker-only windows; append_replicated_window
+    // appends data byte-identically and applies markers idempotently.
     if window.base_offset > my_leo {
       // the leader's log was compacted below this replica's end: the
       // frames in between were deleted and exist nowhere any more, so
@@ -4050,7 +4060,7 @@ fn PartitionHost::replicate_once(
       )
       return
     }
-    match log.append_raw(window.frames, window.record_count) {
+    match log.append_replicated_window(window.frames, window.record_count) {
       Ok(_) => self.remember_frames_tail(window.frames)
       Err(e) => {
         note("warning: cannot apply replicated frames: \{e}")
@@ -5482,7 +5492,7 @@ fn dispatch_data_frame(
       // transport frame: whole frames only, at least one, and the
       // follower asks for the rest on the next round (P15)
       let window = match
-        log.read_raw_bounded(
+        log.read_replication_window(
           request.from,
           request.max_records,
           REPLICATION_WINDOW_BYTES,
