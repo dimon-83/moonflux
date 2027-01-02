@@ -375,6 +375,12 @@ if [ "$MODE" != "fast" ]; then
   step "e2e-p37b-cluster-tasks.sh" scripts/e2e-p37b-cluster-tasks.sh
   step "e2e-p38-run-registration.sh" scripts/e2e-p38-run-registration.sh
   step "e2e-p39-console.sh" scripts/e2e-p39-console.sh
+  # the editor renders opt-in spec.graph DAGs too: kernel view == CLI view for
+  # graph docs (routing/on_no_match/partitioning, merge details, route when),
+  # validate reports general-dag nodes/edges, the page's own renderer draws all
+  # nodes/edges (executed with a DOM stub), and the load-spec/render-only path
+  # plus ABI 6 are wired
+  step "e2e-p228-editor-graph-render.sh" scripts/e2e-p228-editor-graph-render.sh
   step "e2e-p40-panels.sh" scripts/e2e-p40-panels.sh
   # the management panel (P37-5c): the scheduler's table and the lifecycle verbs,
   # driven through the page's own kernel artifact against a real control plane

@@ -7,11 +7,78 @@
 
 ///|
 test "abi: the page's expected kernel version" {
-  // 5: the management verbs joined the surface (mf_editor_schedule,
-  // mf_editor_task_enabled), after 4 added the task-set and run-table panels.
-  // This number and the page's own assertion move together, so a stale artifact
-  // beside a fresh page is announced instead of guessed at (P37-3a/3b/P37-5c).
-  assert_eq(mf_editor_abi_version(), 5)
+  // 6: validate/view understand opt-in `spec.graph` documents, after 5 added
+  // the management verbs, 4 the task/run panels and 2 the function-set
+  // surface. This number and the page's own assertion move together, so a
+  // stale artifact beside a fresh page is announced instead of guessed at
+  // (P37-3a/3b/P37-5c, README 339).
+  assert_eq(mf_editor_abi_version(), 6)
+}
+
+///|
+fn editor_graph_doc() -> String {
+  (
+    #|{"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"ed-dag"},
+    #| "spec":{"source":{"type":"file","path":"in.jsonl"},"topic":{"name":"ed-dag-in"},
+    #| "state":{"topic":"ed-dag-state"},
+    #| "graph":{"edge_routing":"first-match","on_no_match":"drop","nodes":[
+    #|   {"id":"fhi","kind":"transform","transform":{"type":"mbel-record","filter":"payload.score >= 80"}},
+    #|   {"id":"flo","kind":"transform","transform":{"type":"mbel-record","filter":"payload.score < 80"}},
+    #|   {"id":"m","kind":"merge","mode":"union"},
+    #|   {"id":"out","kind":"sink","sink":{"type":"stdout"}}],
+    #|  "edges":[{"from":"$source","to":"fhi","when":"payload.score >= 80"},
+    #|           {"from":"$source","to":"flo","when":"payload.score < 80"},
+    #|           {"from":"fhi","to":"m"},{"from":"flo","to":"m"},{"from":"m","to":"out"}]}}}
+  )
+}
+
+///|
+test "view: graph spec projects the general-dag model (routing, merge, when)" {
+  let view = mf_editor_view(editor_graph_doc())
+  assert_true(view.contains("\"topology\": \"general-dag\""))
+  assert_true(view.contains("\"edge_routing\": \"first-match\""))
+  assert_true(view.contains("\"on_no_match\": \"drop\""))
+  assert_true(view.contains("\"id\": \"m\""))
+  assert_true(view.contains("\"detail\": \"merge: union\""))
+  assert_true(view.contains("\"kind\": \"route\""))
+  assert_true(view.contains("\"when\": \"payload.score >= 80\""))
+  assert_true(view.contains("\"id\": \"$source\""))
+}
+
+///|
+test "validate: graph spec reports general-dag nodes/edges; linear keeps processes" {
+  let report = mf_editor_validate(editor_graph_doc())
+  assert_true(report.contains("\"ok\":true"))
+  assert_true(report.contains("\"topology\":\"general-dag\""))
+  assert_true(report.contains("\"edge_routing\":\"first-match\""))
+  assert_true(report.contains("\"on_no_match\":\"drop\""))
+  assert_true(report.contains("\"runnable\":true"))
+  assert_true(report.contains("\"nodes\":["))
+  assert_true(report.contains("\"edges\":["))
+  assert_true(!report.contains("\"processes\""))
+  // A linear document keeps its compiler process list; the report also names
+  // the topology and the topic the page needs for produce/consume.
+  let graph = "{\"name\":\"demo\",\"topic\":\"t\",\"source\":{\"type\":\"stdin\"},\"transforms\":[{\"kind\":\"expr\",\"expr\":\"upper(value)\"}],\"sink\":{\"type\":\"stdout\"}}"
+  let spec = mf_editor_build_spec(graph)
+  let linear = mf_editor_validate(spec)
+  assert_true(linear.contains("\"topology\":\"linear-chain-with-fanout\""))
+  assert_true(linear.contains("\"topic\":\"t\""))
+  assert_true(linear.contains("\"processes\":["))
+}
+
+///|
+test "view/validate: bad graph and bad JSON are structured refusals" {
+  let cycle = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"bad\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"a\"},\"topic\":{\"name\":\"t\"},\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"true\"}},{\"id\":\"b\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"true\"}},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"b\"},{\"from\":\"b\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"out\"}]}}}"
+  let report = mf_editor_validate(cycle)
+  assert_true(report.contains("\"ok\":false"))
+  assert_true(report.contains("\"code\":\"bad-value\""))
+  assert_true(report.contains("cycle"))
+  let view = mf_editor_view(cycle)
+  assert_true(view.contains("\"error\":["))
+  assert_true(view.contains("cycle"))
+  let bad_json = mf_editor_validate("{not json")
+  assert_true(bad_json.contains("\"ok\":false"))
+  assert_true(bad_json.contains("\"invalid-json\""))
 }
 
 ///|

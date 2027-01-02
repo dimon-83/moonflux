@@ -31,7 +31,12 @@ pub fn mf_editor_abi_version() -> Int32 {
   // 5: the MANAGEMENT verbs joined (mf_editor_schedule, mf_editor_task_enabled) —
   // the lifecycle panel calls those, and an ABI-4 artifact beside a fresh page
   // would throw on the click. Additive, so the number moves rather than the shape.
-  5
+  //
+  // 6: the view/validate surface understands opt-in `spec.graph` documents
+  // (the page can load and render a general DAG beside the linear builder) —
+  // a stale ABI-5 artifact would refuse a graph document as unknown fields, so
+  // the page warns on the mismatch instead of discovering it by loading one.
+  6
 }
 
 // ---------------------------------------------------------------------
@@ -192,44 +197,144 @@ pub fn mf_editor_build_spec(graph : String) -> String {
 // Validation and planning: the kernel's own answers, not the page's.
 
 ///|
-/// Validates a spec document and, when it is valid, reports the
-/// topology it compiles to. Output is JSON either way:
-///   { "ok": true, "pipeline": "...", "processes": [ {name, role, capability, detail}, ...] }
-///   { "ok": false, "errors": [ {path, code, message}, ... ] }
-pub fn mf_editor_validate(spec_json : String) -> String {
-  match @spec.parse_spec(spec_json) {
-    Err(errors) => {
-      let items : Array[Json] = []
-      for error in errors {
-        let item : Map[String, Json] = {}
-        item["path"] = Json::string(error.path)
-        item["code"] = Json::string(error.code)
-        item["message"] = Json::string(error.message)
-        items.push(Json::object(item))
+/// The editor renders PipelineSpec documents, linear or opt-in `spec.graph`.
+/// Detect the graph shape exactly as the CLI/plan/task-set readers do: the
+/// document's spec body contains `graph`. A document that is not valid JSON
+/// or has no object spec goes through the linear parser so it keeps the same
+/// structured error shape the page already knows.
+fn editor_document_is_graph(text : String) -> Bool {
+  let root = @json.parse(text[0:text.length()]) catch { _ => return false }
+  match root {
+    Object(obj) =>
+      match obj.get("spec") {
+        Some(Object(body)) => body.contains("graph")
+        _ => false
       }
+    _ => false
+  }
+}
+
+///|
+/// The single spec reader behind both `mf_editor_validate` and
+/// `mf_editor_view`: `spec.graph` documents go to the same
+/// `@pipeline.parse_graph_document` the CLI uses; linear documents keep
+/// `@spec.parse_spec`. The page never chooses the parser.
+fn editor_parse_document(
+  text : String,
+) -> Result[(@spec.PipelineSpec, @pipeline.Graph?), Array[@spec.SpecError]] {
+  if editor_document_is_graph(text) {
+    match @pipeline.parse_graph_document(text) {
+      Ok(document) => Ok((document.pipeline, Some(document.graph)))
+      Err(errors) => Err(errors)
+    }
+  } else {
+    match @spec.parse_spec(text) {
+      Ok(spec) => Ok((spec, None))
+      Err(errors) => Err(errors)
+    }
+  }
+}
+
+///|
+fn editor_spec_errors_json(errors : Array[@spec.SpecError]) -> Array[Json] {
+  let items : Array[Json] = []
+  for error in errors {
+    let item : Map[String, Json] = {}
+    item["path"] = Json::string(error.path)
+    item["code"] = Json::string(error.code)
+    item["message"] = Json::string(error.message)
+    items.push(Json::object(item))
+  }
+  items
+}
+
+///|
+/// Validates a spec document and, when it is valid, reports the
+/// topology it compiles to. Output is JSON either way. Linear documents keep
+/// the compiler's process list; `spec.graph` documents report the graph
+/// model's nodes and route edges (the editor renders both from the kernel):
+///   { "ok": true, "pipeline": "...", "topic": "...",
+///     "topology": "linear-chain-with-fanout", "runnable": true,
+///     "processes": [ {name, role, capability, detail}, ... ] }
+///   { "ok": true, "pipeline": "...", "topic": "...",
+///     "topology": "general-dag", "edge_routing": "...", "on_no_match": "...",
+///     "runnable": true, "nodes": [...], "edges": [...] }
+///   { "ok": false, "errors": [ {path, code, message}, ... ] }
+///
+/// Edge `when` expressions are mbel assets: like linear expression
+/// transforms, the browser kernel validates the document/graph structure while
+/// the node compiles and refuses the expressions at apply time (the editor
+/// kernel has no mbel dependency).
+pub fn mf_editor_validate(spec_json : String) -> String {
+  match editor_parse_document(spec_json) {
+    Err(errors) => {
       let root : Map[String, Json] = {}
       root["ok"] = Json::boolean(false)
-      root["errors"] = Json::array(items)
+      root["errors"] = Json::array(editor_spec_errors_json(errors))
       json_bytes(root)
     }
-    Ok(spec) => {
-      let topology = @pipeline.compile(spec)
-      let processes : Array[Json] = []
-      for process in topology.processes {
-        let item : Map[String, Json] = {}
-        item["name"] = Json::string(process.name)
-        item["role"] = Json::string(process.role)
-        item["capability"] = Json::string(process.capability)
-        item["detail"] = Json::string(process.detail)
-        processes.push(Json::object(item))
+    Ok((spec, graph)) =>
+      match graph {
+        Some(graph) => {
+          let model = @pipeline.graph_view_model(spec, graph)
+          let nodes : Array[Json] = match model.value("nodes") {
+            Some(Array(items)) => items
+            _ => []
+          }
+          let edges : Array[Json] = match model.value("edges") {
+            Some(Array(items)) => items
+            _ => []
+          }
+          let mut runnable = true
+          for node in nodes {
+            match node.value("runnable") {
+              Some(False) => runnable = false
+              _ => ()
+            }
+          }
+          let root : Map[String, Json] = {}
+          root["ok"] = Json::boolean(true)
+          root["pipeline"] = Json::string(spec.metadata_name)
+          root["topic"] = Json::string(spec.topic.name)
+          root["topology"] = Json::string("general-dag")
+          match model.value("edge_routing") {
+            Some(value) => root["edge_routing"] = value
+            None => ()
+          }
+          match model.value("on_no_match") {
+            Some(value) => root["on_no_match"] = value
+            None => ()
+          }
+          match model.value("partitioning") {
+            Some(value) => root["partitioning"] = value
+            None => ()
+          }
+          root["runnable"] = Json::boolean(runnable)
+          root["nodes"] = Json::array(nodes)
+          root["edges"] = Json::array(edges)
+          json_bytes(root)
+        }
+        None => {
+          let topology = @pipeline.compile(spec)
+          let processes : Array[Json] = []
+          for process in topology.processes {
+            let item : Map[String, Json] = {}
+            item["name"] = Json::string(process.name)
+            item["role"] = Json::string(process.role)
+            item["capability"] = Json::string(process.capability)
+            item["detail"] = Json::string(process.detail)
+            processes.push(Json::object(item))
+          }
+          let root : Map[String, Json] = {}
+          root["ok"] = Json::boolean(true)
+          root["pipeline"] = Json::string(topology.pipeline)
+          root["topic"] = Json::string(spec.topic.name)
+          root["topology"] = Json::string("linear-chain-with-fanout")
+          root["runnable"] = Json::boolean(@pipeline.runnable(topology))
+          root["processes"] = Json::array(processes)
+          json_bytes(root)
+        }
       }
-      let root : Map[String, Json] = {}
-      root["ok"] = Json::boolean(true)
-      root["pipeline"] = Json::string(topology.pipeline)
-      root["runnable"] = Json::boolean(@pipeline.runnable(topology))
-      root["processes"] = Json::array(processes)
-      json_bytes(root)
-    }
   }
 }
 
@@ -810,23 +915,18 @@ pub fn mf_editor_task_enabled(name : String, enabled : Bool) -> Bytes {
 /// A spec that does not parse returns a JSON error object, like the other
 /// editor entry points (the page shows it; a refusal is not a crash).
 pub fn mf_editor_view(spec_json : String) -> String {
-  let spec = match @spec.parse_spec(spec_json) {
-    Ok(spec) => spec
+  let (spec, graph) = match editor_parse_document(spec_json) {
+    Ok(pair) => pair
     Err(errors) => {
-      let items : Array[Json] = []
-      for error in errors {
-        let item : Map[String, Json] = {}
-        item["path"] = Json::string(error.path)
-        item["code"] = Json::string(error.code)
-        item["message"] = Json::string(error.message)
-        items.push(Json::object(item))
-      }
       let out : Map[String, Json] = {}
-      out["error"] = Json::array(items)
+      out["error"] = Json::array(editor_spec_errors_json(errors))
       return Json::object(out).stringify()
     }
   }
-  @pipeline.view_model_text(spec, @pipeline.compile(spec))
+  match graph {
+    Some(graph) => @pipeline.graph_view_model_text(spec, graph)
+    None => @pipeline.view_model_text(spec, @pipeline.compile(spec))
+  }
 }
 
 ///|

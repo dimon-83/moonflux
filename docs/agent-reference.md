@@ -190,7 +190,7 @@ the `state` object carries `ttl`).
 - No LLM calls, sampling, roots, elicitation, or tasks extension.
 - No remote cluster operations, topic create/delete, task start/stop,
   function-set management, pipeline delete, or long-running run/follow tools.
-- No arbitrary DAG beyond the opt-in static `spec.graph` accepted by `moonflux_pipeline_plan`/`apply` and the FlowSpec top-level `dag` accepted by `moonflux_flow_plan`/`apply` (which compiles to one `spec.graph` task); no editor graph rendering, FlowSpec DAG partitions/stage distribution/`result_bus` with `dag`, SQL, join template, or operator upload.
+- No arbitrary DAG beyond the opt-in static `spec.graph` accepted by `moonflux_pipeline_plan`/`apply` and the FlowSpec top-level `dag` accepted by `moonflux_flow_plan`/`apply` (which compiles to one `spec.graph` task); no editor graph editing/layout engine or FlowSpec DSL rendering/compilation in the browser (the editor renders PipelineSpec documents — linear or `spec.graph` via load-spec — and loaded graph specs are render-only), no FlowSpec DAG partitions/stage distribution/`result_bus` with `dag`, SQL, join template, or operator upload.
 - No MySQL/Postgres/Kafka/MQTT calls from the MCP server; those stay in
   PipelineSpec connectors executed by the CLI.
 - MCP is not a data-plane protocol: no MFS command, data-path semantics, or

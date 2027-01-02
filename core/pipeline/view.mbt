@@ -179,6 +179,12 @@ pub fn graph_view_model(spec : @spec.PipelineSpec, graph : Graph) -> Json {
   doc["pipeline"] = Json::string(spec.metadata_name)
   doc["topic"] = Json::string(spec.topic.name)
   doc["topology"] = Json::string("general-dag")
+  doc["edge_routing"] = Json::string(
+    match graph.routing {
+      FirstMatch => "first-match"
+      All => "all"
+    },
+  )
   doc["on_no_match"] = Json::string(
     match graph.on_no_match {
       Drop => "drop"

@@ -88,7 +88,7 @@ scripts/e2e-p191/192/193-*.sh    三组门禁
 
 **写（2）**：`moonflux_pipeline_apply`、`moonflux_flow_apply`。输入 `spec|flow`、`plan_id`、`confirm`；`confirm!=true` → `rejected`；plan 重算不一致 → `stale_plan`；成功分别等价于 CLI `pipeline apply -f`（单 spec upsert，不含 `--replace/--set/--points/--remote`）与 `flow apply -f`。写与拒绝写均审计。
 
-**pipeline graph（决策 333）**：`moonflux_pipeline_plan`/`apply` 接受 opt-in `spec.graph`（`parse_graph_document`；线性仍 `parse_spec`）。plan 返回 `topology`、`semantics`（`text` 与 CLI 逐字一致）、`graph`（routing/on_no_match/nodes/edges）、结构化 `diff`（nodes/edges 各 add/update/remove + policy）、跨形态 `topology_switch`（`{from,to,full_replace}`）与共享 `task_plan_body` 渲染的 `plan` 行（首行 `pipeline <name> (mcp)`，其余与 CLI plan 一致；graph plan 无 `processes`）；apply 复用发布期校验（transform/函数集/边 `when`）并保存 graph IR，summary 报 `nodes`/`edges`。坏边返回 `bad-value` + `path:"$.spec.graph.edges[i].when"` + `task <name>: graph edge rejected: ...`；悬空边 `edges[i].to`；`on_no_match=dead_letter` 缺 `spec.dead_letter.topic` 回指 `on_no_match`。边界：仅本地 data dir，不含远程集群/`--replace`/`--set`/`--points`/删除/启停/长时运行；不含编辑器 graph 渲染、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布、任意 DAG 编辑或 Skill 模板 graph；不改变至少一次与非原子边界。
+**pipeline graph（决策 333）**：`moonflux_pipeline_plan`/`apply` 接受 opt-in `spec.graph`（`parse_graph_document`；线性仍 `parse_spec`）。plan 返回 `topology`、`semantics`（`text` 与 CLI 逐字一致）、`graph`（routing/on_no_match/nodes/edges）、结构化 `diff`（nodes/edges 各 add/update/remove + policy）、跨形态 `topology_switch`（`{from,to,full_replace}`）与共享 `task_plan_body` 渲染的 `plan` 行（首行 `pipeline <name> (mcp)`，其余与 CLI plan 一致；graph plan 无 `processes`）；apply 复用发布期校验（transform/函数集/边 `when`）并保存 graph IR，summary 报 `nodes`/`edges`。坏边返回 `bad-value` + `path:"$.spec.graph.edges[i].when"` + `task <name>: graph edge rejected: ...`；悬空边 `edges[i].to`；`on_no_match=dead_letter` 缺 `spec.dead_letter.topic` 回指 `on_no_match`。边界：仅本地 data dir，不含远程集群/`--replace`/`--set`/`--points`/删除/启停/长时运行；MCP 不做图编辑/渲染（编辑器 graph 渲染由 editor-kernel/page 提供，见 README 339）；不含 FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布、任意 DAG 编辑或 Skill 模板 graph；不改变至少一次与非原子边界。
 
 **FlowSpec E2/单任务 DAG（决策 338）**：`moonflux_flow_plan`/`apply` 接受带顶层 `dag` 的 FlowSpec（多规则/多结果、省略 `steps`；`result_bus`+`dag` 拒绝）：plan 在 `data.tasks[i].dag` 返回 `{routing,on_no_match,nodes,edges,rules}`（与 CLI flow plan 同源校验），apply 经 `flow_plan_info` 校验后保存一个 `<flow-id>` graph 任务（summary 报 `compute_tasks`），可 `flow run`/`pipeline run --name` 运行；`plan_id` 绑定整份 flow 文档与 data dir。`kind:"operator"` 规则只接受 catalog 中 `state.keyed=true` 且 `state.ttl=true` 的 8 个算子，`moonflux_operator_describe` 的 `state` 携带 `ttl`。门禁 `scripts/e2e-p227-flow-dag-operator.sh`（6 腿，all pass）。
 
@@ -137,7 +137,7 @@ scripts/e2e-p191/192/193-*.sh    三组门禁
 - **单测**：`core/mcp` wbtest（JSON-RPC/协议/Schema/模板/plan_id/结果封装）native + wasm-gc；`core/codec_test/sha256_test.mbt` NIST 向量与填充边界；`apps/moonflux/skill_catalog_wbtest.mbt` 清单/示例/真实 parser/占位符一致性；既有套件全量回归。
 - **生成物**：`gen_skill_catalog.py --check`、`gen_agent_docs.py --check` 进 `gates.sh` fast 的生成物步骤；`moon info` 生成 `core/mcp/pkg.generated.mbti` 与 `core/codec` 新增 `sha256`。
 - **外部锚点**：官方 Python SDK 2.4.1 的行为（`server/discover`、头镜像、`resultType`、legacy 回退）在实现期逐模块核对；独立 `mcp_probe.py --selftest` 15 项作为快速锚点。未把第三方 SDK 加入 CI 依赖。
-- **边界**：`gates.sh full` 含 p191–p193（2027-01-01 实测 **212 passed, 0 failed**）；fast 含生成物、fmt/info、四目标构建、native+wasm-gc 测试、js editor-kernel 测试（**19/19**）。性能与负载只报告，不作门禁（决策 33/41）。
+- **边界**：`gates.sh full` 含 p191–p193（2027-01-01 实测 **212 passed, 0 failed**）；fast 含生成物、fmt/info、四目标构建、native+wasm-gc 测试、js editor-kernel 测试（当前 **17/17**；fast 19/19 步）。性能与负载只报告，不作门禁（决策 33/41）。
 
 ## 10. 落地记录
 

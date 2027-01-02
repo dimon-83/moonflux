@@ -12,7 +12,7 @@
 #   3  边的规则可证伪：连接器源 `source-runner->broker`；主题源多一条 `broker->source-runner`
 #      （接力）；读路径 `broker->transform-0->...->sink`，空链是 `broker->sink`
 #   4  模型带 `model` 版本号与 `runnable`（能不能在当前运行时跑，P2 的能力规则），
-#      页面断言 ABI 版本（3）——**不做像素门禁**：浏览器阶段由 agent/人驱动，
+#      页面断言 ABI 版本（当前 6；graph 渲染由 e2e-p228 覆盖）——**不做像素门禁**：浏览器阶段由 agent/人驱动，
 #      与 e2e-p4-editor / e2e-p27-editor-functions 同形
 #   5  坏 spec 返回**结构化错误**而不是崩（页面据此显示拒绝理由）
 #

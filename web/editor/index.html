@@ -87,6 +87,13 @@
   .node-kind { font-size:11px; color:var(--dim); }
   .edge { font-size:11px; color:var(--dim); padding-left:12px; }
   .edge.read { font-style:italic; }
+  .node.merge { border-left:4px solid #b18cff; }
+  .node.process { border-left:4px solid #aab; }
+  .node-detail { font-size:11px; color:var(--dim); }
+  .model-meta { font-size:11px; color:var(--dim); padding:2px 0 4px; }
+  textarea.spec-load { width:100%; min-height:96px; box-sizing:border-box;
+      font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
+      border:1px solid var(--line); border-radius:6px; padding:6px 8px; background:#fff; }
 </style>
 </head>
 <body>
@@ -156,7 +163,20 @@
   </section>
 
   <section id="inspector">
-    <h2>spec (built by the kernel)</h2>
+    <h2>load spec <span class="status">(render an existing PipelineSpec — linear or spec.graph)</span></h2>
+    <textarea class="spec-load" id="spec-load" placeholder='{"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"..."},"spec":{...}}'></textarea>
+    <div class="palette">
+      <button class="act" id="btn-load-spec">load spec</button>
+      <button class="act" id="btn-builder-spec">back to builder</button>
+      <span class="status" id="spec-mode">builder</span>
+    </div>
+    <p class="hintline">a loaded document is validated and rendered by the kernel
+      (<code>mf_editor_validate</code> / <code>mf_editor_view</code>); the page never derives
+      the graph. Edge <code>when</code> expressions are mbel assets, compiled at apply on the
+      node (the browser kernel has no mbel). A loaded <code>spec.graph</code> document is
+      <b>render-only</b> here: the drag builder deploys linear specs to <code>serve</code>,
+      while graph tasks run through <code>pipeline run</code> / <code>flow run</code>.</p>
+    <h2>spec (compiled or loaded document)</h2>
     <pre id="spec">…</pre>
     <h2>validation</h2>
     <pre id="report">…</pre>
@@ -213,12 +233,20 @@ let graph = {
   transforms: [],
   sink: null,
 };
+// The loaded-document path: the builder derives a spec from `graph`; a
+// loaded document is rendered as-is. The page never parses or derives either
+// topology itself (the kernel does).
+let loadedSpec = null;
+let loadedGraph = false;
+let activeName = graph.name;
+let activeTopic = graph.topic;
+let lastViewModel = null;
 
 // the kernel artifact and the page ship together: a stale
 // editor-kernel.js next to this page would leave the function-set
 // surface silently missing, so the mismatch is announced, not guessed
 const abi = kernel.mf_editor_abi_version();
-if (abi !== 5) say(`kernel ABI ${abi} — this page expects 5; rebuild apps/editor-kernel (js)`);
+if (abi !== 6) say(`kernel ABI ${abi} — this page expects 6; rebuild apps/editor-kernel (js)`);
 $("kernel").textContent = "kernel ABI " + abi;
 
 // ---- rendering --------------------------------------------------------
@@ -229,7 +257,7 @@ function field(label, value, oninput) {
   l.textContent = label;
   const input = document.createElement("input");
   input.value = value ?? "";
-  input.addEventListener("input", () => { oninput(input.value); refresh(); });
+  input.addEventListener("input", () => { oninput(input.value); refreshFromBuilder(); });
   wrap.append(l, input);
   return wrap;
 }
@@ -252,7 +280,7 @@ function nodeEl(kindLabel, path, body) {
     if (path === "source") graph.source = null;
     else if (path === "sink") graph.sink = null;
     else graph.transforms.splice(Number(path), 1);
-    refresh();
+    refreshFromBuilder();
   });
   const grip = document.createElement("span");
   grip.className = "grip";
@@ -307,7 +335,7 @@ function render() {
         sel.append(opt);
       }
       sel.value = t.functions ?? "";
-      sel.addEventListener("change", () => { t.functions = sel.value || null; refresh(); });
+      sel.addEventListener("change", () => { t.functions = sel.value || null; refreshFromBuilder(); });
       wrap.append(l, sel);
       body.push(wrap);
     }
@@ -349,7 +377,7 @@ function moveNode(from, to) {
   if (to === "source") graph.source = value;
   else if (to === "sink") graph.sink = value;
   else graph.transforms.push(value);
-  refresh();
+  refreshFromBuilder();
 }
 
 laneDrop($("lane-source"), "source");
@@ -363,39 +391,71 @@ document.querySelectorAll("[data-add]").forEach((button) => {
     if (kind === "sink" && !graph.sink) graph.sink = { type: "stdout" };
     if (kind === "expr") graph.transforms.push({ kind: "expr", expr: "upper(value)" });
     if (kind === "wasm") graph.transforms.push({ kind: "wasm", module: "ops/upper.wasm" });
-    refresh();
+    refreshFromBuilder();
   });
 });
 
 // ---- the kernel is the single source of truth for the spec ----------
 let specText = "";
+function refreshFromBuilder() {
+  // a builder edit leaves loaded-document mode: the drag graph is the model
+  loadedSpec = null;
+  refresh();
+}
+
 function refresh() {
-  // one entry point for every change: re-render the graph *and*
-  // re-derive the spec, so the lanes can never disagree with the model
-  // (the first cut only re-derived, and nodes added from the palette
-  // never appeared)
+  // one entry point for every change: re-render the graph *and* re-derive
+  // (or re-validate, in loaded-document mode) the spec, so the lanes can never
+  // disagree with the model (the first cut only re-derived, and nodes added
+  // from the palette never appeared)
   render();
-  const built = kernel.mf_editor_build_spec(JSON.stringify(graph));
-  const parsed = JSON.parse(built);
-  if (parsed.ok === false) {
-    specText = "";
-    $("spec").textContent = built;
-    $("report").className = "bad";
-    $("report").textContent = parsed.error;
-    updateButtons();
-    return;
+  let candidate = "";
+  if (loadedSpec !== null) {
+    candidate = loadedSpec;
+  } else {
+    candidate = kernel.mf_editor_build_spec(JSON.stringify(graph));
+    const parsed = JSON.parse(candidate);
+    if (parsed.ok === false) {
+      specText = "";
+      $("spec").textContent = candidate;
+      $("report").className = "bad";
+      $("report").textContent = parsed.error;
+      $("graph").textContent = "";
+      lastViewModel = null;
+      loadedGraph = false;
+      $("spec-mode").textContent = "builder";
+      updateButtons();
+      return;
+    }
   }
-  specText = built;
-  $("spec").textContent = built;
-  const report = JSON.parse(kernel.mf_editor_validate(built));
+  $("spec").textContent = candidate;
+  $("spec-mode").textContent = loadedSpec !== null ? "loaded spec (rendered)" : "builder";
+  const report = JSON.parse(kernel.mf_editor_validate(candidate));
   $("report").className = report.ok ? "" : "bad";
   if (report.ok) {
-    const lines = [`ok — pipeline "${report.pipeline}", runnable=${report.runnable}`];
-    for (const p of report.processes) lines.push(`  ${p.name}\t${p.role}\t${p.capability}\t${p.detail}`);
+    specText = candidate;
+    activeName = report.pipeline ?? graph.name;
+    activeTopic = report.topic ?? graph.topic;
+    loadedGraph = loadedSpec !== null && report.topology === "general-dag";
+    let lines;
+    if (report.topology === "general-dag") {
+      lines = [
+        `ok — general DAG "${report.pipeline}", runnable=${report.runnable}`,
+        `  routing=${report.edge_routing} on_no_match=${report.on_no_match} nodes=${report.nodes.length} edges=${report.edges.length}`,
+      ];
+      for (const n of report.nodes) lines.push(`  ${n.id}\t${n.kind}\t${n.capability}\t${n.detail}`);
+    } else {
+      lines = [`ok — pipeline "${report.pipeline}", runnable=${report.runnable}`];
+      for (const p of report.processes) lines.push(`  ${p.name}\t${p.role}\t${p.capability}\t${p.detail}`);
+    }
     $("report").textContent = lines.join("\n");
-    renderGraph(JSON.parse(kernel.mf_editor_view(built)));
+    lastViewModel = JSON.parse(kernel.mf_editor_view(candidate));
+    renderGraph(lastViewModel);
   } else {
+    specText = "";
+    loadedGraph = false;
     $("graph").textContent = "";
+    lastViewModel = null;
     $("report").textContent = report.errors
       .map((e) => `${e.path}: ${e.message} (${e.code})`).join("\n");
   }
@@ -410,10 +470,19 @@ function refresh() {
 // opinion about what follows what. The relay's `read` edge is not part of that
 // walk (it points back into the log), so it is stated under the chain rather
 // than dropped.
+//
+// `topology:"general-dag"` is a graph, not a chain: every node is drawn in
+// model order and every route edge is listed under its source (so branches
+// and merge inputs are both visible, `when` included). The page derives only
+// the adjacency listing from the model's own edges.
 function renderGraph(model) {
   const host = $("graph");
   host.textContent = "";
   if (!model || model.error || !Array.isArray(model.nodes)) return;
+  if (model.topology === "general-dag") {
+    renderDagModel(host, model);
+    return;
+  }
   const byId = new Map(model.nodes.map((n) => [n.id, n]));
   const forward = model.edges.filter((e) => e.kind !== "read");
   const fed = new Set(forward.map((e) => e.to));
@@ -440,7 +509,44 @@ function renderGraph(model) {
   }
 }
 
-function nodeBox(node) {
+function renderDagModel(host, model) {
+  const meta = document.createElement("div");
+  meta.className = "model-meta";
+  const parts = [`topology: ${model.topology}`];
+  if (model.edge_routing) parts.push(`routing=${model.edge_routing}`);
+  if (model.on_no_match) parts.push(`on_no_match=${model.on_no_match}`);
+  if (model.partitioning) {
+    parts.push(`partitions=${model.partitioning.partitions} by=${model.partitioning.by}`);
+  }
+  meta.textContent = parts.join(" · ");
+  host.append(meta);
+  const outgoing = new Map();
+  const known = new Set(model.nodes.map((n) => n.id));
+  for (const edge of model.edges) {
+    if (!outgoing.has(edge.from)) outgoing.set(edge.from, []);
+    outgoing.get(edge.from).push(edge);
+  }
+  for (const node of model.nodes) {
+    host.append(nodeBox(node, true));
+    for (const edge of outgoing.get(node.id) || []) {
+      const label = document.createElement("div");
+      label.className = "edge";
+      label.textContent = `${edge.kind ?? "route"} → ${edge.to}${edge.when ? ` when ${edge.when}` : ""}`;
+      host.append(label);
+    }
+  }
+  // A model edge whose source is not a node would otherwise be hidden; state
+  // it rather than dropping it (the graph parser should have refused it).
+  for (const edge of model.edges) {
+    if (known.has(edge.from)) continue;
+    const label = document.createElement("div");
+    label.className = "edge";
+    label.textContent = `${edge.from} —${edge.kind ?? "route"}→ ${edge.to}${edge.when ? ` when ${edge.when}` : ""}`;
+    host.append(label);
+  }
+}
+
+function nodeBox(node, showDetail) {
   const box = document.createElement("div");
   box.className = "node " + node.kind + (node.runnable ? "" : " notrunnable");
   box.title = node.detail;
@@ -451,6 +557,12 @@ function nodeBox(node) {
   kind.className = "node-kind";
   kind.textContent = `${node.kind} · ${node.capability}${node.runnable ? "" : " · not runnable here"}`;
   box.append(id, kind);
+  if (showDetail && node.detail) {
+    const detail = document.createElement("div");
+    detail.className = "node-detail";
+    detail.textContent = node.detail;
+    box.append(detail);
+  }
   return box;
 }
 
@@ -561,8 +673,8 @@ function renderSchedule(decoded) {
   say(`schedule: ${rows.length} task(s), ${rows.filter((r) => r.state === "pending").length} pending`);
 }
 
-$("name").addEventListener("input", (ev) => { graph.name = ev.target.value; refresh(); });
-$("topic").addEventListener("input", (ev) => { graph.topic = ev.target.value; refresh(); });
+$("name").addEventListener("input", (ev) => { graph.name = ev.target.value; refreshFromBuilder(); });
+$("topic").addEventListener("input", (ev) => { graph.topic = ev.target.value; refreshFromBuilder(); });
 
 // ---- transport: a WebSocket the page owns, a session the kernel owns -
 let socket = null;
@@ -637,9 +749,11 @@ function handle(decoded) {
       // snapshot the revisions this deploy bound, per referenced set —
       // the drift marker's editor-side half (topology.json is the
       // server's record of the same fact)
-      for (const t of graph.transforms) {
-        if (t.kind === "expr" && t.functions && sets[t.functions]) {
-          boundAtDeploy[t.functions] = sets[t.functions].revision;
+      if (loadedSpec === null) {
+        for (const t of graph.transforms) {
+          if (t.kind === "expr" && t.functions && sets[t.functions]) {
+            boundAtDeploy[t.functions] = sets[t.functions].revision;
+          }
         }
       }
       renderSets();
@@ -682,7 +796,10 @@ function handle(decoded) {
 }
 
 function updateButtons() {
-  const ready = socketReady && specText.length > 0;
+  // a loaded graph document is render-only: deploying to `serve` and consuming
+  // the graph's topic are not part of the editor slice (graph tasks run via
+  // `pipeline run` / `flow run`), so the action buttons stay disabled.
+  const ready = socketReady && specText.length > 0 && !loadedGraph;
   $("btn-deploy").disabled = !ready;
   $("btn-run").disabled = !ready;
   $("btn-consume").disabled = !ready;
@@ -862,22 +979,34 @@ $("btn-set-cancel").addEventListener("click", () => { fnForm.open = false; rende
 $("fn-set-name").addEventListener("input", (ev) => { fnForm.name = ev.target.value; });
 
 $("btn-deploy").addEventListener("click", () => {
-  say("deploying " + graph.name + "…");
+  if (loadedGraph) return say("a loaded spec.graph is rendered only here; deploy it with: moonflux pipeline apply --file <spec>");
+  say("deploying " + activeName + "…");
   guard("deploy", () => { send(kernel.mf_editor_apply(specText), "deploy"); });
 });
 
 $("btn-run").addEventListener("click", () => {
+  if (loadedGraph) return say("a loaded spec.graph is rendered only here; run it with: moonflux pipeline run --name <task>");
   const lines = $("records").value.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
   const records = lines.map((value) => ({ key: "", value }));
-  say(`producing ${records.length} record(s) to ${graph.topic}…`);
-  guard("run", () => { send(kernel.mf_editor_produce(graph.topic, JSON.stringify(records)), "run"); });
+  say(`producing ${records.length} record(s) to ${activeTopic}…`);
+  guard("run", () => { send(kernel.mf_editor_produce(activeTopic, JSON.stringify(records)), "run"); });
 });
 
 $("btn-consume").addEventListener("click", () => {
-  say(`consuming ${graph.topic}…`);
+  if (loadedGraph) return say("a loaded spec.graph is rendered only here");
+  say(`consuming ${activeTopic}…`);
   // MoonBit's Int64 is a BigInt on this target: passing a plain number
   // throws *inside* the kernel, so the offset is written as a BigInt
-  guard("consume", () => { send(kernel.mf_editor_fetch(graph.topic, 0n, 1000), "consume"); });
+  guard("consume", () => { send(kernel.mf_editor_fetch(activeTopic, 0n, 1000), "consume"); });
+});
+
+$("btn-load-spec").addEventListener("click", () => {
+  loadedSpec = $("spec-load").value;
+  refresh();
+});
+$("btn-builder-spec").addEventListener("click", () => {
+  loadedSpec = null;
+  refresh();
 });
 
 render();
@@ -887,13 +1016,18 @@ connect();
 
 // the page's own state is available for the gate to assert on
 window.moonfluxEditor = {
-  state: () => ({ graph, spec: specText, socketReady }),
+  state: () => ({ graph, spec: specText, socketReady, loaded: loadedSpec !== null,
+                  loadedGraph, activeName, activeTopic }),
   deploy: () => $("btn-deploy").click(),
   run: () => $("btn-run").click(),
   consume: () => $("btn-consume").click(),
   log: () => logEl.textContent,
   records: () => Array.from(document.querySelectorAll("#rows tr")).map((tr) =>
     Array.from(tr.children).map((td) => td.textContent)),
+  // graph rendering: the kernel's last model, driven from a loaded document
+  view: () => lastViewModel,
+  loadSpec: (text) => { $("spec-load").value = text; $("btn-load-spec").click(); },
+  clearLoadedSpec: () => $("btn-builder-spec").click(),
   // P27: the function-set surface, driven the same way
   sets: () => sets,
   drift: () => Object.keys(sets).map((n) => ({
@@ -920,7 +1054,7 @@ window.moonfluxEditor = {
   deleteSet,
   pickFunctions: (setName) => {
     graph.transforms.forEach((t) => { if (t.kind === "expr") t.functions = setName || null; });
-    refresh();
+    refreshFromBuilder();
   },
 };
 </script>

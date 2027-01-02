@@ -680,6 +680,8 @@ moonflux.exe serve --data-dir d --listen 127.0.0.1:19420 --ws
 
 拖拽 Source/Transform/Sink → 部署（`CMD_APPLY_PIPELINE`）→ 在编辑器内消费。编辑器是 spec 的渲染器：它产出的就是 `PipelineSpec`，CLI 与浏览器看到同一个真相。
 
+**加载并渲染已有 spec（决策 339，`e2e-p228` 3 passes）**：编辑器右侧「load spec」面板（textarea `#spec-load` + load / back to builder + 模式指示）可加载一份已有 `PipelineSpec`——线性的，或带 `spec.graph` 的通用 DAG。文档由内核 `mf_editor_validate` / `mf_editor_view` 校验与投影（与 CLI 同一解析器：`parse_spec` / `parse_graph_document`；页面不解析文档、不推导拓扑，只按模型边做邻接列举），内核 ABI 当前为 **6**（5→6：validate/view 理解 `spec.graph`；页面在 ABI 不匹配时启动即提示）。图渲染按 `topology:"general-dag"` 显示元信息（routing / on_no_match / partitioning）、按模型顺序的每个节点（merge 的 union/keyed/barrier 细节）与每条路由边（挂在 source 下、含 `when`）；线性链渲染不变。**加载的 `spec.graph` 文档是只读渲染**：deploy / run / consume 按钮禁用并带 guard（编辑器提示改用 `moonflux pipeline apply --file <spec>` 与 `moonflux pipeline run --name <task>`；`serve apply` 仍是线性口径，图任务经 `pipeline run`/`flow run` 运行）。加载的线性 spec 仍可部署/消费。**边界**：拖拽 builder 仍只产线性 spec；无图编辑（改节点/边/加边）与布局引擎；不做像素门禁（渲染器用 DOM stub 执行 + 人工浏览器阶段）；**浏览器不渲染/编译 FlowSpec DSL**（FlowSpec DAG 由 CLI/MCP 编译成 PipelineSpec graph 任务，其 graph 文档可被 load-spec 加载渲染）；边 `when` 是 mbel 表达式，浏览器内核不校验它（与线性表达式变换同一分工），由节点/CLI 在 apply 用 mbel 前端编译校验；`window.moonfluxEditor` 加法暴露 `view()`/`loadSpec()`/`clearLoadedSpec()` 与 `loaded`/`loadedGraph`/`activeName`/`activeTopic`。
+
 **函数集面板（P27）**：连接后左侧「function sets」列出节点上的集合（名称 / revision / 函数数），可刷新、删除、载入表单；「new set」打开编辑表单（集合名 + 函数行：name / params 逗号分隔 / body / description），「deploy set」即 `function-set create` 的线上等价（经 WS，命令 22–25）。表达式节点多一个「function set」下拉（— 无 — + 已知集合），选择随图进入 `build_spec` 的 `transforms[i].functions`。**修订漂移标记**：每次部署成功会快照所引用集合的 revision；之后任何一次刷新发现集合前进，该行出现 `↻ re-apply (applied r{旧} · now r{新})`——重新部署即换绑（服务端权威记录是 `<data-dir>/topology.json` 的 `functions` 数组，标记只是编辑器侧提醒）。**两条边界**：表单只做形状预检，mbel 规则与纯度以节点发布期门禁为准（拒绝原样进日志）；UI 不提供标量函数编写面（那是 ABI v2 沙箱的路径）。认证开启时函数集命令仅 Root 可用（闭合权限表），编辑器会话不带凭据——函数集 UI 的口径与编辑器整体一致：本地/免认证姿态。
 
 ## 9. 实战：五个端到端例子
@@ -998,6 +1000,7 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 | Result Bus（结果事件、Projection Gate、MQTT 投影与账本、本地消费者桩） | `scripts/e2e-p189-result-bus.sh` · `scripts/mqtt_result_consumer.py`（broker 加 `--route` 可把实时发布转发给订阅者） |
 | MCP 服务器与 Skill 目录（stdio / Write path / HTTP+认证） | `scripts/e2e-p191-mcp-stdio.sh` · `scripts/e2e-p192-mcp-skills.sh` · `scripts/e2e-p193-mcp-http.sh` · `scripts/mcp_probe.py --selftest` |
 | FlowSpec 通用算子规则与单任务 DAG（`kind:"operator"`、顶层 `dag`、`state.ttl`） | `scripts/e2e-p227-flow-dag-operator.sh`（**6 腿**）；能力查询 `operator describe --operator <id>` |
+| 编辑器 graph 渲染（load-spec / `spec.graph` 只读渲染 / ABI 6） | `scripts/e2e-p228-editor-graph-render.sh`（3 passes）· `scripts/e2e-p39-console.sh` · `scripts/e2e-p40-panels.sh` |
 | Kafka 消费源 / 生产汇（含最小测试 broker） | `scripts/e2e-p20-kafka.sh` · `scripts/kafka_test_broker.py` |
 | 消费组 | `scripts/e2e-p9-groups.sh` |
 | 安全面 | `scripts/e2e-p12-security.sh` |
@@ -1015,4 +1018,5 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 - CLI 面变化（新子命令/新 flag/新环境变量）**必须**同步本文 §2–§8；表达式/函数集的语言边界（§9 开头的三条）按 mbel 版本更新，若上游修掉 parity wart 也在此注明 与 [`cli-roadmap.md`](cli-roadmap.md)；新数据文件（`*.json` 落盘物）同步 §"存储运维"。
 - 排查表按"真实踩到"增补（一行一个症状 + 一个原因），不预设。
 - FlowSpec 规则/DAG 变更（新 `kind`、`kind:"operator"` 可接算子、`dag` 字段/路由/状态布局）同步本文 §5 与 [`flow-spec.md`](flow-spec.md)、[`flow-dag-design.md`](flow-dag-design.md)、[`flow-operator-step-design.md`](flow-operator-step-design.md)；`dag` 只编译到 `spec.graph`，不得另造图执行器；`kind:"operator"` 只接 catalog 键控且 `state.ttl=true` 的算子。
+- 编辑器渲染（§8）变更（内核 ABI、load-spec、view 模型字段、graph 渲染器）同步本文 §8、[`dag-b2-runtime.md`](dag-b2-runtime.md) §14 与 README 339；页面只渲染内核 view 模型（不得推导拓扑/拼装 spec），加载的 graph 文档保持 render-only，图编辑/布局引擎与 FlowSpec DSL 浏览器渲染未做前不得开放。
 - 行为语义的验证状态不在本文维护——见 [`compatibility-matrix.md`](compatibility-matrix.md) 与 [`feature-matrix.md`](feature-matrix.md)。
