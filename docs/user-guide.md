@@ -352,6 +352,7 @@ moonflux.exe group commit   --group g1 --member m1 --topic events --partition 0 
 - 消费组有提交的分区参与 retention 下界（最慢消费者挡住删除）；从未提交的组不算"落后"。单机 serve 的 compact 与 retention 同样接组地板（`min(自身末端, 组地板)`）。
 - **单机 serve 的分区来源是"声明 ∪ 磁盘"**：produce 自动创建的主题（从未 `topic create`）一样能被组消费——份额按磁盘上实际存在的分区分配。
 - 成员凭据与所有 CLI 命令同一口径：`--token` 优先，`MOONFLUX_TOKEN` 环境变量兜底。
+- **事务可见性 opt-in（C3）**：`consume --read-committed` 只返回 `< LSO` 的非事务记录与已提交事务记录（open/aborted 跳过；与 `--committed` HW 上界互斥）；组 cursor 可用 `--read-committed`，但**组 offset 仍是至少一次/非事务**（C4 前）。详见 §7.4。
 
 ## 5. 可编程：表达式、函数集与算子
 
@@ -673,11 +674,11 @@ moonflux.exe cluster metadata restore --data-dir sc-new  --in metadata-snapshot.
 
 ### 7.3 EOS C2：事务协调者与分区标记（决策 340）
 
-> **边界先说清**：C2 是内部 EOS 的**写入侧原语，不是 EOS**。C1（幂等生产，README 323/324）与 C2（事务协调者 + 分区标记 + LSO 视图，README 340）已落地；**C3 `read_committed`/LSO 读过滤与状态重放可见性、C4 消费 offset/状态/输出同一事务与 `delivery.transactional`、C5 跨分支/多 sink 原子与 Kafka/外部 sink EOS 均未实现**。`pipeline plan` 仍打印 `exactly_once=unsupported; transactions=unsupported`，`p172` 不变；**没有新 CLI 动词**——事务面目前只走协议命令与独立探针 `scripts/txn_probe.py`。**C2 不改变旧读路径**：`consume`/`pipeline run` 仍会读到进行中、已提交、已中止事务的数据（读过滤是 C3），marker 也不会被当作数据记录返回。
+> **边界先说清**：C2 是内部 EOS 的**写入侧原语，不是 EOS**。C1（幂等生产，README 323/324）与 C2（事务协调者 + 分区标记 + LSO 视图，README 340）已落地；**C3 `read_committed`/LSO 读可见性与状态重放已实现（见 §7.4）；C4 消费 offset/状态/输出同一事务与 `delivery.transactional`、C5 跨分支/多 sink 原子与 Kafka/外部 sink EOS 均未实现**。`pipeline plan` 仍打印 `exactly_once=unsupported; transactions=unsupported`，`p172` 不变；**C2 本身没有新 CLI 动词**——C2 事务面走协议命令与独立探针 `scripts/txn_probe.py`（C3 起新增 `consume --read-committed`，见 §7.4）。**C2 不改变旧读路径**：`consume`/`pipeline run` 仍会读到进行中、已提交、已中止事务的数据（读过滤是 C3 的 opt-in 路径），marker 也不会被当作数据记录返回。
 
 **协调者位置与状态文档**：standalone `serve` 或集群 `sc` 持有协调者。事务状态原子写入 `<data-dir>/transactions.json`（临时文件经 `@fs.write_file` fsync 后 rename），字段 `next_id` 与 `transactions[{txn_id, producer_id, producer_epoch, txn_epoch, state, timeout_ms, created_ms, updated_ms, reason, partitions:[{topic,partition}]}]`；`state` 为 `open`/`committed`/`aborted`，`reason` 为 `""`/`"explicit"`/`"timeout"`。文件缺失视为空；**损坏、重复 `txn_id`、`next_id` 复用、非法 state/reason 或未知字段按 `ERR_STORAGE`（`TxnStorage`）拒绝，绝不重置**。协调者只持久决定与参与者，不持久首偏移/marker——分区日志是数据与 marker 的唯一真相。
 
-**命令面（JSON 载荷，`HELLO_CAP_TRANSACTIONS=2`）**：`serve`/`sc`/数据节点在 `HELLO`/`WELCOME` 宣告 `caps=3`（幂等 bit 0 | 事务 bit 1）。7 条命令：`CMD_TXN_BEGIN=56`、`CMD_TXN_ADD_PARTITIONS=57`、`CMD_TXN_COMMIT=58`、`CMD_TXN_ABORT=59`、`CMD_TXN_STATUS=60`、`CMD_TXN_MARKER=61`、`CMD_TXN_LOG_STATE=62`。
+**命令面（JSON 载荷，`HELLO_CAP_TRANSACTIONS=2`）**：`serve`/`sc`/数据节点在 `HELLO`/`WELCOME` 宣告 `caps=3`（C2 时；C3 起加 `HELLO_CAP_READ_COMMITTED=4` 后为 `caps=7`，见 §7.4）。7 条命令：`CMD_TXN_BEGIN=56`、`CMD_TXN_ADD_PARTITIONS=57`、`CMD_TXN_COMMIT=58`、`CMD_TXN_ABORT=59`、`CMD_TXN_STATUS=60`、`CMD_TXN_MARKER=61`、`CMD_TXN_LOG_STATE=62`。
 
 - `BEGIN {producer_id, producer_epoch, timeout_ms?}` 返回十进制 `txn_id`；`ADD_PARTITIONS {txn_id, producer_id, producer_epoch, partitions:[{topic,partition}]}` 幂等、最多 64 个参与者、非 open 事务拒绝；`COMMIT`/`ABORT {txn_id, producer_id, producer_epoch}` 重复调用幂等，非法转换（commit 已中止/超时、abort 已提交）拒绝。
 - **决定先于 marker**：commit/abort 先把状态持久化到 `transactions.json`，再由生产者经分区 leader 写 marker；`COMMIT` 要求参与者非空。
@@ -686,13 +687,15 @@ moonflux.exe cluster metadata restore --data-dir sc-new  --in metadata-snapshot.
 
 **分区标记与 `CMD_TXN_LOG_STATE`**：marker 是分区末端偏移处的**零记录 MFB v2 帧**（`MFB_TXN_FLAG_COMMIT=2` / `ABORT=4`；事务数据 `MFB_TXN_FLAG_DATA=1`，带 `txn_id`，flag 与 `txn_id` 都在 CRC 覆盖内）。marker **不消耗偏移**（LEO 不变）、不是用户记录、旧读路径自然跳过，并沿用 C1 对 v2 段的 retention/compaction 保护。`CMD_TXN_MARKER {topic,partition,txn_id,kind}` 发往分区 leader（`serve` 或数据节点）：校验主题写权限、leader 角色、参与者身份与协调者已持久化的决定（open 拒绝；对 aborted 写 commit marker 或对 committed 写 abort marker 拒绝；未登记分区拒绝）；同 kind 重放幂等（返回原偏移），反向 marker 拒绝。`CMD_TXN_LOG_STATE {topic,partition}` 返回 `{topic,partition,leo,lso,markers:[{txn_id,kind,offset}],open:[{txn_id,first_offset,last_offset,producer_id,producer_epoch}]}`；**`LSO = min(open 事务首偏移, LEO)`**（无 open 事务时为 LEO），完全由分区日志帧推导，重启后自动重建。
 
-**角色与权限**：`serve` 本地处理全部 7 条；`sc` 处理协调者命令并以 `producer_fence` 校验，对 `MARKER`/`LOG_STATE` 返回 `ERR_WRONG_ROLE`；数据节点拒绝协调者命令，只按分区 leader 处理 `MARKER`/`LOG_STATE`；**协调者不可达时 fail-closed**（数据面返回 `ERR_STORAGE`，不猜测事务状态）。权限：`BEGIN`/`ADD`/`COMMIT`/`ABORT`/`MARKER` 需 ReadWrite；`LOG_STATE` 需数据读；`STATUS` 为 Node（兼 Root）——绑定租户的 Node 凭据不能查。7 条命令已预注册到指标。
+**标记复制与换主补完（2027-01-02 补口，commit `882c245`）**：零记录 marker 不推进 LEO，原来的按偏移复制读在 follower 追平 LEO 后读不到它——C3 的 RF=2 换主门禁因此暴露“换主后新 leader 缺 commit marker、`read_committed` 仍隐藏已提交数据”的 C2 缺口（**p229 为 RF=1，无法发现**）。修复：`core/log` 的 `read_replication_window` 把 `base >= from` 的零记录 marker 帧纳入复制窗口（含 `from == next_offset` 的 LEO marker；`record_count` 只计数据、`bytes` 含整帧）；follower 用 `append_replicated_window` 应用窗口——数据经 `append_raw` 逐字节追加，marker 经 `append_txn_marker` 幂等应用（同 kind 已存在跳过、冲突拒绝、缺失写当前末端），空洞前缀语义不变；`tail_anchor` 与节点 `remember_frames_tail` 跳过零记录帧（anchor 要求 `records > 0`）；follower 以 `frames.length() > 0`（不再只看 `record_count > 0`）应用窗口，故 LEO 上 marker-only 窗口被接受。线形不变、无新命令/能力位；**旧 follower 忽略 marker-only 窗口、旧 leader 不在 LEO 返回 marker，所以 marker 复制需 leader 与 follower 都升级**。marker 传播是复制 tick 上的 **follower-pull**；leader 提升本身不做 marker 补拉握手——若已提交事务的 marker 未到达新 leader，**向新 leader 重发 `CMD_TXN_MARKER`** 即幂等补完（协调者决定已持久化）。p230 第 4 段（RF=2）验证：(a) marker 随复制窗口到达 follower 后再换主、两次换主可见性；(b) 提升期补完——新事务 C 的 commit 已持久化、数据 `f1` 已复制但 marker 从未写入，再次换主后新 leader 从日志把 C 重建为 open（LSO=4、隐藏），写 `CMD_TXN_MARKER`（offset 5）即让 `read_committed` 见到 `f1`、旧读也见到。
+
+**角色与权限**：`serve` 本地处理全部 7 条；`sc` 处理协调者命令并以 `producer_fence` 校验，对 `MARKER`/`LOG_STATE` 返回 `ERR_WRONG_ROLE`；数据节点拒绝协调者命令，只按分区 leader 处理 `MARKER`/`LOG_STATE`；**协调者不可达时 fail-closed**（数据面返回 `ERR_STORAGE`，不猜测事务状态）。权限：`BEGIN`/`ADD`/`COMMIT`/`ABORT`/`MARKER` 需 ReadWrite；`LOG_STATE` 需数据读；`STATUS` 为 Node（兼 Root）——绑定租户的 Node 凭据不能查。7 条事务命令已预注册到指标（C3 另加 2 条 opt-in 读命令）。
 
 **事务数据写入**：`CMD_PRODUCE`/`CMD_PRODUCE_PARTITION` 的 v2 帧 `txn_flags=1`（`DATA`）要求正 `producer_id`、`txn_id`（1..256 字节、十进制协调者 id）、epoch/sequence 与参与者登记；leader 向协调者确认事务 open 且 producer/epoch 匹配、分区是参与者后，复用 C1 的按分区去重/epoch/sequence 状态机（精确重试返回原 base/count）。`flags=0` 仍是 C1 幂等生产；在 produce 路径带 marker 位/未知位、`flags=0` 却带非空 `txn_id`、对已提交/已中止事务再写数据、未登记分区都被按名拒绝（`ERR_BAD_PAYLOAD`/`ERR_SEQUENCE`）。v1 路径不变。
 
-**恢复**：协调者重启读回 `transactions.json`（open 事务保留；已决定但尚未写 marker 的事务之后经 `MARKER`/`LOG_STATE` 补完——LSO 依据帧重建）；损坏状态拒绝且不覆写；producer epoch 由 `producers.json` 恢复；数据节点/旧 leader 仍由既有租约自围栏。**没有 leader epoch**；`e2e-p229` 覆盖 SC 重启与旧 epoch 围栏，**不含 SC-HA leader-move/旧 leader 接管专项**。
+**恢复**：协调者重启读回 `transactions.json`（open 事务保留；已决定但尚未写 marker 的事务之后经 `MARKER`/`LOG_STATE` 补完——LSO 依据帧重建；换主后未到达新 leader 的 marker 同样由向新 leader 重发 `CMD_TXN_MARKER` 幂等补完，提升本身不自动补拉）；损坏状态拒绝且不覆写；producer epoch 由 `producers.json` 恢复；数据节点/旧 leader 仍由既有租约自围栏。**没有 leader epoch**；`e2e-p229` 覆盖 SC 重启与旧 epoch 围栏，**不含 SC-HA leader-move/旧 leader 接管专项**；**p229 为 RF=1，不证明 marker 复制**（marker 复制与换主证据见 §7.4 的 p230 第 4 段）。
 
-**门禁与证据**：`scripts/e2e-p229-eos-transactions.sh` 注册在 `p213` 之后，**5 passes**——① 两参与者提交、幂等 commit/标记、marker 不可见、LSO 前进；② 超时/显式中止、冲突、伪造 marker、旧 epoch、未登记分区、produce 带 marker 位、严格 JSON 拒绝、旧读路径仍见 aborted+committed、C1 v2 回归；③ 重启后 open 存活、已决定未标记可补完、LSO 回到 LEO、损坏 `transactions.json` 拒绝且不重写；④ 集群 SC 协调者 + 数据节点校验、角色边界、SC 下线 fail-closed、SC 重启保留 open/committed、旧 epoch 围栏；⑤ 契约守门：`pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`、`delivery.transactional` 仍 `unknown-field`。单测 `apps/moonflux/txn_wbtest.mbt` 6 条、`core/protocol` 19/19、`core/log_test` 36/36；回归 `e2e-p212`/`p213` 各 3/3、`p172` 4/4；`gates.sh fast` **19/19**（native 716/716、wasm-gc 492/492、js 17/17）；CI 由推送后的 `fast`（GitHub Actions）运行 `scripts/gates.sh fast`。
+**门禁与证据**：`scripts/e2e-p229-eos-transactions.sh` 注册在 `p213` 之后，**5 passes**——① 两参与者提交、幂等 commit/标记、marker 不可见、LSO 前进；② 超时/显式中止、冲突、伪造 marker、旧 epoch、未登记分区、produce 带 marker 位、严格 JSON 拒绝、旧读路径仍见 aborted+committed、C1 v2 回归；③ 重启后 open 存活、已决定未标记可补完、LSO 回到 LEO、损坏 `transactions.json` 拒绝且不重写；④ 集群 SC 协调者 + 数据节点校验、角色边界、SC 下线 fail-closed、SC 重启保留 open/committed、旧 epoch 围栏；⑤ 契约守门：`pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`、`delivery.transactional` 仍 `unknown-field`。单测 `apps/moonflux/txn_wbtest.mbt` 6 条、`core/protocol` 19/19、`core/log_test` 36/36；回归 `e2e-p212`/`p213` 各 3/3、`p172` 4/4；`gates.sh fast` **19/19**（native 716/716、wasm-gc 492/492、js 17/17）；CI 由推送后的 `fast`（GitHub Actions）运行 `scripts/gates.sh fast`。（C3 批后：`core/log_test` 41/41、`gates.sh fast` 19/19（native 725/725、wasm-gc 499/499、js 17/17）；marker 复制补口与 RF=2 证据见 §7.4。）
 
 **探针用法**（独立于 MoonBit 客户端，直接断言服务端字节；`--request-caps 0` 可模拟旧客户端）：
 
@@ -706,8 +709,46 @@ python3 scripts/txn_probe.py produce 127.0.0.1:19420 --topic events --partition 
 python3 scripts/txn_probe.py commit  127.0.0.1:19420 --txn-id 1 --producer-id 1 --epoch 0
 python3 scripts/txn_probe.py marker  127.0.0.1:19420 --topic events --partition 0 --txn-id 1 --kind commit
 python3 scripts/txn_probe.py logstate 127.0.0.1:19420 --topic events --partition 0
-# 还有 status / abort 子命令；集群里协调者命令发 SC 控制端口，marker/logstate 发持有该分区 leader 的数据节点端口
+# 还有 status / abort 子命令；C3 的 fetch-rc 见 §7.4。集群里协调者命令发 SC 控制端口，marker/logstate 发持有该分区 leader 的数据节点端口
 ```
+
+### 7.4 EOS C3：`read_committed` 读可见性与状态重放（决策 341）
+
+> **边界先说清**：C3 是 **opt-in 的读侧可见性原语，不是 EOS**。C1（幂等生产）、C2（协调者/标记/LSO 视图）、C3（`read_committed`/LSO 读可见性与状态重放已提交视图）已落地；**C4 消费 offset/状态/输出同一事务与 `delivery.transactional`、C5 跨分支/多 sink 原子与 Kafka/外部 sink EOS 均未实现**。`pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`，`p172` 不变。**旧未提交读与 `--committed`（HW 上界）不变，仍会看到 open/committed/aborted 事务数据（旧二进制亦然）**；`read_committed` 过滤只存在于下面这些新 opt-in 路径，**没有 pipeline/FlowSpec/MCP/编辑器读面**。**没有 leader epoch**；组 offset 仍是至少一次/非事务。
+
+**怎么读（`consume --read-committed`）**：
+
+```bash
+# 集群/远程：非组或组（组 offset 仍至少一次）；--committed 是 HW 上界，与 --read-committed 互斥
+moonflux.exe consume --topic events --partition 0 --from 0 --remote 127.0.0.1:19451 --read-committed
+moonflux.exe consume --topic events --remote 127.0.0.1:19451 --group g1 --member m1 --follow --read-committed
+# 本地 data dir
+moonflux.exe consume --topic events --data-dir .moonflux-data --read-committed
+```
+
+- 可见 = 偏移 `< LSO`（`LSO = min(open 事务首偏移, LEO)`）的**非事务记录**与**有 commit marker 的事务记录**；open 事务、aborted 事务与 `>= LSO` 的记录都不返回。已持久化 commit 但 marker 尚未写入时仍不可见，marker 落地后才可见。
+- marker 永不作为记录返回；同一事务同时出现 commit 与 abort marker 的手工日志按 hidden 处理。
+- 窗口按 `scan_end` 前进：扫描跨过 hidden 记录（open/aborted）并停在 LSO，不跳过可见记录；`max_records` 计已检查的原始记录（含 hidden）。达到 LSO 后不会自动等待，需调用方重试 fetch（与现有 fetch 循环一致）。
+- `--committed`（HW-bounded，旧路径）与 `--read-committed` 互斥（报错提示是两种不同 opt-in 读模式）。`pipeline` topic 源、`benchmark`、`ws-push`、MCP/FlowSpec/编辑器暂不 opt-in。
+
+**协议面**：两条新命令 `CMD_FETCH_READ_COMMITTED=63`、`CMD_FETCH_PARTITION_READ_COMMITTED=64`（载荷/应答形状同 `CMD_FETCH`/`CMD_FETCH_PARTITION`；旧 fetch 命令与帧逐字节不变；旧节点按未知命令拒绝）；能力位 `HELLO_CAP_READ_COMMITTED=4`，serve/SC/数据节点宣告 `caps=7`（幂等 bit0 | 事务 bit1 | read_committed bit2；C2 时 3），客户端 HELLO 请求尾段也宣告 7 位。客户端 `Consumer` 记录服务端 caps，新增 `supports_read_committed()` 与 `fetch_read_committed`/`fetch_read_committed_window`/`fetch_partition_read_committed`/`fetch_partition_read_committed_window`；服务端未宣告 bit2 时这些方法按结构化 Protocol 错误 fail-closed（"server does not advertise the read_committed capability"）。两条命令是数据读（ReadOnly/ReadWrite/Root；Node 不允许；handler 内仍做 topic 读授权），SC 返回 `ERR_WRONG_ROLE`，metrics 预注册。**混版**：集群里还有旧数据节点时，状态重放/read_committed 读 fail-closed 直到节点全部升级。
+
+**状态重放**：本地 `StateContext::open` 与远程 `replay_state_partition` 都改为读取已提交视图——非事务状态记录与已提交事务的状态记录会被加载，open/aborted 事务写的状态记录不会被加载；空可见窗口凭 `scan_end` 前进。`state migrate --dry-run` 可验证：open 事务写入状态时算子 key 数不变，commit marker 后增加，aborted 事务不增加。**状态写、offset 与输出仍不在同一事务**（C4）。
+
+**retention/compaction 下界**：维护任务在 LSO < floor 时把 floor 降到 LSO，并提示 `... floor N lowered to LSO M: an open transaction holds visibility`；读不到事务状态时 fail-closed 到 floor 0（不删任何东西）。retention 只删整段、不越过降后的 floor；C1 对 v2 段的保护仍在。低于首个保留偏移的读返回 `OffsetOutOfRange`。
+
+**C2 marker 复制补口与提升期补完（同批，commit `882c245`）**：C3 的 RF=2 换主门禁暴露 C2 零记录 marker 未复制（marker 不推进 LEO，按偏移复制读读不到；**p229 为 RF=1，不证明 marker 复制**）。修复为 marker-aware 复制窗口（`read_replication_window`/`append_replicated_window`）、`tail_anchor` 跳过零记录帧、follower 按 `frames.length() > 0` 应用窗口（详见 §7.3）。`e2e-p230` 第 4 段（RF=2）同时覆盖：**(a) marker 复制**——换主前显式等待 follower 自己的 `read_committed` 视图出现已提交事务（marker 已到达），再换主并两次换主仍保持可见性；**(b) 提升期 marker 补完**——新事务 C 的 commit 决定已持久化、数据 `f1` 已复制但 marker 从未写入，再次换主后新 leader 从自己的日志把 C 重建为 open（LSO=4、已提交决定仍隐藏），随后向新 leader 写 `CMD_TXN_MARKER`（offset 5）即让 `read_committed` 见到 `f1`、旧读也见到。**边界**：marker 传播是 follower-pull，leader 提升本身不做 marker 补拉握手（由重发 `CMD_TXN_MARKER` 补完）；marker 复制需 leader 与 follower 都升级（旧 follower 忽略 marker-only 窗口、旧 leader 不在 LEO 返回 marker）。
+
+**独立探针（`scripts/txn_probe.py`）**：
+
+```bash
+python3 scripts/txn_probe.py fetch-rc 127.0.0.1:19420 --topic events --partition 0 --from 0 --max 100
+# 输出 {"ok":true,...,"entries":[{offset,key,value}],"scan_end":N,"high_watermark":N}；不带 --partition 则用 CMD_FETCH_READ_COMMITTED
+```
+
+**门禁与证据**：`scripts/e2e-p230-eos-read-committed.sh` 注册在 `p229` 之后，**6 passes**——① serve 基础（open 隐藏、已提交无 marker 仍隐藏、marker 后可见、aborted 跳过、LSO/`scan_end`、marker 非 entry、旧 consume/`--committed` 不变、`--committed --read-committed` 拒绝）；② LSO 扣住 LSO 之后的非事务记录、窗口跨 hidden aborted 前缀、两个不同 offset 的并发读者；③ 单机重启可见性保持 + 本地读一致 + retention floor 降到 LSO；④ 集群 RF=2 + SC 换主：从复制帧重建、open 跨两次换主与 abort 后仍隐藏、旧读不变；**含 (a) RF=2 marker 复制**——换主前显式等待 follower 自己的 `read_committed` 视图出现已提交事务（p229 为 RF=1，不证明 marker 复制），以及 **(b) 提升期 marker 补完**——commit 已持久化、数据 `f1` 已复制但 marker 从未写入，再次换主后新 leader 重建 open C 于 LSO 4，写 `CMD_TXN_MARKER`（offset 5）后 `f1` 可见、旧读不变；⑤ 状态重放 dry-run（1→2→2 keys）；⑥ 契约守门（`pipeline plan` 仍 unsupported、`delivery.transactional` 仍 unknown-field）。测试 `core/log_test` 41/41（C3 +3、marker 复制补口 +2）、`apps/moonflux` 149/149、`core/client` 35/35、`core/protocol` 19/19；p212/p213/p229 不变、p172 4/4；回归 p31/p36/p28/p14/p159 全过；p230 两跑 6 passes；复制/换主回归 p3-replication/p3-failover/p4-readmodes/p7-partitions/p8-storage/p12-security/p34-sc-ha/p105-prefix-chain/p114-prefix-binary-localize/p132-survivor-proof/p144-move-leader/p213/p229 全过；`gates.sh fast` **19/19**（native **725/725**、wasm-gc **499/499**、js 17/17），audit-gate-hygiene 230 gates clean；CI 推送即跑 `fast`（GitHub Actions 运行 `scripts/gates.sh fast`）。
+
+**已知限制**：没有 marker 索引/前置摘要——每次 read_committed fetch 都扫描分区日志推导事务状态与可见集，**不声明性能**；达到 LSO 后无后台推送；无 leader epoch；C4/C5 未做；`delivery.transactional` 仍按 `unknown-field` 拒绝；换主期未到达新 leader 的 marker 需由生产者重发 `CMD_TXN_MARKER` 补完（提升本身不自动补拉）；marker 复制需 leader 与 follower 都升级（旧 follower 忽略 marker-only 窗口、旧 leader 不在 LEO 返回 marker）；p229 为 RF=1，不证明 marker 复制（p230 第 4 段 RF=2 提供证据）。
 
 ## 8. Web 编辑器
 
@@ -1040,6 +1081,7 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 | FlowSpec 通用算子规则与单任务 DAG（`kind:"operator"`、顶层 `dag`、`state.ttl`） | `scripts/e2e-p227-flow-dag-operator.sh`（**6 腿**）；能力查询 `operator describe --operator <id>` |
 | 编辑器 graph 渲染（load-spec / `spec.graph` 只读渲染 / ABI 6） | `scripts/e2e-p228-editor-graph-render.sh`（3 passes）· `scripts/e2e-p39-console.sh` · `scripts/e2e-p40-panels.sh` |
 | 内部 EOS C2（事务协调者、begin/commit/abort、零记录 marker、`LOG_STATE`/LSO、重启/损坏恢复、角色/围栏） | `scripts/e2e-p229-eos-transactions.sh`（**5 passes**）· `scripts/txn_probe.py`（`hello`/`begin`/`add`/`commit`/`abort`/`status`/`marker`/`logstate`/`produce`）；C1：`e2e-p212`/`e2e-p213`（各 3/3）· `scripts/idempotent_probe.py` |
+| 内部 EOS C3（`consume --read-committed`、LSO 可见集、窗口/并发、重启/换主（含 RF=2 marker 复制与提升期补完）、状态重放、retention floor、旧读不变） | `scripts/e2e-p230-eos-read-committed.sh`（**6 passes**）· `scripts/txn_probe.py fetch-rc`；C2：`e2e-p229`（5 passes）；C1：`e2e-p212`/`e2e-p213`（各 3/3） |
 | Kafka 消费源 / 生产汇（含最小测试 broker） | `scripts/e2e-p20-kafka.sh` · `scripts/kafka_test_broker.py` |
 | 消费组 | `scripts/e2e-p9-groups.sh` |
 | 安全面 | `scripts/e2e-p12-security.sh` |
@@ -1058,5 +1100,5 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 - 排查表按"真实踩到"增补（一行一个症状 + 一个原因），不预设。
 - FlowSpec 规则/DAG 变更（新 `kind`、`kind:"operator"` 可接算子、`dag` 字段/路由/状态布局）同步本文 §5 与 [`flow-spec.md`](flow-spec.md)、[`flow-dag-design.md`](flow-dag-design.md)、[`flow-operator-step-design.md`](flow-operator-step-design.md)；`dag` 只编译到 `spec.graph`，不得另造图执行器；`kind:"operator"` 只接 catalog 键控且 `state.ttl=true` 的算子。
 - 编辑器渲染（§8）变更（内核 ABI、load-spec、view 模型字段、graph 渲染器）同步本文 §8、[`dag-b2-runtime.md`](dag-b2-runtime.md) §14 与 README 339；页面只渲染内核 view 模型（不得推导拓扑/拼装 spec），加载的 graph 文档保持 render-only，图编辑/布局引擎与 FlowSpec DSL 浏览器渲染未做前不得开放。
-- EOS/事务变更同步本文 §7.3、[`eos-c0-design.md`](eos-c0-design.md)、[`eos-primer.md`](eos-primer.md) 与 README 340；C2 是原语不是 EOS，C3/C4/C5 未做前保持 `pipeline plan` 的 `exactly_once=unsupported; transactions=unsupported` 与 `delivery.transactional` 的 `unknown-field` 拒绝，不得用文档措辞暗示已支持 EOS。
+- EOS/事务变更同步本文 §7.3/§7.4、[`eos-c0-design.md`](eos-c0-design.md)、[`eos-primer.md`](eos-primer.md) 与 README 340/341；C2/C3 是原语不是 EOS（C3 是 opt-in 可见性），C4/C5 未做前保持 `pipeline plan` 的 `exactly_once=unsupported; transactions=unsupported` 与 `delivery.transactional` 的 `unknown-field` 拒绝；旧未提交读与 `--committed` 不变，不得用文档措辞暗示已支持 EOS。
 - 行为语义的验证状态不在本文维护——见 [`compatibility-matrix.md`](compatibility-matrix.md) 与 [`feature-matrix.md`](feature-matrix.md)。

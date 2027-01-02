@@ -26,7 +26,7 @@
 
 Moonflux 当前是**至少一次**：`delivery.outbox`、Kafka sink 的 `?idempotent=true`、接收端幂等键都能减少或吸收重复，但它们都不是 EOS。
 
-> **2027-01-02 进展**：C1 主路径已落到 standalone `serve` 与 SC/数据节点集群（MFB v2 + 能力协商 + `InitProducerId` + 分区去重窗口 + 协调者即时 epoch 校验；见 README 323/324 与 [`eos-c0-design.md`](eos-c0-design.md) §3.4）。**C2 事务协调者 + 分区标记 + LSO 视图亦已落地**（README 340；`transactions.json`、`CMD_TXN_*` 7 条命令、零记录 commit/abort marker、`LSO=min(open 首偏移, LEO)`；`e2e-p229` 5 passes）。两者都是内部原语，**不改变默认至少一次**，也还没有把输出、状态、offset 放进同一事务；**C3 read_committed、C4 事务化流水线与 C5 多 sink/外部边界仍未实现**（C2 不做读过滤）；C1 的追加后应答前崩溃、截断/混版/SC-HA 门禁与性能优化仍待补。
+> **2027-01-02 进展**：C1 主路径已落到 standalone `serve` 与 SC/数据节点集群（MFB v2 + 能力协商 + `InitProducerId` + 分区去重窗口 + 协调者即时 epoch 校验；见 README 323/324 与 [`eos-c0-design.md`](eos-c0-design.md) §3.4）。**C2 事务协调者 + 分区标记 + LSO 视图**（README 340；`transactions.json`、`CMD_TXN_*` 7 条命令、零记录 commit/abort marker、`LSO=min(open 首偏移, LEO)`；`e2e-p229` 5 passes（RF=1，**不证明 marker 复制**））与 **C3 `read_committed`/LSO 读可见性 + 状态重放已提交视图**（README 341；`CMD_FETCH_READ_COMMITTED`/`CMD_FETCH_PARTITION_READ_COMMITTED`（63/64）、`HELLO_CAP_READ_COMMITTED`（caps=7）、`consume --read-committed`、`read_committed_bounded`、状态重放 committed view、retention/compaction floor 降到 LSO；`e2e-p230` 6 passes）已落地。**同批补口（commit `882c245`）**：C3 的 RF=2 换主门禁暴露 C2 零记录 marker 未复制；现经 `read_replication_window`/`append_replicated_window` 由 follower-pull 复制、anchor 跳过零记录帧、follower 在 LEO 接受 marker-only 窗口；`e2e-p230` 第 4 段（RF=2）覆盖 marker 复制与**提升期 marker 补完**（marker 从未写入的已提交事务在换主后由新 leader 上的 `CMD_TXN_MARKER` 幂等补完）。三者都是内部原语——**不改变默认至少一次**；C3 只是 opt-in 可见性（旧未提交读与 `--committed` 仍暴露事务数据），也还没有把输出、状态、offset 放进同一事务；**C4 事务化流水线与 C5 多 sink/外部边界仍未实现**；C1 的追加后应答前崩溃、截断/混版/SC-HA 门禁与性能优化仍待补。
 
 - **outbox**（决策 166）：每个 sink 成功后记一笔进度/幂等键；sink 成功但标记尚未提交时崩溃仍会重试，需要接收端按幂等键去重。
 - **Kafka idempotent producer**（决策 307）：只在「同一个 Kafka producer 的同一批重试」上由 broker 去重；不覆盖 Moonflux 状态、消费 offset、多 sink，而且当前 producer id 不跨进程持久化。
@@ -71,14 +71,14 @@ Moonflux 当前是**至少一次**：`delivery.outbox`、Kafka sink 的 `?idempo
 - **事务标记（commit/abort marker）**写入分区日志；提交标记是可见性点：提交之前，事务内的数据记录都不能被 `read_committed` 读到。
 - 协调者要持久记录事务状态，支持超时 abort、协调者重启、换主、重复提交/中止，以及失败路径不复活已中止事务。
 - 事务可以跨多个分区；跨分区原子性由协调者 + 每个分区的标记共同实现，而不是靠单机锁。
-- **现状（C2 已实现，README 340）**：`serve`/SC 持有协调者，事务状态原子写入 `<data-dir>/transactions.json`（fsync + rename；损坏/未知字段按 `ERR_STORAGE` 拒绝、绝不重置）；`begin`/`add-partitions`/`commit`/`abort`/`status` + 分区 `marker`/`log-state` 共 7 条协议命令；**决定先持久化、再写零记录 commit/abort marker**（marker 不消耗偏移、不是用户记录）；无后台超时定时器（下一条协调者命令/STATUS 观察并持久化 timeout abort）；producer epoch 由 `producers.json` 围栏，新 epoch 不能接管旧 epoch 的事务。**C2 只是写入侧原语**：不提供 `read_committed`/LSO 读过滤（C3）、不把 offset/状态/输出放进同一事务（C4）、不做多 sink/DAG 原子（C5）；无 leader epoch、无 SC-HA leader-move 专项门禁。
+- **现状（C2 已实现，README 340）**：`serve`/SC 持有协调者，事务状态原子写入 `<data-dir>/transactions.json`（fsync + rename；损坏/未知字段按 `ERR_STORAGE` 拒绝、绝不重置）；`begin`/`add-partitions`/`commit`/`abort`/`status` + 分区 `marker`/`log-state` 共 7 条协议命令；**决定先持久化、再写零记录 commit/abort marker**（marker 不消耗偏移、不是用户记录）；无后台超时定时器（下一条协调者命令/STATUS 观察并持久化 timeout abort）；producer epoch 由 `producers.json` 围栏，新 epoch 不能接管旧 epoch 的事务。**C2 只是写入侧原语**：不提供 `read_committed`/LSO 读过滤（C3）、不把 offset/状态/输出放进同一事务（C4）、不做多 sink/DAG 原子（C5）；无 leader epoch、无 SC-HA leader-move 专项门禁。**marker 复制（2027-01-02 补口，commit `882c245`）**：零记录 marker 原先不随按偏移复制到达 follower（C3 的 RF=2 换主门禁暴露）；现经 `read_replication_window`/`append_replicated_window` 由 follower-pull 复制、`tail_anchor` 跳过零记录帧、follower 按 `frames.length() > 0` 在 LEO 接受 marker-only 窗口；旧对端需升级（旧 follower 忽略 marker-only 窗口、旧 leader 不在 LEO 返回 marker）；**提升期补完**：换主后未到达新 leader 的 marker 由生产者重发 `CMD_TXN_MARKER` 幂等补完（提升本身不自动补拉）。
 
 ### 4.3 read_committed / LSO（读侧可见性）
 
 - 只有 `read_committed` 消费者能保证不读未提交/已中止记录；旧的 `Uncommitted`/`Committed(HW)` 读模式必须保持原语义，不能静默改变旧读者。
 - **LSO（Last Stable Offset）**是可见性上界：一般取「最早未决事务的起始偏移」；没有未决事务时为 LEO（具体口径由 C0 定义）。`read_committed` 只返回 LSO 以下已提交的记录，并跳过已中止事务的记录。
-- 标记、事务元数据本身不是用户记录；消费者不能把它们当数据读走。**C2 已保证** marker 永不出现在用户记录里，并提供 `CMD_TXN_LOG_STATE` 只读视图（`leo`/`lso`/`markers`/`open`；LSO 纯帧推导、重启可恢复）；**C2 不做读过滤**——旧读路径仍返回 open/committed/aborted 事务的数据（aborted 数据仍可读），`read_committed` 与状态重放可见性仍待 C3。
-- 状态主题也要遵守事务可见性：**宿主重放状态时不能读到未提交/已中止的状态**，否则会把回滚掉的状态算进来。C4 必须把这一点写进门禁。
+- 标记、事务元数据本身不是用户记录；消费者不能把它们当数据读走。**C2 已保证** marker 永不出现在用户记录里，并提供 `CMD_TXN_LOG_STATE` 只读视图（`leo`/`lso`/`markers`/`open`；LSO 纯帧推导、重启可恢复）。**C3 已实现 opt-in 可见性**（README 341）：`CMD_FETCH_READ_COMMITTED`/`CMD_FETCH_PARTITION_READ_COMMITTED`（63/64）、`consume --read-committed` 与状态重放只返回 `< LSO` 的非事务记录与已提交事务记录，跳过 open/aborted 与 `>= LSO` 的记录（marker 不是 entry；`scan_end` 跨 hidden 前进）；旧未提交读与 `--committed`（HW 上界）保持不变，仍暴露 open/committed/aborted 事务数据（旧二进制亦然）；retention/compaction floor 在 LSO 之前被降到 LSO（状态不可读 fail-closed 到 0）。**无 marker 索引**（每次 read_committed fetch 扫描日志求事务状态，无性能声明）；pipeline/FlowSpec/MCP/编辑器不 opt-in，组 offset 仍至少一次（C4）。**可见性依赖 marker 在换主后仍在日志里**：p229 为 RF=1、不证明 marker 复制；p230 第 4 段（RF=2）验证 marker 复制与提升期 `CMD_TXN_MARKER` 补完（见 §4.2 补口）。
+- 状态主题也要遵守事务可见性：**宿主重放状态时不能读到未提交/已中止的状态**，否则会把回滚掉的状态算进来。**C3 已让状态重放读取已提交视图**（本地 `StateContext::open` 与远程 `replay_state_partition`；open/aborted 事务状态记录不加载；`state migrate --dry-run` 证明 open 时 1 → commit 后 2 → aborted 后 2 个算子 key）；但**状态写、offset 与输出仍不在同一事务**（C4），读侧可见性不等于状态写事务化。
 
 ### 4.4 输出 + 状态 + 进度同一事务边界
 
@@ -115,7 +115,7 @@ commit T   ← 可见性点：以上三者一起可见
 | 状态 | 单状态分片/单分区 | 多分区远程 state 的每 shard 独立追加不是跨分区事务，先按名拒绝 |
 | 汇 | **单个内部 topic sink** | 不含 file/stdout/HTTP/MQTT/WS/Kafka sink；不含多 sink |
 | 进度 | 消费 offset / topic 源 `--resume` 进度 | group offset 目前在 `groups.json`；具体如何入事务由 C0 设计，不能假定已解决 |
-| 读侧 | 支持 `read_committed` 的消费者；状态重放也可见性受控 | 默认读模式不变；消费者必须 opt-in |
+| 读侧 | 支持 `read_committed` 的消费者（C3 已实现 `consume --read-committed`）；状态重放走已提交视图 | 默认读模式不变；消费者必须 opt-in；pipeline/FlowSpec/MCP/编辑器未 opt-in |
 | 开启方式 | opt-in 的 transactional 模式 | 默认至少一次不变；不支持的拓扑/源/汇在 apply 或启动时按名拒绝 |
 
 ### 5.2 首期会解决什么
@@ -155,14 +155,14 @@ commit T   ← 可见性点：以上三者一起可见
 6. **DAG 与多 sink 的接口**：首期只一个 sink；后续多 sink/DAG 的原子性必须复用同一协调者，不然会出现两套事务语义。
 7. **性能与资源**：每个批/事务的额外持久化、marker、协调 RPC、去重状态和读侧过滤；不能用墙钟通过/失败做门禁。
 
-这也解释了为什么计划把 EOS 拆成 C0（设计）→ C1（幂等生产）→ C2（协调者/标记）→ C3（read_committed）→ C4（事务化流水线）→ C5（多 sink/Kafka/外部）。**C1/C2 已落地（内部原语），C3 是读侧原语且未实现，C4 才是第一个可用且诚实的端到端 EOS。**
+这也解释了为什么计划把 EOS 拆成 C0（设计）→ C1（幂等生产）→ C2（协调者/标记）→ C3（read_committed）→ C4（事务化流水线）→ C5（多 sink/Kafka/外部）。**C1/C2/C3 已落地（内部原语；C3 是读侧可见性原语），C4 才是第一个可用且诚实的端到端 EOS。**
 
 ## 7. 对用户和 `pipeline plan` 的影响
 
 - **默认不变**：不开启事务的管道仍是至少一次；`outbox` 仍按原语义工作；旧读模式仍是旧语义。
 - **声明分层**：C4 之前，`pipeline plan` 继续写 `exactly_once=unsupported; transactions=unsupported`。C4 门禁通过后，只在「支持的源/汇/状态/读模式组合且 opt-in」时显示事务能力；不支持的组合按名拒绝，不能悄悄退回至少一次。
-- **用户要做什么**：选择 opt-in 的事务模式；消费者如需要「不读未提交」要使用 `read_committed`；不要把外部 HTTP/DB 的恰好一次写进承诺。
-- **C2 的现状**：事务协议与探针（`scripts/txn_probe.py`）已可用，`serve`/SC 的 `transactions.json` 是协调者真相、分区日志是数据/marker 真相；但**没有新 CLI 动词、没有 pipeline/spec opt-in**（`delivery.transactional` 仍按 `unknown-field` 拒绝）、`pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`；旧读路径不因事务存在而改变。
+- **用户要做什么**：选择 opt-in 的事务模式；消费者如需要「不读未提交」要使用 `read_committed`（C3 起 `consume --read-committed` 可用；注意 `--committed` 是 HW 上界、不是事务可见性）；不要把外部 HTTP/DB 的恰好一次写进承诺。
+- **C2/C3 的现状**：事务协议与探针（`scripts/txn_probe.py`）已可用，`serve`/SC 的 `transactions.json` 是协调者真相、分区日志是数据/marker 真相；C3 起 `consume --read-committed` 与两条 opt-in fetch 命令交付读可见性、状态重放走已提交视图、retention/compaction floor 尊重 LSO；但**没有 pipeline/spec opt-in**（`delivery.transactional` 仍按 `unknown-field` 拒绝）、`pipeline plan` 仍 `exactly_once=unsupported; transactions=unsupported`；旧读路径不因事务存在而改变，组 offset 仍至少一次。
 - **DAG 的关系**：单任务分支图可以先以至少一次交付；**跨分支/多 sink 原子提交必须等 C4/C5**，不能靠 DAG 层伪造。
 
 ## 8. 术语表
