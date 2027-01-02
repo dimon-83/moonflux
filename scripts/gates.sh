@@ -688,6 +688,12 @@ if [ "$MODE" != "fast" ]; then
   # B1 static DAG IR/compiler: goldens, validation, host expression hook;
   # spec.graph still refused at plan/apply and legacy semantics unchanged
   step "e2e-p214-dag-compile.sh" scripts/e2e-p214-dag-compile.sh
+  # B2 graph runtime: conditional routing, branch state isolation, fanout,
+  # graph outbox/retry, columnar refusal; legacy linear run unchanged
+  step "e2e-p215-dag-branch.sh" scripts/e2e-p215-dag-branch.sh
+  # B3 union merge: edge-order union, explicit duplicates, one-input merge,
+  # keyed/barrier refused by name
+  step "e2e-p216-dag-merge.sh" scripts/e2e-p216-dag-merge.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -1,6 +1,6 @@
 # 规则能力二期开发计划（DAG / 完整 CEP / 内部 EOS）
 
-> **状态**：执行中（2027-01-02；方向已拍板 `1=C`、`2=A`、`4=B`、`5=A`，第 3 项待确认；README 决策 318–325 与 roadmap 已回填；E1 护栏、A0 事件时间水位、C1 主路径与 B1 图 IR/编译器已落地，C0 决策已成文，E2 设计草案已出，C1 剩余故障/混版门禁、B2–B4 DAG 运行时、E2 代码与 DAG/EOS 本体未实现）。本文不改变任何现有契约：`pipeline plan` 仍声明 `general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`，`p172` 仍是契约守门。
+> **状态**：执行中（2027-01-02；方向已拍板 `1=C`、`2=A`、`4=B`、`5=A`，第 3 项待确认；README 决策 318–327 与 roadmap 已回填；E1 护栏、A0 事件时间水位、C1 主路径、B1 图 IR/编译器与 B2/B3 图运行时已落地，C0 决策已成文，E2 设计草案已出，C1 剩余故障/混版门禁、B4 通用图暴露、E2 代码与 DAG/EOS 本体未实现）。本文不改变任何现有契约：`pipeline plan` 仍声明 `general_dag=unsupported`、`exactly_once=unsupported`、`transactions=unsupported`，`p172` 仍是契约守门（B4 通过后再演进）。
 >
 > **基线**：`main@abd95f5`（`v0.1.8` + E1/A0 提交），已包含 `feature/rules-roadmap@f06a894` 的全部交付。本文使用 `main` 上顺延后的决策编号（规则能力为 297–322；老的 rules worktree 编号整体前移）。实现从 `main` 新开分支，不继续在 `.worktrees/rules-roadmap` 上堆叠。
 >
@@ -129,8 +129,8 @@
 | 里程碑 | 交付与边界 | 门禁与退出条件 | 依赖 | 量级 |
 | :--- | :--- | :--- | :--- | :--- |
 | **B1 图 IR 与编译器（已实现 2027-01-02）** | 见 [`dag-b1-design.md`](dag-b1-design.md) 与 README 325：`core/pipeline/graph.mbt` 落 `spec.graph` 解析（独立 `parse_graph_document`，`parse_spec` 仍拒绝 graph）、图 IR、`graph_from_legacy`、环/悬空/重名/不可达/无 sink/无入边/死端/重复边/条件超长/上限/merge schema 校验；节点 transform/sink 复用 `@spec.parse_spec` 并回指节点路径；host 以 `@transform.compile_record` 校验边 `when`。**未接运行期**：B2–B4 未实现，plan/view 仍输出旧线性模型。 | `e2e-p214-dag-compile.sh` 4/4（native+wasm-gc 图测试、host mbel、plan 仍拒绝 graph、p172）；`core/pipeline` 图测试 28 条、`apps/moonflux` 137 条。 | M0 | M |
-| **B2 分支运行时与逐分支状态** | 执行器支持分支输出（分支身份随批传递）；路由到不同变换链/sink；仅失败分支重试；分支 outbox/progress；状态命名空间 `<pipeline>/<node>/<branch>/<key>`；恢复/重放；单线程/预算/上限；列式路径显式回退或按名拒绝；`view`/编辑器只渲染模型。**默认仍是至少一次；跨分支不原子**。 | `G-DAG-BRANCH`：路由真值表（无命中/单命中/多命中按声明）；sink A 失败只重试 A；`kill -9` + outbox 重启；分支状态互不串；恢复；列式拒/回退；plan/view；旧线性路径回归。 | B1 | L |
-| **B3 汇合** | 先交付 **union merge**：N 个同 schema 分支汇合，明确输入顺序/重复/背压/失败语义；**keyed/barrier join 另立设计**（窗口、水位、重复顺序）；不把“汇合”含糊地定义成 keyed join。 | `G-DAG-MERGE`：union 汇合输出/顺序/重复边界；失败与恢复；背压；keyed merge 未实现时按名拒绝或明确不接受；无原子承诺。 | B2 | L |
+| **B2 分支运行时与逐分支状态（已实现 2027-01-02）** | 见 [`dag-b2-runtime.md`](dag-b2-runtime.md) 与 README 326：`apps/moonflux/graph_runtime.mbt` 落 Kahn 拓扑执行、`first-match`/`all` 边路由（无命中丢弃并计数）、按 `{state_scope}/dag/{node_id}` 的逐分支状态、每节点 watermark/finish、按 sink 记录数组与 per-sink outbox 幂等键 `{pipeline}:{seq}:sink-{i}`；`pipeline run --spec` 识别 graph 并走图运行时；`--engine columnar` 对图按名拒绝、auto 回退行式；旧线性路径不变。**未完成**：B4 的 plan/apply/task-set/view 暴露；图内 join/as-of 专项 E2E；no-hit drop 只有 stderr 计数；跨分支不原子。 | `e2e-p215-dag-branch.sh` 5/5（首匹配/双 sink/no-hit；同 key 双 counter 分支隔离；all fanout；graph outbox A 成功/B 失败→kill→重启只补 B 且幂等键 sink-0/sink-1；columnar 拒绝 + 旧线性回归）。 | B1 | L |
+| **B3 汇合（union 已实现 2027-01-02）** | 见 [`dag-b2-runtime.md`](dag-b2-runtime.md) 与 README 327：`merge` 节点 `mode:"union"` 输出入边记录的并集，按边声明顺序拼接；不去重（`all` fanout 的显式重复保留）；单输入合法；`mode` 非 `union` 由 B1 解析按名拒绝；复用 B2 的路由、状态 scope、sink outbox 与统一状态提交。**keyed/barrier join 另立**；跨分支不原子。 | `e2e-p216-dag-merge.sh` 3/3（union 边序；显式重复；单输入 union + keyed/barrier 拒绝）。 | B2 | L |
 | **B4 通用静态图与暴露** | 在 B2/B3 之上放开声明的静态无环节点/边图（仍拒绝环）；按需把 FlowSpec/编辑器接到同一 IR；`pipeline plan` 增加图语义声明；**跨分支/多 sink 原子提交只作为 C5 的联动门禁**，不在此伪造。 | `G-DAG-GRAPH`：通用图 golden；无环/非法图拒绝；FlowSpec/编辑器（若纳入）逐字节一致；与 EOS 的原子联动由 `G-EOS-MULTI` 覆盖；默认至少一次不变。 | B2/B3；原子部分依赖 C5 | L |
 
 **建议**：先做 B1/B2（无汇合、无原子）以验证单任务分支、逐分支状态与重试；B3 的 union merge 解决“汇合”最常见形态；keyed/barrier merge 单独立项，避免与 EOS 和 join 语义混在一起。
@@ -266,7 +266,7 @@
 2. **E1 立即护栏**：已落状态主题增分区拒绝（`p209`）与 `encodingVersion` 契约（`p210`）；`flow-spec` 等过期文案已对账；忙流复现已转绿并提升为 `e2e-p211`（3/3）。
 3. **A0**：已落地并提升为 `scripts/e2e-p211-event-time-watermark.sh`（3/3）；实现/边界见 [`event-time-watermark-design.md`](event-time-watermark-design.md)。
 4. **C1**：主路径已落地（README 323/324 / [`eos-c0-design.md`](eos-c0-design.md) §3.4、`e2e-p212`/`p213`）；剩余故障门禁（追加后应答前 kill、截断/对抗性换主、混版节点、SC-HA）、producer 状态快照与回收、性能优化。未完成前不要写 C2 事务命令，也不要对外宣称 EOS。
-5. **B1 / B2 / E2**：B1 已落地（README 325 / [`dag-b1-design.md`](dag-b1-design.md)、`e2e-p214`）；下一步 B2 分支运行时与逐分支状态（执行器携带分支身份、路由、状态命名空间、重试/outbox、列式边界），再 B3 union 汇合、B4 通用图暴露。E2 仍为设计稿 [`flow-operator-step-design.md`](flow-operator-step-design.md)，实现前先确认 spec 形状/授权边界；不要先加 `route` transform 或 sink 条件路由并称 DAG。
+5. **B1–B4 / E2**：B1 已落地（README 325 / [`dag-b1-design.md`](dag-b1-design.md)、`e2e-p214`）；B2/B3 已落地（README 326/327 / [`dag-b2-runtime.md`](dag-b2-runtime.md)、`e2e-p215`/`p216`）；下一步 **B4**：把 graph 接进 `pipeline plan`/`apply`/task set/view，更新 `pipeline plan` 图语义与 `p172`，补图内 join/as-of 专项门禁；跨分支原子仍留 C5。E2 仍为设计稿 [`flow-operator-step-design.md`](flow-operator-step-design.md)，实现前先确认 spec 形状/授权边界；不要先加 `route` transform 或 sink 条件路由并称 DAG。
 
 ---
 
@@ -274,4 +274,4 @@
 
 - 设计与边界：[`docs/cep-dag-transactions-plan.md`](cep-dag-transactions-plan.md)、[`docs/architecture-semantics.md`](architecture-semantics.md)、[`docs/eos-primer.md`](eos-primer.md)、[`docs/eos-c0-design.md`](eos-c0-design.md)、[`docs/event-time-watermark-design.md`](event-time-watermark-design.md)、[`docs/dag-b1-design.md`](dag-b1-design.md)、[`docs/flow-operator-step-design.md`](flow-operator-step-design.md)、[`docs/flow-spec.md`](flow-spec.md)、[`docs/state-migration.md`](state-migration.md)
 - 能力台账：[`docs/feature-matrix.md`](feature-matrix.md)、[`docs/compatibility-matrix.md`](compatibility-matrix.md)、[`docs/project-roadmap.md`](project-roadmap.md)
-- 当前契约守门：`scripts/e2e-p172-architecture-semantics.sh`；CEP：`e2e-p177`/`p200`/`p201`/`p203`/`p208`；Kafka：`p197`/`p206`；TTL：`p194`–`p198`/`p202`；FlowSpec：`p204`/`p207`；E1/A0/C1/B1：`p209`/`p210`/`p211`/`p212`/`p213`/`p214`
+- 当前契约守门：`scripts/e2e-p172-architecture-semantics.sh`；CEP：`e2e-p177`/`p200`/`p201`/`p203`/`p208`；Kafka：`p197`/`p206`；TTL：`p194`–`p198`/`p202`；FlowSpec：`p204`/`p207`；E1/A0/C1/B1–B3：`p209`/`p210`/`p211`/`p212`/`p213`/`p214`/`p215`/`p216`

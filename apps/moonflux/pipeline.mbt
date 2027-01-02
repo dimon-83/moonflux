@@ -32,6 +32,12 @@ const TOPOLOGY_FILE = "topology.json"
 struct Applied {
   pipeline : String
   spec : @spec.PipelineSpec
+  /// C1/B2: a graph document's IR. `spec` above carries the parsed base
+  /// fields and the graph's transform/sink objects; `graph` is the
+  /// topology the new runtime consumes. Legacy applied state has None.
+  graph : @pipeline.Graph?
+  /// Built once before the run loops start; None for legacy linear specs.
+  mut graph_runtime : GraphRuntime?
 }
 
 ///|
@@ -306,7 +312,12 @@ fn load_applied(data_dir : String) -> Applied? {
     return None
   }
   let first = set.tasks[0]
-  Some(Applied::{ pipeline: first.name, spec: first.spec, })
+  Some(Applied::{
+    pipeline: first.name,
+    spec: first.spec,
+    graph: None,
+    graph_runtime: None,
+  })
 }
 
 ///|
@@ -368,6 +379,60 @@ fn load_spec_doc(path : String) -> (@spec.PipelineSpec, Json) {
       }
       cli_exit(1)
       abort("unreachable")
+    }
+  }
+}
+
+///|
+/// Reads a document for `pipeline run`. A document with `spec.graph` is
+/// parsed by the B2 graph compiler; everything else keeps the legacy
+/// strict parser (and therefore the old linear path/bit-for-bit plan).
+/// Apply/plan never use this helper: B4 decides when they expose graphs.
+fn load_run_spec_doc(path : String) -> (@spec.PipelineSpec, @pipeline.Graph?) {
+  let text = match @fs.read_file(path) {
+    Ok(text) => text
+    Err(e) => fail("read \{path}: \{e}")
+  }
+  let decoded = @utf8.decode_lossy(text[0:text.length()])
+  let text = decoded[0:decoded.length()].to_owned()
+  let json = @json.parse(text[0:text.length()]) catch {
+    e => {
+      println("error: \{path}: invalid json: \{e}")
+      cli_exit(1)
+      abort("unreachable")
+    }
+  }
+  let has_graph = match json {
+    Object(root) =>
+      match root.get("spec") {
+        Some(Object(body)) => body.contains("graph")
+        _ => false
+      }
+    _ => false
+  }
+  if has_graph {
+    match @pipeline.parse_graph_document(text) {
+      Ok(document) => (document.pipeline, Some(document.graph))
+      Err(errors) => {
+        warn("error: \{path}: \{errors.length()} graph spec error(s):")
+        for e in errors {
+          warn("  \{e.path}: [\{e.code}] \{e.message}")
+        }
+        cli_exit(1)
+        abort("unreachable")
+      }
+    }
+  } else {
+    match @spec.parse_spec(text) {
+      Ok(spec) => (spec, None)
+      Err(errors) => {
+        warn("error: \{path}: \{errors.length()} spec error(s):")
+        for e in errors {
+          warn("  \{e.path}: [\{e.code}] \{e.message}")
+        }
+        cli_exit(1)
+        abort("unreachable")
+      }
     }
   }
 }
@@ -2590,6 +2655,18 @@ fn outbox_idempotency_key(pipeline : String, seq : Int64) -> String {
 }
 
 ///|
+/// A graph sink node gets its own idempotency key: two sink nodes may write
+/// different branches with the same batch sequence to the same receiver,
+/// and a receiver that deduplicates by key must not collapse them.
+fn outbox_graph_idempotency_key(
+  pipeline : String,
+  seq : Int64,
+  sink_index : Int32,
+) -> String {
+  "\{pipeline}:\{seq}:sink-\{sink_index}"
+}
+
+///|
 /// Flushes one batch to every sink. Progress is per sink for this batch: a
 /// sink that already succeeded is never called again while retrying the ones
 /// that failed. The returned false only means the run was asked to stop while
@@ -2655,6 +2732,101 @@ fn BatchDelivery::flush_sinks(
         continue
       }
       match (sink.flush)(payload) {
+        Ok(_) => {
+          self.sink_retries[i].recovered("sink \{sink.name}")
+          if self.outbox_enabled {
+            let entry = @operator.StateEntry::{
+              key: @utf8.encode(outbox_sink_key(self.applied.pipeline, seq, i)),
+              value: b"1",
+            }
+            match commit_state(self.state, [entry], None) {
+              Ok(_) => ()
+              Err(e) => return Err("outbox: \{e}")
+            }
+          }
+          done[i] = true
+          remaining = remaining - 1
+        }
+        Err(e) =>
+          self.sink_retries[i].wait("sink \{sink.name}", e, self.liveness)
+      }
+    }
+  }
+  Ok(true)
+}
+
+///|
+/// Flushes one graph batch: each sink node gets its own records (the union
+/// of records routed to it), so a graph sink is not forced to share one
+/// payload with every other sink. Outbox progress is per sink node, with a
+/// per-sink idempotency key; a sink that already succeeded is not called
+/// again while retrying the others. At-least-once, per-branch, non-atomic.
+fn BatchDelivery::flush_graph_sinks(
+  self : BatchDelivery,
+  sink_records : Array[Array[@protocol.Record]],
+  seq : Int64,
+) -> Result[Bool, String] {
+  if sink_records.length() != self.sinks.length() {
+    return Err(
+      "graph sink count \{sink_records.length()} does not match the run's \{self.sinks.length()} sink(s)",
+    )
+  }
+  let done : Array[Bool] = []
+  let mut remaining = 0
+  for i, records in sink_records {
+    let mut finished = records.length() == 0
+    if !finished && self.outbox_enabled {
+      match self.state {
+        None => return Err("outbox requires a state topic")
+        Some(ctx) =>
+          if ctx.value(outbox_sink_key(self.applied.pipeline, seq, i))
+            is Some(_) {
+            finished = true
+          }
+      }
+    }
+    done.push(finished)
+    if !finished {
+      remaining = remaining + 1
+    }
+  }
+  if remaining == 0 {
+    return Ok(true)
+  }
+  let payloads : Array[Array[@protocol.Record]] = []
+  for i, records in sink_records {
+    if self.outbox_enabled {
+      let key = outbox_graph_idempotency_key(self.applied.pipeline, seq, i)
+      let out : Array[@protocol.Record] = []
+      for r in records {
+        let headers : Array[(Bytes, Bytes)] = []
+        for header in r.headers {
+          headers.push(header)
+        }
+        headers.push(
+          (@utf8.encode("moonflux-idempotency-key"), @utf8.encode(key)),
+        )
+        out.push(@protocol.Record::{
+          timestamp: r.timestamp,
+          key: r.key,
+          value: r.value,
+          headers,
+        })
+      }
+      payloads.push(out)
+    } else {
+      payloads.push(records)
+    }
+  }
+  while remaining > 0 {
+    if cli_term_requested() != 0 {
+      return Ok(false)
+    }
+    for i, sink in self.sinks {
+      if done[i] {
+        continue
+      }
+      match (sink.flush)(payloads[i]) {
         Ok(_) => {
           self.sink_retries[i].recovered("sink \{sink.name}")
           if self.outbox_enabled {
@@ -3173,6 +3345,125 @@ fn BatchDelivery::apply_batch(
 }
 
 ///|
+/// Applies one batch through the graph runtime. Columnar is refused for
+/// graphs at startup (and auto never selects it here), so this is always
+/// the row path; branch state is scoped inside GraphRuntime.
+fn BatchDelivery::apply_graph_batch(
+  self : BatchDelivery,
+  pulled : Array[@protocol.Record],
+  rights : Map[String, Array[@protocol.Record]],
+  finish : Bool,
+  timed : Bool,
+  watermark : Int64?,
+) -> Result[GraphAppliedBatch, String] {
+  match self.applied.graph_runtime {
+    None => Err("internal: graph batch without a graph runtime")
+    Some(runtime) =>
+      runtime.apply(pulled, rights, finish, timed, watermark, self.state)
+  }
+}
+
+///|
+/// Delivers one graph batch: route/apply every branch, flush each sink node
+/// with its own records, then commit all staged branch state and progress.
+/// At-least-once and non-atomic across branches; a terminal stop while a
+/// sink is retrying returns Ok(false) and commits nothing.
+fn BatchDelivery::deliver_graph(
+  self : BatchDelivery,
+  pulled : Array[@protocol.Record],
+  rights : Map[String, Array[@protocol.Record]],
+  feeds : Array[(String, SourceFeed)],
+  progress : Int64?,
+  finish : Bool,
+) -> Result[Bool, String] {
+  pipeline_metric_state.inflight_batches = 1L
+  pipeline_metric_state.inflight_records = pulled.length().to_int64()
+  pipeline_metric_state.pulled_records_total += pulled.length().to_int64()
+  match pipeline_metrics_surface.metrics {
+    Some(metrics) =>
+      metrics.inc_by(
+        "moonflux_pipeline_pulled_records_total",
+        pulled.length().to_int64(),
+      )
+    None => ()
+  }
+  let (event_time_max, event_watermark) = match
+    self.event_time_progress(pulled) {
+    Ok(progress) => progress
+    Err(e) => return Err("watermark: \{e}")
+  }
+  let timed = self.timed()
+  let apply_started = if timed { now_ms() } else { 0L }
+  let batch = match
+    self.apply_graph_batch(pulled, rights, finish, timed, event_watermark) {
+    Ok(batch) => batch
+    Err(e) => return Err("transform: \{e}")
+  }
+  let apply_ms = if timed { now_ms() - apply_started } else { 0L }
+  if batch.dead_letters.length() > 0 {
+    let dlq = match self.applied.spec.dead_letter {
+      Some(topic) => topic
+      None =>
+        return Err("internal: dead-letter records without spec.dead_letter")
+    }
+    match self.plane.write_dead_letters(dlq, batch.dead_letters) {
+      Ok(_) => ()
+      Err(e) => return Err("dead_letter: \{e}")
+    }
+  }
+  let mut total_out = 0L
+  let mut has_records = false
+  for records in batch.sink_records {
+    total_out += records.length().to_int64()
+    if records.length() > 0 {
+      has_records = true
+    }
+  }
+  let seq = self.batch_seq
+  if has_records {
+    match self.flush_graph_sinks(batch.sink_records, seq) {
+      Ok(true) => ()
+      Ok(false) => return Ok(false)
+      Err(e) => return Err(e)
+    }
+  }
+  for e in stage_extra_entries(feeds) {
+    batch.staged.push(e)
+  }
+  self.stage_outbox_end(batch.staged, seq)
+  match commit_state(self.state, batch.staged, progress) {
+    Ok(_) => ()
+    Err(e) => return Err("state: \{e}")
+  }
+  match self.advance_cursors(pulled) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  self.batch_seq = seq + 1L
+  pipeline_metric_state.inflight_batches = 0L
+  pipeline_metric_state.inflight_records = 0L
+  self.event_time_max_ms = event_time_max
+  match event_watermark {
+    Some(wm) => {
+      self.last_emitted_watermark_ms = Some(wm)
+      self.last_watermark_ms = wm
+    }
+    None => ()
+  }
+  if batch.dropped > 0L {
+    warn("graph: dropped \{batch.dropped} record(s) with no matching edge\n")
+  }
+  self.record_telemetry(
+    pulled.length().to_int64(),
+    total_out,
+    batch.dead_letters.length().to_int64(),
+    apply_ms,
+    batch.node_ms,
+  )
+  Ok(true)
+}
+
+///|
 /// Delivers one batch and commits its progress. `Ok(true)` means the batch was
 /// applied and committed; `Ok(false)` means the run was stopped while retrying
 /// the sink, so the caller must not advance any cursor.
@@ -3184,6 +3475,9 @@ fn BatchDelivery::deliver(
   progress : Int64?,
   finish : Bool,
 ) -> Result[Bool, String] {
+  if self.applied.graph_runtime is Some(_) {
+    return self.deliver_graph(pulled, rights, feeds, progress, finish)
+  }
   // The single delivery slot is now occupied. Nothing else is pulled from any
   // source until this batch's sink flush and commit finish (or the run stops),
   // so a blocked sink propagates back to the source with no queue in between.
@@ -3282,6 +3576,9 @@ fn BatchDelivery::deliver(
 fn BatchDelivery::maybe_idle_watermark(
   self : BatchDelivery,
 ) -> Result[Bool, String] {
+  if self.applied.graph_runtime is Some(_) {
+    return self.maybe_idle_watermark_graph()
+  }
   let idle_ms = match self.applied.spec.watermark_idle_ms {
     Some(ms) => ms
     None => return Ok(false)
@@ -3359,6 +3656,86 @@ fn BatchDelivery::maybe_idle_watermark(
 }
 
 ///|
+/// Graph counterpart of the idle watermark tick: every branch gets the same
+/// monotonic watermark even with no records, and branch-generated timeout
+/// records are flushed to their sinks before state commits.
+fn BatchDelivery::maybe_idle_watermark_graph(
+  self : BatchDelivery,
+) -> Result[Bool, String] {
+  let idle_ms = match self.applied.spec.watermark_idle_ms {
+    Some(ms) => ms
+    None => return Ok(false)
+  }
+  let now = now_ms()
+  if now - self.last_activity_ms < idle_ms {
+    return Ok(false)
+  }
+  self.last_activity_ms = now
+  let watermark = match self.last_emitted_watermark_ms {
+    Some(last) => if now > last { Some(now) } else { None }
+    None => Some(now)
+  }
+  let watermark = match watermark {
+    Some(w) => w
+    None => return Ok(false)
+  }
+  let timed = self.timed()
+  let apply_started = if timed { now_ms() } else { 0L }
+  let batch = match
+    self.apply_graph_batch([], Map([]), false, timed, Some(watermark)) {
+    Ok(batch) => batch
+    Err(e) => return Err("transform: \{e}")
+  }
+  let apply_ms = if timed { now_ms() - apply_started } else { 0L }
+  if batch.dead_letters.length() > 0 {
+    let dlq = match self.applied.spec.dead_letter {
+      Some(topic) => topic
+      None =>
+        return Err("internal: dead-letter records without spec.dead_letter")
+    }
+    match self.plane.write_dead_letters(dlq, batch.dead_letters) {
+      Ok(_) => ()
+      Err(e) => return Err("dead_letter: \{e}")
+    }
+  }
+  let mut total_out = 0L
+  let mut has_records = false
+  for records in batch.sink_records {
+    total_out += records.length().to_int64()
+    if records.length() > 0 {
+      has_records = true
+    }
+  }
+  let seq = self.batch_seq
+  if has_records {
+    match self.flush_graph_sinks(batch.sink_records, seq) {
+      Ok(true) => ()
+      Ok(false) => return Ok(false)
+      Err(e) => return Err(e)
+    }
+  }
+  self.stage_outbox_end(batch.staged, seq)
+  match commit_state(self.state, batch.staged, None) {
+    Ok(_) => ()
+    Err(e) => return Err("state: \{e}")
+  }
+  self.batch_seq = seq + 1L
+  self.last_emitted_watermark_ms = Some(watermark)
+  self.last_watermark_ms = watermark
+  if batch.dropped > 0L {
+    warn("graph: dropped \{batch.dropped} record(s) with no matching edge\n")
+  }
+  self.record_telemetry(
+    0L,
+    total_out,
+    batch.dead_letters.length().to_int64(),
+    apply_ms,
+    batch.node_ms,
+  )
+  Ok(true)
+}
+
+///|
 fn pipeline_run(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   let engine = match flags.get("engine") {
@@ -3386,8 +3763,13 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   // otherwise the applied topology supplies it
   let applied = match flags.get("spec") {
     Some(path) => {
-      let (spec, _) = load_spec_doc(path)
-      Applied::{ pipeline: spec.metadata_name, spec, }
+      let (spec, graph) = load_run_spec_doc(path)
+      Applied::{
+        pipeline: spec.metadata_name,
+        spec,
+        graph,
+        graph_runtime: None,
+      }
     }
     None => {
       let set = load_task_set(data_dir)
@@ -3404,14 +3786,25 @@ fn pipeline_run(argv : Array[String]) -> Unit {
       match flags.get("name") {
         Some(want) =>
           match set.find(want) {
-            Some(task) => Applied::{ pipeline: task.name, spec: task.spec, }
+            Some(task) =>
+              Applied::{
+                pipeline: task.name,
+                spec: task.spec,
+                graph: None,
+                graph_runtime: None,
+              }
             None =>
               fail("no task named \{want} under \{data_dir} (tasks: \{known})")
           }
         None =>
           if set.tasks.length() == 1 {
             let task = set.tasks[0]
-            Applied::{ pipeline: task.name, spec: task.spec, }
+            Applied::{
+              pipeline: task.name,
+              spec: task.spec,
+              graph: None,
+              graph_runtime: None,
+            }
           } else {
             fail(
               "the applied set has \{set.tasks.length()} tasks (\{known}); pass --name <task>",
@@ -3424,6 +3817,11 @@ fn pipeline_run(argv : Array[String]) -> Unit {
     if want != applied.pipeline {
       fail("applied pipeline is '\{applied.pipeline}', not '\{want}'")
     }
+  }
+  if applied.graph is Some(_) && engine == "columnar" {
+    fail(
+      "pipeline run: graph pipelines use the row engine; --engine columnar is refused for a DAG (auto also uses row)",
+    )
   }
   // dynamic rule chain: compiled once for this run (P1 capability),
   // with this data dir's function sets resolved for the referenced ones
@@ -3697,13 +4095,31 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         Err(e) => fail("state \{topic}: \{e}")
       }
   }
-  match load_join_states(chain, state, applied.pipeline) {
-    Ok(_) => ()
-    Err(e) => fail(e)
-  }
-  match load_asof_states(chain, state, applied.pipeline) {
-    Ok(_) => ()
-    Err(e) => fail(e)
+  match applied.graph {
+    Some(graph) => {
+      let runtime = match
+        GraphRuntime::build(
+          graph,
+          chain,
+          state,
+          state_scope_of(applied),
+          applied.spec.watermark_eof_flush,
+        ) {
+        Ok(runtime) => runtime
+        Err(e) => fail("graph runtime: \{e}")
+      }
+      applied.graph_runtime = Some(runtime)
+    }
+    None => {
+      match load_join_states(chain, state, applied.pipeline) {
+        Ok(_) => ()
+        Err(e) => fail(e)
+      }
+      match load_asof_states(chain, state, applied.pipeline) {
+        Ok(_) => ()
+        Err(e) => fail(e)
+      }
+    }
   }
   let drain = flags.get("drain") is Some(_)
   match group_source {
