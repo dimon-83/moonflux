@@ -618,7 +618,45 @@ expect_values "4: aborted B skipped after moves" "$RC4E" "n0,a1,a2"
 RC4F="$(fetch_rc "$L3" --topic rct --partition 0 --from 2 --max 100)" || fail "4: mid-log cluster fetch failed"
 expect_values "4: mid-log read_committed" "$RC4F" "a2"
 [ "$(json_offsets "$RC4F")" = "2" ] || fail "4: mid-log offsets wrong: $RC4F"
-pass "4: read_committed survives leader moves; open/aborted data hidden and old read unchanged"
+
+# A committed decision whose marker was never written before a leader move:
+# the new leader still holds LSO at the open transaction's first offset; after
+# leadership moves, the client completes it with CMD_TXN_MARKER on the new
+# leader (C2 markers are client-driven; promotion does not handshake marker
+# catch-up).
+B43="$(python3 "$PROBE" begin "$SC" --producer-id "$P4" --epoch "$E4")" || fail "4: begin C failed"
+expect_ok "4: begin C" "$B43"
+T43="$(json_str "$B43" txn_id)"
+expect_ok "4: add C" "$(python3 "$PROBE" add "$SC" --txn-id "$T43" --producer-id "$P4" --epoch "$E4" --part rct:0)"
+P430="$(python3 "$PROBE" produce "$L3" --topic rct --partition 0 --values f1 --producer-id "$P4" --epoch "$E4" --sequence 3 --txn-id "$T43")" ||
+  fail "4: txn C data failed"
+expect_ok "4: txn C data" "$P430"
+[ "$(json_num "$P430" base)" = "4" ] || fail "4: txn C data base wrong: $P430"
+C43="$(python3 "$PROBE" commit "$SC" --txn-id "$T43" --producer-id "$P4" --epoch "$E4")" || fail "4: commit C failed"
+expect_ok "4: commit C" "$C43"
+[ "$(json_str "$C43" state)" = "committed" ] || fail "4: commit C state wrong: $C43"
+[ "$(wait_offsets "$L3" rct 0 '5 5')" = "5 5" ] || fail "4: txn C data was not replicated before moving"
+"$EXE" cluster move-leader --topic rct --partition 0 --to "$FOLLOWER" --wait --remote "$SC" > "$WORK/move3.out" 2>&1 ||
+  { cat "$WORK/move3.out" >&2; fail "4: move-leader (missing marker) failed"; }
+L4="$(wait_leader_p rct 0)" || fail "4: rct has no leader after move 3"
+[ "$L4" = "$FOLLOWER" ] || fail "4: leader move 3 did not reach $FOLLOWER (got $L4)"
+RC4G="$(fetch_rc "$L4" --topic rct --partition 0 --from 0 --max 100)" || fail "4: new-leader fetch (missing marker) failed"
+expect_values "4: committed decision without marker hidden on new leader" "$RC4G" "n0,a1,a2"
+[ "$(json_num "$RC4G" scan_end)" = "4" ] || fail "4: missing-marker scan_end wrong on new leader: $RC4G"
+LS4C="$(python3 "$PROBE" logstate "$L4" --topic rct --partition 0)" || fail "4: logstate (missing marker) failed"
+expect_ok "4: logstate (missing marker)" "$LS4C"
+[ "$(json_num "$LS4C" lso)" = "4" ] && [ "$(json_len "$LS4C" open)" = "1" ] &&
+  [ "$(json_at "$LS4C" open.0.txn_id)" = "$T43" ] ||
+  fail "4: new leader did not rebuild the open transaction at LSO 4: $LS4C"
+M43="$(python3 "$PROBE" marker "$L4" --topic rct --partition 0 --txn-id "$T43" --kind commit)" || fail "4: marker C on new leader failed"
+expect_ok "4: marker C on new leader" "$M43"
+[ "$(json_num "$M43" offset)" = "5" ] || fail "4: marker C offset wrong: $M43"
+RC4H="$(fetch_rc "$L4" --topic rct --partition 0 --from 0 --max 100)" || fail "4: final new-leader fetch failed"
+expect_values "4: marker written on new leader exposes committed txn" "$RC4H" "n0,a1,a2,f1"
+[ "$(json_num "$RC4H" scan_end)" = "5" ] || fail "4: final new-leader scan_end wrong: $RC4H"
+[ "$(consume_vals rct 0 "$L4" "$WORK/old-rct4.txt")" = "n0,a1,a2,b1,f1" ] ||
+  fail "4: old read path on new leader changed"
+pass "4: read_committed survives leader moves; open/aborted data hidden and old read unchanged; missing marker completed on the new leader"
 
 # =========================================================================
 # Leg 5: state replay uses the committed view
