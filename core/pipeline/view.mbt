@@ -185,6 +185,17 @@ pub fn graph_view_model(spec : @spec.PipelineSpec, graph : Graph) -> Json {
       DeadLetter => "dead_letter"
     },
   )
+  if graph.partitions > 1 {
+    let partitioning : Map[String, Json] = {}
+    partitioning["partitions"] = Json::number(graph.partitions.to_double())
+    partitioning["by"] = Json::string(
+      match graph.partition_by {
+        Some(expr) => expr
+        None => "record-key"
+      },
+    )
+    doc["partitioning"] = Json::object(partitioning)
+  }
   doc["nodes"] = Json::array(nodes)
   doc["edges"] = Json::array(edges)
   Json::object(doc)

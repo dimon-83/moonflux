@@ -13,6 +13,38 @@ fn publish_mode_text(mode : PublishMode) -> String {
 }
 
 ///|
+/// Human-readable partitioning description used by `graph partitioning:`
+/// plan lines and `~ partitioning:` diffs. The unpartitioned graph prints
+/// just `partitions=1`; a partitioned graph names the lane count and either
+/// the record-key default or the `partition_by` expression.
+fn graph_partitioning_text(graph : @pipeline.Graph) -> String {
+  if graph.partitions <= 1 {
+    "partitions=1"
+  } else {
+    let by = match graph.partition_by {
+      Some(expr) => expr
+      None => "record-key"
+    }
+    "partitions=\{graph.partitions}; by=\{by}"
+  }
+}
+
+///|
+/// Structured partitioning description for view/MCP models. Only emitted for
+/// partitioned graphs so unpartitioned plan/view/MCP payloads stay unchanged.
+fn graph_partitioning_json(graph : @pipeline.Graph) -> Json {
+  let map : Map[String, Json] = {}
+  map["partitions"] = Json::number(graph.partitions.to_double())
+  map["by"] = Json::string(
+    match graph.partition_by {
+      Some(expr) => expr
+      None => "record-key"
+    },
+  )
+  Json::object(map)
+}
+
+///|
 /// Renders one task's plan block: header, semantics, nodes/processes, applied
 /// state and the graph/process diff (or the honest cross-kind switch).
 /// Returns (changed, lines). `header` is caller-owned so local plan can keep
@@ -33,6 +65,9 @@ fn task_plan_body(
       lines.push(
         "graph: routing=\{graph_routing_text(graph)}; nodes=\{graph.nodes.length()}; edges=\{graph.edges.length()}",
       )
+      if graph.partitions > 1 {
+        lines.push("graph partitioning: \{graph_partitioning_text(graph)}")
+      }
       if graph.on_no_match is DeadLetter {
         lines.push("graph policy: on_no_match=dead_letter")
       }

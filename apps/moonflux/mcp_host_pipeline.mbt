@@ -154,6 +154,9 @@ fn graph_json(graph : @pipeline.Graph) -> Json {
   let map : Map[String, Json] = {}
   map["routing"] = Json::string(graph_routing_text(graph))
   map["on_no_match"] = Json::string(graph_no_match_text(graph.on_no_match))
+  if graph.partitions > 1 {
+    map["partitioning"] = graph_partitioning_json(graph)
+  }
   map["nodes"] = Json::array(nodes)
   map["edges"] = Json::array(edges)
   Json::object(map)
@@ -260,6 +263,13 @@ fn graph_diff_json(
           graph_no_match_text(new_graph.on_no_match),
         )
         map["policy"] = Json::object(policy)
+      }
+      if old.partitions != new_graph.partitions ||
+        old.partition_by != new_graph.partition_by {
+        let partitioning : Map[String, Json] = {}
+        partitioning["before"] = Json::string(graph_partitioning_text(old))
+        partitioning["after"] = Json::string(graph_partitioning_text(new_graph))
+        map["partitioning"] = Json::object(partitioning)
       }
       Json::object(map)
     }
@@ -378,9 +388,7 @@ fn validate_graph_edges_mcp(
       Err(e) => Err(e)
     }
   })
-  if errors.is_empty() {
-    Ok(())
-  } else {
+  if !errors.is_empty() {
     let first = errors[0]
     let details : Array[Json] = []
     for e in errors {
@@ -396,6 +404,17 @@ fn validate_graph_edges_mcp(
       path: Some(first.path),
       details: Some(Json::array(details)),
     })
+  } else {
+    match validate_graph_partition_host(graph) {
+      Ok(_) => Ok(())
+      Err(e) =>
+        Err(HostError::{
+          code: "bad-value",
+          message: "task \{name}: graph partition rejected: \{e}",
+          path: Some("$.spec.graph.partition_by"),
+          details: None,
+        })
+    }
   }
 }
 

@@ -235,11 +235,17 @@ fn validate_publish_tasks(
       }
     }
     match task.graph {
-      Some(graph) =>
+      Some(graph) => {
         match validate_graph_edges_host(graph) {
           Ok(_) => ()
           Err(e) => return Err("task \{task.name}: graph edge rejected: \{e}")
         }
+        match validate_graph_partition_host(graph) {
+          Ok(_) => ()
+          Err(e) =>
+            return Err("task \{task.name}: graph partition rejected: \{e}")
+        }
+      }
       None => ()
     }
   }
@@ -661,7 +667,7 @@ fn adopt_cluster_pipeline(
       }
     }
     match task.graph {
-      Some(graph) =>
+      Some(graph) => {
         match validate_graph_edges_host(graph) {
           Ok(_) => ()
           Err(e) => {
@@ -673,6 +679,18 @@ fn adopt_cluster_pipeline(
             return false
           }
         }
+        match validate_graph_partition_host(graph) {
+          Ok(_) => ()
+          Err(e) => {
+            report_adoption_failure(
+              state,
+              revision,
+              "task \{task.name} graph partition rejected: \{e}",
+            )
+            return false
+          }
+        }
+      }
       None => ()
     }
   }

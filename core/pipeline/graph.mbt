@@ -21,6 +21,16 @@ pub const GRAPH_MAX_EDGES : Int32 = 512
 pub const GRAPH_MAX_WHEN_CHARS : Int32 = 1024
 
 ///|
+/// Upper bound on partitioned graph lanes. Each lane is an independent graph
+/// instance (its own state namespace and stateful node copies), so the limit
+/// is a resource bound, not a tuning knob.
+pub const GRAPH_MAX_PARTITIONS : Int32 = 16
+
+///|
+/// Maximum `partition_by` expression length in characters (mbel source text).
+pub const GRAPH_MAX_PARTITION_BY_CHARS : Int32 = 1024
+
+///|
 /// The virtual primary-source node id. Explicit nodes may not use it.
 pub const GRAPH_SOURCE_ID : String = "$source"
 
@@ -82,6 +92,31 @@ pub(all) struct Graph {
   nodes : Array[GraphNode]
   edges : Array[GraphEdge]
   on_no_match : GraphNoMatchPolicy
+  /// Number of independent execution lanes. `1` is the unpartitioned graph
+  /// (the historical behaviour and state layout).
+  partitions : Int32
+  /// mbel record expression selecting a lane (its JSON text is hashed); None
+  /// means the record key bytes select the lane. Only set when partitions > 1.
+  partition_by : String?
+}
+
+///|
+/// Deterministic lane for a partition key: FNV-1a 64 over the raw bytes,
+/// modulo the lane count. An empty key always lands in lane 0 so keyless
+/// records do not scatter across lanes by accident. The same function runs in
+/// the row and columnar executors and in tests.
+pub fn graph_partition_of(key : Bytes, partitions : Int32) -> Int32 {
+  if partitions <= 1 {
+    return 0
+  }
+  if key.length() == 0 {
+    return 0
+  }
+  let mut h : UInt64 = 14695981039346656037UL
+  for b in key {
+    h = (h ^ b.to_int().to_uint64()) * 1099511628211UL
+  }
+  (h % partitions.to_uint64()).to_int()
 }
 
 ///|
@@ -138,7 +173,14 @@ pub fn graph_from_legacy(spec : @spec.PipelineSpec) -> Graph {
     }
   }
   let routing = if spec.sinks.length() > 1 { All } else { FirstMatch }
-  Graph::{ routing, nodes, edges, on_no_match: Drop, }
+  Graph::{
+    routing,
+    nodes,
+    edges,
+    on_no_match: Drop,
+    partitions: 1,
+    partition_by: None,
+  }
 }
 
 ///|
@@ -479,7 +521,9 @@ pub fn parse_graph_document(
   reject_graph_keys(
     "$.spec.graph",
     graph_obj,
-    ["edge_routing", "on_no_match", "nodes", "edges"],
+    [
+      "edge_routing", "on_no_match", "partitions", "partition_by", "nodes", "edges",
+    ],
     errors,
   )
   let routing = match graph_obj.get("edge_routing") {
@@ -527,6 +571,72 @@ pub fn parse_graph_document(
       )
       Drop
     }
+  }
+  let partitions = match graph_obj.get("partitions") {
+    None => 1
+    Some(Number(n)) => {
+      let value = n.to_int()
+      if value < 1 || value > GRAPH_MAX_PARTITIONS || value.to_double() != n {
+        errors.push(
+          graph_error(
+            "$.spec.graph.partitions",
+            "bad-value",
+            "partitions must be an integer between 1 and \{GRAPH_MAX_PARTITIONS}",
+          ),
+        )
+        1
+      } else {
+        value
+      }
+    }
+    Some(_) => {
+      errors.push(
+        graph_error(
+          "$.spec.graph.partitions",
+          "bad-type",
+          "partitions must be a number (an integer between 1 and \{GRAPH_MAX_PARTITIONS})",
+        ),
+      )
+      1
+    }
+  }
+  let partition_by = match graph_obj.get("partition_by") {
+    None => None
+    Some(String(value)) =>
+      if value.length() == 0 {
+        errors.push(
+          graph_error(
+            "$.spec.graph.partition_by", "bad-value", "partition_by must not be empty; omit it to partition by record key",
+          ),
+        )
+        None
+      } else if value.length() > GRAPH_MAX_PARTITION_BY_CHARS {
+        errors.push(
+          graph_error(
+            "$.spec.graph.partition_by",
+            "bad-value",
+            "partition_by has \{value.length()} characters; at most \{GRAPH_MAX_PARTITION_BY_CHARS} are allowed",
+          ),
+        )
+        None
+      } else {
+        Some(value)
+      }
+    Some(_) => {
+      errors.push(
+        graph_error(
+          "$.spec.graph.partition_by", "bad-type", "partition_by must be a string (an mbel record expression)",
+        ),
+      )
+      None
+    }
+  }
+  if partition_by is Some(_) && partitions <= 1 {
+    errors.push(
+      graph_error(
+        "$.spec.graph.partition_by", "bad-value", "partition_by requires partitions >= 2",
+      ),
+    )
   }
   let raw_nodes : Array[RawGraphNode] = []
   match graph_obj.get("nodes") {
@@ -771,7 +881,18 @@ pub fn parse_graph_document(
     }
     nodes.push(GraphNode::{ id: raw.id, kind, })
   }
-  let graph = Graph::{ routing, nodes, edges, on_no_match, }
+  let graph = Graph::{
+    routing,
+    nodes,
+    edges,
+    on_no_match,
+    partitions,
+    partition_by: if partitions <= 1 {
+      None
+    } else {
+      partition_by
+    },
+  }
   let graph_errors = validate_graph(graph)
   if !graph_errors.is_empty() {
     return Err(graph_errors)
@@ -858,6 +979,22 @@ fn schema_of_transform(t : @spec.TransformSpec) -> Array[String]? {
 /// `@spec.parse_spec` in `parse_graph_document`.
 fn validate_graph(graph : Graph) -> Array[@spec.SpecError] {
   let errors : Array[@spec.SpecError] = []
+  if graph.partitions < 1 || graph.partitions > GRAPH_MAX_PARTITIONS {
+    errors.push(
+      graph_error(
+        "$.spec.graph.partitions",
+        "bad-value",
+        "partitions must be an integer between 1 and \{GRAPH_MAX_PARTITIONS}",
+      ),
+    )
+  }
+  if graph.partition_by is Some(_) && graph.partitions <= 1 {
+    errors.push(
+      graph_error(
+        "$.spec.graph.partition_by", "bad-value", "partition_by requires partitions >= 2",
+      ),
+    )
+  }
   let resolved : Array[ResolvedEdge] = []
   for i, edge in graph.edges {
     let path = "$.spec.graph.edges[\{i}]"

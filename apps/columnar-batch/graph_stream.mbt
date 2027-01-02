@@ -157,6 +157,11 @@ pub fn plan_graph_stream(
   spec : @spec.PipelineSpec,
   graph : @pipeline.Graph,
 ) -> Result[GraphStreamPlan, String] {
+  if graph.partitions > 1 {
+    return Err(
+      "partitioned graph execution (partitions > 1) is only available on the row graph engine; auto falls back to row and --engine columnar refuses it",
+    )
+  }
   if spec.watermark_idle_ms is Some(_) ||
     spec.watermark_eof_flush ||
     spec.watermark_event_time is Some(_) {

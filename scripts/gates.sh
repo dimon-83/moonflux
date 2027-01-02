@@ -725,6 +725,11 @@ if [ "$MODE" != "fast" ]; then
   # counters, keyed order, stateful graph + state rows; fallback shapes and
   # refusals (heterogeneous schemas, barrier, dead_letter, join, no transforms)
   step "e2e-p224-columnar-graph.sh" scripts/e2e-p224-columnar-graph.sh
+  # partitioned graph execution: keyed lanes (partition_by / record-key),
+  # independent per-lane state and barrier state, lane-scoped DLQ/join rights,
+  # aggregated counters/telemetry, plan/view/diff/MCP/cluster exposure and
+  # refusals; partitioned graphs fall back to the row engine under auto
+  step "e2e-p225-graph-partitioned-parallel.sh" scripts/e2e-p225-graph-partitioned-parallel.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -4,7 +4,7 @@
 >
 > 基线：`main@ad987c8`（`v0.1.8` + 发布结果记录，包含 `feature/rules-roadmap@f06a894`）。
 >
-> **本轮选择（2027-01-01）**：`1=C`、`2=A`、`4=B`、`5=A`；第 3 项（Kafka 标准消费组互操作）尚未选择，暂按「本期不做、按触发」记录，待确认。选择已写入 README 决策 318–335 并同步 roadmap；C0 推荐项见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)，C1 第一片见 README 323、集群第二片见 README 324，B1 图 IR/编译器见 README 325，B2/B3 图运行时见 README 326/327，B4 通用图暴露见 README 328；DAG 收口与观测收口见 README 330/331，统一 Plan 内核与集群 plan/diff 见 README 332，MCP graph 见 README 333，W2 keyed/barrier merge 见 README 334，W2 列式图执行见 README 335；EOS 的详细解释见 [`eos-primer.md`](eos-primer.md)。
+> **本轮选择（2027-01-01）**：`1=C`、`2=A`、`4=B`、`5=A`；第 3 项（Kafka 标准消费组互操作）尚未选择，暂按「本期不做、按触发」记录，待确认。选择已写入 README 决策 318–336 并同步 roadmap；C0 推荐项见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)，C1 第一片见 README 323、集群第二片见 README 324，B1 图 IR/编译器见 README 325，B2/B3 图运行时见 README 326/327，B4 通用图暴露见 README 328；DAG 收口与观测收口见 README 330/331，统一 Plan 内核与集群 plan/diff 见 README 332，MCP graph 见 README 333，W2 keyed/barrier merge 见 README 334，W2 列式图执行见 README 335，W2 分区/并行图执行见 README 336；EOS 的详细解释见 [`eos-primer.md`](eos-primer.md)。
 >
 > **一句话总览**：这 5 项不是「加不加功能」的偏好题，而是范围、边界与顺序的选择。本轮结果：**1 按真实需求重开 DAG/EOS；2 窄闭环；3 暂缓、按触发；4 已选 B，FlowSpec 可达性单独立项；5 暂缓、只做护栏。**
 
@@ -239,9 +239,10 @@
 11. MCP graph 已落地（README 333）：`moonflux_pipeline_plan`/`apply` 接受 opt-in `spec.graph`（`parse_graph_document`；线性仍 `parse_spec`）；plan 返回 `topology`/`semantics`/`graph`/结构化 `diff`（nodes/edges + policy）/`topology_switch`/共享 `task_plan_body` 的 `plan` 行并与 CLI plan 对齐；`plan_id` 含完整 graph 文档与 data dir，confirm/stale 拒绝不写；apply 复用发布期校验（transform/函数集/边条件）并保存 graph IR，与 CLI apply 任务等价且可 `pipeline run --name`；坏边/悬空边/缺 DLQ 主题保留 CLI 路径与措辞；新增 `e2e-p222` 6 腿。**边界**：仅本地 data dir；不含远程集群、`--replace/--set/--points`、删除/启停/长时运行；无编辑器 graph 渲染、FlowSpec DAG、任意 DAG 或 Skill 模板 graph；不改变至少一次与非原子边界。
 12. W2 keyed/barrier merge 已落地（README 334）：`merge` 新增 `mode:"keyed"`（按 key 分组、不等待）与 `mode:"barrier"`（每 key 等齐所有入边后整组按边序释放，轮次为宿主持久状态并跨运行恢复；EOF 未完成保留并报 pending）；keyed/barrier 需非空 UTF-8 key；barrier 需 state 主题与 ≥2 入边；每 key 1024 条与 state view 上限 fail-closed；plan/view/diff 显示模式；新增 `e2e-p223` 5/5（`e2e-p216` 更新为 3/3）。**边界**：这是 merge 的 keyed/barrier 语义，不是通用 keyed/barrier join（无窗口/多侧匹配）；跨分支仍不原子，barrier 整组释放不是事务。
 13. W2 列式图执行已落地（README 335）：`apps/columnar-batch/graph_stream.mbt` 为 `spec.graph` 提供按批列式快速路径（类型化列、列式边条件与 first-match/all、union/keyed merge、多 sink、计数器/状态/`node_ms` 对齐）；支持 mbel-record 列式子集与状态内置算子；每条源→sink 路径须有值重建 transform（保原始字节），否则整图留行式；auto 在暂存状态前整批回退，`--engine columnar` 按名拒绝子集外图形（barrier/dead_letter/join/as-of/watermark/无 transform/列形状不一致等）；新增 `e2e-p224` 5/5（`e2e-p215` 更新为 5/5、`e2e-p188` 7 腿）。**边界**：仍至少一次、跨分支不原子；无图级并行/分区与分布式 stage；离线 `pipeline batch` 仍线性 file→file；不声明性能数字。
+14. W2 分区/并行图执行已落地（README 336）：`spec.graph.partitions`（1..16）与可选 `partition_by` 把源记录及 join/as-of 右源按 key 原始字节（空 key 固定 lane 0）或 mbel 表达式 JSON 文本的 FNV-1a 64 分派到 N 个独立 lane；每 lane 独立编译链、`{state_scope}/part/{p}/dag/{node}` 状态/barrier 命名空间与 rights 子集；同批按 lane 顺序调度，sink 输出按 lane 顺序拼接，计数/边计数/`dropped_by_node`/`barrier_pending` 聚合、`node_ms` 每 transform 一项（各 lane 之和）、DLQ `pipeline` 带 lane 作用域；plan `graph partitioning:`、view `partitioning`、diff `~ partitioning:`、MCP `graph.partitioning`；plan/apply/run/SC/节点采纳/MCP 校验 `partition_by`；分区图仅行式（auto 回退、columnar 拒绝）；新增 `e2e-p225` 8 腿、`core/pipeline` 33/33、`apps/moonflux` 138/138。**边界**：本切片交付分区/并行语义（lane 独立可并行调度），单进程内按 lane 顺序执行，未启用 OS 线程/子进程物理并行或分布式 stage；改变 partitions/partition_by 不迁移旧状态；仍至少一次、跨 lane 不原子；不声明性能数字。
 
 **下一步待做**：
 
 1. 对第 3 项（Kafka 标准 consumer group 互操作）给出明确选择：本期做 D3，还是按触发条件另立项。
 2. C1 剩余门禁：追加后应答前 kill、截断/对抗性换主、混版节点二进制矩阵、SC-HA 专项 producer 门禁、producer 状态快照与回收；每批查询 SC/读注册表的性能优化。未完成前不要写 C2 事务命令，也不要对外宣称 EOS。
-3. 按计划推进：DAG 观测收口的后续（per-branch 重试语义另立）；图级并行/分区与分布式 stage（W2 后续）；C5 跨分支/多 sink 原子（依赖 C4，未完成前不得声明）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染按需另立；E2（FlowSpec operator step）开实现；A0 的批大小/跨重启/FlowSpec 自动映射等剩余项按设计稿后续处理。
+3. 按计划推进：DAG 观测收口的后续（per-branch 重试语义另立）；W2 分布式 stage（分区/并行图执行语义已由 README 336 落地，单进程物理并行调度/分布式 stage 仍待做）；C5 跨分支/多 sink 原子（依赖 C4，未完成前不得声明）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染按需另立；E2（FlowSpec operator step）开实现；A0 的批大小/跨重启/FlowSpec 自动映射等剩余项按设计稿后续处理。

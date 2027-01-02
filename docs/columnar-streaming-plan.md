@@ -360,4 +360,4 @@
 
 **边界**
 
-- 仍至少一次、跨分支/多 sink 不原子；列式图仅在 `pipeline run` 的图路径，离线 `pipeline batch` 仍是 file→file 线性；barrier/dead_letter/join/as-of/watermark 的列式版本未做（回退行式或按名拒绝）；无图级并行/分区/分布式执行（后续 W2 项）；不声明性能数字（只报告结构正确性，P17）。
+- 仍至少一次、跨分支/多 sink 不原子；列式图仅在 `pipeline run` 的图路径，离线 `pipeline batch` 仍是 file→file 线性；barrier/dead_letter/join/as-of/watermark 的列式版本未做（回退行式或按名拒绝）；分区图（README 336）只在行式执行（`plan_graph_stream` 拒绝 `partitions > 1`，auto 回退行式、`--engine columnar` 按名拒绝）；列式图不做分区/物理并发/分布式执行；不声明性能数字（只报告结构正确性，P17）。

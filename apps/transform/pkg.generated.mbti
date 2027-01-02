@@ -45,6 +45,8 @@ pub fn compile_asof(String, String, String, String, String?, String?, String, In
 
 pub fn compile_join(String, String, String?, Int64, String?, String?, String?, String?, String, Array[RuleFunction]) -> Result[JoinTransform, String]
 
+pub fn compile_partition_by(String) -> Result[RecordTransform, String]
+
 pub fn compile_record(String?, Array[(String, String)], String?, String?, Array[RuleFunction]) -> Result[RecordTransform, String]
 
 pub fn compile_record_with_error(String?, Array[(String, String)], String?, String?, Array[RuleFunction], String) -> Result[RecordTransform, String]
@@ -72,6 +74,8 @@ pub fn join_state_prefix(String, Int32) -> String
 pub fn new_asof_state() -> AsofState
 
 pub fn new_join_state() -> JoinState
+
+pub fn partition_by_text(RecordTransform, @protocol.Record) -> Result[String, String]
 
 pub fn record_on_error(RecordTransform) -> String
 

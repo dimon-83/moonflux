@@ -12,6 +12,10 @@ pub const GRAPH_MAX_EDGES : Int32 = 512
 
 pub const GRAPH_MAX_NODES : Int32 = 128
 
+pub const GRAPH_MAX_PARTITIONS : Int32 = 16
+
+pub const GRAPH_MAX_PARTITION_BY_CHARS : Int32 = 1024
+
 pub const GRAPH_MAX_WHEN_CHARS : Int32 = 1024
 
 pub const GRAPH_SOURCE_ID : String = "$source"
@@ -25,6 +29,8 @@ pub fn compile(@spec.PipelineSpec) -> Topology
 pub fn diff(Topology?, Topology) -> Array[DiffOp]
 
 pub fn graph_from_legacy(@spec.PipelineSpec) -> Graph
+
+pub fn graph_partition_of(Bytes, Int32) -> Int32
 
 pub fn graph_view_model(@spec.PipelineSpec, Graph) -> @json.Json
 
@@ -58,6 +64,8 @@ pub(all) struct Graph {
   nodes : Array[GraphNode]
   edges : Array[GraphEdge]
   on_no_match : GraphNoMatchPolicy
+  partitions : Int32
+  partition_by : String?
 }
 
 #derive(Eq, Show, @debug.Debug)

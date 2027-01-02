@@ -149,6 +149,61 @@ pub fn compile_record(
 }
 
 ///|
+/// Compiles a `partition_by` expression for partitioned graph execution.
+/// It uses the same mbel record-expression front end as mbel-record
+/// projections and edge `when` conditions. The expression is evaluated once
+/// per source record; `partition_by_text` returns its JSON text for hashing.
+pub fn compile_partition_by(expr : String) -> Result[RecordTransform, String] {
+  match compile_record(None, [("partition", expr)], None, None, []) {
+    Ok(rt) => Ok(rt)
+    Err(e) => {
+      let prefix = "project.partition: "
+      if e.has_prefix(prefix) {
+        Err("partition_by: " + e[prefix.length():e.length()].to_owned())
+      } else {
+        Err("partition_by: " + e)
+      }
+    }
+  }
+}
+
+///|
+/// Evaluates one compiled `partition_by` expression against a record and
+/// returns the JSON text of its value. Null/undefined is refused: a missing
+/// partition key fails the batch instead of silently landing in one lane.
+pub fn partition_by_text(
+  t : RecordTransform,
+  record : @protocol.Record,
+) -> Result[String, String] {
+  if t.project.length() != 1 {
+    return Err(
+      "partition_by expression is not compiled as a one-field projection",
+    )
+  }
+  let value = @utf8.decode_lossy(record.value[0:record.value.length()])
+  let parsed = match (Ok(@json.parse(value)) catch { e => Err(e) }) {
+    Ok(json) => json
+    Err(e) => return Err("partition record value is not JSON: \{e}")
+  }
+  let obj = match parsed {
+    Object(obj) => obj
+    _ => return Err("partition record value must be a JSON object")
+  }
+  let payload = @mbel_builtin.json_to_value(Json::object(obj))
+  let ctx = record_context(payload, None)
+  match eval_record_expr(t.project[0].1, ctx) {
+    Ok(@ast.NullVal) | Ok(@ast.UndefVal) =>
+      Err("partition_by evaluated to null; every record needs a partition key")
+    Ok(v) =>
+      match value_to_json_text(v) {
+        Ok(text) => Ok(text)
+        Err(e) => Err("partition_by: \{e}")
+      }
+    Err(e) => Err("partition_by: \{e}")
+  }
+}
+
+///|
 /// Extracts a constant string key so a key-only record node can skip the
 /// AST/VM path. Anything else returns None and takes the normal path.
 fn literal_string_key(t : Transform) -> Bytes? {

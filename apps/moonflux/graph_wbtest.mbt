@@ -42,3 +42,56 @@ test "graph edge conditions validate through the host mbel front end" {
   assert_eq(errors[0].path, "$.spec.graph.edges[0].when")
   assert_true(errors[0].message.contains("static check"))
 }
+
+///|
+test "partition_by compiles with the mbel record front end and fails closed on null" {
+  let expression = match @transform.compile_partition_by("payload.k") {
+    Ok(expression) => expression
+    Err(e) => abort("valid partition_by rejected: \{e}")
+  }
+  let record = @protocol.Record::{
+    timestamp: 0L,
+    key: b"",
+    value: @utf8.encode("{\"k\":\"a\"}"),
+    headers: [],
+  }
+  match @transform.partition_by_text(expression, record) {
+    Ok(text) => assert_eq(text, "\"a\"")
+    Err(e) => abort("partition_by evaluation failed: \{e}")
+  }
+  let missing = match @transform.compile_partition_by("payload.missing") {
+    Ok(expression) => expression
+    Err(e) => abort("missing-field partition_by rejected: \{e}")
+  }
+  match @transform.partition_by_text(missing, record) {
+    Ok(_) => abort("null partition_by unexpectedly produced a key")
+    Err(e) => assert_true(e.contains("evaluated to null"))
+  }
+  match @transform.compile_partition_by("payload.k >>> 1") {
+    Ok(_) => abort("invalid partition_by unexpectedly compiled")
+    Err(e) => assert_true(e.contains("partition_by:"))
+  }
+  // Host validation surfaces the same refusal at the graph path.
+  let bad = edge_graph("\"payload.score >= 80\"").replace(
+    old="\"nodes\":[",
+    new="\"partitions\":2,\"partition_by\":\"payload.k >>> 1\",\"nodes\":[",
+  )
+  let document = match @pipeline.parse_graph_document(bad) {
+    Ok(document) => document
+    Err(errors) =>
+      abort("structurally valid partitioned graph rejected: \{errors}")
+  }
+  match validate_graph_partition_host(document.graph) {
+    Ok(_) => abort("invalid partition_by passed host validation")
+    Err(e) => assert_true(e.contains("$.spec.graph.partition_by"))
+  }
+  let good = edge_graph("\"payload.score >= 80\"").replace(
+    old="\"nodes\":[",
+    new="\"partitions\":2,\"partition_by\":\"payload.score\",\"nodes\":[",
+  )
+  let good_document = match @pipeline.parse_graph_document(good) {
+    Ok(document) => document
+    Err(errors) => abort("valid partitioned graph rejected: \{errors}")
+  }
+  assert_eq(validate_graph_partition_host(good_document.graph), Ok(()))
+}

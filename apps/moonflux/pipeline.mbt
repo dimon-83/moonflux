@@ -656,6 +656,12 @@ fn graph_diff_lines(
           "~ policy: on_no_match \{graph_no_match_text(old.on_no_match)} -> \{graph_no_match_text(new.on_no_match)}",
         )
       }
+      if old.partitions != new.partitions ||
+        old.partition_by != new.partition_by {
+        lines.push(
+          "~ partitioning: \{graph_partitioning_text(old)} -> \{graph_partitioning_text(new)}",
+        )
+      }
     }
   }
   lines
@@ -708,11 +714,16 @@ fn pipeline_plan(argv : Array[String]) -> Unit {
   let (spec, graph, _) = load_run_spec_doc(spec_path)
   let name = spec.metadata_name
   match graph {
-    Some(graph) =>
+    Some(graph) => {
       match validate_graph_edges_host(graph) {
         Ok(_) => ()
         Err(e) => fail("task \{name}: graph edge rejected: \{e}")
       }
+      match validate_graph_partition_host(graph) {
+        Ok(_) => ()
+        Err(e) => fail("task \{name}: graph partition rejected: \{e}")
+      }
+    }
     None => ()
   }
   let applied = load_task_set(data_dir).find(name)
@@ -926,6 +937,24 @@ fn validate_graph_edges_host(graph : @pipeline.Graph) -> Result[Unit, String] {
 }
 
 ///|
+/// Host-side validation for a graph's `partition_by` expression, using the
+/// same mbel front end as edge conditions. Structure and bounds were already
+/// checked by `parse_graph_document`; this catches unknown names / bad syntax
+/// before anything is stored or run.
+fn validate_graph_partition_host(
+  graph : @pipeline.Graph,
+) -> Result[Unit, String] {
+  match graph.partition_by {
+    None => Ok(())
+    Some(expr) =>
+      match @transform.compile_partition_by(expr) {
+        Ok(_) => Ok(())
+        Err(e) => Err("$.spec.graph.partition_by: \{e}")
+      }
+  }
+}
+
+///|
 /// Publish-time checks for one task (AGENTS §8): every transform must compile
 /// against THIS data dir's function sets before anything is stored, and the
 /// function-set revisions the spec resolved are recorded with it. Bad rules
@@ -957,11 +986,16 @@ fn prepare_task(
     }
   }
   match graph {
-    Some(graph) =>
+    Some(graph) => {
       match validate_graph_edges_host(graph) {
         Ok(_) => ()
         Err(e) => fail("task \{name}: graph edge rejected: \{e}")
       }
+      match validate_graph_partition_host(graph) {
+        Ok(_) => ()
+        Err(e) => fail("task \{name}: graph partition rejected: \{e}")
+      }
+    }
     None => ()
   }
   let function_sets = match resolved_function_sets(spec, store) {
@@ -1029,11 +1063,16 @@ fn prepare_stored_task(
     Err(e) => fail("task \{doc.name}: \{e}")
   }
   match doc.graph {
-    Some(graph) =>
+    Some(graph) => {
       match validate_graph_edges_host(graph) {
         Ok(_) => ()
         Err(e) => fail("task \{doc.name}: graph edge rejected: \{e}")
       }
+      match validate_graph_partition_host(graph) {
+        Ok(_) => ()
+        Err(e) => fail("task \{doc.name}: graph partition rejected: \{e}")
+      }
+    }
     None => ()
   }
   TaskDoc::{
@@ -3833,7 +3872,7 @@ fn BatchDelivery::try_columnar_graph_batch(
     Err(e) => return Err(e)
   }
   let scopes : Array[String] = match self.applied.graph_runtime {
-    Some(runtime) => runtime.scopes
+    Some(runtime) => runtime.lanes[0].scopes
     None => []
   }
   let state_for_env = self.state
@@ -4754,10 +4793,30 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   }
   match applied.graph {
     Some(graph) => {
+      // A partitioned graph runs one independent full graph instance per lane.
+      // Lane 0 reuses the already compiled chain; every extra lane gets its
+      // own compiled chain so stateful nodes (join/as-of, guest/builtin
+      // instances) are lane-exclusive instances rather than shared mutable
+      // state. This is startup work only; per-batch state lives in each
+      // lane's own scope in the state topic.
+      let chains : Array[Array[CompiledNode]] = [chain]
+      if graph.partitions > 1 {
+        for lane in 1..<graph.partitions {
+          let lane_chain : Array[CompiledNode] = []
+          for t in applied.spec.transforms {
+            match compile_node(store, data_dir, t) {
+              Ok(node) => lane_chain.push(node)
+              Err(e) =>
+                fail("transform rejected (partition lane \{lane}): \{e}")
+            }
+          }
+          chains.push(lane_chain)
+        }
+      }
       let runtime = match
         GraphRuntime::build(
           graph,
-          chain,
+          chains,
           state,
           state_scope_of(applied),
           applied.spec.watermark_eof_flush,

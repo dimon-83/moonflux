@@ -442,6 +442,8 @@ test "host expression hook reports each invalid edge condition at its graph path
     routing: graph.routing,
     nodes: graph.nodes,
     on_no_match: graph.on_no_match,
+    partitions: graph.partitions,
+    partition_by: graph.partition_by,
     edges: [
       GraphEdge::{ from: "$source", to: "high", when: Some("bad syntax"), },
       GraphEdge::{
@@ -549,4 +551,114 @@ test "merge accepts keyed and barrier modes; barrier needs two inputs and a stat
     "$.spec.state",
     "barrier merge requires a state topic",
   )
+}
+
+///|
+test "graph partitions default to 1 and parse keyed lane configuration" {
+  match parse_graph_document(valid_branch_graph()) {
+    Ok(document) => {
+      assert_eq(document.graph.partitions, 1)
+      assert_eq(document.graph.partition_by, None)
+    }
+    Err(errors) => abort("default graph rejected: \{errors}")
+  }
+  let keyed = graph_doc(
+    "\"graph\":{\"partitions\":4,\"partition_by\":\"payload.user_id\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+  )
+  match parse_graph_document(keyed) {
+    Ok(document) => {
+      assert_eq(document.graph.partitions, 4)
+      assert_eq(document.graph.partition_by, Some("payload.user_id"))
+    }
+    Err(errors) => abort("partitioned graph rejected: \{errors}")
+  }
+  let by_key = graph_doc(
+    "\"graph\":{\"partitions\":2,\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+  )
+  match parse_graph_document(by_key) {
+    Ok(document) => {
+      assert_eq(document.graph.partitions, 2)
+      assert_eq(document.graph.partition_by, None)
+    }
+    Err(errors) => abort("record-key partitioned graph rejected: \{errors}")
+  }
+  // The legacy sugar is always the unpartitioned graph.
+  let legacy = graph_from_legacy(legacy_spec())
+  assert_eq(legacy.partitions, 1)
+  assert_eq(legacy.partition_by, None)
+}
+
+///|
+test "graph partition bounds and partition_by without lanes are refused by name" {
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"partitions\":0,\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.partitions",
+    "between 1 and 16",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"partitions\":17,\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.partitions",
+    "between 1 and 16",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"partitions\":2.5,\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.partitions",
+    "between 1 and 16",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"partitions\":\"2\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.partitions",
+    "must be a number",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"partition_by\":\"payload.k\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.partition_by",
+    "requires partitions >= 2",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"partitions\":2,\"partition_by\":\"\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.partition_by",
+    "must not be empty",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"partitions\":2,\"partition_by\":7,\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.partition_by",
+    "must be a string",
+  )
+  // Unknown graph keys stay refused.
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"partition_keys\":4,\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.partition_keys",
+    "unknown field",
+  )
+}
+
+///|
+test "graph_partition_of is deterministic FNV-1a modulo lanes and pins the empty key to lane 0" {
+  assert_eq(graph_partition_of(b"", 4), 0)
+  assert_eq(graph_partition_of(b"a", 1), 0)
+  // Pinned vectors: FNV-1a 64 over the raw bytes, modulo the lane count.
+  assert_eq(graph_partition_of(b"a", 2), 0)
+  assert_eq(graph_partition_of(b"b", 2), 1)
+  assert_eq(graph_partition_of(b"a", 16), 12)
+  assert_eq(graph_partition_of(b"b", 16), 5)
+  assert_eq(graph_partition_of(b"c", 16), 2)
+  assert_eq(graph_partition_of(b"user-1", 16), 4)
+  assert_eq(graph_partition_of(b"user-2", 16), 13)
 }
