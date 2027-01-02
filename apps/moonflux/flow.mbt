@@ -492,7 +492,7 @@ fn flow_task_from_json(
   let json = @json.parse(text) catch {
     e => fail("flow: generated pipeline '\{name}' is not JSON: \{e}")
   }
-  prepare_task(store, data_dir, name, spec, json, now)
+  prepare_task(store, data_dir, name, spec, None, json, now)
 }
 
 ///|

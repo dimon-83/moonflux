@@ -1,6 +1,7 @@
 #!/bin/bash
-# E2E-P214-DAG-COMPILE: B1 — the static DAG IR and compiler, with no
-# runtime exposure yet.
+# E2E-P214-DAG-COMPILE: B1 — the static DAG IR and compiler. Runtime,
+# merge and plan/apply exposure live in p215/p216/p217; this gate pins the
+# compiler itself and the structural refusals a graph must still pass.
 #
 #   1. core/pipeline's graph compiler tests pass on native and wasm-gc
 #      (legacy sugar, graph golden, invalid graphs, merge schema,
@@ -8,9 +9,9 @@
 #   2. the host mbel front end validates edge conditions (apps/moonflux
 #      graph test), so a structurally valid graph with bad mbel expression
 #      is still refused.
-#   3. B1 is not user-visible: `pipeline plan` still refuses `spec.graph`
-#      as an unknown field, and the legacy linear plan keeps its
-#      `general_dag=unsupported` semantics.
+#   3. B4 exposure: `pipeline plan` accepts a valid `spec.graph` and
+#      declares the graph contract, still refuses a cyclic graph by path,
+#      and the legacy linear plan keeps its exact old semantics.
 #   4. p172 still refuses nodes/edges/branches and the other contract
 #      fields.
 #
@@ -50,19 +51,29 @@ grep -q 'failed: 0' "$WORK/b1-host.log" ||
   { cat "$WORK/b1-host.log" >&2; fail "2: apps/moonflux tests reported failures"; }
 pass "2: host mbel front end validates graph edge conditions"
 
-# ---- 3. graph is not on the apply/plan surface during B1 -------------------
+# ---- 3. B4 exposes plan; an invalid graph is still refused by path --------
 cat > "$WORK/graph.json" <<'JSON'
-{"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"dag-b1"},"spec":{"source":{"type":"file","path":"in.jsonl"},"topic":{"name":"events"},"graph":{"nodes":[{"id":"out","kind":"sink","sink":{"type":"stdout"}}],"edges":[{"from":"$source","to":"out"}]}}}
+{"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"dag-b1"},"spec":{"source":{"type":"file","path":"in.jsonl"},"topic":{"name":"events"},"graph":{"nodes":[{"id":"pass","kind":"transform","transform":{"type":"mbel-record","filter":"payload.v > 0"}},{"id":"out","kind":"sink","sink":{"type":"stdout"}}],"edges":[{"from":"$source","to":"pass","when":"payload.v > 0"},{"from":"pass","to":"out"}]}}}
 JSON
-if "$EXE" pipeline plan --file "$WORK/graph.json" --data-dir "$WORK/data" \
-    > "$WORK/graph-plan.out" 2>&1; then
-  cat "$WORK/graph-plan.out" >&2
-  fail "3: pipeline plan accepted spec.graph during B1"
+"$EXE" pipeline plan --file "$WORK/graph.json" --data-dir "$WORK/data" \
+  > "$WORK/graph-plan.out" 2>&1 ||
+  { cat "$WORK/graph-plan.out" >&2; fail "3: pipeline plan refused a valid spec.graph after B4"; }
+grep -qF 'topology=general-dag' "$WORK/graph-plan.out" &&
+  grep -qF 'general_dag=supported' "$WORK/graph-plan.out" &&
+  grep -qF 'graph: routing=first-match; nodes=3; edges=2' "$WORK/graph-plan.out" ||
+  { cat "$WORK/graph-plan.out" >&2; fail "3: graph plan declaration is missing"; }
+
+# A structurally invalid graph is still refused by path, not run.
+cat > "$WORK/cycle.json" <<'JSON'
+{"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"dag-b1-cycle"},"spec":{"source":{"type":"file","path":"in.jsonl"},"topic":{"name":"events"},"graph":{"nodes":[{"id":"a","kind":"transform","transform":{"type":"mbel-record","filter":"true"}},{"id":"b","kind":"transform","transform":{"type":"mbel-record","filter":"true"}},{"id":"out","kind":"sink","sink":{"type":"stdout"}}],"edges":[{"from":"$source","to":"a"},{"from":"a","to":"b"},{"from":"b","to":"a"},{"from":"b","to":"out"}]}}}
+JSON
+if "$EXE" pipeline plan --file "$WORK/cycle.json" --data-dir "$WORK/data" \
+    > "$WORK/cycle-plan.out" 2>&1; then
+  cat "$WORK/cycle-plan.out" >&2
+  fail "3: pipeline plan accepted a cyclic graph"
 fi
-grep -qF '$.spec.graph' "$WORK/graph-plan.out" ||
-  { cat "$WORK/graph-plan.out" >&2; fail "3: graph refusal did not name \$.spec.graph"; }
-grep -qF 'unknown-field' "$WORK/graph-plan.out" ||
-  { cat "$WORK/graph-plan.out" >&2; fail "3: graph refusal was not unknown-field"; }
+grep -qF '$.spec.graph.edges: [bad-value] graph contains a directed cycle' "$WORK/cycle-plan.out" ||
+  { cat "$WORK/cycle-plan.out" >&2; fail "3: cycle refusal did not name the graph edges path"; }
 
 cat > "$WORK/legacy.json" <<'JSON'
 {"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"dag-b1"},"spec":{"source":{"type":"file","path":"in.jsonl"},"topic":{"name":"events"},"sink":{"type":"stdout"}}}
@@ -73,7 +84,7 @@ JSON
 grep -qF 'general_dag=unsupported' "$WORK/legacy-plan.out" &&
   grep -qF 'topology=linear-chain-with-fanout' "$WORK/legacy-plan.out" ||
   { cat "$WORK/legacy-plan.out" >&2; fail "3: legacy semantics changed during B1"; }
-pass "3: spec.graph is still refused by plan; legacy plan semantics unchanged"
+pass "3: plan accepts a valid graph, refuses a cycle by path; legacy plan semantics unchanged"
 
 # ---- 4. the existing contract gate still holds -----------------------------
 MOONFLUX_EXE="$EXE" "$ROOT/scripts/e2e-p172-architecture-semantics.sh" \

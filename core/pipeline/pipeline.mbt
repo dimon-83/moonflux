@@ -41,17 +41,8 @@ pub(all) enum DiffOp {
 }
 
 ///|
-/// Compiles a validated spec. Deterministic: the same spec always
-/// compiles to the same topology (plan diffs stay stable).
-pub fn compile(spec : @spec.PipelineSpec) -> Topology {
-  let processes : Array[Process] = []
-  processes.push(Process::{
-    name: "broker",
-    role: "broker",
-    capability: "native",
-    detail: "topic \{spec.topic.name}, single partition",
-  })
-  let (role, detail) = match spec.source {
+fn source_capability_detail(spec : @spec.PipelineSpec) -> (String, String) {
+  match spec.source {
     FileSource(path) => ("source-runner", "file source: \{path}")
     HttpSource(url, interval_ms, headers, ca) =>
       (
@@ -106,65 +97,59 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
         "group source: \{name} as a member of \{group} — reads the cluster at the group's committed offsets",
       )
   }
-  processes.push(Process::{
-    name: "source-runner",
-    role,
-    capability: "native",
-    detail,
-  })
-  for i, t in spec.transforms {
-    let (capability, detail) = match t {
-      ExprTransform(expr, functions) =>
-        if functions == "" {
-          ("mbel", "expr transform: \{expr}")
+}
+
+///|
+fn transform_capability_detail(t : @spec.TransformSpec) -> (String, String) {
+  match t {
+    ExprTransform(expr, functions) =>
+      if functions == "" {
+        ("mbel", "expr transform: \{expr}")
+      } else {
+        ("mbel", "expr transform: \{expr} (functions \{functions})")
+      }
+    WasmTransform(module_id, config) =>
+      ("wasm", "wasm operator: \{module_id} config=\{config}")
+    BuiltinTransform(operator_id, config) =>
+      ("native", "builtin operator: \{operator_id} config=\{config}")
+    ScalarTransform(name) => ("wasm", "scalar fn: \{name} (v2, sandboxed)")
+    RegexTransform(pattern, invert) =>
+      (
+        "kernel",
+        if invert {
+          "regex filter (inverted): \{pattern}"
         } else {
-          ("mbel", "expr transform: \{expr} (functions \{functions})")
-        }
-      WasmTransform(module_id, config) =>
-        ("wasm", "wasm operator: \{module_id} config=\{config}")
-      BuiltinTransform(operator_id, config) =>
-        ("native", "builtin operator: \{operator_id} config=\{config}")
-      ScalarTransform(name) => ("wasm", "scalar fn: \{name} (v2, sandboxed)")
-      RegexTransform(pattern, invert) =>
-        (
-          "kernel",
-          if invert {
-            "regex filter (inverted): \{pattern}"
-          } else {
-            "regex filter: \{pattern}"
-          },
-        )
-      CalloutTransform(c) =>
-        ("host-io", "http callout: \{c.mode} \{c.method} \{c.url}")
-      RecordTransform(spec) =>
-        (
-          "mbel",
-          "mbel-record: filter=\{match spec.filter { Some(e) => e; None => "-" }} project=\{spec.project.length()} unnest=\{match spec.unnest { Some(e) => e; None => "-" }} key=\{match spec.key { Some(e) => e; None => "-" }}",
-        )
-      JoinTransform(spec) =>
-        (
-          "mbel",
-          "join: how=\{spec.how} right=\{spec.right} window_ms=\{spec.window_ms} on=\{match spec.on { Some(e) => e; None => "-" }}",
-        )
-      AsOfTransform(spec) =>
-        (
-          "mbel",
-          "as-of: id=\{spec.id} table=\{spec.table} probe_key=\{spec.probe_key} table_key=\{spec.table_key} max_versions=\{spec.max_versions} time_format=\{spec.time_format}",
-        )
-      ResultEventTransform(cfg) =>
-        (
-          "native",
-          "result-event: env=\{cfg.env} tenant=\{cfg.tenant} pipeline=\{cfg.pipeline} rule=\{cfg.rule_id}",
-        )
-    }
-    processes.push(Process::{
-      name: "transform-\{i}",
-      role: "transform-runner",
-      capability,
-      detail,
-    })
+          "regex filter: \{pattern}"
+        },
+      )
+    CalloutTransform(c) =>
+      ("host-io", "http callout: \{c.mode} \{c.method} \{c.url}")
+    RecordTransform(spec) =>
+      (
+        "mbel",
+        "mbel-record: filter=\{match spec.filter { Some(e) => e; None => "-" }} project=\{spec.project.length()} unnest=\{match spec.unnest { Some(e) => e; None => "-" }} key=\{match spec.key { Some(e) => e; None => "-" }}",
+      )
+    JoinTransform(spec) =>
+      (
+        "mbel",
+        "join: how=\{spec.how} right=\{spec.right} window_ms=\{spec.window_ms} on=\{match spec.on { Some(e) => e; None => "-" }}",
+      )
+    AsOfTransform(spec) =>
+      (
+        "mbel",
+        "as-of: id=\{spec.id} table=\{spec.table} probe_key=\{spec.probe_key} table_key=\{spec.table_key} max_versions=\{spec.max_versions} time_format=\{spec.time_format}",
+      )
+    ResultEventTransform(cfg) =>
+      (
+        "native",
+        "result-event: env=\{cfg.env} tenant=\{cfg.tenant} pipeline=\{cfg.pipeline} rule=\{cfg.rule_id}",
+      )
   }
-  let sink_detail = match spec.sink {
+}
+
+///|
+fn sink_process_detail(sink : @spec.SinkSpec) -> String {
+  match sink {
     StdoutSink => "stdout sink"
     FileSink(path) => "file sink: \{path} (append, local to this process)"
     HttpSink(url, headers, ca, breaker_failures, breaker_cooldown_ms) =>
@@ -200,6 +185,36 @@ pub fn compile(spec : @spec.PipelineSpec) -> Topology {
       "result projection: mqtt \{projection.mqtt_topic} (policy \{projection.policy.version}, ledger \{ledger})"
     }
   }
+}
+
+///|
+/// Compiles a validated spec. Deterministic: the same spec always
+/// compiles to the same topology (plan diffs stay stable).
+pub fn compile(spec : @spec.PipelineSpec) -> Topology {
+  let processes : Array[Process] = []
+  processes.push(Process::{
+    name: "broker",
+    role: "broker",
+    capability: "native",
+    detail: "topic \{spec.topic.name}, single partition",
+  })
+  let (role, detail) = source_capability_detail(spec)
+  processes.push(Process::{
+    name: "source-runner",
+    role,
+    capability: "native",
+    detail,
+  })
+  for i, t in spec.transforms {
+    let (capability, detail) = transform_capability_detail(t)
+    processes.push(Process::{
+      name: "transform-\{i}",
+      role: "transform-runner",
+      capability,
+      detail,
+    })
+  }
+  let sink_detail = sink_process_detail(spec.sink)
   processes.push(Process::{
     name: "sink-runner",
     role: "sink-runner",

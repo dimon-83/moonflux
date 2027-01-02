@@ -1,9 +1,10 @@
 #!/bin/bash
 # E2E-P172-ARCHITECTURE-SEMANTICS: the pipeline plan must state the delivery
-# and topology contract it actually provides. This is a CONTRACT GUARD, not a
-# feature gate for exactly-once, leader epochs, or a general DAG: those remain
-# unimplemented (README decisions 78 and 260). The gate pins the current words
-# and proves unsupported semantic switches are refused at apply.
+# and topology contract it actually provides. This is a CONTRACT GUARD:
+# exactly-once, transactions and leader epochs remain unsupported; a general
+# static DAG is now supported only through the opt-in `spec.graph` shape
+# (non-atomic, README 326-328). The gate pins both declarations and proves
+# unsupported semantic switches are refused at apply.
 #
 #   1. a linear single-sink pipeline declares at-least-once, no EOS, no
 #      transactions, no leader epoch, linear topology, sink-fanout-only
@@ -11,7 +12,10 @@
 #   2. an outbox pipeline with two sinks is still at-least-once: outbox changes
 #      crash recovery, not the transaction guarantee, and the sink count is
 #      visible.
-#   3. exactly_once, transactions, delivery.exactly_once, leader_epoch, nodes,
+#   3. an opt-in graph pipeline declares at-least-once, general DAG,
+#      edge-routing and explicitly unsupported cross-branch atomicity; apply
+#      accepts it and stores it as a graph task.
+#   4. exactly_once, transactions, delivery.exactly_once, leader_epoch, nodes,
 #      edges and branches are unknown fields (fail closed), not silent knobs.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -66,6 +70,24 @@ fanout = {
 }
 json.dump(fanout, open(work + "/fanout.json", "w"))
 
+graph = {
+    "apiVersion": "moonflux.io/v1alpha1",
+    "kind": "Pipeline",
+    "metadata": {"name": "sem-graph"},
+    "spec": {
+        "source": {"type": "file", "path": work + "/in.txt"},
+        "topic": {"name": "sem-graph-events"},
+        "graph": {
+            "edge_routing": "first-match",
+            "nodes": [
+                {"id": "out", "kind": "sink", "sink": {"type": "stdout"}},
+            ],
+            "edges": [{"from": "$source", "to": "out"}],
+        },
+    },
+}
+json.dump(graph, open(work + "/graph.json", "w"))
+
 refuse = {
     "apiVersion": "moonflux.io/v1alpha1",
     "kind": "Pipeline",
@@ -108,6 +130,22 @@ grep -qxF "semantics: delivery=at-least-once; exactly_once=unsupported; transact
   fail "two-sink outbox plan does not declare two sinks and the same at-least-once contract: $(grep '^semantics:' "$WORK/fanout.plan" || true)"
 pass "2. two sinks with delivery.outbox still report at-least-once and no EOS/transactions (outbox is crash recovery, not a transaction)"
 
+"$EXE" pipeline plan -f "$WORK/graph.json" --data-dir "$WORK/graph-data" \
+  > "$WORK/graph.plan" 2>&1 ||
+  { cat "$WORK/graph.plan" >&2; fail "graph plan failed"; }
+grep -qxF "semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=general-dag; branching=edge-routing; edge_routing=first-match; general_dag=supported; dag_atomicity=unsupported; extra_sources=0; sinks=1; outbox=off" "$WORK/graph.plan" ||
+  fail "graph semantics declaration is missing or changed: $(grep '^semantics:' "$WORK/graph.plan" || true)"
+grep -qF 'graph: routing=first-match; nodes=2; edges=1' "$WORK/graph.plan" ||
+  fail "graph plan did not print its routing/node/edge summary: $(cat "$WORK/graph.plan")"
+"$EXE" pipeline apply -f "$WORK/graph.json" --data-dir "$WORK/graph-data" \
+  > "$WORK/graph.apply" 2>&1 ||
+  { cat "$WORK/graph.apply" >&2; fail "graph apply failed"; }
+"$EXE" pipeline list --data-dir "$WORK/graph-data" > "$WORK/graph.list" 2>&1 ||
+  { cat "$WORK/graph.list" >&2; fail "graph list failed"; }
+grep -qF 'sem-graph' "$WORK/graph.list" ||
+  { cat "$WORK/graph.list" >&2; fail "graph task was not stored/listed"; }
+pass "3. an opt-in graph plan declares general DAG + edge routing + non-atomic delivery, and apply stores it"
+
 for key in exactly_once transactions leader_epoch nodes edges branches; do
   if "$EXE" pipeline apply -f "$WORK/refuse-$key.json" --data-dir "$WORK/refuse-data" \
     > "$WORK/refuse-$key.out" 2>&1; then
@@ -122,6 +160,6 @@ if "$EXE" pipeline apply -f "$WORK/refuse-delivery-exactly_once.json" --data-dir
 fi
 grep -qF '$.spec.delivery.exactly_once: [unknown-field] not allowed here' "$WORK/refuse-delivery-exactly_once.out" ||
   fail "delivery.exactly_once refusal does not name the unknown field: $(cat "$WORK/refuse-delivery-exactly_once.out")"
-pass "3. exactly_once, transactions, delivery.exactly_once, leader_epoch, nodes, edges and branches are refused as unknown fields"
+pass "4. exactly_once, transactions, delivery.exactly_once, leader_epoch, nodes, edges and branches are refused as unknown fields"
 
 echo "E2E-P172-ARCHITECTURE-SEMANTICS: $PASS passed"

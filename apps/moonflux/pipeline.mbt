@@ -315,7 +315,7 @@ fn load_applied(data_dir : String) -> Applied? {
   Some(Applied::{
     pipeline: first.name,
     spec: first.spec,
-    graph: None,
+    graph: first.graph,
     graph_runtime: None,
   })
 }
@@ -384,11 +384,14 @@ fn load_spec_doc(path : String) -> (@spec.PipelineSpec, Json) {
 }
 
 ///|
-/// Reads a document for `pipeline run`. A document with `spec.graph` is
-/// parsed by the B2 graph compiler; everything else keeps the legacy
-/// strict parser (and therefore the old linear path/bit-for-bit plan).
-/// Apply/plan never use this helper: B4 decides when they expose graphs.
-fn load_run_spec_doc(path : String) -> (@spec.PipelineSpec, @pipeline.Graph?) {
+/// Reads a spec document that may carry `spec.graph`; `run`, `plan`, `apply`
+/// and `view` all use this helper (B4). A document with `spec.graph` is
+/// parsed by the graph compiler; everything else keeps the legacy strict
+/// parser (and therefore the old linear path/bit-for-bit output). The
+/// original document JSON is returned so graph tasks persist it in meaning.
+fn load_run_spec_doc(
+  path : String,
+) -> (@spec.PipelineSpec, @pipeline.Graph?, Json) {
   let text = match @fs.read_file(path) {
     Ok(text) => text
     Err(e) => fail("read \{path}: \{e}")
@@ -412,7 +415,7 @@ fn load_run_spec_doc(path : String) -> (@spec.PipelineSpec, @pipeline.Graph?) {
   }
   if has_graph {
     match @pipeline.parse_graph_document(text) {
-      Ok(document) => (document.pipeline, Some(document.graph))
+      Ok(document) => (document.pipeline, Some(document.graph), json)
       Err(errors) => {
         warn("error: \{path}: \{errors.length()} graph spec error(s):")
         for e in errors {
@@ -424,7 +427,7 @@ fn load_run_spec_doc(path : String) -> (@spec.PipelineSpec, @pipeline.Graph?) {
     }
   } else {
     match @spec.parse_spec(text) {
-      Ok(spec) => (spec, None)
+      Ok(spec) => (spec, None, json)
       Err(errors) => {
         warn("error: \{path}: \{errors.length()} spec error(s):")
         for e in errors {
@@ -448,11 +451,175 @@ fn pipeline_semantics_text(spec : @spec.PipelineSpec) -> String {
 }
 
 ///|
+fn graph_routing_text(graph : @pipeline.Graph) -> String {
+  match graph.routing {
+    FirstMatch => "first-match"
+    All => "all"
+  }
+}
+
+///|
+/// The graph contract. `general_dag=supported` is true for this spec, while
+/// `dag_atomicity=unsupported` says what the runtime does NOT provide:
+/// cross-branch/multi-sink atomic commit stays C5.
+fn pipeline_semantics_text_graph(
+  spec : @spec.PipelineSpec,
+  graph : @pipeline.Graph,
+) -> String {
+  let outbox = if spec.outbox { "on" } else { "off" }
+  "semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=general-dag; branching=edge-routing; edge_routing=\{graph_routing_text(graph)}; general_dag=supported; dag_atomicity=unsupported; extra_sources=\{spec.sources.length()}; sinks=\{spec.sinks.length()}; outbox=\{outbox}"
+}
+
+///|
+fn graph_node_kind_text(node : @pipeline.GraphNode) -> String {
+  match node.kind {
+    Source => "source"
+    Transform(_) => "transform"
+    Merge(mode) => "merge(\{mode})"
+    Sink(_) => "sink"
+  }
+}
+
+///|
+fn graph_node_text(node : @pipeline.GraphNode) -> String {
+  "  \{node.id} [\{graph_node_kind_text(node)}]"
+}
+
+///|
+fn graph_edge_text(edge : @pipeline.GraphEdge) -> String {
+  let base = "  \{edge.from} -> \{edge.to}"
+  match edge.when {
+    None => base
+    Some(condition) => base + " [when: \{condition}]"
+  }
+}
+
+///|
+fn find_graph_node(
+  graph : @pipeline.Graph,
+  id : String,
+) -> @pipeline.GraphNode? {
+  for node in graph.nodes {
+    if node.id == id {
+      return Some(node)
+    }
+  }
+  None
+}
+
+///|
+fn find_graph_edge(
+  graph : @pipeline.Graph,
+  from : String,
+  to : String,
+) -> @pipeline.GraphEdge? {
+  for edge in graph.edges {
+    if edge.from == from && edge.to == to {
+      return Some(edge)
+    }
+  }
+  None
+}
+
+///|
+/// Coarse graph diff for `pipeline plan`: added/removed/changed nodes and
+/// edges, in declaration order. It compares the same IR `apply` stores, so
+/// plan and runtime see one topology.
+fn graph_diff_lines(
+  old : @pipeline.Graph?,
+  new : @pipeline.Graph,
+) -> Array[String] {
+  let lines : Array[String] = []
+  match old {
+    None => ()
+    Some(old) => {
+      for node in new.nodes {
+        match find_graph_node(old, node.id) {
+          None =>
+            lines.push("+ node \{node.id} [\{graph_node_kind_text(node)}]")
+          Some(previous) =>
+            if previous != node {
+              let before = graph_node_kind_text(previous)
+              let after = graph_node_kind_text(node)
+              if before != after {
+                lines.push("~ node \{node.id}: [\{before}] -> [\{after}]")
+              } else {
+                lines.push("~ node \{node.id} [\{after}]")
+              }
+            }
+        }
+      }
+      for node in old.nodes {
+        match find_graph_node(new, node.id) {
+          None =>
+            lines.push("- node \{node.id} [\{graph_node_kind_text(node)}]")
+          Some(_) => ()
+        }
+      }
+      for edge in new.edges {
+        match find_graph_edge(old, edge.from, edge.to) {
+          None => lines.push("+ edge \{edge.from} -> \{edge.to}")
+          Some(previous) =>
+            if previous.when != edge.when {
+              lines.push(
+                "~ edge \{edge.from} -> \{edge.to}: when \{match previous.when { Some(w) => w; None => "(none)" }} -> \{match edge.when { Some(w) => w; None => "(none)" }}",
+              )
+            }
+        }
+      }
+      for edge in old.edges {
+        match find_graph_edge(new, edge.from, edge.to) {
+          None => lines.push("- edge \{edge.from} -> \{edge.to}")
+          Some(_) => ()
+        }
+      }
+    }
+  }
+  lines
+}
+
+///|
 fn pipeline_plan(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   let spec_path = flags.require("file")
   let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
-  let (spec, _) = load_spec_doc(spec_path)
+  let (spec, graph, _) = load_run_spec_doc(spec_path)
+  match graph {
+    Some(graph) => {
+      let name = spec.metadata_name
+      let applied = load_task_set(data_dir).find(name)
+      let old_graph : @pipeline.Graph? = match applied {
+        Some(task) => task.graph
+        None => None
+      }
+      println("pipeline \{name} (spec \{spec_path})")
+      println(pipeline_semantics_text_graph(spec, graph))
+      println(
+        "graph: routing=\{graph_routing_text(graph)}; nodes=\{graph.nodes.length()}; edges=\{graph.edges.length()}",
+      )
+      println("nodes:")
+      for node in graph.nodes {
+        println(graph_node_text(node))
+      }
+      println("edges:")
+      for edge in graph.edges {
+        println(graph_edge_text(edge))
+      }
+      match old_graph {
+        None => println("applied state: none (full create)")
+        Some(_) => println("applied state: \{name}")
+      }
+      let lines = graph_diff_lines(old_graph, graph)
+      if lines.length() > 0 {
+        println("graph diff:")
+        for line in lines {
+          println(line)
+        }
+      }
+      cli_exit(0)
+    }
+    None => ()
+  }
   let new_topology = @pipeline.compile(spec)
   // diff against the task of the SAME NAME in the applied set (P37):
   // planning task B must not be diffed against task A
@@ -486,8 +653,11 @@ fn pipeline_plan(argv : Array[String]) -> Unit {
 fn pipeline_view(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   let spec_path = flags.require("file")
-  let (spec, _) = load_spec_doc(spec_path)
-  println(@pipeline.view_model_text(spec, @pipeline.compile(spec)))
+  let (spec, graph, _) = load_run_spec_doc(spec_path)
+  match graph {
+    Some(graph) => println(@pipeline.graph_view_model_text(spec, graph))
+    None => println(@pipeline.view_model_text(spec, @pipeline.compile(spec)))
+  }
   cli_exit(0)
 }
 
@@ -586,25 +756,19 @@ fn pipeline_apply(argv : Array[String]) -> Unit {
     }
     (prepared, "applied \{prepared.length()} task(s) as the whole set")
   } else {
-    let (spec, spec_json) = load_spec_doc(spec_path)
-    let topology = @pipeline.compile(spec)
-    let task = prepare_task(
-      store,
-      data_dir,
-      topology.pipeline,
-      spec,
-      spec_json,
-      now,
-    )
+    let (spec, graph, spec_json) = load_run_spec_doc(spec_path)
+    let name = spec.metadata_name
+    let size_text = match graph {
+      Some(g) => "\{g.nodes.length()} nodes, \{g.edges.length()} edges"
+      None => "\{@pipeline.compile(spec).processes.length()} processes"
+    }
+    let task = prepare_task(store, data_dir, name, spec, graph, spec_json, now)
     // --replace: this one spec IS the whole set. That was the meaning of
     // `apply` before P37, so it stays available — explicitly, because
     // "upsert one task" and "this is the entire set" are different actions
     // and a tool that cannot say which it means will do the wrong one.
     if flags.get("replace") is Some(_) {
-      (
-        [task],
-        "replaced the set with task \{topology.pipeline}: \{topology.processes.length()} processes",
-      )
+      ([task], "replaced the set with task \{name}: \{size_text}")
     } else {
       let merged : Array[TaskDoc] = []
       let mut replaced = false
@@ -622,7 +786,7 @@ fn pipeline_apply(argv : Array[String]) -> Unit {
       let verb = if replaced { "updated" } else { "added" }
       (
         merged,
-        "\{verb} task \{topology.pipeline}: \{topology.processes.length()} processes, \{merged.length()} task(s) in the set",
+        "\{verb} task \{name}: \{size_text}, \{merged.length()} task(s) in the set",
       )
     }
   }
@@ -647,6 +811,28 @@ fn pipeline_apply(argv : Array[String]) -> Unit {
 }
 
 ///|
+/// Host validation for graph edge conditions at apply/plan time. The graph
+/// compiler already checked structure; the host owns the mbel front end,
+/// exactly like FlowSpec `when` and record filters.
+fn validate_graph_edges_host(graph : @pipeline.Graph) -> Result[Unit, String] {
+  let errors = @pipeline.validate_graph_conditions(graph, fn(expr) {
+    match @transform.compile_record(Some(expr), [], None, None, []) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
+    }
+  })
+  if errors.length() == 0 {
+    Ok(())
+  } else {
+    let sb = StringBuilder::new()
+    for e in errors {
+      sb.write_string("\{e.path}: \{e.message}; ")
+    }
+    Err(sb.to_string())
+  }
+}
+
+///|
 /// Publish-time checks for one task (AGENTS §8): every transform must compile
 /// against THIS data dir's function sets before anything is stored, and the
 /// function-set revisions the spec resolved are recorded with it. Bad rules
@@ -656,6 +842,7 @@ fn prepare_task(
   data_dir : String,
   name : String,
   spec : @spec.PipelineSpec,
+  graph : @pipeline.Graph?,
   spec_json : Json,
   now : Int64,
 ) -> TaskDoc {
@@ -676,6 +863,14 @@ fn prepare_task(
       Err(e) => fail("task \{name}: transform rejected: \{e}")
     }
   }
+  match graph {
+    Some(graph) =>
+      match validate_graph_edges_host(graph) {
+        Ok(_) => ()
+        Err(e) => fail("task \{name}: graph edge rejected: \{e}")
+      }
+    None => ()
+  }
   let function_sets = match resolved_function_sets(spec, store) {
     Ok(sets) => sets
     Err(e) => fail("task \{name}: transform rejected: \{e}")
@@ -683,6 +878,7 @@ fn prepare_task(
   TaskDoc::{
     name,
     spec,
+    graph,
     json: task_json(
       name,
       spec_json,
@@ -739,9 +935,18 @@ fn prepare_stored_task(
     Ok(_) => ()
     Err(e) => fail("task \{doc.name}: \{e}")
   }
+  match doc.graph {
+    Some(graph) =>
+      match validate_graph_edges_host(graph) {
+        Ok(_) => ()
+        Err(e) => fail("task \{doc.name}: graph edge rejected: \{e}")
+      }
+    None => ()
+  }
   TaskDoc::{
     name: doc.name,
     spec: doc.spec,
+    graph: doc.graph,
     json: task_json(
       doc.name,
       spec_json,
@@ -3763,7 +3968,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
   // otherwise the applied topology supplies it
   let applied = match flags.get("spec") {
     Some(path) => {
-      let (spec, graph) = load_run_spec_doc(path)
+      let (spec, graph, _) = load_run_spec_doc(path)
       Applied::{
         pipeline: spec.metadata_name,
         spec,
@@ -3790,7 +3995,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
               Applied::{
                 pipeline: task.name,
                 spec: task.spec,
-                graph: None,
+                graph: task.graph,
                 graph_runtime: None,
               }
             None =>
@@ -3802,7 +4007,7 @@ fn pipeline_run(argv : Array[String]) -> Unit {
             Applied::{
               pipeline: task.name,
               spec: task.spec,
-              graph: None,
+              graph: task.graph,
               graph_runtime: None,
             }
           } else {

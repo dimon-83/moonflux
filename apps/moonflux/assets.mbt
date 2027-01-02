@@ -220,6 +220,14 @@ fn ClusterAsset::publish(
         Err(e) => return Err("task \{task.name}: \{e}")
       }
     }
+    match task.graph {
+      Some(graph) =>
+        match validate_graph_edges_host(graph) {
+          Ok(_) => ()
+          Err(e) => return Err("task \{task.name}: graph edge rejected: \{e}")
+        }
+      None => ()
+    }
   }
   let items : Array[Json] = []
   let names : Array[String] = []
@@ -331,27 +339,21 @@ fn ClusterAsset::set_task_enabled(
 }
 
 ///|
-/// One published spec document, as a task.
+/// One published spec document, as a task. Accepts the legacy linear shape
+/// and a B4 `spec.graph` document through the same reader the local apply
+/// path uses; the caller runs the graph edge-condition host check.
 fn parse_published_spec(text : String) -> Result[TaskDoc, String] {
-  let spec = match @spec.parse_spec(text) {
-    Ok(spec) => spec
-    Err(errors) => {
-      let sb = StringBuilder::new()
-      for i, error in errors {
-        if i > 0 {
-          sb.write_string("; ")
-        }
-        sb.write_string("\{error.path}: \{error.message}")
-      }
-      return Err("invalid spec: \{sb.to_string()}")
-    }
-  }
   let json = @json.parse(text[0:text.length()]) catch {
     e => return Err("invalid json: \{e}")
+  }
+  let (spec, graph) = match parse_task_spec(json) {
+    Ok(parsed) => parsed
+    Err(e) => return Err("invalid spec: \{e}")
   }
   Ok(TaskDoc::{
     name: spec.metadata_name,
     spec,
+    graph,
     restart: "on-failure",
     target: None,
     enabled: true,
@@ -582,6 +584,21 @@ fn adopt_cluster_pipeline(
           return false
         }
       }
+    }
+    match task.graph {
+      Some(graph) =>
+        match validate_graph_edges_host(graph) {
+          Ok(_) => ()
+          Err(e) => {
+            report_adoption_failure(
+              state,
+              revision,
+              "task \{task.name} graph edge rejected: \{e}",
+            )
+            return false
+          }
+        }
+      None => ()
     }
   }
   // ONE write for the whole set: a node never runs a half-adopted task list

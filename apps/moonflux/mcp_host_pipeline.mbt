@@ -243,6 +243,7 @@ fn host_prepare_pipeline_task(
   Ok(TaskDoc::{
     name,
     spec,
+    graph: None,
     json: task_json(
       name,
       spec_json,

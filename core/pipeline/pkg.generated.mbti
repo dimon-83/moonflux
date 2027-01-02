@@ -26,6 +26,10 @@ pub fn diff(Topology?, Topology) -> Array[DiffOp]
 
 pub fn graph_from_legacy(@spec.PipelineSpec) -> Graph
 
+pub fn graph_view_model(@spec.PipelineSpec, Graph) -> @json.Json
+
+pub fn graph_view_model_text(@spec.PipelineSpec, Graph) -> String
+
 pub fn parse_graph_document(String) -> Result[GraphDocument, Array[@spec.SpecError]]
 
 pub fn render_diff(Array[DiffOp]) -> String

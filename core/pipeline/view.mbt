@@ -118,3 +118,76 @@ pub fn view_model_text(
 ) -> String {
   view_model(spec, topology).stringify(indent=2)
 }
+
+///|
+fn graph_view_node(spec : @spec.PipelineSpec, node : GraphNode) -> Json {
+  let (role, kind, capability, detail) = match node.kind {
+    Source => {
+      let (role, detail) = source_capability_detail(spec)
+      (role, "source", "native", detail)
+    }
+    Transform(transform) => {
+      let (capability, detail) = transform_capability_detail(transform)
+      ("transform-runner", "transform", capability, detail)
+    }
+    Merge(mode) => ("merge-runner", "merge", "native", "merge: \{mode}")
+    Sink(sink) => {
+      let detail = sink_process_detail(sink)
+      ("sink-runner", "sink", "native", detail)
+    }
+  }
+  let doc : Map[String, Json] = {}
+  doc["id"] = Json::string(node.id)
+  doc["role"] = Json::string(role)
+  doc["kind"] = Json::string(kind)
+  doc["capability"] = Json::string(capability)
+  doc["detail"] = Json::string(detail)
+  doc["runnable"] = Json::boolean(capability_runnable(capability))
+  Json::object(doc)
+}
+
+///|
+fn graph_view_edge(edge : GraphEdge) -> Json {
+  let doc : Map[String, Json] = {}
+  doc["from"] = Json::string(edge.from)
+  doc["to"] = Json::string(edge.to)
+  doc["kind"] = Json::string("route")
+  match edge.when {
+    Some(condition) => doc["when"] = Json::string(condition)
+    None => ()
+  }
+  Json::object(doc)
+}
+
+///|
+/// Projects the graph IR into the same view-model shape used by the console.
+/// Graph nodes carry their kind (`source`/`transform`/`merge`/`sink`) and
+/// edges carry `kind:"route"` plus the optional `when` condition. The editor's
+/// graph rendering is a later consumer; this CLI reader already uses the same
+/// IR that plan/apply/run persist.
+pub fn graph_view_model(spec : @spec.PipelineSpec, graph : Graph) -> Json {
+  let nodes : Array[Json] = []
+  for node in graph.nodes {
+    nodes.push(graph_view_node(spec, node))
+  }
+  let edges : Array[Json] = []
+  for edge in graph.edges {
+    edges.push(graph_view_edge(edge))
+  }
+  let doc : Map[String, Json] = {}
+  doc["model"] = Json::number(VIEW_MODEL_VERSION.to_double())
+  doc["pipeline"] = Json::string(spec.metadata_name)
+  doc["topic"] = Json::string(spec.topic.name)
+  doc["topology"] = Json::string("general-dag")
+  doc["nodes"] = Json::array(nodes)
+  doc["edges"] = Json::array(edges)
+  Json::object(doc)
+}
+
+///|
+pub fn graph_view_model_text(
+  spec : @spec.PipelineSpec,
+  graph : Graph,
+) -> String {
+  graph_view_model(spec, graph).stringify(indent=2)
+}

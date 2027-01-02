@@ -686,7 +686,7 @@ if [ "$MODE" != "fast" ]; then
   # move recovery, coordinator restart and immediate epoch fencing
   step "e2e-p213-cluster-idempotent-producer.sh" scripts/e2e-p213-cluster-idempotent-producer.sh
   # B1 static DAG IR/compiler: goldens, validation, host expression hook;
-  # spec.graph still refused at plan/apply and legacy semantics unchanged
+  # B4 plan exposure + cycle refusal; legacy semantics unchanged
   step "e2e-p214-dag-compile.sh" scripts/e2e-p214-dag-compile.sh
   # B2 graph runtime: conditional routing, branch state isolation, fanout,
   # graph outbox/retry, columnar refusal; legacy linear run unchanged
@@ -694,6 +694,11 @@ if [ "$MODE" != "fast" ]; then
   # B3 union merge: edge-order union, explicit duplicates, one-input merge,
   # keyed/barrier refused by name
   step "e2e-p216-dag-merge.sh" scripts/e2e-p216-dag-merge.sh
+  # B4 exposure: graph plan contract, apply/list/upsert/replace, task sets
+  # with bare+stored graph tasks, run --name, diff, view, bad edge refusal,
+  # legacy linear plan/view/apply/run unchanged; cluster remote apply/adopt
+  # and node-side bad-edge refusal
+  step "e2e-p217-dag-expose.sh" scripts/e2e-p217-dag-expose.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

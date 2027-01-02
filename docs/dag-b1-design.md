@@ -1,6 +1,6 @@
 # B1 设计稿：单任务静态 DAG 的 spec、IR 与编译门禁
 
-> **状态**：**B1 已实现**（2027-01-02，README 决策 325；编译器/IR 能力，尚未接入运行期）。B1 只做图 IR/编译器，B2 才接执行器；`spec.graph` 仍不进入 `parse_spec`/apply/run，p172 保持。配套：[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md) B1、[`architecture-semantics.md`](architecture-semantics.md) §4。
+> **状态**：**B1 已实现**（2027-01-02，README 决策 325；编译器/IR 能力）。B1 只做图 IR/编译器；B2 接运行期、B3 接 union merge、B4 接 plan/apply/task set/view 暴露，均已实现（README 326–328、[`dag-b2-runtime.md`](dag-b2-runtime.md)）；`parse_spec` 仍拒绝 graph，线性路径不变。本文件保留 B1 的 spec/IR/校验设计与当时边界。配套：[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md) B1–B4、[`architecture-semantics.md`](architecture-semantics.md) §4。
 >
 > 目标：为单任务静态有向无环图确定一个**唯一规范 IR**，让传统线性 spec 成为同一 IR 的糖；`pipeline plan`/`view` 的切换留给 B2/B4，B1 先建立等价 IR 与 golden 对拍。
 

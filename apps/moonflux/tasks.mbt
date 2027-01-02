@@ -32,6 +32,10 @@
 struct TaskDoc {
   name : String
   spec : @spec.PipelineSpec
+  /// B4: a stored graph task's IR. The raw spec document (with `spec.graph`)
+  /// remains in `json`; `spec` is the parsed base (transforms/sinks in graph
+  /// declaration order). Legacy tasks have None.
+  graph : @pipeline.Graph?
   json : Json
   /// Restart policy for this task (never|on-failure|always). Lives in the task
   /// set document — the deployment concern — not in the PipelineSpec, which is
@@ -247,6 +251,49 @@ fn priority_of_json(json : Json) -> Int32 {
 }
 
 ///|
+/// Parses one task's stored spec document, accepting either the legacy
+/// linear shape or a B4 `spec.graph` document. The task set stores the raw
+/// document in `json`; this helper is the single reader for both.
+fn parse_task_spec(
+  spec_json : Json,
+) -> Result[(@spec.PipelineSpec, @pipeline.Graph?), String] {
+  let text = spec_json.stringify()
+  let is_graph = match spec_json {
+    Object(obj) =>
+      match obj.get("spec") {
+        Some(Object(body)) => body.contains("graph")
+        _ => obj.contains("graph")
+      }
+    _ => false
+  }
+  if is_graph {
+    match @pipeline.parse_graph_document(text) {
+      Ok(document) => Ok((document.pipeline, Some(document.graph)))
+      Err(errors) => {
+        let sb = StringBuilder::new()
+        sb.write_string("graph spec error(s): ")
+        for e in errors {
+          sb.write_string("\{e.path}: [\{e.code}] \{e.message}; ")
+        }
+        Err(sb.to_string())
+      }
+    }
+  } else {
+    match @spec.parse_spec(text) {
+      Ok(spec) => Ok((spec, None))
+      Err(errors) => {
+        let sb = StringBuilder::new()
+        sb.write_string("spec error(s): ")
+        for e in errors {
+          sb.write_string("\{e.code} at \{e.path}; ")
+        }
+        Err(sb.to_string())
+      }
+    }
+  }
+}
+
+///|
 /// Parses a task-set document. Shared by the file loader and by
 /// `pipeline list --remote` (the control plane serves the same document), so
 /// both read a set the same way.
@@ -281,19 +328,12 @@ fn parse_task_set_text(
       Some(spec_json) => spec_json
       _ => return Err("corrupt \{label}: task \{name} has no spec")
     }
-    let spec_text = spec_json.stringify()
-    let spec = match @spec.parse_spec(spec_text) {
-      Ok(spec) => spec
-      Err(errors) => {
-        let sb = StringBuilder::new()
-        sb.write_string(
-          "corrupt \{label}: stored spec for \{name} no longer valid: ",
+    let (spec, graph) = match parse_task_spec(spec_json) {
+      Ok(parsed) => parsed
+      Err(e) =>
+        return Err(
+          "corrupt \{label}: stored spec for \{name} no longer valid: \{e}",
         )
-        for e in errors {
-          sb.write_string("\{e.code} at \{e.path}; ")
-        }
-        return Err(sb.to_string())
-      }
     }
     let _ = match priority_field_of(item, name, label) {
       Ok(_) => ()
@@ -311,6 +351,7 @@ fn parse_task_set_text(
     tasks.push(TaskDoc::{
       name,
       spec,
+      graph,
       json: item,
       restart: restart_of(item),
       target: target_of(item),
@@ -785,37 +826,22 @@ fn task_docs_from_pipelines(
     // Reading `item["spec"]` for both would hand the parser the BODY of a bare
     // spec (its source/topic/transforms live one level up), which the parser
     // refuses — measured, and the reason this comment exists.
-    let (name, spec_json) = match item.value("pipeline") {
+    let (name, spec_json, spec, graph) = match item.value("pipeline") {
       Some(String(name)) =>
         match item.value("spec") {
-          Some(spec_json) => (name, spec_json)
+          Some(spec_json) =>
+            match parse_task_spec(spec_json) {
+              Ok((spec, graph)) => (name, spec_json, spec, graph)
+              Err(e) =>
+                return Err("the spec for task \{name} did not parse: \{e}")
+            }
           None => return Err("task \{name} has no spec")
         }
       _ =>
-        match @spec.parse_spec(item.stringify()) {
-          Ok(spec) => (spec.metadata_name, item)
-          Err(errors) => {
-            let sb = StringBuilder::new()
-            sb.write_string("a spec in the set did not parse (")
-            sb.write_string(errors.length().to_string())
-            sb.write_string(" error(s)): ")
-            for e in errors {
-              sb.write_string("\{e.path}: \{e.message}; ")
-            }
-            return Err(sb.to_string())
-          }
+        match parse_task_spec(item) {
+          Ok((spec, graph)) => (spec.metadata_name, item, spec, graph)
+          Err(e) => return Err("a spec in the set did not parse: \{e}")
         }
-    }
-    let spec = match @spec.parse_spec(spec_json.stringify()) {
-      Ok(spec) => spec
-      Err(errors) => {
-        let sb = StringBuilder::new()
-        sb.write_string("the spec for task \{name} did not parse: ")
-        for e in errors {
-          sb.write_string("\{e.path}: \{e.message}; ")
-        }
-        return Err(sb.to_string())
-      }
     }
     // Always store the canonical task object: a bare spec element becomes
     // {pipeline, applied_at, functions, spec}. Leaving it bare would make the
@@ -844,6 +870,7 @@ fn task_docs_from_pipelines(
     out.push(TaskDoc::{
       name,
       spec,
+      graph,
       json: task_json(
         name,
         spec_json,
