@@ -2043,3 +2043,82 @@ test "C4 delivery.transactional parses the narrow loop and refuses other shapes 
     Ok(_) => abort("non-boolean transactional was accepted")
   }
 }
+
+///|
+test "C5b: kafka transactional/isolation URL options and their roles at apply time" {
+  let sink_template = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in\"},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"kafka\",\"url\":\"URL\"}}}"
+  let source_template = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"x\"},\"spec\":{\"source\":{\"type\":\"kafka\",\"url\":\"URL\"},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  assert_true(
+    parse_spec(
+      sink_template.replace(
+        old="URL",
+        new="kafka://broker/events?acks=all&transactional=true&transactional_id=tx",
+      ),
+    )
+    is Ok(_),
+  )
+  assert_true(
+    parse_spec(
+      sink_template.replace(
+        old="URL",
+        new="kafka://broker/events?acks=1&transactional=true&transactional_id=tx",
+      ),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      sink_template.replace(
+        old="URL",
+        new="kafka://broker/events?acks=all&transactional=true",
+      ),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      sink_template.replace(
+        old="URL",
+        new="kafka://broker/events?acks=all&transactional_id=tx",
+      ),
+    )
+    is Err(_),
+  )
+  // isolation is a source option, transactional options are sink options
+  assert_true(
+    parse_spec(
+      sink_template.replace(
+        old="URL",
+        new="kafka://broker/events?acks=all&isolation=read_committed",
+      ),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      source_template.replace(
+        old="URL",
+        new="kafka://broker/events?isolation=read_committed",
+      ),
+    )
+    is Ok(_),
+  )
+  assert_true(
+    parse_spec(
+      source_template.replace(
+        old="URL",
+        new="kafka://broker/events?transactional=true&transactional_id=tx&acks=all",
+      ),
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_spec(
+      source_template.replace(
+        old="URL",
+        new="kafka://broker/events?isolation=snapshot",
+      ),
+    )
+    is Err(_),
+  )
+}

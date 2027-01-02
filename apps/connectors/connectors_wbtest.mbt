@@ -578,6 +578,9 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         password: None,
         acks: 1,
         idempotent: false,
+        transactional: false,
+        transactional_id: None,
+        isolation: None,
         group: Some("g"),
         session_timeout_ms: 10000,
         rebalance_timeout_ms: 10000,
@@ -601,6 +604,9 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         password: None,
         acks: 1,
         idempotent: false,
+        transactional: false,
+        transactional_id: None,
+        isolation: None,
         group: Some("g"),
         session_timeout_ms: 10000,
         rebalance_timeout_ms: 10000,
@@ -624,6 +630,9 @@ test "kafka group assignment is deterministic and only one member owns a partiti
         password: None,
         acks: 1,
         idempotent: false,
+        transactional: false,
+        transactional_id: None,
+        isolation: None,
         group: Some("g"),
         session_timeout_ms: 10000,
         rebalance_timeout_ms: 10000,
@@ -949,4 +958,67 @@ test "kafka idempotent URL requires acks=all and is opt-in" {
   assert_true(
     parse_kafka_url("kafka://broker/events?acks=all&idempotent=yes") is Err(_),
   )
+}
+
+///|
+test "C5b: kafka transactional and isolation URL options" {
+  match
+    parse_kafka_url(
+      "kafka://broker/events?acks=all&transactional=true&transactional_id=tx-7",
+    ) {
+    Ok(target) => {
+      assert_true(target.transactional)
+      // a transactional producer is an idempotent producer with an id
+      assert_true(target.idempotent)
+      assert_eq(target.transactional_id, Some("tx-7"))
+      assert_eq(target.isolation, None)
+    }
+    Err(e) => abort("transactional kafka URL rejected: \{e}")
+  }
+  match parse_kafka_url("kafka://broker/events?isolation=read_committed") {
+    Ok(target) => {
+      assert_eq(target.isolation, Some("read_committed"))
+      assert_true(!target.transactional)
+    }
+    Err(e) => abort("isolation kafka URL rejected: \{e}")
+  }
+  match parse_kafka_url("kafka://broker/events?isolation=read_uncommitted") {
+    Ok(target) => assert_eq(target.isolation, Some("read_uncommitted"))
+    Err(e) => abort("read_uncommitted kafka URL rejected: \{e}")
+  }
+  // transactional requires acks=all and a transactional_id; an id without the
+  // flag is refused rather than silently ignored, and isolation has only two
+  // values
+  assert_true(
+    parse_kafka_url(
+      "kafka://broker/events?acks=1&transactional=true&transactional_id=tx",
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_kafka_url("kafka://broker/events?acks=all&transactional=true")
+    is Err(_),
+  )
+  assert_true(
+    parse_kafka_url("kafka://broker/events?acks=all&transactional_id=tx")
+    is Err(_),
+  )
+  assert_true(
+    parse_kafka_url(
+      "kafka://broker/events?acks=all&transactional=true&transactional_id=",
+    )
+    is Err(_),
+  )
+  assert_true(
+    parse_kafka_url("kafka://broker/events?isolation=snapshot") is Err(_),
+  )
+  // a transactional batch sets attributes bit 4 (0x10) at offset 21; a plain
+  // batch leaves the attributes at 0
+  let rec = krec("k", "v", 7L)
+  let plain = build_batch_with_producer([rec], 7L, false, -1L, -1, -1, false)
+  let txn = build_batch_with_producer([rec], 7L, false, 1000L, 0, 0, true)
+  assert_eq(plain[21].to_int(), 0)
+  assert_eq(plain[22].to_int(), 0)
+  assert_eq(txn[21].to_int(), 0)
+  assert_eq(txn[22].to_int(), 16)
 }

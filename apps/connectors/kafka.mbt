@@ -78,6 +78,18 @@ pub(all) struct KafkaUrl {
   /// (InitProducerId + producerId/epoch/sequence in every batch). Requires
   /// acks=all and a sink; the broker deduplicates retried batches.
   idempotent : Bool
+  /// `?transactional=true&transactional_id=ID` (a sink option, C5b): a Kafka
+  /// transactional producer. Each flush is one Kafka transaction:
+  /// InitProducerId(transactional_id) -> AddPartitionsToTxn -> Produce with
+  /// the transactional bit -> EndTxn(commit). Requires acks=all; a broker
+  /// that does not advertise AddPartitionsToTxn v0 / EndTxn v0 is refused at
+  /// connect time. This is Kafka's own transaction, not Moonflux's.
+  transactional : Bool
+  transactional_id : String?
+  /// `?isolation=read_committed|read_uncommitted` (a source option, C5b):
+  /// the Fetch v4 isolation_level byte. `read_committed` (1) asks the broker
+  /// to hide records of aborted and still-open Kafka transactions.
+  isolation : String?
   /// `?group=NAME`: join a Kafka consumer group. Without it, offsets are
   /// process memory only (the original P20 behavior).
   group : String?
@@ -148,6 +160,9 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
   let mut sasl : String? = None
   let mut acks = 1
   let mut idempotent = false
+  let mut transactional = false
+  let mut transactional_id : String? = None
+  let mut isolation : String? = None
   let mut group : String? = None
   let mut session_timeout_ms = 10000
   let mut rebalance_timeout_ms = 10000
@@ -268,6 +283,34 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
                     "kafka idempotent must be true or false (got \{other})",
                   )
               }
+            "transactional" =>
+              match value.to_owned() {
+                "true" => transactional = true
+                "false" => transactional = false
+                other =>
+                  return Err(
+                    "kafka transactional must be true or false (got \{other})",
+                  )
+              }
+            "transactional_id" =>
+              if value.length() == 0 {
+                return Err("kafka transactional_id must not be empty")
+              } else if value.length() > 255 {
+                return Err(
+                  "kafka transactional_id must be at most 255 characters",
+                )
+              } else {
+                transactional_id = Some(value.to_owned())
+              }
+            "isolation" =>
+              match value.to_owned() {
+                "read_committed" => isolation = Some("read_committed")
+                "read_uncommitted" => isolation = Some("read_uncommitted")
+                other =>
+                  return Err(
+                    "kafka isolation must be read_committed or read_uncommitted (got \{other})",
+                  )
+              }
             "group" =>
               if value.length() == 0 {
                 return Err("kafka group must not be empty")
@@ -320,6 +363,25 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
     return Err(
       "kafka idempotent producer requires acks=all (use acks=all&idempotent=true)",
     )
+  }
+  if transactional && acks != -1 {
+    return Err(
+      "kafka transactional producer requires acks=all (use acks=all&transactional=true)",
+    )
+  }
+  if transactional {
+    match transactional_id {
+      Some(_) => ()
+      None =>
+        return Err("kafka transactional=true requires transactional_id=NAME")
+    }
+  } else if transactional_id is Some(_) {
+    return Err("kafka transactional_id requires transactional=true")
+  }
+  // a transactional producer is an idempotent producer with a transactional
+  // id: the producer id/epoch/sequence machinery below applies to both
+  if transactional {
+    idempotent = true
   }
   if tls && ca.length() == 0 {
     return Err(
@@ -389,6 +451,9 @@ pub fn parse_kafka_url(url : String) -> Result[KafkaUrl, String] {
     password,
     acks,
     idempotent,
+    transactional,
+    transactional_id,
+    isolation,
     group,
     session_timeout_ms,
     rebalance_timeout_ms,
@@ -629,7 +694,7 @@ fn build_batch(
   now_ms : Int64,
   gzip : Bool,
 ) -> Bytes {
-  build_batch_with_producer(records, now_ms, gzip, -1L, -1, -1)
+  build_batch_with_producer(records, now_ms, gzip, -1L, -1, -1, false)
 }
 
 ///|
@@ -640,6 +705,7 @@ fn build_batch_with_producer(
   producer_id : Int64,
   producer_epoch : Int32,
   base_sequence : Int32,
+  transactional : Bool,
 ) -> Bytes {
   let base_ts = if records.length() > 0 { records[0].timestamp } else { now_ms }
   let mut max_ts = base_ts
@@ -674,7 +740,10 @@ fn build_batch_with_producer(
   }
   // the CRC-covered section: attributes .. end
   let covered = Buffer::Buffer()
-  kw_i16(covered, if gzip { 1 } else { 0 }) // attributes: bit 0 = gzip codec
+  // attributes: bits 0..2 = codec, bit 4 = transactional (C5b)
+  let attributes = (if gzip { 1 } else { 0 }) |
+    (if transactional { 16 } else { 0 })
+  kw_i16(covered, attributes)
   kw_i32(covered, records.length() - 1) // lastOffsetDelta
   kw_i64(covered, base_ts)
   kw_i64(covered, max_ts)
@@ -1364,6 +1433,10 @@ fn kafka_connect(
   if target.idempotent {
     requirements.push((22, 0, 0, "InitProducerId v0"))
   }
+  if target.transactional {
+    requirements.push((24, 0, 0, "AddPartitionsToTxn v0"))
+    requirements.push((26, 0, 0, "EndTxn v0"))
+  }
   if target.group is Some(_) {
     requirements.push((8, 2, 2, "OffsetCommit v2"))
     requirements.push((9, 1, 1, "OffsetFetch v1"))
@@ -1629,16 +1702,148 @@ fn kafka_resolve_offset(
 }
 
 ///|
+/// Names the transactional errors a broker can return (C5b): 47 is the
+/// fencing error (another producer took over the transactional id) and 48 is
+/// an invalid transaction state. Every other code keeps the historical
+/// "broker error code N" wording.
+fn kafka_txn_error_text(what : String, code : Int32) -> String {
+  if code == 47 {
+    "\{what}: producer fenced (error 47): another producer took over the transactional_id; this sink stops until restart"
+  } else if code == 48 {
+    "\{what}: invalid transaction state (error 48)"
+  } else {
+    "\{what}: broker error code \{code}"
+  }
+}
+
+///|
+/// True when a produce/AddPartitions/EndTxn error came from the broker as an
+/// error code (the connection is still healthy) rather than from the
+/// transport. The sink uses this to abort the open transaction before it
+/// resets the producer; a transport failure just re-initializes.
+fn kafka_error_is_broker_code(e : String) -> Bool {
+  e.contains("broker error code") ||
+  e.contains("producer fenced (error 47)") ||
+  e.contains("invalid transaction state (error 48)")
+}
+
+///|
+/// AddPartitionsToTxn v0 (C5b): add one partition to the producer's open
+/// Kafka transaction. Called before every transactional Produce; it is
+/// idempotent for a partition already in the transaction and begins a new
+/// transaction when none is open.
+fn kafka_add_partitions_to_txn(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  transactional_id : String,
+  producer_id : Int64,
+  producer_epoch : Int32,
+  topic : String,
+  partition : Int32,
+) -> Result[Unit, String] {
+  let body = Buffer::Buffer()
+  kw_string(body, transactional_id)
+  kw_i64(body, producer_id)
+  kw_i16(body, producer_epoch)
+  kw_i32(body, 1) // topics: exactly one
+  kw_string(body, topic)
+  kw_i32(body, 1) // partitions: exactly one
+  kw_i32(body, partition)
+  let answer = match
+    kafka_request(conn, transport, 24, 0, body.to_bytes(), 7000) {
+    Ok(answer) => answer
+    Err(e) => return Err(e)
+  }
+  let reader = @codec.Reader::new(answer)
+  let _throttle = match kr_i32(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let topic_count = match kr_array_len(reader) {
+    Ok(Some(count)) => count
+    Ok(None) => return Err("AddPartitionsToTxn: null topics array")
+    Err(e) => return Err(e)
+  }
+  for _t in 0..<topic_count {
+    let _name = match kr_string(reader) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    let part_count = match kr_array_len(reader) {
+      Ok(Some(count)) => count
+      Ok(None) => return Err("AddPartitionsToTxn: null partitions array")
+      Err(e) => return Err(e)
+    }
+    for _p in 0..<part_count {
+      let _index = match kr_i32(reader) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let error = match kr_i16(reader) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      if error != 0 {
+        return Err(kafka_txn_error_text("AddPartitionsToTxn", error))
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+/// EndTxn v0 (C5b): commit (or abort) the producer's Kafka transaction. A
+/// repeated EndTxn with the same result is idempotent at the coordinator;
+/// a fenced/unknown producer is an error the sink reports by name.
+fn kafka_end_txn(
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  transactional_id : String,
+  producer_id : Int64,
+  producer_epoch : Int32,
+  committed : Bool,
+) -> Result[Unit, String] {
+  let body = Buffer::Buffer()
+  kw_string(body, transactional_id)
+  kw_i64(body, producer_id)
+  kw_i16(body, producer_epoch)
+  body.write_byte(if committed { 1 } else { 0 })
+  let answer = match
+    kafka_request(conn, transport, 26, 0, body.to_bytes(), 7000) {
+    Ok(answer) => answer
+    Err(e) => return Err(e)
+  }
+  let reader = @codec.Reader::new(answer)
+  let _throttle = match kr_i32(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let error = match kr_i16(reader) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if error != 0 {
+    return Err(kafka_txn_error_text("EndTxn", error))
+  }
+  Ok(())
+}
+
+///|
 /// InitProducerId v0 (key 22): asks the broker for a producer id/epoch for
 /// this connection. A null transactional_id means idempotent-only (no
-/// transaction). The id/epoch are reused across reconnects of the same sink
-/// state; only a fresh sink asks for a new one.
+/// transaction); a non-null one (C5b) asks for a transactional producer,
+/// which fences any older epoch of that transactional id. The id/epoch are
+/// reused across reconnects of the same sink state; only a fresh sink (or a
+/// reset transactional sink) asks again.
 fn kafka_init_producer_id(
   conn : KafkaConn,
   transport : KafkaTransport,
+  transactional_id : String?,
 ) -> Result[(Int64, Int32), String] {
   let body = Buffer::Buffer()
-  kw_nullable_string(body, None) // transactional_id: null = idempotence only
+  // transactional_id: null = idempotence only; a name = a transactional
+  // producer whose InitProducerId fences any older epoch of that name
+  kw_nullable_string(body, transactional_id)
   kw_i32(body, 60000) // transaction_timeout_ms
   let answer = match
     kafka_request(conn, transport, 22, 0, body.to_bytes(), 7000) {
@@ -1677,9 +1882,10 @@ fn kafka_produce(
   partition : Int32,
   batch : Bytes,
   acks : Int32,
+  transactional_id : String?,
 ) -> Result[Int64, String] {
   let body = Buffer::Buffer()
-  kw_nullable_string(body, None) // transactional_id
+  kw_nullable_string(body, transactional_id) // transactional_id
   kw_i16(body, acks) // 0 = no response, 1 = leader, -1 = all ISR
   kw_i32(body, 10000) // timeout_ms
   kw_i32(body, 1) // topic_data: exactly one
@@ -1732,7 +1938,7 @@ fn kafka_produce(
         Err(e) => return Err(e)
       }
       if error != 0 {
-        return Err("produce: broker error code \{error}")
+        return Err(kafka_txn_error_text("produce", error))
       }
       return Ok(base_offset)
     }
@@ -1754,13 +1960,16 @@ fn kafka_fetch(
   topic : String,
   partition : Int32,
   fetch_offset : Int64,
+  read_committed : Bool,
 ) -> Result[Array[KafkaRecord], String] {
   let body = Buffer::Buffer()
   kw_i32(body, -1) // replica_id: a consumer
   kw_i32(body, 300) // max_wait_ms
   kw_i32(body, 1) // min_bytes: answer as soon as there is anything
   kw_i32(body, 4 * 1024 * 1024) // max_bytes
-  body.write_byte(0) // isolation_level: read_uncommitted
+  // isolation_level: 0 = read_uncommitted, 1 = read_committed (C5b). The
+  // broker, not this client, hides aborted/open transactional records.
+  body.write_byte(if read_committed { 1 } else { 0 })
   kw_i32(body, 1) // topics array: exactly one
   kw_string(body, topic)
   kw_i32(body, 1) // partitions array: exactly one
@@ -2592,6 +2801,10 @@ priv struct KafkaSinkState {
   /// deduplicated by the broker instead of being assigned a fresh sequence.
   mut pending_sequence : Int32?
   mut pending_count : Int32
+  /// C5b: a transactional sink that the broker fenced (error 47) stops
+  /// sending until the process (sink instance) is restarted; silently
+  /// re-initializing would fence the producer that took the id over.
+  mut fenced : Bool
 }
 
 ///|
@@ -2606,7 +2819,12 @@ fn open_sink_stream(
   state.session = Some(session)
   state.transport = Some(transport)
   if target.idempotent && !state.initialized {
-    match kafka_init_producer_id(session.conn, transport) {
+    let txn_id : String? = if target.transactional {
+      target.transactional_id
+    } else {
+      None
+    }
+    match kafka_init_producer_id(session.conn, transport, txn_id) {
       Ok((producer_id, producer_epoch)) => {
         state.producer_id = producer_id
         state.producer_epoch = producer_epoch
@@ -2624,6 +2842,127 @@ fn open_sink_stream(
 }
 
 ///|
+/// The transactional sink's failure path (C5b). Fenced producers stop until
+/// restart. A broker error code ends the open Kafka transaction with an
+/// explicit EndTxn(abort) and forgets the producer identity, so the retry
+/// re-initializes (new epoch, fresh sequence) and resends the batch as a new
+/// transaction. A transport failure also forgets the transactional producer:
+/// the retry re-initializes and the broker aborts any incomplete
+/// transaction of the old epoch; if the lost message was the commit
+/// acknowledgement, the batch is resent, which is at-least-once (documented).
+fn kafka_sink_fail(
+  state : KafkaSinkState,
+  target : KafkaUrl,
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  e : String,
+) -> Result[Unit, String] {
+  if e.contains("producer fenced") {
+    state.fenced = true
+    kafka_transport_close(transport)
+    state.session = None
+    state.transport = None
+    return Err(e)
+  }
+  if target.transactional && kafka_error_is_broker_code(e) {
+    match target.transactional_id {
+      Some(tid) =>
+        match
+          kafka_end_txn(
+            conn,
+            transport,
+            tid,
+            state.producer_id,
+            state.producer_epoch,
+            false,
+          ) {
+          Ok(_) => ()
+          Err(_) => ()
+        }
+      None => ()
+    }
+  }
+  kafka_transport_close(transport)
+  state.session = None
+  state.transport = None
+  kafka_sink_reset_producer(state, target)
+  Err(e)
+}
+
+///|
+/// C5b: forget the transactional producer identity so the retry calls
+/// InitProducerId again (which aborts any incomplete transaction of the old
+/// epoch and starts a fresh sequence space). Non-transactional idempotent
+/// sinks keep their identity and pending sequence across reconnects.
+fn kafka_sink_reset_producer(state : KafkaSinkState, target : KafkaUrl) -> Unit {
+  if target.transactional {
+    state.initialized = false
+    state.pending_sequence = None
+    state.pending_count = 0
+    state.next_sequence = 0
+  }
+}
+
+///|
+/// C5b: commit the open Kafka transaction. A broker error code goes through
+/// the shared failure path (47 = fenced stops the sink; other codes abort and
+/// reset). A transport failure is ambiguous: the commit may or may not have
+/// reached the coordinator. Reconnect WITHOUT InitProducerId (a new epoch
+/// would fence this producer and could not tell us the outcome) and repeat
+/// EndTxn with the same producer id/epoch: the coordinator's EndTxn is
+/// idempotent for the same outcome, so the batch is neither lost nor
+/// duplicated. Only a failed reconnect resets the producer (at-least-once).
+fn kafka_sink_commit_txn(
+  state : KafkaSinkState,
+  target : KafkaUrl,
+  conn : KafkaConn,
+  transport : KafkaTransport,
+  transactional_id : String,
+) -> Result[Unit, String] {
+  match
+    kafka_end_txn(
+      conn,
+      transport,
+      transactional_id,
+      state.producer_id,
+      state.producer_epoch,
+      true,
+    ) {
+    Ok(_) => Ok(())
+    Err(e) =>
+      if kafka_error_is_broker_code(e) {
+        kafka_sink_fail(state, target, conn, transport, e)
+      } else {
+        kafka_transport_close(transport)
+        state.session = None
+        state.transport = None
+        match kafka_open_session(target) {
+          Ok((session, fresh)) => {
+            state.session = Some(session)
+            state.transport = Some(fresh)
+            match
+              kafka_end_txn(
+                session.conn,
+                fresh,
+                transactional_id,
+                state.producer_id,
+                state.producer_epoch,
+                true,
+              ) {
+              Ok(_) => Ok(())
+              Err(e2) => kafka_sink_fail(state, target, session.conn, fresh, e2)
+            }
+          }
+          Err(e2) => {
+            kafka_sink_reset_producer(state, target)
+            Err("EndTxn: \{e}; reconnect failed: \{e2}")
+          }
+        }
+      }
+  }
+}
+
+///|
 /// Kafka sink: publish each batch's records in one v2 record batch to
 /// the URL's topic partition, acks=1. Record keys and timestamps are
 /// preserved; partition 0 unless the URL says otherwise.
@@ -2638,6 +2977,7 @@ pub fn kafka_sink(url : String) -> Sink {
     next_sequence: 0,
     pending_sequence: None,
     pending_count: 0,
+    fenced: false,
   }
   Sink::{
     name: "kafka-produce:\{url}",
@@ -2649,8 +2989,16 @@ pub fn kafka_sink(url : String) -> Sink {
       if target.partitions.length() > 0 {
         return Err("kafka ?partitions= is only valid for a source, not a sink")
       }
+      if target.isolation is Some(_) {
+        return Err("kafka ?isolation= is only valid for a source, not a sink")
+      }
       if records.length() == 0 {
         return Ok(())
+      }
+      if state.fenced {
+        return Err(
+          "produce: producer fenced (error 47): another producer took over the transactional_id; this sink stops until restart",
+        )
       }
       let transport = match state.transport {
         Some(transport) => transport
@@ -2663,6 +3011,35 @@ pub fn kafka_sink(url : String) -> Sink {
       let conn = match state.session {
         Some(session) => session.conn
         None => return Err("kafka session lost")
+      }
+      let txn_id : String? = if target.transactional {
+        target.transactional_id
+      } else {
+        None
+      }
+      // C5b: begin (or rejoin, on a retry) the Kafka transaction of this
+      // batch before the first Produce. A broker denial is handled by the
+      // shared failure path (explicit abort, new producer epoch on retry).
+      if target.transactional {
+        match txn_id {
+          Some(tid) =>
+            match
+              kafka_add_partitions_to_txn(
+                conn,
+                transport,
+                tid,
+                state.producer_id,
+                state.producer_epoch,
+                target.topic,
+                target.partition,
+              ) {
+              Ok(_) => ()
+              Err(e) =>
+                return kafka_sink_fail(state, target, conn, transport, e)
+            }
+          None =>
+            return Err("internal: transactional sink without transactional_id")
+        }
       }
       let base_sequence = if target.idempotent {
         match state.pending_sequence {
@@ -2696,6 +3073,7 @@ pub fn kafka_sink(url : String) -> Sink {
         producer_id,
         producer_epoch,
         base_sequence,
+        target.transactional,
       )
       match
         kafka_produce(
@@ -2705,23 +3083,36 @@ pub fn kafka_sink(url : String) -> Sink {
           target.partition,
           batch,
           target.acks,
+          txn_id,
         ) {
-        Ok(_) => {
-          if target.idempotent {
-            state.next_sequence = base_sequence + records.length()
-            state.pending_sequence = None
+        Ok(_) =>
+          if target.transactional {
+            // C5b: the batch is durable in the broker's transaction log,
+            // but only EndTxn(commit) makes it visible to read_committed.
+            match txn_id {
+              Some(tid) =>
+                match
+                  kafka_sink_commit_txn(state, target, conn, transport, tid) {
+                  Ok(_) => {
+                    state.next_sequence = base_sequence + records.length()
+                    state.pending_sequence = None
+                    Ok(())
+                  }
+                  Err(e) => Err(e)
+                }
+              None =>
+                return Err(
+                  "internal: transactional sink without transactional_id",
+                )
+            }
+          } else {
+            if target.idempotent {
+              state.next_sequence = base_sequence + records.length()
+              state.pending_sequence = None
+            }
+            Ok(())
           }
-          Ok(())
-        }
-        Err(e) => {
-          // drop the session: the next flush re-resolves metadata. The
-          // producer id/epoch and pending base sequence survive so the retry
-          // of this batch is deduplicated by the broker.
-          kafka_transport_close(transport)
-          state.session = None
-          state.transport = None
-          Err(e)
-        }
+        Err(e) => kafka_sink_fail(state, target, conn, transport, e)
       }
     },
   }
@@ -2867,6 +3258,7 @@ fn kafka_source_group_pull(
       target.topic,
       target.partition,
       state.next_offset,
+      target.isolation == Some("read_committed"),
     ) {
     Ok(records) => records
     Err(e) => {
@@ -2977,6 +3369,7 @@ fn kafka_source_single(
           target.topic,
           target.partition,
           state.next_offset,
+          target.isolation == Some("read_committed"),
         ) {
         Ok(records) => records
         Err(e) => {
@@ -3021,6 +3414,9 @@ fn kafka_url_with_partition(target : KafkaUrl, partition : Int32) -> KafkaUrl {
     password: target.password,
     acks: target.acks,
     idempotent: target.idempotent,
+    transactional: target.transactional,
+    transactional_id: target.transactional_id,
+    isolation: target.isolation,
     group: target.group,
     session_timeout_ms: target.session_timeout_ms,
     rebalance_timeout_ms: target.rebalance_timeout_ms,

@@ -918,6 +918,8 @@ fn kafka_url_ok(url : String) -> Bool {
   let mut has_partitions = false
   let mut acks_all = false
   let mut idempotent = false
+  let mut transactional = false
+  let mut has_transactional_id = false
   let mut group_tuning = false
   let mut session_timeout_ms = 10000
   let mut rebalance_timeout_ms = 10000
@@ -996,6 +998,23 @@ fn kafka_url_ok(url : String) -> Bool {
                 "false" => idempotent = false
                 _ => return false
               }
+            "transactional" =>
+              match value.to_owned() {
+                "true" => transactional = true
+                "false" => transactional = false
+                _ => return false
+              }
+            "transactional_id" =>
+              if value.length() == 0 || value.length() > 255 {
+                return false
+              } else {
+                has_transactional_id = true
+              }
+            "isolation" =>
+              match value.to_owned() {
+                "read_committed" | "read_uncommitted" => ()
+                _ => return false
+              }
             "group" =>
               if value.length() == 0 || value.length() > 255 {
                 return false
@@ -1054,6 +1073,15 @@ fn kafka_url_ok(url : String) -> Bool {
     return false
   }
   if idempotent && !acks_all {
+    return false
+  }
+  if transactional && !acks_all {
+    return false
+  }
+  if transactional && !has_transactional_id {
+    return false
+  }
+  if has_transactional_id && !transactional {
     return false
   }
   if group_tuning && !has_group {
@@ -3483,13 +3511,21 @@ fn parse_source_object(
       None
     }
     (Some(String("kafka")), _, Some(String(url))) =>
-      if kafka_url_ok(url) {
+      if kafka_url_has_param(url, "transactional") ||
+        kafka_url_has_param(url, "transactional_id") {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "kafka ?transactional= and ?transactional_id= are only valid for a sink, not a source",
+        })
+        None
+      } else if kafka_url_ok(url) {
         Some(KafkaSource(url))
       } else {
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "kafka urls look like kafka://host:port/topic[?partition=N|?partitions=0,1,2&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N|?partitions=0,1,2&from=earliest|latest|<offset>&acks=0|1|all&isolation=read_committed|read_uncommitted] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
         })
         None
       }
@@ -3761,13 +3797,20 @@ fn parse_sink_object(
           message: "kafka ?partitions= is only valid for a source, not a sink",
         })
         None
+      } else if kafka_url_has_param(url, "isolation") {
+        errors.push(SpecError::{
+          path: "\{path}.url",
+          code: "bad-value",
+          message: "kafka ?isolation= is only valid for a source, not a sink",
+        })
+        None
       } else if kafka_url_ok(url) {
         Some(KafkaSink(url))
       } else {
         errors.push(SpecError::{
           path: "\{path}.url",
           code: "bad-value",
-          message: "kafka urls look like kafka://host:port/topic[?partition=N|?partitions=0,1,2&from=earliest|latest|<offset>&acks=0|1|all] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
+          message: "kafka urls look like kafka://host:port/topic[?partition=N&from=earliest|latest|<offset>&acks=0|1|all&transactional=true&transactional_id=ID] or kafkas://... with ?ca=... (optional ?sasl=plain with userinfo; ?group=NAME for consumer groups)",
         })
         None
       }

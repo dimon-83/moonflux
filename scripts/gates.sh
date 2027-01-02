@@ -709,6 +709,10 @@ if [ "$MODE" != "fast" ]; then
   # graph (DAG branches/merges atomic with state/progress/offsets; new fault
   # points after-first-output/after-first-marker; cluster RF=2 DAG recovery)
   step "e2e-p232-eos-transactional-multi-sink-dag.sh" scripts/e2e-p232-eos-transactional-multi-sink-dag.sh
+  # C5b: Kafka transactional producer (InitProducerId txn id ->
+  # AddPartitionsToTxn -> transactional Produce -> EndTxn) and
+  # read_committed Fetch, with commit/abort/fence fault legs
+  step "e2e-p233-kafka-transactions.sh" scripts/e2e-p233-kafka-transactions.sh
   # B1 static DAG IR/compiler: goldens, validation, host expression hook;
   # B4 plan exposure + cycle refusal; legacy semantics unchanged
   step "e2e-p214-dag-compile.sh" scripts/e2e-p214-dag-compile.sh

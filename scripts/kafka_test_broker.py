@@ -36,6 +36,8 @@ API_LIST_OFFSETS = 2
 API_METADATA = 3
 API_API_VERSIONS = 18
 API_INIT_PRODUCER_ID = 22
+API_ADD_PARTITIONS_TO_TXN = 24
+API_END_TXN = 26
 API_SASL_HANDSHAKE = 17
 API_OFFSET_COMMIT = 8
 API_OFFSET_FETCH = 9
@@ -343,7 +345,9 @@ class Broker:
     def __init__(self, host, port, topic, facts_path, received_path,
                  produce_version_max, dump_path=None, compress_gzip=False,
                  tls_cert=None, tls_key=None, sasl_plain=None, seed_records=None,
-                 partitions=1, drop_first_produce=False):
+                 partitions=1, drop_first_produce=False,
+                 reject_txn_produce_once=False, drop_first_endtxn=False,
+                 fence_txn_produce_once=False, hide_txn_apis=False):
         self.host = host
         self.port = port
         self.topic = topic
@@ -368,10 +372,22 @@ class Broker:
         if partitions < 1 or partitions > 1024:
             raise SystemExit("--partitions must be 1..1024")
         self.partitions = [Partition() for _ in range(partitions)]
+        # pid -> {"pid", "epoch", "parts", "txn_id", "txn_state",
+        #         "txn_parts", "open_batches"}
         self.producers = {}
+        self.txn_ids = {}  # transactional_id -> pid (the fencing identity)
         self.next_producer_id = 1000
         self.drop_first_produce = drop_first_produce
         self.drop_response = False
+        # C5b faults: the first transactional Produce is appended and then
+        # answered with error 45 (the producer must abort and retry); the
+        # first committed EndTxn is applied and its reply dropped (the
+        # producer must repeat EndTxn with the same producer id/epoch).
+        self.reject_txn_produce_once = reject_txn_produce_once
+        self.drop_first_endtxn = drop_first_endtxn
+        self.drop_endtxn_response = False
+        self.fence_txn_produce_once = fence_txn_produce_once
+        self.hide_txn_apis = hide_txn_apis
         if seed_records:
             by_partition = {}
             for item in seed_records:
@@ -397,7 +413,7 @@ class Broker:
                 })
             for part, records in sorted(by_partition.items()):
                 self.partitions[part].batches.append(
-                    (0, build_batch(records, 0, self.compress_gzip))
+                    (0, build_batch(records, 0, self.compress_gzip), "committed")
                 )
                 self.partitions[part].next_offset = len(records)
                 self.fact("seed records=%d partition=%d" % (len(records), part))
@@ -426,6 +442,8 @@ class Broker:
             (API_METADATA, 1, 1),
             (API_API_VERSIONS, 0, 0),
             (API_INIT_PRODUCER_ID, 0, 0),
+            (API_ADD_PARTITIONS_TO_TXN, 0, 0),
+            (API_END_TXN, 0, 0),
             (API_OFFSET_COMMIT, 2, 2),
             (API_OFFSET_FETCH, 1, 1),
             (API_FIND_COORDINATOR, 0, 0),
@@ -434,6 +452,13 @@ class Broker:
             (API_LEAVE_GROUP, 0, 0),
             (API_SYNC_GROUP, 0, 0),
         ]
+        if self.hide_txn_apis:
+            # C5b probe: an older broker that has idempotent producers
+            # (InitProducerId) but not the transaction APIs.
+            declared = [
+                item for item in declared
+                if item[0] not in (API_ADD_PARTITIONS_TO_TXN, API_END_TXN)
+            ]
         body = w_i16(0) + w_i32(len(declared))
         for key, lo, hi in declared:
             body += w_i16(key) + w_i16(lo) + w_i16(hi)
@@ -482,14 +507,140 @@ class Broker:
     def init_producer_id(self, reader):
         transactional_id = reader.string()
         _timeout = reader.i32()
-        if transactional_id is not None:
-            return w_i32(0) + w_i16(0) + w_i64(-1) + w_i16(-1)
         with self.lock:
-            pid = self.next_producer_id
-            self.next_producer_id += 1
-            self.producers[pid] = {"epoch": 0, "parts": {}}
-        self.fact("initproducer id=%d epoch=0" % pid)
-        return w_i32(0) + w_i16(0) + w_i64(pid) + w_i16(0)
+            if transactional_id is None:
+                pid = self.next_producer_id
+                self.next_producer_id += 1
+                self.producers[pid] = {
+                    "pid": pid, "epoch": 0, "parts": {}, "txn_id": None,
+                    "txn_state": None, "txn_parts": set(), "open_batches": [],
+                }
+                self.fact("initproducer id=%d epoch=0" % pid)
+                return w_i32(0) + w_i16(0) + w_i64(pid) + w_i16(0)
+            pid = self.txn_ids.get(transactional_id)
+            if pid is None:
+                pid = self.next_producer_id
+                self.next_producer_id += 1
+                self.producers[pid] = {
+                    "pid": pid, "epoch": 0, "parts": {},
+                    "txn_id": transactional_id, "txn_state": None,
+                    "txn_parts": set(), "open_batches": [],
+                }
+                self.txn_ids[transactional_id] = pid
+                epoch = 0
+            else:
+                pstate = self.producers[pid]
+                # A second InitProducerId for the same transactional id fences
+                # the old epoch: any transaction it still has open is aborted
+                # and its sequence space restarts with the new epoch.
+                if pstate["txn_state"] == "open":
+                    for index, base in pstate["open_batches"]:
+                        self._set_batch_state(index, base, "aborted")
+                    self.fact(
+                        "txn aborted-by-fence txn=%s producer=%d epoch=%d"
+                        % (transactional_id, pid, pstate["epoch"])
+                    )
+                pstate["epoch"] += 1
+                pstate["parts"] = {}
+                pstate["txn_state"] = None
+                pstate["txn_parts"] = set()
+                pstate["open_batches"] = []
+                epoch = pstate["epoch"]
+            self.fact(
+                "initproducer-txn id=%d txn=%s epoch=%d" % (pid, transactional_id, epoch)
+            )
+            return w_i32(0) + w_i16(0) + w_i64(pid) + w_i16(epoch)
+
+    def _set_batch_state(self, index, base, state):
+        part = self.partitions[index]
+        for i, (b, blob, _old) in enumerate(part.batches):
+            if b == base:
+                part.batches[i] = (b, blob, state)
+                return
+        raise ValueError("batch base %d not found on partition %d" % (base, index))
+
+    def add_partitions_to_txn(self, reader):
+        transactional_id = reader.string()
+        pid = reader.i64()
+        epoch = reader.i16()
+        topics = reader.i32()
+        results = []
+        for _ in range(topics):
+            name = reader.string()
+            parts = reader.i32()
+            entries = []
+            for _ in range(parts):
+                index = reader.i32()
+                entries.append(index)
+            results.append((name, entries))
+        body = w_i32(0) + w_i32(len(results))
+        with self.lock:
+            pstate = self.producers.get(pid)
+            for name, entries in results:
+                body += w_string(name) + w_i32(len(entries))
+                for index in entries:
+                    error = 0
+                    if (pstate is None or pstate["txn_id"] != transactional_id
+                            or pstate["epoch"] != epoch):
+                        error = 47
+                    else:
+                        if pstate["txn_state"] != "open":
+                            pstate["txn_state"] = "open"
+                            pstate["txn_parts"] = set()
+                            pstate["open_batches"] = []
+                        pstate["txn_parts"].add(index)
+                    self.fact(
+                        "addpartitions txn=%s producer=%d epoch=%d partition=%s[%d] error=%d"
+                        % (transactional_id, pid, epoch, name, index, error)
+                    )
+                    body += w_i32(index) + w_i16(error)
+        return body
+
+    def end_txn(self, reader):
+        transactional_id = reader.string()
+        pid = reader.i64()
+        epoch = reader.i16()
+        committed = reader.u8()
+        want = "committed" if committed else "aborted"
+        with self.lock:
+            pstate = self.producers.get(pid)
+            if (pstate is None or pstate["txn_id"] != transactional_id
+                    or pstate["epoch"] != epoch):
+                error = 47
+                self.fact(
+                    "endtxn rejected txn=%s producer=%d epoch=%d committed=%s error=47"
+                    % (transactional_id, pid, epoch, committed)
+                )
+            elif pstate["txn_state"] == "open":
+                for index, base in pstate["open_batches"]:
+                    self._set_batch_state(index, base, want)
+                pstate["txn_state"] = want
+                pstate["txn_parts"] = set()
+                pstate["open_batches"] = []
+                error = 0
+                self.fact(
+                    "endtxn txn=%s producer=%d epoch=%d committed=%d state=%s"
+                    % (transactional_id, pid, epoch, committed, want)
+                )
+            elif pstate["txn_state"] == want:
+                # repeating the same outcome is idempotent at the coordinator
+                error = 0
+                self.fact(
+                    "endtxn repeated txn=%s producer=%d epoch=%d state=%s"
+                    % (transactional_id, pid, epoch, want)
+                )
+            else:
+                error = 48
+                self.fact(
+                    "endtxn rejected txn=%s producer=%d epoch=%d committed=%d state=%s error=48"
+                    % (transactional_id, pid, epoch, committed, pstate["txn_state"])
+                )
+        if (error == 0 and committed and self.drop_first_endtxn
+                and not self.drop_endtxn_response):
+            self.drop_first_endtxn = False
+            self.drop_endtxn_response = True
+            self.fact("endtxn dropped-response txn=%s producer=%d" % (transactional_id, pid))
+        return w_i32(0) + w_i16(error)
 
     @staticmethod
     def batch_producer(blob):
@@ -511,6 +662,11 @@ class Broker:
                 index = reader.i32()
                 blob = reader.bytes_field()
                 base, records, codec = parse_batch(blob)  # raises on bad CRC/shape
+                attrs = struct.unpack_from(">h", blob, 21)[0]
+                # C5b: the transactional bit and the transactional_id field of
+                # Produce v3 must agree; either one makes this a Kafka
+                # transaction write that only EndTxn(commit) will expose.
+                is_txn = transactional_id is not None or (attrs & 0x10) != 0
                 if index < 0 or index >= len(self.partitions):
                     responses.append((name, index, 3, -1))
                     continue
@@ -525,6 +681,39 @@ class Broker:
                                 % (pid, epoch)
                             )
                             continue
+                        if is_txn and self.fence_txn_produce_once:
+                            # C5b fault: simulate another producer taking the
+                            # transactional id over right now: the epoch moves
+                            # and this (old-epoch) Produce is fenced with 47.
+                            self.fence_txn_produce_once = False
+                            old_epoch = pstate["epoch"]
+                            pstate["epoch"] += 1
+                            pstate["parts"] = {}
+                            pstate["txn_state"] = None
+                            pstate["txn_parts"] = set()
+                            pstate["open_batches"] = []
+                            self.fact(
+                                "produce fenced-simulated producer=%d txn=%s epoch=%d new-epoch=%d error=47"
+                                % (pid, transactional_id, old_epoch, pstate["epoch"])
+                            )
+                            responses.append((name, index, 47, -1))
+                            continue
+                        if is_txn:
+                            if pstate["txn_id"] != transactional_id:
+                                responses.append((name, index, 47, -1))
+                                self.fact(
+                                    "produce rejected txn-mismatch producer=%d txn=%s field=%s error=47"
+                                    % (pid, pstate["txn_id"], transactional_id)
+                                )
+                                continue
+                            if (pstate["txn_state"] != "open"
+                                    or index not in pstate["txn_parts"]):
+                                responses.append((name, index, 48, -1))
+                                self.fact(
+                                    "produce rejected producer=%d epoch=%d txn-state=%s error=48"
+                                    % (pid, epoch, pstate["txn_state"])
+                                )
+                                continue
                         ps = pstate["parts"].setdefault(
                             index, {"next": 0, "hist": {}}
                         )
@@ -544,6 +733,7 @@ class Broker:
                             )
                             continue
                 part = self.partitions[index]
+                state = "open" if is_txn else "committed"
                 with self.lock:
                     assigned = part.next_offset
                     if self.compress_gzip:
@@ -552,7 +742,7 @@ class Broker:
                         # the base offset is outside the CRC on purpose: the
                         # broker assigns it by rewriting eight bytes
                         stored = struct.pack(">q", assigned) + blob[8:]
-                    part.batches.append((assigned, stored))
+                    part.batches.append((assigned, stored, state))
                     part.next_offset += len(records)
                     if pid >= 0:
                         pstate = self.producers[pid]
@@ -561,6 +751,19 @@ class Broker:
                         )
                         ps["hist"][base_seq] = (assigned, len(records))
                         ps["next"] = base_seq + len(records)
+                        if is_txn:
+                            pstate["open_batches"].append((index, assigned))
+                if is_txn and self.reject_txn_produce_once:
+                    # C5b fault: the batch was appended into the open
+                    # transaction, then the broker answers error 45. The
+                    # producer must not treat its data as committed.
+                    self.reject_txn_produce_once = False
+                    self.fact(
+                        "produce rejected-after-append producer=%d epoch=%d seq=%d base=%d error=45"
+                        % (pid, epoch, base_seq, assigned)
+                    )
+                    responses.append((name, index, 45, -1))
+                    continue
                 if self.drop_first_produce and acks != 0 and not self.drop_response:
                     self.drop_first_produce = False
                     self.drop_response = True
@@ -588,10 +791,12 @@ class Broker:
                         )
                 self.fact(
                     "produce topic=%s partition=%d acks=%d records=%d base=%d "
-                    "crc=ok codec=%s stored=%s"
+                    "crc=ok codec=%s stored=%s txn=%s state=%s"
                     % (name, index, acks, len(records), assigned,
                        "gzip" if codec == 1 else "none",
-                       "gzip" if self.compress_gzip else "none")
+                       "gzip" if self.compress_gzip else "none",
+                       transactional_id if transactional_id is not None else "-",
+                       state)
                 )
                 responses.append((name, index, 0, assigned))
         if acks == 0:
@@ -613,7 +818,7 @@ class Broker:
         reader.i32()  # max_wait_ms
         reader.i32()  # min_bytes
         reader.i32()  # max_bytes
-        reader.u8()  # isolation_level
+        isolation = reader.u8()  # isolation_level (C5b)
         topics = reader.i32()
         body = w_i32(0)  # throttle
         body += w_i32(topics)
@@ -634,9 +839,13 @@ class Broker:
                         continue
                     part = self.partitions[index]
                     hw = part.next_offset
+                    # isolation_level=1 (read_committed): only batches whose
+                    # Kafka transaction committed; 0 returns every batch,
+                    # including aborted and still-open ones.
                     served = b"".join(
-                        blob for base, blob in part.batches
+                        blob for base, blob, state in part.batches
                         if base >= fetch_offset
+                        and (isolation == 0 or state == "committed")
                     )
                 body += w_i32(index) + w_i16(0) + w_i64(hw) + w_i64(hw)
                 body += w_i32(-1)  # aborted_transactions: null
@@ -1058,6 +1267,17 @@ class Broker:
                     body = self.list_offsets(correlation, reader)
                 elif api_key == API_INIT_PRODUCER_ID:
                     body = self.init_producer_id(reader)
+                elif api_key == API_ADD_PARTITIONS_TO_TXN:
+                    body = self.add_partitions_to_txn(reader)
+                elif api_key == API_END_TXN:
+                    body = self.end_txn(reader)
+                    if self.drop_endtxn_response:
+                        self.drop_endtxn_response = False
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        return
                 elif api_key == API_PRODUCE:
                     body = self.produce(correlation, reader)
                     if body is None:
@@ -1144,6 +1364,14 @@ def main():
                     help="number of partitions the topic advertises (default 1)")
     ap.add_argument("--drop-first-produce-response", action="store_true",
                     help="append the first Produce batch then close without replying")
+    ap.add_argument("--reject-txn-produce-once", action="store_true",
+                    help="append the first transactional batch, then answer error 45 (abort retry)")
+    ap.add_argument("--drop-first-endtxn-response", action="store_true",
+                    help="apply the first committed EndTxn, then close without replying")
+    ap.add_argument("--fence-txn-produce-once", action="store_true",
+                    help="bump the transactional producer's epoch and answer the first Produce with 47")
+    ap.add_argument("--hide-txn-apis", action="store_true",
+                    help="do not advertise AddPartitionsToTxn/EndTxn in ApiVersions")
     args = ap.parse_args()
     sasl_plain = None
     if args.sasl_plain:
@@ -1159,7 +1387,9 @@ def main():
            args.produce_version_max, args.dump,
            args.compress_gzip, args.tls_cert, args.tls_key,
            sasl_plain, seed_records, args.partitions,
-           args.drop_first_produce_response).serve()
+           args.drop_first_produce_response, args.reject_txn_produce_once,
+           args.drop_first_endtxn_response, args.fence_txn_produce_once,
+           args.hide_txn_apis).serve()
 
 
 if __name__ == "__main__":

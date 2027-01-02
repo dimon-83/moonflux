@@ -218,10 +218,21 @@ the `state` object carries `ttl`).
   `pipeline run` (local or `--control`/`--cluster-data`); SC-scheduled/runner-
   hosted execution of transactional specs is fail-closed unsupported, and
   FlowSpec/editor do not express or render `delivery.transactional`. C5b
-  (Kafka transaction APIs/Kafka sink EOS, external HTTP/MQTT/WS/file/DB sink
-  atomicity, cross-system 2PC, multi-partition state/sinks/sources,
+  (Kafka connector-level transactions: `?acks=all&transactional=true&
+  transactional_id=ID` on the Kafka sink — InitProducerId(transactional_id) →
+  AddPartitionsToTxn → Produce v3 transactional bit → EndTxn(commit/abort),
+  one Kafka transaction per flush, 47 fenced stops until restart — and
+  `?isolation=read_committed` on the Kafka source, Fetch v4 isolation_level=1)
+  is a connector-level boundary: it is Kafka's own transaction, NOT one atomic
+  transaction with Moonflux (no 2PC, no shared commit point); the
+  `delivery.transactional: true` transactional pipeline closure still accepts
+  internal topic sinks only and refuses Kafka sinks; `?group=` Kafka source
+  OffsetCommit stays separate and at-least-once (no TxnOffsetCommit). Still not
+  implemented: TxnOffsetCommit/Kafka consumer offsets in a transaction,
+  external HTTP/MQTT/WS/file/DB sink atomicity, cross-system 2PC,
+  multi-partition Kafka transactions, multi-partition state/sinks/sources,
   distributed/parallel graph lanes, leader epoch, FlowSpec/editor/MCP
-  transactional execution) is not implemented.
+  transactional execution/read_committed surface.
 - MCP is not a data-plane protocol: no MFS command, data-path semantics, or
   browser editor change.
 - Local, bounded, deterministic: one server instance owns one data directory;
