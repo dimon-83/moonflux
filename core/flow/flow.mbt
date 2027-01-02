@@ -23,6 +23,7 @@ suberror FlowFailure {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct CompiledTransform {
   operator_id : String
   version : String
@@ -52,6 +53,67 @@ pub(all) struct CompiledOutput {
 pub(all) struct NotifyHint {
   enabled : Bool
   reason : String
+}
+
+///|
+/// One E2 `kind:"operator"` rule. The core compiler records the requested
+/// catalog `id@version`; the host (which owns the embedded catalog) checks
+/// that the operator exists, is keyed and declares TTL support (`state.ttl`).
+pub(all) struct CompiledOperatorRequirement {
+  rule_name : String
+  spec : String
+}
+
+///|
+/// One node of a compiled FlowSpec DAG. Operator nodes stay unresolved
+/// `CompiledTransform`s so the host can resolve the catalog to a builtin or a
+/// wasm module exactly as it does for linear rules; `DagRaw` carries an
+/// mbel-record/join transform document; `DagSink` carries a topic sink.
+#derive(Debug, Eq)
+pub(all) enum CompiledDagNodeKind {
+  DagOperator(CompiledTransform)
+  DagRaw(Json)
+  DagSink(Json)
+}
+
+///|
+#derive(Debug, Eq)
+pub(all) struct CompiledDagNode {
+  id : String
+  kind : CompiledDagNodeKind
+}
+
+///|
+#derive(Debug, Eq)
+pub(all) struct CompiledDagEdge {
+  from : String
+  to : String
+  when : String?
+}
+
+///|
+/// A FlowSpec rule's place in a DAG: the first node records enter (the rule's
+/// `when` filter when present, otherwise its keyfield node) and the tail node
+/// whose output leaves the rule (operator or post/HAVING filter).
+#derive(Debug, Eq)
+pub(all) struct CompiledDagRule {
+  name : String
+  first_node : String
+  tail_node : String
+}
+
+///|
+/// W3 single-task DAG: a multi-rule FlowSpec with a top-level `dag` compiles
+/// to one `spec.graph` task. Node and edge ids are generated deterministically
+/// (`p0..` prefix transforms, `r<i>-...` rule chains in sorted rule-name order,
+/// `o<j>` result sinks in sorted result-name order).
+#derive(Debug, Eq)
+pub(all) struct CompiledDag {
+  routing : String
+  on_no_match : String
+  nodes : Array[CompiledDagNode]
+  edges : Array[CompiledDagEdge]
+  rules : Array[CompiledDagRule]
 }
 
 ///|
@@ -97,6 +159,16 @@ pub(all) struct CompiledFlow {
   /// Sorted field names of the result schema this task emits (the host uses
   /// them to pick a default `event_time_field` for result_bus).
   result_schema_fields : Array[String]
+  /// Rule-level `when` filter as an mbel-record document, or None. The same
+  /// document is also the last entry of `pre_transforms` for linear flows; it
+  /// is exposed separately so a FlowSpec DAG can place it inside the rule
+  /// chain instead of the shared prefix.
+  rule_when : Json?
+  /// E2 operator rules in this task. Empty for the four legacy rule kinds.
+  operator_rules : Array[CompiledOperatorRequirement]
+  /// W3 single-task DAG; None for linear flows (including multi-rule flows
+  /// without a top-level `dag`).
+  dag : CompiledDag?
 }
 
 ///|
@@ -993,11 +1065,12 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   if kind != "consecutive" &&
     kind != "aggregate" &&
     kind != "absent" &&
-    kind != "sequence" {
+    kind != "sequence" &&
+    kind != "operator" {
     fail_flow(
       "rules.\{rule_name}.kind",
       "unsupported",
-      "supported rule kinds: consecutive, aggregate, absent, sequence",
+      "supported rule kinds: consecutive, aggregate, absent, sequence, operator",
     )
   }
   let when_filter : Json? = match rule.get("when") {
@@ -1042,6 +1115,14 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
       [
         "kind", "input", "when", "within", "key_ttl", "late", "maxActive", "maxStateBytes",
         "steps", "patterns", "emits",
+      ],
+      "rules.\{rule_name}",
+    )
+  } else if kind == "operator" {
+    unknown_keys(
+      rule,
+      [
+        "kind", "input", "when", "operator", "config", "key_ttl", "emits", "notify",
       ],
       "rules.\{rule_name}",
     )
@@ -1240,6 +1321,11 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let mut sequence_config : Json? = None
   let mut consecutive_key_ttl_ms = 0L
   let mut aggregate_key_ttl_ms = 0L
+  // E2 operator rule: catalog id@version plus the config FlowSpec will hand to
+  // the operator (user config with time/TTL fields injected).
+  let mut operator_id = ""
+  let mut operator_version = ""
+  let mut operator_config : Json? = None
   if kind == "aggregate" {
     let wpath = "rules.\{rule_name}.window"
     let window = req_object(rule, "window", "rules.\{rule_name}")
@@ -1645,6 +1731,69 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     }
     result_schema_name = schema_name
     result_schema = schema
+  } else if kind == "operator" {
+    // E2: a generic rule over a catalog keyed stateful operator with declared
+    // TTL support. FlowSpec owns key/time/TTL mapping; the operator owns the
+    // rest of the config. Catalog existence and the keyed/TTL-capability
+    // checks happen in the host, which carries the embedded catalog.
+    let spec = req_string(rule, "operator", "rules.\{rule_name}")
+    let (oid, oversion) = match spec.rev_split_once("@") {
+      Some((id, version)) => (id.to_owned(), version.to_owned())
+      None => ("", "")
+    }
+    if oid.length() == 0 ||
+      oversion.length() == 0 ||
+      oid.contains("@") ||
+      oversion.contains("@") {
+      fail_flow(
+        "rules.\{rule_name}.operator",
+        "bad-value",
+        "operator must be a catalog id@version (e.g. std.counter@1.0.0)",
+      )
+    }
+    operator_id = oid
+    operator_version = oversion
+    let user_config : Map[String, Json] = match rule.get("config") {
+      None => Map([])
+      Some(Object(obj)) => clone_map(obj)
+      Some(_) =>
+        fail_flow(
+          "rules.\{rule_name}.config",
+          "bad-type",
+          "config must be an object",
+        )
+    }
+    for owned in ["key_ttl_ms", "time_field", "time_format"] {
+      if user_config.contains(owned) {
+        fail_flow(
+          "rules.\{rule_name}.config.\{owned}",
+          "bad-value",
+          "config must not set '\{owned}'; FlowSpec injects time_field, time_format and key_ttl_ms from the source and the rule key_ttl",
+        )
+      }
+    }
+    let op_key_ttl_ms = match rule.get("key_ttl") {
+      None => 0L
+      Some(v) => parse_timeout_ms(v)
+    }
+    let emits = req_object(rule, "emits", "rules.\{rule_name}")
+    unknown_keys(emits, ["schema"], "rules.\{rule_name}.emits")
+    let schema_name = req_string(emits, "schema", "rules.\{rule_name}.emits")
+    let schema = match schemas.get(schema_name) {
+      Some(s) => s
+      None =>
+        fail_flow(
+          "rules.\{rule_name}.emits.schema",
+          "bad-value",
+          "unknown schema '\{schema_name}'",
+        )
+    }
+    result_schema_name = schema_name
+    result_schema = schema
+    user_config["time_field"] = Json::string(event_time)
+    user_config["time_format"] = Json::string(time_format)
+    user_config["key_ttl_ms"] = Json::number(op_key_ttl_ms.to_double())
+    operator_config = Some(Json::object(user_config))
   } else {
     let condition = req_object(rule, "condition", "rules.\{rule_name}")
     unknown_keys(
@@ -2159,6 +2308,20 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
         config: cfg,
       },
     ]
+  } else if kind == "operator" {
+    let cfg = match operator_config {
+      Some(cfg) => cfg
+      None =>
+        fail_flow("rules.\{rule_name}", "bad-type", "missing operator config")
+    }
+    [
+      key_transform,
+      CompiledTransform::{
+        operator_id,
+        version: operator_version,
+        config: cfg,
+      },
+    ]
   } else {
     let threshold_config : Map[String, Json] = {}
     threshold_config["value_field"] = Json::string(cond_field)
@@ -2192,6 +2355,17 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
   let outputs : Array[CompiledOutput] = [
     CompiledOutput::{ topic: result_topic, key: result_key, subscriptions, },
   ]
+  let operator_rules : Array[CompiledOperatorRequirement] = if kind ==
+    "operator" {
+    [
+      CompiledOperatorRequirement::{
+        rule_name,
+        spec: "\{operator_id}@\{operator_version}",
+      },
+    ]
+  } else {
+    []
+  }
   CompiledFlow::{
     id,
     task_name: id,
@@ -2214,6 +2388,9 @@ fn compile_flow_inner(text : String) -> CompiledFlow raise FlowFailure {
     rule_name,
     rule_notify,
     result_schema_fields,
+    rule_when: when_filter,
+    operator_rules,
+    dag: None,
   }
 }
 
@@ -2243,6 +2420,11 @@ fn compile_flow_tasks_inner(
     _ => fail_flow("$", "bad-type", "document must be a JSON object")
   }
   if top.contains("steps") {
+    if top.contains("dag") {
+      fail_flow(
+        "dag", "unsupported", "dag requires the multi-rule/multi-result shape (omit steps)",
+      )
+    }
     return [compile_flow_inner(text)]
   }
   let flow_id = req_string(top, "id", "$")
@@ -2277,6 +2459,7 @@ fn compile_flow_tasks_inner(
   }
   result_names.sort_by(fn(a, b) { a.compare(b) })
   let used_rules : Map[String, Bool] = {}
+  let rule_inputs : Map[String, String] = {}
   let per_result_tasks : Array[CompiledFlow] = []
   let task_rules : Array[String] = []
   for idx, result_name in result_names {
@@ -2303,6 +2486,7 @@ fn compile_flow_tasks_inner(
       _ => fail_flow("rules.\{input}", "bad-type", "must be an object")
     }
     used_rules[input] = true
+    rule_inputs[input] = req_string(rule_obj, "input", "rules.\{input}")
     let task_name = "\{flow_id}-r\{idx}"
     if !valid_flow_id(task_name) {
       fail_flow(
@@ -2353,7 +2537,13 @@ fn compile_flow_tasks_inner(
     let doc : Map[String, Json] = {}
     for k, v in top {
       match k {
-        "id" | "rules" | "steps" | "results" | "execution" | "dead_letter" => ()
+        "id"
+        | "rules"
+        | "steps"
+        | "results"
+        | "execution"
+        | "dead_letter"
+        | "dag" => ()
         _ => doc[k] = v
       }
     }
@@ -2395,6 +2585,14 @@ fn compile_flow_tasks_inner(
       groups[rule_name] = []
     }
     groups[rule_name].push(task)
+  }
+  if top.contains("dag") {
+    return [
+      compile_flow_dag_task(
+        flow_id, top, rules, result_names, per_result_tasks, task_rules, rule_inputs,
+        base_state, base_dead_letter,
+      ),
+    ]
   }
   let tasks : Array[CompiledFlow] = []
   for rule_idx, rule_name in rule_order {
@@ -2503,6 +2701,9 @@ fn compile_flow_tasks_inner(
       rule_name,
       rule_notify: first.rule_notify,
       result_schema_fields: first.result_schema_fields,
+      rule_when: first.rule_when,
+      operator_rules: first.operator_rules,
+      dag: None,
     })
   }
   // A flow-level explicit ledger_topic would make every projector of a
@@ -2523,6 +2724,411 @@ fn compile_flow_tasks_inner(
     }
   }
   tasks
+}
+
+///|
+/// W3: compile a multi-rule/multi-result FlowSpec with a top-level `dag` into
+/// ONE task backed by `spec.graph`. The per-result synthetic tasks above have
+/// already validated every rule, result, source and transform; this function
+/// validates the `dag` edges, builds the deterministic graph nodes/edges and
+/// returns the single compiled task.
+fn compile_flow_dag_task(
+  flow_id : String,
+  top : Map[String, Json],
+  rules : Map[String, Json],
+  result_names : Array[String],
+  per_result_tasks : Array[CompiledFlow],
+  task_rules : Array[String],
+  rule_inputs : Map[String, String],
+  base_state : String,
+  base_dead_letter : String?,
+) -> CompiledFlow raise FlowFailure {
+  if top.contains("result_bus") {
+    fail_flow(
+      "result_bus", "unsupported", "result_bus is not supported with a FlowSpec DAG task; drop result_bus or omit dag",
+    )
+  }
+  let dag_obj = match top.get("dag") {
+    Some(Object(obj)) => obj
+    Some(_) => fail_flow("dag", "bad-type", "must be an object")
+    None => fail_flow("dag", "missing-field", "required object")
+  }
+  unknown_keys(dag_obj, ["routing", "on_no_match", "edges"], "dag")
+  let routing = match dag_obj.get("routing") {
+    None => "all"
+    Some(String(r)) =>
+      if r == "all" || r == "first-match" {
+        r
+      } else {
+        fail_flow(
+          "dag.routing", "bad-value", "routing must be all or first-match",
+        )
+      }
+    Some(_) =>
+      fail_flow(
+        "dag.routing", "bad-type", "must be a string (all or first-match)",
+      )
+  }
+  let on_no_match = match dag_obj.get("on_no_match") {
+    None => "drop"
+    Some(String(r)) =>
+      if r == "drop" || r == "dead_letter" {
+        r
+      } else {
+        fail_flow(
+          "dag.on_no_match", "bad-value", "on_no_match must be drop or dead_letter",
+        )
+      }
+    Some(_) =>
+      fail_flow(
+        "dag.on_no_match", "bad-type", "must be a string (drop or dead_letter)",
+      )
+  }
+  if on_no_match == "dead_letter" && base_dead_letter is None {
+    fail_flow(
+      "dag.on_no_match", "bad-value", "on_no_match=dead_letter requires dead_letter.topic",
+    )
+  }
+  let edge_items = match dag_obj.get("edges") {
+    Some(Array(items)) => items
+    Some(_) => fail_flow("dag.edges", "bad-type", "must be an array")
+    None =>
+      fail_flow("dag.edges", "missing-field", "dag requires at least one edge")
+  }
+  if edge_items.length() == 0 {
+    fail_flow("dag.edges", "bad-value", "dag requires at least one edge")
+  }
+  let rule_names : Array[String] = []
+  for name, _ in rules {
+    rule_names.push(name)
+  }
+  rule_names.sort_by(fn(a, b) { a.compare(b) })
+  // A graph task has one primary source ($source) and extra sources are join
+  // rights. Every rule's `input` must therefore name the same primary source.
+  let primary = match rule_inputs.get(rule_names[0]) {
+    Some(src) => src
+    None => ""
+  }
+  for name in rule_names {
+    let src = match rule_inputs.get(name) {
+      Some(value) => value
+      None => ""
+    }
+    if src != primary {
+      fail_flow(
+        "rules.\{name}.input",
+        "bad-value",
+        "a FlowSpec DAG has one primary source; rule input '\{src}' must equal '\{primary}'",
+      )
+    }
+  }
+  let groups : Map[String, Array[CompiledFlow]] = {}
+  for i, task in per_result_tasks {
+    let rn = task_rules[i]
+    if !groups.contains(rn) {
+      groups[rn] = []
+    }
+    groups[rn].push(task)
+  }
+  let parsed_edges : Array[(String, String, String?)] = []
+  let incoming : Map[String, Int32] = {}
+  let in_deg : Map[String, Int32] = {}
+  for i, item in edge_items {
+    let path = "dag.edges[\{i}]"
+    let obj = match item {
+      Object(o) => o
+      _ => fail_flow(path, "bad-type", "must be an object")
+    }
+    unknown_keys(obj, ["from", "to", "when"], path)
+    let from = req_string(obj, "from", path)
+    let to = req_string(obj, "to", path)
+    let when : String? = match obj.get("when") {
+      None => None
+      Some(String(text)) =>
+        if text.length() == 0 {
+          fail_flow("\{path}.when", "bad-value", "when must not be empty")
+        } else {
+          Some(text)
+        }
+      Some(_) => fail_flow("\{path}.when", "bad-type", "must be a string")
+    }
+    if !rule_names.contains(to) {
+      fail_flow("\{path}.to", "bad-value", "edge to must name a declared rule")
+    }
+    if from != "$source" && !rule_names.contains(from) {
+      fail_flow(
+        "\{path}.from",
+        "bad-value",
+        "edge from must be $source or a declared rule",
+      )
+    }
+    if from == to {
+      fail_flow("\{path}", "bad-value", "dag edge cannot target its own source")
+    }
+    let mut duplicate = false
+    for e in parsed_edges {
+      let (ef, et, _) = e
+      if ef == from && et == to {
+        duplicate = true
+      }
+    }
+    if duplicate {
+      fail_flow("\{path}", "bad-value", "duplicate dag edge \{from} -> \{to}")
+    }
+    parsed_edges.push((from, to, when))
+    incoming[to] = match incoming.get(to) {
+      Some(n) => n + 1
+      None => 1
+    }
+    if from != "$source" {
+      in_deg[to] = match in_deg.get(to) {
+        Some(n) => n + 1
+        None => 1
+      }
+    }
+  }
+  for name in rule_names {
+    let has_in = match incoming.get(name) {
+      Some(n) => n > 0
+      None => false
+    }
+    if !has_in {
+      fail_flow(
+        "dag.edges",
+        "bad-value",
+        "rule '\{name}' has no incoming edge in dag",
+      )
+    }
+  }
+  // Kahn over rules; $source edges do not contribute indegree.
+  let adj : Map[String, Array[String]] = {}
+  for e in parsed_edges {
+    let (from, to, _) = e
+    if from != "$source" {
+      if !adj.contains(from) {
+        adj[from] = []
+      }
+      adj[from].push(to)
+    }
+  }
+  let zero : Array[String] = []
+  for name in rule_names {
+    let is_zero = match in_deg.get(name) {
+      Some(n) => n == 0
+      None => true
+    }
+    if is_zero {
+      zero.push(name)
+    }
+  }
+  let visited : Array[String] = []
+  let mut head = 0
+  while head < zero.length() {
+    let cur = zero[head]
+    head += 1
+    visited.push(cur)
+    match adj.get(cur) {
+      Some(nexts) =>
+        for nxt in nexts {
+          let d = match in_deg.get(nxt) {
+            Some(n) => n - 1
+            None => 0
+          }
+          in_deg[nxt] = d
+          if d == 0 {
+            zero.push(nxt)
+          }
+        }
+      None => ()
+    }
+  }
+  if visited.length() != rule_names.length() {
+    let stuck : Array[String] = []
+    for name in rule_names {
+      if !visited.contains(name) {
+        stuck.push(name)
+      }
+    }
+    fail_flow(
+      "dag.edges",
+      "bad-value",
+      "dag contains a cycle among rules: \{stuck.join(" -> ")}",
+    )
+  }
+  // ---- build graph nodes/edges (deterministic order) ----
+  let nodes : Array[CompiledDagNode] = []
+  let edges : Array[CompiledDagEdge] = []
+  let rule_records : Array[CompiledDagRule] = []
+  let pre : Array[Json] = match top.get("transforms") {
+    Some(Array(items)) => items
+    _ => []
+  }
+  let mut prefix_tail = "$source"
+  for i, t in pre {
+    let id = "p\{i}"
+    nodes.push(CompiledDagNode::{ id, kind: DagRaw(t), })
+    edges.push(CompiledDagEdge::{ from: prefix_tail, to: id, when: None, })
+    prefix_tail = id
+  }
+  let rule_first : Map[String, String] = {}
+  let rule_tail : Map[String, String] = {}
+  for idx, name in rule_names {
+    let first = groups[name][0]
+    let chain : Array[String] = []
+    match first.rule_when {
+      Some(w) => {
+        let id = "r\{idx}-when"
+        nodes.push(CompiledDagNode::{ id, kind: DagRaw(w), })
+        chain.push(id)
+      }
+      None => ()
+    }
+    for j, t in first.transforms {
+      let id = "r\{idx}-\{j}"
+      nodes.push(CompiledDagNode::{ id, kind: DagOperator(t), })
+      chain.push(id)
+    }
+    for j, raw in first.post_transforms {
+      let id = "r\{idx}-p\{j}"
+      nodes.push(CompiledDagNode::{ id, kind: DagRaw(raw), })
+      chain.push(id)
+    }
+    for j = 1; j < chain.length(); j = j + 1 {
+      edges.push(CompiledDagEdge::{
+        from: chain[j - 1],
+        to: chain[j],
+        when: None,
+      })
+    }
+    rule_first[name] = chain[0]
+    rule_tail[name] = chain[chain.length() - 1]
+    rule_records.push(CompiledDagRule::{
+      name,
+      first_node: chain[0],
+      tail_node: chain[chain.length() - 1],
+    })
+  }
+  for e in parsed_edges {
+    let (from, to, when) = e
+    let from_node = if from == "$source" {
+      prefix_tail
+    } else {
+      rule_tail[from]
+    }
+    edges.push(CompiledDagEdge::{ from: from_node, to: rule_first[to], when, })
+  }
+  let outputs : Array[CompiledOutput] = []
+  for idx, result_name in result_names {
+    let member = per_result_tasks[idx]
+    let sink : Map[String, Json] = {}
+    sink["type"] = Json::string("topic")
+    sink["name"] = Json::string(member.result_topic)
+    let id = "o\{idx}"
+    nodes.push(CompiledDagNode::{ id, kind: DagSink(Json::object(sink)), })
+    let rn = task_rules[idx]
+    edges.push(CompiledDagEdge::{ from: rule_tail[rn], to: id, when: None, })
+    outputs.push(CompiledOutput::{
+      topic: member.result_topic,
+      key: member.result_key,
+      subscriptions: member.subscriptions,
+    })
+  }
+  if nodes.length() > 128 {
+    fail_flow(
+      "dag",
+      "bad-value",
+      "dag compiles to \{nodes.length()} nodes; the graph limit is 128",
+    )
+  }
+  if edges.length() > 512 {
+    fail_flow(
+      "dag",
+      "bad-value",
+      "dag compiles to \{edges.length()} edges; the graph limit is 512",
+    )
+  }
+  let first = groups[rule_names[0]][0]
+  // The DAG task is the flow itself, so its data topic follows the original
+  // flow id (a topic/group source keeps its declared topic name), not the
+  // per-result synthetic task's derived `<flow>-r<i>-in` topic.
+  let data_topic = match first.source.value("type") {
+    Some(String("topic")) | Some(String("group")) =>
+      match first.source.value("name") {
+        Some(String(n)) => n
+        _ => flow_id + "-in"
+      }
+    _ => flow_id + "-in"
+  }
+  let title = match top.get("title") {
+    Some(String(text)) => text
+    _ => flow_id
+  }
+  if base_state == data_topic {
+    fail_flow(
+      "execution.state.topic", "bad-value", "state topic must differ from the data topic and the result topic",
+    )
+  }
+  for out in outputs {
+    if base_state == out.topic {
+      fail_flow(
+        "execution.state.topic", "bad-value", "state topic must differ from the data topic and the result topic",
+      )
+    }
+  }
+  match base_dead_letter {
+    Some(dlq) => {
+      let mut bad = dlq == data_topic || dlq == base_state
+      for out in outputs {
+        if dlq == out.topic {
+          bad = true
+        }
+      }
+      if bad {
+        fail_flow(
+          "dead_letter.topic", "bad-value", "dead-letter topic must differ from the data, result and state topics",
+        )
+      }
+    }
+    None => ()
+  }
+  let operator_rules : Array[CompiledOperatorRequirement] = []
+  for name in rule_names {
+    for req in groups[name][0].operator_rules {
+      operator_rules.push(req)
+    }
+  }
+  CompiledFlow::{
+    id: flow_id,
+    task_name: flow_id,
+    title,
+    source: first.source,
+    extra_sources: first.extra_sources,
+    pre_transforms: [],
+    post_transforms: [],
+    dead_letter: base_dead_letter,
+    watermark: first.watermark,
+    outbox: first.outbox,
+    data_topic,
+    state_topic: base_state,
+    result_topic: outputs[0].topic,
+    result_key: outputs[0].key,
+    transforms: [],
+    subscriptions: outputs[0].subscriptions,
+    outputs,
+    result_bus: None,
+    rule_name: "",
+    rule_notify: None,
+    result_schema_fields: [],
+    rule_when: None,
+    operator_rules,
+    dag: Some(CompiledDag::{
+      routing,
+      on_no_match,
+      nodes,
+      edges,
+      rules: rule_records,
+    }),
+  }
 }
 
 ///|

@@ -9,7 +9,8 @@
   "artifact": "operator-counter.wasm",
   "state": {
     "keyed": true,
-    "encodingVersion": 2
+    "encodingVersion": 2,
+    "ttl": true
   },
   "emits": "every-record",
   "deterministic": true,

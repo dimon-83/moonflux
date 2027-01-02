@@ -736,6 +736,12 @@ if [ "$MODE" != "fast" ]; then
   # p226 also proves a stage-1 worker restart resumes at its committed group
   # offset without replaying old output
   step "e2e-p226-cluster-stages.sh" scripts/e2e-p226-cluster-stages.sh
+  # W3 FlowSpec DAG + E2: kind:"operator" rules over catalog keyed/TTL-capable
+  # operators (key_ttl, when, tombstones, expiry restart); a multi-rule
+  # FlowSpec with top-level `dag` compiles to one spec.graph task (branch,
+  # edge when, union merge, result sinks, per-node state); first-match and
+  # on_no_match=dead_letter; refusals by name; MCP flow plan/apply parity
+  step "e2e-p227-flow-dag-operator.sh" scripts/e2e-p227-flow-dag-operator.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

@@ -9,7 +9,8 @@
   "artifact": "operator-timeseries.wasm",
   "state": {
     "keyed": true,
-    "encodingVersion": 1
+    "encodingVersion": 1,
+    "ttl": true
   },
   "emits": "every-record",
   "deterministic": true,

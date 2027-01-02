@@ -58,6 +58,26 @@ test "empty counter config keeps legacy decimal counts and ignores control" {
 }
 
 ///|
+test "counter key_ttl_ms 0 is accepted as TTL-disabled and keeps legacy decimal state" {
+  let c = ccfg("{\"time_field\":\"ts\",\"key_ttl_ms\":0}")
+  assert_false(c.enabled)
+  let (s, o) = cunwrap(
+    counter_process_with_config(c, [], [crec("a", 1), crec("a", 2), cwm(9)]),
+  )
+  assert_eq(o.length(), 2)
+  assert_eq([cvalue(o[0]), cvalue(o[1])], ["1", "2"])
+  assert_eq(s.length(), 1)
+  assert_eq(@utf8.decode_lossy(s[0].value[0:s[0].value.length()]), "2")
+  // The watermark control record is ignored: the state stays decimal (not
+  // TTL JSON) and the count keeps incrementing rather than expiring.
+  let (s2, o2) = cunwrap(
+    counter_process_with_config(c, s, [cwm(9999), crec("a", 10000)]),
+  )
+  assert_eq([cvalue(o2[0])], ["3"])
+  assert_eq(@utf8.decode_lossy(s2[0].value[0:s2[0].value.length()]), "3")
+}
+
+///|
 test "counter TTL resets the count after expiry and continues before it" {
   let c = ccfg("{\"time_field\":\"ts\",\"key_ttl_ms\":1000}")
   let (s1, o1) = cunwrap(
@@ -98,6 +118,12 @@ test "counter TTL late reject and drop" {
 test "counter config rejects unknown keys and missing time_field" {
   assert_true(counter_config_from_bytes(b"{\"x\":1}") is Err(_))
   assert_true(counter_config_from_bytes(b"{\"key_ttl_ms\":1000}") is Err(_))
+  assert_true(counter_config_from_bytes(b"{\"key_ttl_ms\":0}") is Err(_))
+  assert_true(counter_config_from_bytes(b"{\"time_field\":\"ts\"}") is Err(_))
+  assert_true(
+    counter_config_from_bytes(b"{\"time_field\":\"ts\",\"key_ttl_ms\":-1}")
+    is Err(_),
+  )
   assert_true(
     counter_config_from_bytes(b"{\"time_field\":\"ts\",\"key_ttl_ms\":1000}")
     is Ok(_),

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Event-time key TTL for std.counter (shared by wasm guest and native
-// builtin). Empty config preserves the historical decimal-count state; the
-// TTL mode stores a small JSON state and relies on the host watermark.
+// builtin). Empty config and `key_ttl_ms: 0` preserve the historical
+// decimal-count state (watermark control records are ignored); `key_ttl_ms >
+// 0` stores a small JSON state and relies on the host watermark.
 
 ///|
 pub struct CounterConfig {
@@ -39,7 +40,6 @@ pub fn counter_config_from_bytes(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  out.enabled = true
   out.time_field = match cfg.get("time_field") {
     Some(String(t)) =>
       if t.length() == 0 {
@@ -62,15 +62,17 @@ pub fn counter_config_from_bytes(
   out.key_ttl_ms = match cfg.get("key_ttl_ms") {
     Some(Number(n, ..)) => {
       let i = n.to_int64()
-      if !n.is_finite() ||
-        i.to_double() != n ||
-        i <= 0L ||
-        i > 9007199254740991L {
-        return Err("key_ttl_ms must be a positive integer below 2^53")
+      if !n.is_finite() || i.to_double() != n || i < 0L || i > 9007199254740991L {
+        return Err(
+          "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+        )
       }
       i
     }
-    _ => return Err("key_ttl_ms is required and must be a positive integer")
+    _ =>
+      return Err(
+        "key_ttl_ms is required and must be 0 (disabled) or a positive integer",
+      )
   }
   match cfg.get("late") {
     None => ()
@@ -82,6 +84,9 @@ pub fn counter_config_from_bytes(
       }
     Some(_) => return Err("late must be a string")
   }
+  // `key_ttl_ms: 0` (FlowSpec injects it when no rule `key_ttl` is set) is
+  // TTL-disabled, not an error: it keeps the legacy state encoding/behavior.
+  out.enabled = out.key_ttl_ms > 0L
   Ok(out)
 }
 

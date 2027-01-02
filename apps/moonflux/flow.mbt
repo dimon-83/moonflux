@@ -91,70 +91,154 @@ fn flow_dispatch_name(flow_id : String, index : Int32) -> String {
 }
 
 ///|
-fn flow_build_one(
-  flow : @flow.CompiledFlow,
-  expand_headers : Bool,
-  dispatch_base : Int32,
-  projection_base : Int32,
-) -> BuiltTask {
-  let transforms : Array[Json] = []
-  let operators : Array[Json] = []
-  // FlowSpec-level mbel-record/join transforms run before the compiled rule
-  // operators, in document order (same objects PipelineSpec parses).
-  for t in flow.pre_transforms {
-    transforms.push(t)
+fn operator_catalog_state_bool(entry : Json, key : String) -> Bool {
+  match entry.value("state") {
+    Some(Object(state)) =>
+      match state.get(key) {
+        Some(True) => true
+        _ => false
+      }
+    _ => false
   }
-  for t in flow.transforms {
-    let spec = "\{t.operator_id}@\{t.version}"
-    let entry = match operator_catalog_find(spec) {
+}
+
+///|
+/// E2: every `kind:"operator"` rule must name a catalog entry that is keyed
+/// stateful and declares TTL support (`state.ttl`). The client-side check is
+/// the authority for FlowSpec: the catalog is embedded, so plan and apply
+/// refuse unknown / non-keyed / non-TTL operators before anything is written.
+fn flow_operator_rules_error(flow : @flow.CompiledFlow) -> String? {
+  for req in flow.operator_rules {
+    let entry = match operator_catalog_find(req.spec) {
       Ok(entry) => entry
-      Err(e) => fail("flow: \{e}")
+      Err(e) => return Some("rule '\{req.rule_name}': \{e}")
     }
-    let om : Map[String, Json] = {}
-    om["id"] = Json::string(t.operator_id)
-    om["version"] = Json::string(t.version)
-    if operator_native_available(entry) {
-      // The operator is compiled into this binary: no wasm artifact is
-      // resolved and no path is recorded. The spec carries the same
-      // catalog id a user would write by hand; its config is unchanged.
-      let tm : Map[String, Json] = {}
-      tm["type"] = Json::string("builtin")
-      tm["operator"] = Json::string("\{t.operator_id}@\{t.version}")
-      tm["config"] = t.config
-      transforms.push(Json::object(tm))
-      om["runtime"] = Json::string("builtin")
-    } else {
-      let path = match operator_wasm_path(entry) {
-        Ok(path) => path
-        Err(e) => fail("flow: \{e}")
-      }
-      let tm : Map[String, Json] = {}
-      tm["type"] = Json::string("wasm")
-      tm["module"] = Json::string(path)
-      tm["config"] = t.config
-      transforms.push(Json::object(tm))
-      om["module"] = Json::string(path)
+    if !operator_catalog_state_bool(entry, "keyed") {
+      return Some(
+        "rule '\{req.rule_name}': operator '\{req.spec}' is not a keyed stateful catalog operator (state.keyed=true); FlowSpec operator rules require a keyed stateful catalog operator",
+      )
     }
-    operators.push(Json::object(om))
+    if !operator_catalog_state_bool(entry, "ttl") {
+      return Some(
+        "rule '\{req.rule_name}': operator '\{req.spec}' does not declare TTL support (state.ttl=true); FlowSpec operator rules require a TTL-capable catalog operator",
+      )
+    }
   }
-  for t in flow.post_transforms {
-    transforms.push(t)
+  None
+}
+
+///|
+/// Resolves one compiled operator (`id@version`) to the runtime transform
+/// JSON the task document carries, exactly as the linear flow path does.
+fn flow_transform_runtime_json(
+  t : @flow.CompiledTransform,
+) -> Result[Json, String] {
+  let spec = "\{t.operator_id}@\{t.version}"
+  let entry = match operator_catalog_find(spec) {
+    Ok(entry) => entry
+    Err(e) => return Err(e)
   }
-  // Result Bus: when result_bus is declared, the compute chain ends with the
-  // result-event transform, so the result log stores Result Event v1
-  // envelopes (all results; the gate runs later, in the projection task).
-  match flow.result_bus {
-    Some(rb) => {
-      if flow.outputs.length() != 1 {
-        fail(
-          "flow: result_bus requires exactly one result output per rule task (rule '\{flow.rule_name}' has \{flow.outputs.length()} result outputs); split the results into separate flows or drop result_bus",
-        )
-      }
-      transforms.push(flow_event_transform_json(flow, rb, flow.task_name))
+  let tm : Map[String, Json] = {}
+  if operator_native_available(entry) {
+    tm["type"] = Json::string("builtin")
+    tm["operator"] = Json::string(spec)
+  } else {
+    let path = match operator_wasm_path(entry) {
+      Ok(path) => path
+      Err(e) => return Err(e)
     }
+    tm["type"] = Json::string("wasm")
+    tm["module"] = Json::string(path)
+  }
+  tm["config"] = t.config
+  Ok(Json::object(tm))
+}
+
+///|
+fn flow_operator_metadata(t : @flow.CompiledTransform) -> Result[Json, String] {
+  let spec = "\{t.operator_id}@\{t.version}"
+  let entry = match operator_catalog_find(spec) {
+    Ok(entry) => entry
+    Err(e) => return Err(e)
+  }
+  let om : Map[String, Json] = {}
+  om["id"] = Json::string(t.operator_id)
+  om["version"] = Json::string(t.version)
+  if operator_native_available(entry) {
+    om["runtime"] = Json::string("builtin")
+  } else {
+    let path = match operator_wasm_path(entry) {
+      Ok(path) => path
+      Err(e) => return Err(e)
+    }
+    om["module"] = Json::string(path)
+  }
+  Ok(Json::object(om))
+}
+
+///|
+fn flow_graph_errors_text(errors : Array[@spec.SpecError]) -> String {
+  let sb = StringBuilder::new()
+  for e in errors {
+    sb.write_string("\{e.path}: [\{e.code}] \{e.message}; ")
+  }
+  sb.to_string()
+}
+
+///|
+/// Builds the runtime Pipeline document for a FlowSpec `dag`: one graph task
+/// with `spec.graph` (transforms/sinks inside the graph), then validates it
+/// with the same graph parser and host edge-condition checks every other graph
+/// task passes.
+fn flow_dag_document_text(flow : @flow.CompiledFlow) -> Result[String, String] {
+  match flow_operator_rules_error(flow) {
+    Some(e) => return Err(e)
     None => ()
   }
-  // ---- the compute task ----
+  let dag = match flow.dag {
+    Some(dag) => dag
+    None => return Err("flow has no dag to build")
+  }
+  let node_jsons : Array[Json] = []
+  for node in dag.nodes {
+    let m : Map[String, Json] = {}
+    m["id"] = Json::string(node.id)
+    match node.kind {
+      DagOperator(t) => {
+        let rt = match flow_transform_runtime_json(t) {
+          Ok(rt) => rt
+          Err(e) => return Err(e)
+        }
+        m["kind"] = Json::string("transform")
+        m["transform"] = rt
+      }
+      DagRaw(raw) => {
+        m["kind"] = Json::string("transform")
+        m["transform"] = raw
+      }
+      DagSink(sink) => {
+        m["kind"] = Json::string("sink")
+        m["sink"] = sink
+      }
+    }
+    node_jsons.push(Json::object(m))
+  }
+  let edge_jsons : Array[Json] = []
+  for edge in dag.edges {
+    let em : Map[String, Json] = {}
+    em["from"] = Json::string(edge.from)
+    em["to"] = Json::string(edge.to)
+    match edge.when {
+      Some(when) => em["when"] = Json::string(when)
+      None => ()
+    }
+    edge_jsons.push(Json::object(em))
+  }
+  let graph : Map[String, Json] = {}
+  graph["edge_routing"] = Json::string(dag.routing)
+  graph["on_no_match"] = Json::string(dag.on_no_match)
+  graph["nodes"] = Json::array(node_jsons)
+  graph["edges"] = Json::array(edge_jsons)
   let spec : Map[String, Json] = {}
   spec["source"] = flow.source
   match flow.extra_sources {
@@ -164,19 +248,7 @@ fn flow_build_one(
   let topic : Map[String, Json] = {}
   topic["name"] = Json::string(flow.data_topic)
   spec["topic"] = Json::object(topic)
-  spec["transforms"] = Json::array(transforms)
-  let sink_list : Array[Json] = []
-  for out in flow.outputs {
-    let sink : Map[String, Json] = {}
-    sink["type"] = Json::string("topic")
-    sink["name"] = Json::string(out.topic)
-    sink_list.push(Json::object(sink))
-  }
-  if sink_list.length() == 1 {
-    spec["sink"] = sink_list[0]
-  } else {
-    spec["sinks"] = Json::array(sink_list)
-  }
+  spec["graph"] = Json::object(graph)
   let state : Map[String, Json] = {}
   state["topic"] = Json::string(flow.state_topic)
   spec["state"] = Json::object(state)
@@ -204,7 +276,167 @@ fn flow_build_one(
   doc["kind"] = Json::string("Pipeline")
   doc["metadata"] = Json::object(meta)
   doc["spec"] = Json::object(spec)
-  let compute_json = Json::object(doc).stringify()
+  let text = Json::object(doc).stringify()
+  match @pipeline.parse_graph_document(text) {
+    Ok(document) => {
+      match validate_graph_edges_host(document.graph) {
+        Ok(_) => ()
+        Err(e) => return Err("dag edge rejected: \{e}")
+      }
+      match validate_graph_partition_host(document.graph) {
+        Ok(_) => ()
+        Err(e) => return Err("dag partition rejected: \{e}")
+      }
+    }
+    Err(errors) =>
+      return Err(
+        "generated dag graph rejected: \{flow_graph_errors_text(errors)}",
+      )
+  }
+  Ok(text)
+}
+
+///|
+fn flow_build_one(
+  flow : @flow.CompiledFlow,
+  expand_headers : Bool,
+  dispatch_base : Int32,
+  projection_base : Int32,
+) -> BuiltTask {
+  match flow_operator_rules_error(flow) {
+    Some(e) => fail("flow: \{e}")
+    None => ()
+  }
+  let operators : Array[Json] = []
+  let compute_json : String = match flow.dag {
+    Some(dag) => {
+      for node in dag.nodes {
+        match node.kind {
+          DagOperator(t) =>
+            operators.push(
+              match flow_operator_metadata(t) {
+                Ok(om) => om
+                Err(e) => fail("flow: \{e}")
+              },
+            )
+          _ => ()
+        }
+      }
+      match flow_dag_document_text(flow) {
+        Ok(text) => text
+        Err(e) => fail("flow: \{e}")
+      }
+    }
+    None => {
+      let transforms : Array[Json] = []
+      // FlowSpec-level mbel-record/join transforms run before the compiled
+      // rule operators, in document order (same objects PipelineSpec parses).
+      for t in flow.pre_transforms {
+        transforms.push(t)
+      }
+      for t in flow.transforms {
+        let spec = "\{t.operator_id}@\{t.version}"
+        let entry = match operator_catalog_find(spec) {
+          Ok(entry) => entry
+          Err(e) => fail("flow: \{e}")
+        }
+        let om : Map[String, Json] = {}
+        om["id"] = Json::string(t.operator_id)
+        om["version"] = Json::string(t.version)
+        if operator_native_available(entry) {
+          // The operator is compiled into this binary: no wasm artifact is
+          // resolved and no path is recorded. The spec carries the same
+          // catalog id a user would write by hand; its config is unchanged.
+          let tm : Map[String, Json] = {}
+          tm["type"] = Json::string("builtin")
+          tm["operator"] = Json::string("\{t.operator_id}@\{t.version}")
+          tm["config"] = t.config
+          transforms.push(Json::object(tm))
+          om["runtime"] = Json::string("builtin")
+        } else {
+          let path = match operator_wasm_path(entry) {
+            Ok(path) => path
+            Err(e) => fail("flow: \{e}")
+          }
+          let tm : Map[String, Json] = {}
+          tm["type"] = Json::string("wasm")
+          tm["module"] = Json::string(path)
+          tm["config"] = t.config
+          transforms.push(Json::object(tm))
+          om["module"] = Json::string(path)
+        }
+        operators.push(Json::object(om))
+      }
+      for t in flow.post_transforms {
+        transforms.push(t)
+      }
+      // Result Bus: when result_bus is declared, the compute chain ends with
+      // the result-event transform, so the result log stores Result Event v1
+      // envelopes (all results; the gate runs later, in the projection task).
+      match flow.result_bus {
+        Some(rb) => {
+          if flow.outputs.length() != 1 {
+            fail(
+              "flow: result_bus requires exactly one result output per rule task (rule '\{flow.rule_name}' has \{flow.outputs.length()} result outputs); split the results into separate flows or drop result_bus",
+            )
+          }
+          transforms.push(flow_event_transform_json(flow, rb, flow.task_name))
+        }
+        None => ()
+      }
+      // ---- the compute task ----
+      let spec : Map[String, Json] = {}
+      spec["source"] = flow.source
+      match flow.extra_sources {
+        Object(m) => if m.length() > 0 { spec["sources"] = flow.extra_sources }
+        _ => ()
+      }
+      let topic : Map[String, Json] = {}
+      topic["name"] = Json::string(flow.data_topic)
+      spec["topic"] = Json::object(topic)
+      spec["transforms"] = Json::array(transforms)
+      let sink_list : Array[Json] = []
+      for out in flow.outputs {
+        let sink : Map[String, Json] = {}
+        sink["type"] = Json::string("topic")
+        sink["name"] = Json::string(out.topic)
+        sink_list.push(Json::object(sink))
+      }
+      if sink_list.length() == 1 {
+        spec["sink"] = sink_list[0]
+      } else {
+        spec["sinks"] = Json::array(sink_list)
+      }
+      let state : Map[String, Json] = {}
+      state["topic"] = Json::string(flow.state_topic)
+      spec["state"] = Json::object(state)
+      match flow.watermark {
+        Some(w) => spec["watermark"] = w
+        None => ()
+      }
+      if flow.outbox {
+        let delivery : Map[String, Json] = {}
+        delivery["outbox"] = Json::boolean(true)
+        spec["delivery"] = Json::object(delivery)
+      }
+      match flow.dead_letter {
+        Some(topic) => {
+          let dead : Map[String, Json] = {}
+          dead["topic"] = Json::string(topic)
+          spec["dead_letter"] = Json::object(dead)
+        }
+        None => ()
+      }
+      let meta : Map[String, Json] = {}
+      meta["name"] = Json::string(flow.task_name)
+      let doc : Map[String, Json] = {}
+      doc["apiVersion"] = Json::string("moonflux.io/v1alpha1")
+      doc["kind"] = Json::string("Pipeline")
+      doc["metadata"] = Json::object(meta)
+      doc["spec"] = Json::object(spec)
+      Json::object(doc).stringify()
+    }
+  }
   // ---- one dispatch task per webhook subscription of every output ----
   let dispatches : Array[(String, String)] = []
   let mut dispatch_counter = 0
@@ -344,6 +576,54 @@ fn flow_plan(argv : Array[String]) -> Unit {
         }
       _ => ()
     }
+    match task.dag {
+      Some(dag) => {
+        println(
+          "dag         routing=\{dag.routing}; on_no_match=\{dag.on_no_match}; nodes=\{dag.nodes.length()}; edges=\{dag.edges.length()}",
+        )
+        for rule in dag.rules {
+          println(
+            "dag rule    \{rule.name}: \{rule.first_node}..\{rule.tail_node}",
+          )
+        }
+        for node in dag.nodes {
+          match node.kind {
+            DagOperator(t) => {
+              let entry = match
+                operator_catalog_find("\{t.operator_id}@\{t.version}") {
+                Ok(entry) => entry
+                Err(e) => fail("flow: \{e}")
+              }
+              if operator_native_available(entry) {
+                println(
+                  "node        \{node.id} [transform] \{t.operator_id}@\{t.version} -> builtin (compiled into this binary)\n              config=\{t.config.stringify()}",
+                )
+              } else {
+                let module = match operator_wasm_path(entry) {
+                  Ok(module) => module
+                  Err(e) => fail("flow: \{e}")
+                }
+                println(
+                  "node        \{node.id} [transform] \{t.operator_id}@\{t.version} -> \{module}\n              config=\{t.config.stringify()}",
+                )
+              }
+            }
+            DagRaw(raw) =>
+              println("node        \{node.id} [transform] \{raw.stringify()}")
+            DagSink(sink) =>
+              println("node        \{node.id} [sink] \{sink.stringify()}")
+          }
+        }
+        for edge in dag.edges {
+          match edge.when {
+            Some(when) =>
+              println("edge        \{edge.from} -> \{edge.to} when \{when}")
+            None => println("edge        \{edge.from} -> \{edge.to}")
+          }
+        }
+      }
+      None => ()
+    }
     for t in task.pre_transforms {
       println("pre         \{t.stringify()}")
     }
@@ -478,6 +758,24 @@ fn flow_task_from_json(
   text : String,
   now : Int64,
 ) -> TaskDoc {
+  let json = @json.parse(text) catch {
+    e => fail("flow: generated pipeline '\{name}' is not JSON: \{e}")
+  }
+  let has_graph = match json {
+    Object(doc) =>
+      match doc.get("spec") {
+        Some(Object(body)) => body.contains("graph")
+        _ => false
+      }
+    _ => false
+  }
+  if has_graph {
+    let (spec, graph) = match parse_task_spec(json) {
+      Ok(pair) => pair
+      Err(e) => fail("flow: generated pipeline '\{name}' rejected: \{e}")
+    }
+    return prepare_task(store, data_dir, name, spec, graph, json, now)
+  }
   let spec = match @spec.parse_spec(text) {
     Ok(spec) => spec
     Err(errors) => {
@@ -488,9 +786,6 @@ fn flow_task_from_json(
       }
       fail(sb.to_string())
     }
-  }
-  let json = @json.parse(text) catch {
-    e => fail("flow: generated pipeline '\{name}' is not JSON: \{e}")
   }
   prepare_task(store, data_dir, name, spec, None, json, now)
 }

@@ -98,5 +98,37 @@ scripts/build-operators.sh          # 构建全部模块并跑探针
 - spec 写法：`{"type":"builtin","operator":"std.upper@1.0.0","config":{...}}`。只能指名 catalog 中 `runtime` 为 `native`/`both` 且确实编入当前二进制的 id。
 - 一份逻辑、两种包装：纯逻辑放 `apps/operator-logic`（配置契约 + 批语义），wasm 包装（`apps/operator-*`）与 native 包装（`apps/operator-native`）调用同一份函数。新增内置算子时不要在 native 侧重写一遍语义，否则对拍门禁失去意义。
 - native 没有 wasm fuel 计量（它是受信任代码，与宿主同信任级，靠评审与测试）；记录分片上限（`MOONFLUX_OP_BATCH_RECORDS`）与状态事务语义照旧。不得把 native 说成有燃料预算或沙箱隔离。
-- 当前内置 12 个：`std.identity/std.upper/std.keyconst/std.filter/std.predicate/std.keyfield@1.0.0`（无状态）与 `std.dedupe/std.counter/std.threshold-run/std.aggregate/std.analytic/std.timeseries@1.0.0`（键控状态）。**manifest `state.encodingVersion` 是当前状态编码代次**：新增 keyed 算子/改变状态格式时必须同步更新 `tools/gen_operator_catalog.py` 的 `STATE_ENCODING_VERSION` 与 `operator.json`；`--check` 会拒绝未登记或与注册表不一致的清单（决策 320）。状态算子仍走宿主的 `state.topic`/分片/暂存提交路径，native 状态与 wasm 状态可互相续算；aggregate/threshold-run 的 watermark 控制记录由 `NativeOperator.has_watermark` 声明。`std.analytic`/`std.timeseries` 的共享逻辑分别在 `apps/operator-analytic-logic`/`apps/operator-timeseries-logic`。新增 native 算子要同时改：清单 `runtime`、`apps/operator-native` 注册表、共享纯逻辑、对拍门禁、文档。
+- 当前内置 12 个：`std.identity/std.upper/std.keyconst/std.filter/std.predicate/std.keyfield@1.0.0`（无状态）与 `std.dedupe/std.counter/std.threshold-run/std.aggregate/std.analytic/std.timeseries@1.0.0`（键控状态）。**manifest `state.encodingVersion` 是当前状态编码代次**：新增 keyed 算子/改变状态格式时必须同步更新 `tools/gen_operator_catalog.py` 的 `STATE_ENCODING_VERSION` 与 `operator.json`；`--check` 会拒绝未登记或与注册表不一致的清单（决策 320）。`state.ttl` 声明事件时间 key TTL 能力（见 §10）。状态算子仍走宿主的 `state.topic`/分片/暂存提交路径，native 状态与 wasm 状态可互相续算；aggregate/threshold-run 的 watermark 控制记录由 `NativeOperator.has_watermark` 声明。`std.analytic`/`std.timeseries` 的共享逻辑分别在 `apps/operator-analytic-logic`/`apps/operator-timeseries-logic`。新增 native 算子要同时改：清单 `runtime`、`apps/operator-native` 注册表、共享纯逻辑、对拍门禁、文档。
 - 证据：`scripts/e2e-p178-native-operators.sh`（无状态：输出逐字节一致；builtin-only 在空 operators 目录 + 故意坏掉的 `MOONFLUX_WASMTIME_LIB` 下仍可运行）与 `scripts/e2e-p179-native-stateful-operators.sh`（dedupe/counter/threshold-run/aggregate：输出与状态主题逐字节一致、watermark/EOF、跨 runtime 续算、分片对拍）；FlowSpec `consecutive`/`aggregate` 端到端见 `scripts/e2e-p61-flow-cod.sh` 与 `scripts/e2e-p77-flow-aggregate.sh`。
+
+## 10. 清单与能力契约：`state.encodingVersion` 与 `state.ttl`
+
+每个算子目录的 `operator.json` 是清单与能力声明的**唯一真相**；CLI 二进制内嵌的 `apps/moonflux/operator_catalog.mbt` 由 `tools/gen_operator_catalog.py` 生成（`operator list/describe`、FlowSpec 编译与 MCP 都读它）。改清单后必须重跑生成器；`python3 tools/gen_operator_catalog.py --check` 拒绝过期或违约的清单（`scripts/gates.sh` 已接线）。
+
+清单 `state` 对象的形状（加法演进，不升 ABI）：
+
+```json
+"state": { "keyed": true, "encodingVersion": 2, "ttl": true }
+```
+
+- `keyed`（必填，bool）：该算子是否读写键控状态。
+- `encodingVersion`（必填，int）：**当前状态编码代次**。无状态算子必须为 `0`；键控算子为正整数，且必须与生成器的 `STATE_ENCODING_VERSION` 表一致——新增键控算子或改变状态格式时同步改表与清单，`--check` 拒绝未登记或代次不符。
+- `ttl`（可选，bool）：算子是否实现**事件时间 key TTL 能力契约**。`true` 表示它接受 `key_ttl_ms` 配置并参与宿主 watermark 驱动的 key 过期（`last_ts + key_ttl_ms <= wm` 时写空值 tombstone 删除该 key 状态；`finish` 不回收）。无状态算子**不得**声明 `ttl`；不支持 TTL 的键控算子省略该字段（或 `false`）。
+
+**`TTL_CAPABLE` 表是唯一真相**：`tools/gen_operator_catalog.py` 的 `TTL_CAPABLE` 列出全部 8 个 TTL 算子——`std.aggregate`、`std.analytic`、`std.counter`、`std.dedupe`、`std.sequence`、`std.threshold-run`、`std.timeout`、`std.timeseries`。键控清单的 `state.ttl` 必须为 `true` 当且仅当 id 在表中；`--check`/重新生成会在以下情形失败：二者不一致、无状态算子声明 `ttl`、非 bool、或表中列了不存在的键控算子。新增/移除 TTL 能力必须显式改表 **与** 清单，不允许只改一边。
+
+**查询（可证伪的能力事实）**：
+
+- CLI：`moonflux operator describe --operator <id>[@version]` 对 catalog 解析出的算子（内置提前返回路径与 wasm 路径相同）打印一行：
+
+  ```
+  state       keyed=<true|false>; encodingVersion=<n>; ttl=<supported|unsupported>
+  ```
+
+  `ttl=supported` 当且仅当 catalog 的 `state.ttl` 为 `true`。`--file` 直接描述具体 wasm 模块、没有 catalog 条目，**不打印**该行（不伪造能力）。
+- MCP：`moonflux_operator_describe` 返回的 `state` 对象原样携带 catalog 的 `keyed`/`encodingVersion`/`ttl`（TTL 算子带 `"ttl": true`，其它算子无该键），供 agent 与 FlowSpec 在 plan 期判断"该算子能否接受 `key_ttl`"。
+- 例：`std.counter@1.0.0`（内置）→ `state       keyed=true; encodingVersion=2; ttl=supported`；`std.balance@1.0.0`（wasm）→ `state       keyed=true; encodingVersion=1; ttl=unsupported`；`std.upper@1.0.0` → `state       keyed=false; encodingVersion=0; ttl=unsupported`。
+
+**`key_ttl_ms` 的 0 语义（所有 TTL 算子一致）**：`key_ttl_ms` 为 `0`（或未配置）= TTL 关闭，正值 = 启用。`std.dedupe`/`std.counter` 的空配置与 `{"time_field":"ts","key_ttl_ms":0}` 都走**历史行为与历史状态编码**（dedupe 状态值 `"1"`、counter 十进制计数）并忽略 watermark 控制记录；FlowSpec operator 规则总会注入 `time_field`/`time_format`/`key_ttl_ms`（规则没有 `key_ttl` 时注入 `0`），所以这两个算子必须接受 0。配置非空时 `time_field` 必须非空、`key_ttl_ms` 必须为 `0` 或 `1..2^53-1` 的整数；正值的行为与错误不变。其余 TTL 算子（aggregate/analytic/sequence/threshold-run/timeout/timeseries）本就以 `key_ttl_ms: 0` 表示关闭。
+
+**边界**：`state.ttl` 只是能力声明，不改变状态载荷格式，也不替代 `encodingVersion`——TTL 启用后的 `last_ts`/`wm` 等字段属于各算子当前状态代次（dedupe/counter 的"历史编码 → TTL JSON"记为第 2 代）；关闭 TTL 时保持历史编码。TTL 仍是**事件时间水位驱动**的 key 回收，不是墙钟 TTL（AGENTS §8.1、本文 §9）。

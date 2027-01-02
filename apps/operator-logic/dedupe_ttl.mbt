@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Event-time key TTL for std.dedupe (shared by the wasm guest and the native
-// builtin). Empty config keeps the historical "state value is 1" encoding and
-// exact first-seen-only behavior. Enabling TTL turns the state into a small
+// builtin). Empty config and `key_ttl_ms: 0` keep the historical "state value
+// is 1" encoding and exact first-seen-only behavior (watermark control records
+// are ignored). Enabling TTL (`key_ttl_ms > 0`) turns the state into a small
 // JSON record and requires a host watermark to expire groups; no clock is read.
 
 ///|
@@ -26,8 +27,9 @@ pub fn dedupe_default_config() -> DedupeConfig {
 
 ///|
 /// Parses the optional dedupe TTL config. An empty object is the legacy
-/// behavior. Once any TTL key is present, `time_field` and a positive
-/// `key_ttl_ms` are required; unknown keys are refused by name.
+/// behavior. Once any TTL key is present, a non-empty `time_field` and
+/// `key_ttl_ms` are required (`0` disables TTL and keeps the legacy state
+/// encoding, a positive value enables TTL); unknown keys are refused by name.
 pub fn dedupe_parse_config(
   cfg : Map[String, Json],
 ) -> Result[DedupeConfig, String] {
@@ -39,7 +41,6 @@ pub fn dedupe_parse_config(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  out.enabled = true
   out.time_field = match cfg.get("time_field") {
     Some(String(t)) =>
       if t.length() == 0 {
@@ -62,15 +63,17 @@ pub fn dedupe_parse_config(
   out.key_ttl_ms = match cfg.get("key_ttl_ms") {
     Some(Number(n, ..)) => {
       let i = n.to_int64()
-      if !n.is_finite() ||
-        i.to_double() != n ||
-        i <= 0L ||
-        i > 9007199254740991L {
-        return Err("key_ttl_ms must be a positive integer below 2^53")
+      if !n.is_finite() || i.to_double() != n || i < 0L || i > 9007199254740991L {
+        return Err(
+          "key_ttl_ms must be 0 (disabled) or a positive integer below 2^53",
+        )
       }
       i
     }
-    _ => return Err("key_ttl_ms is required and must be a positive integer")
+    _ =>
+      return Err(
+        "key_ttl_ms is required and must be 0 (disabled) or a positive integer",
+      )
   }
   match cfg.get("late") {
     None => ()
@@ -82,6 +85,9 @@ pub fn dedupe_parse_config(
       }
     Some(_) => return Err("late must be a string")
   }
+  // `key_ttl_ms: 0` (FlowSpec injects it when no rule `key_ttl` is set) is
+  // TTL-disabled, not an error: it keeps the legacy state encoding/behavior.
+  out.enabled = out.key_ttl_ms > 0L
   Ok(out)
 }
 
@@ -229,9 +235,10 @@ fn dedupe_parse_control(value : Bytes) -> Result[(Bool, Int64), String] {
 }
 
 ///|
-/// Dedupe with an optional event-time key TTL. Empty config keeps the exact
-/// legacy state encoding and emits only the first record per key. With TTL,
-/// the state is JSON and the operator accepts the host watermark control
+/// Dedupe with an optional event-time key TTL. Empty config (or
+/// `key_ttl_ms: 0`) keeps the exact legacy state encoding and emits only the
+/// first record per key, ignoring the host watermark control record. With
+/// TTL, the state is JSON and the operator accepts the host watermark control
 /// record: keys whose last accepted event is at least key_ttl_ms old are
 /// removed with a tombstone and can be seen again later.
 pub fn dedupe_process_with_config(

@@ -16,6 +16,42 @@ pub fn compile_flow_tasks(String) -> Result[Array[CompiledFlow], Array[FlowIssue
 type FlowFailure
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct CompiledDag {
+  routing : String
+  on_no_match : String
+  nodes : Array[CompiledDagNode]
+  edges : Array[CompiledDagEdge]
+  rules : Array[CompiledDagRule]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CompiledDagEdge {
+  from : String
+  to : String
+  when : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CompiledDagNode {
+  id : String
+  kind : CompiledDagNodeKind
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum CompiledDagNodeKind {
+  DagOperator(CompiledTransform)
+  DagRaw(@json.Json)
+  DagSink(@json.Json)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CompiledDagRule {
+  name : String
+  first_node : String
+  tail_node : String
+}
+
 pub(all) struct CompiledFlow {
   id : String
   task_name : String
@@ -38,6 +74,14 @@ pub(all) struct CompiledFlow {
   rule_name : String
   rule_notify : NotifyHint?
   result_schema_fields : Array[String]
+  rule_when : @json.Json?
+  operator_rules : Array[CompiledOperatorRequirement]
+  dag : CompiledDag?
+}
+
+pub(all) struct CompiledOperatorRequirement {
+  rule_name : String
+  spec : String
 }
 
 pub(all) struct CompiledOutput {
@@ -52,6 +96,7 @@ pub(all) struct CompiledSubscription {
   ca : String
 }
 
+#derive(Eq, @debug.Debug)
 pub(all) struct CompiledTransform {
   operator_id : String
   version : String

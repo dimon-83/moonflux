@@ -577,7 +577,7 @@ assert m["category"] == "temporal", m
 assert m["status"] == "stable", m
 assert m["emits"] == "every-record", m
 assert m["deterministic"] is True, m
-assert m["state"] == {"keyed": True, "encodingVersion": 1}, m
+assert m["state"] == {"keyed": True, "encodingVersion": 1, "ttl": True}, m
 assert m["package"] == "apps/operator-timeseries", m
 assert m["artifact"] == "operator-timeseries.wasm", m
 summary = m["summary"].lower()

@@ -81,9 +81,9 @@ Read metadata (all non-node credentials; local mode needs no flag):
 | :--- | :--- |
 | `moonflux_doctor` | Platform facts: flush mode, wasmtime lib path. |
 | `moonflux_operator_list` | Embedded operator catalog with health status. |
-| `moonflux_operator_describe` | One operator by catalog id (`id[@version]`): ABI, runtime, budgets. |
+| `moonflux_operator_describe` | One operator by catalog id (`id[@version]`): ABI, runtime, budgets, and `state` (`keyed`, `encodingVersion`, `ttl` capability). |
 | `moonflux_pipeline_plan` | Compile a PipelineSpec object (linear or opt-in `spec.graph` static DAG); returns processes or graph nodes/edges, diff, semantics, `plan` lines, plan_id. Read-only. |
-| `moonflux_flow_plan` | Compile a FlowSpec object; returns tasks, transforms, dispatches, projections, plan_id. Read-only. |
+| `moonflux_flow_plan` | Compile a FlowSpec object; returns tasks, transforms, dispatches, projections, plan_id; a top-level `dag` also returns the compiled `dag` nodes/edges (one `<flow-id>` `spec.graph` task). Read-only. |
 | `moonflux_topic_list` | Local declared ∪ disk topics with partition counts. Tenant-filtered. |
 | `moonflux_skill_list` | Skills: id, kind, produces, tool name. |
 | `moonflux_skill_describe` | One Skill: parameters schema, examples, template, SKILL.md. |
@@ -94,7 +94,7 @@ Write (require `--allow-write`; over authenticated HTTP also read-write/root):
 | Tool | Use |
 | :--- | :--- |
 | `moonflux_pipeline_apply` | Upsert one linear or `spec.graph` PipelineSpec with matching `plan_id` + `confirm:true` (same publish-time checks as CLI). |
-| `moonflux_flow_apply` | Apply one FlowSpec with matching `plan_id` + `confirm:true`. |
+| `moonflux_flow_apply` | Apply one FlowSpec with matching `plan_id` + `confirm:true` (including a top-level `dag`, which writes one graph task). |
 
 Data (require `--allow-read-data`; tenant/grant check applies):
 
@@ -158,6 +158,9 @@ Prompts are text guidance only; they execute nothing.
 parameters matching its schema; review the returned spec and plan; ask the
 user to confirm; then call `moonflux_flow_apply` with the same flow object, the
 returned `plan_id`, and `confirm: true` (when write tools are enabled).
+For a FlowSpec with a top-level `dag`, `moonflux_flow_plan` returns the
+compiled graph under `data.tasks[i].dag` (`routing`, `on_no_match`, `nodes`,
+`edges`, `rules`) and `moonflux_flow_apply` saves the single graph task.
 
 **Build a builtin-rules pipeline.** Same flow with
 `moonflux_skill_pipeline_builtin_rules`, then `moonflux_pipeline_apply`.
@@ -175,13 +178,19 @@ plan lines; cross-kind graph<->linear switches report `topology_switch`);
 so any applied-state change between plan and apply yields `stale_plan` rather
 than a silent write. `moonflux_pipeline_plan`/`apply` accept `spec.graph`; the
 `plan_id` covers the whole graph document and the target data dir.
+`moonflux_flow_plan`/`apply` accept a FlowSpec top-level `dag` (multi-rule or
+multi-result flows only; `steps`/`result_bus` are rejected with `dag`): plan
+returns the compiled `dag` nodes/edges and apply saves the single graph task.
+FlowSpec `kind:"operator"` rules may only name catalog operators whose
+`state.keyed=true` and `state.ttl=true` (query with `moonflux_operator_describe`;
+the `state` object carries `ttl`).
 
 ## Boundaries
 
 - No LLM calls, sampling, roots, elicitation, or tasks extension.
 - No remote cluster operations, topic create/delete, task start/stop,
   function-set management, pipeline delete, or long-running run/follow tools.
-- No arbitrary DAG beyond the opt-in static `spec.graph` accepted by `moonflux_pipeline_plan`/`apply`; no editor graph rendering, FlowSpec DAG, SQL, join template, or operator upload.
+- No arbitrary DAG beyond the opt-in static `spec.graph` accepted by `moonflux_pipeline_plan`/`apply` and the FlowSpec top-level `dag` accepted by `moonflux_flow_plan`/`apply` (which compiles to one `spec.graph` task); no editor graph rendering, FlowSpec DAG partitions/stage distribution/`result_bus` with `dag`, SQL, join template, or operator upload.
 - No MySQL/Postgres/Kafka/MQTT calls from the MCP server; those stay in
   PipelineSpec connectors executed by the CLI.
 - MCP is not a data-plane protocol: no MFS command, data-path semantics, or

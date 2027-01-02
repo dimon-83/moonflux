@@ -444,13 +444,60 @@ moonflux.exe operator describe --file operator.wasm       # 预算 tier 与墙�
 - 只能指名**已编入这个二进制**的 catalog id；未知 id、非内置 id、未知 config key 都在 apply/运行前按名拒绝。**没有**动态加载第三方 native 插件的路径——不可信代码继续走 wasm ABI。
 - native 与 wasm 包装共享 `apps/operator-logic` 的同一份纯逻辑，门禁对同一批记录的输出与状态做逐字节对拍；native 写的状态可被 wasm 算子继续读（反之亦然）。native 没有 wasm fuel 计量（与宿主同信任级，靠评审与测试）；记录分片上限仍是 `MOONFLUX_OP_BATCH_RECORDS`（默认 64），墙钟仍只报告。
 - FlowSpec 会自动选择 catalog 声明为 native/both 的算子：`consecutive`（`std.keyfield` + `std.threshold-run`）与 `aggregate`（`std.keyfield` + `std.aggregate`；HAVING 仍是规则后的 mbel-record）现在**都不需要 wasm 产物**。显式 `{"type":"wasm","module":"..."}` 路径不变；门禁 `scripts/e2e-p61-flow-cod.sh`（8 腿，consecutive）与 `scripts/e2e-p77-flow-aggregate.sh`（3 腿，aggregate）覆盖全 builtin 的 flow apply/run。
-- 查看：`moonflux operator describe --operator std.upper@1.0.0` 显示 `module builtin`；`operator list` 对内置显示 status/runtime `builtin`（即使干净安装里没有它的 `.wasm`）。mooncakes 安装只嵌入 wasm 运行时的算子 wasm（生成器跳过 `runtime` 为 native/both 的清单），native 算子随二进制编译。门禁：`scripts/e2e-p178-native-operators.sh`（无状态/FlowSpec）、`scripts/e2e-p179-native-stateful-operators.sh`（dedupe/counter/threshold-run/aggregate、watermark 与跨 runtime 状态）与 `scripts/e2e-p61-flow-cod.sh` / `scripts/e2e-p77-flow-aggregate.sh`（全 builtin 的 FlowSpec 流程）。
+- 查看：`moonflux operator describe --operator std.upper@1.0.0` 显示 `module builtin`；`operator list` 对内置显示 status/runtime `builtin`（即使干净安装里没有它的 `.wasm`）。`describe --operator <id>[@version]` 还打印 `state       keyed=<true|false>; encodingVersion=<n>; ttl=<supported|unsupported>` 行（决策 338 的 `state.ttl` 能力声明：FlowSpec `kind:"operator"` 只接受 catalog 中键控且 `ttl=supported` 的算子；MCP `moonflux_operator_describe` 的 `state` 对象同样携带 `ttl`）。mooncakes 安装只嵌入 wasm 运行时的算子 wasm（生成器跳过 `runtime` 为 native/both 的清单），native 算子随二进制编译。门禁：`scripts/e2e-p178-native-operators.sh`（无状态/FlowSpec）、`scripts/e2e-p179-native-stateful-operators.sh`（dedupe/counter/threshold-run/aggregate、watermark 与跨 runtime 状态）与 `scripts/e2e-p61-flow-cod.sh` / `scripts/e2e-p77-flow-aggregate.sh`（全 builtin 的 FlowSpec 流程）。
 
 **算子扩展（C，决策 268）**：`std.sequence` 是 ABI v3 keyed-state 的通用序列算子：单条有序正模式、每步 AND 谓词（`eq/ne/lt/le/gt/ge/in/not_in/exists/not_exists/any`）、显式 `capture`、事件时间 `within_ms`、`late` reject/drop、有界多尝试与 eager all-overlap 匹配；输出 `moonflux.sequence.match.v1`。配置与完整边界见 [`feature-matrix.md`](feature-matrix.md) 对应行；仍需 `spec.state.topic`。
 
 **算子扩展（A/B，决策 266/267）**：`std.aggregate` 新增 `var`（总体方差）、`stddevs`（样本标准差）、`percentile`（nearest-rank，整数 `p` 0..100）、`last_value`；新增 `std.topn`（按 key/事件时间 tumbling 窗口，按数值 `score_field` 对 `label_field` 做 Top-N，支持 desc/asc 与 late reject/drop）与 `std.timeseries`（逐 key 的每秒 `rate` 和 `alpha`/`half_life_ms` 两种 EWMA 计算列）。三者都是 ABI v3 keyed state 算子，要求 `spec.state.topic`；配置与完整边界见 [`feature-matrix.md`](feature-matrix.md) 的对应行。
 
 **滚动标量原语（决策 284）**：`std.aggregate` 的 `count`/`sliding` 窗口支持按输出字段的 `span`（取最近 N 行，1..1024；count 时必须 ≤ `count_size`）以及 `mad`（平均绝对偏差）、`mse`（两遍均方偏差）、`slope`（最小二乘每步斜率）、`argmax`/`argmin`（首个极值在数值序列中的下标）、`lag`（`offset` 从最新数值回溯，默认 1）。含 `span` 或新 op 的配置走事件数组滚动发射，旧配置签名、状态与输出保持不变；时间窗口拒绝这些特性；null 跳过，索引/offset 按数值序列计。门禁 `scripts/e2e-p186-aggregate-rolling.sh`（5 腿）；完整边界见 [`feature-matrix.md`](feature-matrix.md)。
+
+### FlowSpec：通用算子规则与单任务 DAG（E2/W3，决策 338）
+
+FlowSpec 用一份 JSON 声明 `sources`/`schemas`/`rules`/`results`：`flow plan -f` 纯编译并打印计划，`flow apply -f --data-dir D` 把运行时任务写进 `topology.json`，`flow run --name <id> --data-dir D [--control SC] --cli <moonflux>` 监督执行。完整契约见 [`flow-spec.md`](flow-spec.md) 与 [`flow-dag-design.md`](flow-dag-design.md)。
+
+**通用算子规则（`kind:"operator"`）**：
+
+```json
+"counted": {
+  "kind": "operator",
+  "input": "samples",
+  "operator": "std.counter@1.0.0",
+  "config": {"late": "drop"},
+  "key_ttl": "5m",
+  "emits": {"schema": "Counted"},
+  "when": "payload.value > 0"
+}
+```
+
+- 只接受 catalog 中 `state.keyed=true` 且 `state.ttl=true` 的 8 个键控有状态算子：`std.aggregate`/`std.analytic`/`std.counter`/`std.dedupe`/`std.sequence`/`std.threshold-run`/`std.timeout`/`std.timeseries`。未知/非 catalog/非键控/无 TTL 能力按 `rules.<r>.operator` 拒绝；**不接受 wasm 路径/模块文件**。
+- FlowSpec 自动把源的 `eventTime`/`timeFormat` 与规则 `key_ttl` 注入 `time_field`/`time_format`/`key_ttl_ms`，`config` 不能再声明这三个键（按 `rules.<r>.config.<key>` 拒绝）；其余 config 语义由算子自己校验：`flow plan` 只查结构/catalog/TTL，`flow apply` 在 prepare_task 编译 builtin 算子时拒绝非法 config（如 `std.analytic` 缺 `columns` → `transform rejected: ... columns is required`，不落盘、零输出），运行期仍 fail-closed。
+- `emits.schema` 必填、结果 schema 必须等于它、结果 key 必须是结果 schema 字段；`when`/`notify` 与现有规则同义；`key_ttl_ms:0` 表示 TTL 关闭并沿用历史状态编码（`std.dedupe`/`std.counter`）。
+- 查能力：`moonflux operator describe --operator std.counter@1.0.0` 打印 `state       keyed=true; encodingVersion=2; ttl=supported`；MCP `moonflux_operator_describe` 的 `state` 对象携带 `ttl`。
+
+**单任务 DAG（顶层 `dag`）**：多规则/多结果流（省略 `steps`）可加 `dag`，把多条规则编成**一个** `<flow-id>` 任务（不再是多个 `<flow-id>-r<i>` 任务）：
+
+```json
+"dag": {
+  "routing": "all",
+  "on_no_match": "drop",
+  "edges": [
+    {"from": "$source", "to": "first"},
+    {"from": "$source", "to": "lagged"},
+    {"from": "$source", "to": "big", "when": "payload.value > 10"},
+    {"from": "first", "to": "merged"},
+    {"from": "lagged", "to": "merged"}
+  ]
+}
+```
+
+- DAG 的每条规则可以是 `kind:"operator"` 或四种子规则（`consecutive`/`aggregate`/`absent`/`sequence`），都经同一编译路径；legacy 规则的输出（如 `moonflux.alert.v1` 的 FIRING/RESOLVED）不变。
+- 边 `from` 是 `$source`（顶层 `transforms` 前缀之后）或规则名，`to` 是规则名，`when` 可选 mbel 条件；多条入边 = union 合流（按边声明顺序），多出边 = 分支；`routing` 默认 `all`（每条条件为真的边各收一份），`first-match` 只走声明顺序第一条真边；`on_no_match` 默认 `drop`（计数），可设 `dead_letter`（需顶层 `dead_letter.topic`）。
+- 所有规则 `input` 必须相同（单一主源）；每个 result 仍自动成为 topic sink；规则 `when` 仍是规则链内部第一个 filter；`steps`/`result_bus` 与 `dag` 互斥。
+- `flow plan` 打印 `dag         routing=...; on_no_match=...; nodes=N; edges=M`、`dag rule    <name>: <first>..<tail>`、`node        <id> [transform] ...` / `node        <id> [sink] ...`、`edge        <from> -> <to>[ when <expr>]`；`flow apply` 写入一个 graph 任务；`pipeline list`/`pipeline plan`/`pipeline run --name`、`flow run` 都可见/可跑；MCP `moonflux_flow_plan` 在 `data.tasks[i].dag` 返回 `{routing, on_no_match, nodes[{id,kind,transform|sink}], edges[{from,to,when?}], rules[{name,first_node,tail_node}]}`，`moonflux_flow_apply` 同源校验后保存该 graph 任务。
+- 执行在行式图运行时上（`--engine auto` 回退行式、`--engine columnar` 按名拒绝）；state topic 用 `execution.state.topic` 本体（不派生 `-r<i>`），节点状态隔离在 `{state_scope}/dag/{node_id}`。**改动 `dag`、或把无 `dag` 多规则 flow 切成 `dag`，都是状态布局变更**：旧状态不迁移/不清空，新布局从空状态开始；需要连续状态时停写并清理/迁移。
+- 边界：仍至少一次、跨分支/多 sink 不原子（`dag_atomicity=unsupported`）；FlowSpec DAG 无 `partitions`/跨 stage 分布/编辑器渲染；无 `dag` 的多规则流保持每规则一个任务、经结果 topic 接力。
+- 端到端门禁 `scripts/e2e-p227-flow-dag-operator.sh`（**6 腿**，all pass）。
 
 ### Result Bus：结果日志 → Projection Gate → MQTT（决策 293）
 
@@ -901,7 +948,7 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 
 - **协议**：现代 MCP `2026-07-28`（无状态，每请求 `_meta` 携带 `protocolVersion`/`clientCapabilities`，必填 `server/discover`，结果带 `resultType`；`tools/list`/`resources/list|templates|read`/`prompts/list` 带 `ttlMs`/`cacheScope`）与旧版握手（`2025-11-25`/`2025-06-18`/`2025-03-26` 的 `initialize`）兼容。HTTP 只提供 `POST /mcp` 单 JSON 响应（无 SSE/订阅推送）；`GET`/`DELETE` 405。头-体校验失败 `400 -32020`，版本不支持 `400 -32022`，未知方法 `404 -32601`，通知 `202`，`Origin` 不被允许 `403`。
 - **工具（14 个）**：只读 11 个——`moonflux_doctor`、`moonflux_operator_list`、`moonflux_operator_describe`、`moonflux_pipeline_plan`、`moonflux_flow_plan`、`moonflux_topic_list`、`moonflux_skill_list`、`moonflux_skill_describe` 与三个模板 Skill 工具；写 2 个——`moonflux_pipeline_apply`、`moonflux_flow_apply`；数据 1 个——`moonflux_consume_preview`。每个工具的结果是 `content[0].text`（canonical JSON）与 `structuredContent` 同一真值：`{"ok":true,"data":…,"warnings":[],"truncated":false}`；工具失败为 `isError:true` + `{"ok":false,"error":{"code","message","path"?,"details"?}}`。
-- **两段式写入**：先 `moonflux_pipeline_plan` / `moonflux_flow_plan`（或模板 Skill 工具）拿 `plan_id`，人工确认后调用 apply 并传同一 `spec|flow` + `plan_id` + `confirm:true`。`plan_id=` 规范 `{kind,spec,state,data_dir}` 的 SHA-256；状态或 spec 变化即 `stale_plan` 且不写。单 spec apply 等价于 CLI `pipeline apply -f`（upsert 一个任务，不含 `--replace/--set/--points/--remote`）；flow apply 等价于 `flow apply -f`（任务集合并 + flow 记录 revision+1）。**pipeline graph（决策 333）**：`spec.graph` 文档也走同一条两段式路径——plan 返回 `topology:"general-dag"`、`graph`（routing/on_no_match/nodes/edges）、结构化 `diff`（nodes/edges + policy）、跨形态 `topology_switch` 与共享 `plan` 行（首行 `pipeline <name> (mcp)`，其余与 CLI plan 对齐；无 `processes`）；`plan_id` 的 `spec` 是整份 graph 文档，改节点/边/策略或 data dir 都会变；apply 复用 transform/函数集/边条件校验后保存 graph IR，summary 报 `nodes`/`edges`；坏边按 `bad-value` + `$.spec.graph.edges[i].when` + `graph edge rejected` 措辞拒绝。
+- **两段式写入**：先 `moonflux_pipeline_plan` / `moonflux_flow_plan`（或模板 Skill 工具）拿 `plan_id`，人工确认后调用 apply 并传同一 `spec|flow` + `plan_id` + `confirm:true`。`plan_id=` 规范 `{kind,spec,state,data_dir}` 的 SHA-256；状态或 spec 变化即 `stale_plan` 且不写。单 spec apply 等价于 CLI `pipeline apply -f`（upsert 一个任务，不含 `--replace/--set/--points/--remote`）；flow apply 等价于 `flow apply -f`（任务集合并 + flow 记录 revision+1）。**pipeline graph（决策 333）**：`spec.graph` 文档也走同一条两段式路径——plan 返回 `topology:"general-dag"`、`graph`（routing/on_no_match/nodes/edges）、结构化 `diff`（nodes/edges + policy）、跨形态 `topology_switch` 与共享 `plan` 行（首行 `pipeline <name> (mcp)`，其余与 CLI plan 对齐；无 `processes`）；`plan_id` 的 `spec` 是整份 graph 文档，改节点/边/策略或 data dir 都会变；apply 复用 transform/函数集/边条件校验后保存 graph IR，summary 报 `nodes`/`edges`；坏边按 `bad-value` + `$.spec.graph.edges[i].when` + `graph edge rejected` 措辞拒绝。**FlowSpec DAG（决策 338）**：`moonflux_flow_plan`/`apply` 接受带顶层 `dag` 的 FlowSpec——plan 返回 `dag`（节点/边）并与 CLI flow plan 同源校验，apply 保存后可 `flow run`/`pipeline run --name` 运行；`plan_id` 绑定整份 flow 文档与 data dir；边界与 CLI 相同（仅本地 data dir、`result_bus`+`dag` 拒绝）。
 - **数据预览**：`moonflux_consume_preview` 需 `--allow-read-data`；`limit` 默认 10、最大 50；输出 ≤64 KiB（超界按字符截断并 `truncated:true`）；`next_offset`/`has_more` 可续读；无 follow；缺失 topic 不建目录。记录内容进入模型上下文，**是数据不是指令**，可能含敏感值。
 - **Skill**：`moonflux skill list|show|render|export`；模板 Skill 的 `moonflux_skill_<id>` 工具只渲染 + 用真实 parser 校验 + 返回 `{spec, plan}`，**不落盘、不 apply**。初始 5 个：`flow_consecutive_alert`、`flow_aggregate_window`、`pipeline_builtin_rules`（模板）与 `operator_selection_guide`、`pipeline_troubleshooting`（指南）。`skill render <id> --params JSON --plan`、`skill export --all --dir out/`。模板字段边界见各 `skills/<id>/SKILL.md`。
 - **HTTP 认证与角色**：复用 `--data-dir` 下 `auth.json`（静态 Bearer，**不是 OAuth 2.1/PRM**）。`Authorization: Bearer <token>`；401 带 `WWW-Authenticate: Bearer realm="moonflux"`。只读角色可用元数据工具（`--allow-read-data` 时含预览）；写工具需 `--allow-write` **且** 角色为 `read-write` 或 `root`；`node` 角色无任何工具；带 tenant 的凭据只可 `moonflux_topic_list`（按 topic 前缀过滤）与 `moonflux_consume_preview`（过 `authorize_topic`）。非回环监听且无凭据拒绝启动；明文+认证会告警；未内建 TLS 终止。`--max-rps`/`--max-rps-reserve` 复用既有令牌桶，超限 429。
@@ -950,6 +997,7 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 | MQTT 订阅源 / 发布汇（含最小测试 broker） | `scripts/e2e-p19-mqtt.sh` · `scripts/mqtt_test_broker.py` |
 | Result Bus（结果事件、Projection Gate、MQTT 投影与账本、本地消费者桩） | `scripts/e2e-p189-result-bus.sh` · `scripts/mqtt_result_consumer.py`（broker 加 `--route` 可把实时发布转发给订阅者） |
 | MCP 服务器与 Skill 目录（stdio / Write path / HTTP+认证） | `scripts/e2e-p191-mcp-stdio.sh` · `scripts/e2e-p192-mcp-skills.sh` · `scripts/e2e-p193-mcp-http.sh` · `scripts/mcp_probe.py --selftest` |
+| FlowSpec 通用算子规则与单任务 DAG（`kind:"operator"`、顶层 `dag`、`state.ttl`） | `scripts/e2e-p227-flow-dag-operator.sh`（**6 腿**）；能力查询 `operator describe --operator <id>` |
 | Kafka 消费源 / 生产汇（含最小测试 broker） | `scripts/e2e-p20-kafka.sh` · `scripts/kafka_test_broker.py` |
 | 消费组 | `scripts/e2e-p9-groups.sh` |
 | 安全面 | `scripts/e2e-p12-security.sh` |
@@ -966,4 +1014,5 @@ moonflux mcp config --client claude|cursor|codex [--url http://127.0.0.1:18400/m
 
 - CLI 面变化（新子命令/新 flag/新环境变量）**必须**同步本文 §2–§8；表达式/函数集的语言边界（§9 开头的三条）按 mbel 版本更新，若上游修掉 parity wart 也在此注明 与 [`cli-roadmap.md`](cli-roadmap.md)；新数据文件（`*.json` 落盘物）同步 §"存储运维"。
 - 排查表按"真实踩到"增补（一行一个症状 + 一个原因），不预设。
+- FlowSpec 规则/DAG 变更（新 `kind`、`kind:"operator"` 可接算子、`dag` 字段/路由/状态布局）同步本文 §5 与 [`flow-spec.md`](flow-spec.md)、[`flow-dag-design.md`](flow-dag-design.md)、[`flow-operator-step-design.md`](flow-operator-step-design.md)；`dag` 只编译到 `spec.graph`，不得另造图执行器；`kind:"operator"` 只接 catalog 键控且 `state.ttl=true` 的算子。
 - 行为语义的验证状态不在本文维护——见 [`compatibility-matrix.md`](compatibility-matrix.md) 与 [`feature-matrix.md`](feature-matrix.md)。

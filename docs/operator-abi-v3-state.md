@@ -113,6 +113,15 @@ mf_op_state_apply(input_ptr) -> ptr       // 走 v1 的 alloc/output_len/last_st
 - PipelineSpec `watermark:{idle_ms?,eof_flush?}` 由宿主决定何时发水位：`eof_flush:true` 在有限输入结束时发 finish（默认关闭）；`idle_ms` 在宿主空闲计时后发当前墙钟 watermark。core/算子不读时钟。
 - 边界：idle 水位依赖宿主墙钟与事件时间同一时钟，重放确定性需录制水位；FlowSpec 已暴露顶层 `watermark`（决策 293）；忙流没有事件时间水位的问题由 A0 的 opt-in `watermark.event_time` 解决（决策 321，已实现；见 [`event-time-watermark-design.md`](event-time-watermark-design.md)）。
 
+### 9.1 事件时间 key TTL 能力声明（`state.ttl`，E2）
+
+事件时间 key TTL 是 8 个键控算子的共同契约：`std.aggregate`、`std.analytic`、`std.counter`、`std.dedupe`、`std.sequence`、`std.threshold-run`、`std.timeout`、`std.timeseries`。语义是 watermark 驱动——当宿主水位满足 `last_ts + key_ttl_ms <= wm` 时，算子为该 key 写一条**空值 tombstone** 删除状态（之后同一 key 可重新开始）；`finish` 不回收；不读时钟，也不引入墙钟 TTL。
+
+- **能力落在清单与 catalog**：`operator.json` 的 `state` 形状为 `{keyed, encodingVersion, ttl?}`。`state.ttl: true` 表示算子实现上述 `key_ttl_ms` 契约；无状态算子不得声明；不支持 TTL 的键控算子省略（或 `false`）。`tools/gen_operator_catalog.py` 的 `TTL_CAPABLE` 表列出上述 8 个 id，是"谁支持 TTL"的唯一真相：键控清单的 `state.ttl` 必须为 `true` 当且仅当 id 在表中，`--check`/重新生成在二者不一致时失败。生成物 `apps/moonflux/operator_catalog.mbt` 原样携带 `state.ttl`。
+- **可查询**：`moonflux operator describe --operator <id>[@version]` 在 catalog 解析路径（内置与 wasm）打印 `state       keyed=<true|false>; encodingVersion=<n>; ttl=<supported|unsupported>`；`--file` 不打印状态行。MCP `moonflux_operator_describe` 的 `state` 对象直接带 `ttl`（TTL 算子为 `true`）。FlowSpec 在 plan 期据此拒绝给不支持 TTL 的算子写 `key_ttl`。清单字段与查询示例见 [`operator-authoring-guide.md`](operator-authoring-guide.md) §10。
+- **`key_ttl_ms: 0` = 关闭**：所有 TTL 算子以 `0` 表示不启用（正值启用）。`std.dedupe`/`std.counter` 的空配置与 `{"time_field":"ts","key_ttl_ms":0}` 等价：保持历史状态编码（dedupe 为值 `"1"`、counter 为十进制计数），并忽略 watermark 控制记录；FlowSpec operator 规则总是注入 `time_field`/`time_format`/`key_ttl_ms`（无 `key_ttl` 时为 `0`），因此二者必须接受 0。配置非空时 `time_field` 必须非空、`key_ttl_ms` 为 `0` 或 `1..2^53-1`；正值行为与错误不变。dedupe/counter 的"历史编码 → TTL JSON"过渡计入 `encodingVersion: 2`；其它 TTL 算子的状态代次见各自 manifest 与 `STATE_ENCODING_VERSION`。`state.ttl` 只是能力声明：不新增状态代次，也不改变关闭 TTL 时的历史编码。
+- **门禁**：`scripts/e2e-p210-state-encoding-contract.sh` 跑生成器 `--check` 并核对 catalog 的 `encodingVersion` 与 `ttl`；TTL 行为由 `e2e-p194`–`e2e-p198`/`e2e-p202` 与各算子白盒测试钉住；白盒 `apps/operator-logic` 另含 dedupe/counter 的 `key_ttl_ms: 0` 关闭语义用例。
+
 ## 维护规则
 
 - 实现期间任何一条"必须"做不到，**改设计并在此留痕**，不得放宽门禁。

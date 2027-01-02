@@ -9,7 +9,8 @@
   "artifact": "operator-aggregate.wasm",
   "state": {
     "keyed": true,
-    "encodingVersion": 6
+    "encodingVersion": 6,
+    "ttl": true
   },
   "emits": "window-close",
   "deterministic": true,

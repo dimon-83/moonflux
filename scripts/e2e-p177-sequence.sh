@@ -1107,7 +1107,7 @@ assert m["category"] == "stateful", m
 assert m["status"] == "stable", m
 assert m["emits"] == "on-match", m
 assert m["deterministic"] is True, m
-assert m["state"] == {"keyed": True, "encodingVersion": 3}, m
+assert m["state"] == {"keyed": True, "encodingVersion": 3, "ttl": True}, m
 assert m["package"] == "apps/operator-sequence", m
 assert m["artifact"] == "operator-sequence.wasm", m
 assert "sequence" in m["summary"].lower(), m["summary"]

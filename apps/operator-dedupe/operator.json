@@ -9,7 +9,8 @@
   "artifact": "operator-dedupe.wasm",
   "state": {
     "keyed": true,
-    "encodingVersion": 2
+    "encodingVersion": 2,
+    "ttl": true
   },
   "emits": "on-transition",
   "deterministic": true,

@@ -230,8 +230,8 @@ event_id = "evt-" + sha1( canonical_json(信封去掉 event_id 与 emitted_at) )
 - 每个计算任务生成一个投影任务 `<flow-id>-p<index>`：`source.topic = 结果 topic`、`from = beginning`、`state.topic = <name>-state`、`sink = result-projection`。它不写结果日志，只读日志并按门禁发布。
 - `flow plan` 列出投影任务与 topic/策略版本/账本 topic；`flow apply` 写入任务集并记录 `projections`；`flow run` 同时拉起计算、webhook dispatch 与投影任务（投影任务带 `--resume`）。
 - 投影任务与 webhook dispatch 可以同时读取同一结果 topic（都无变换）；`validate_tasks` 只对带变换的任务要求数据主题唯一。
-- **限制**：`result_bus` 要求每个计算任务恰好一个结果输出（一个规则对应多个 result 时拒绝并说明）；结果 topic 与账本 topic 不得相同；投影任务与 webhook dispatch 一样是**本地 data-dir** 形态（FlowSpec 的 cluster-data 形态尚未实现，见 §12）。
-- MQTT topic 的 `<pipeline>` 段 = 计算任务名：单规则流是 `<flow-id>`，多规则流是 `<flow-id>-r<i>`；事件的 `source.pipeline` 同值。
+- **限制**：`result_bus` 要求每个计算任务恰好一个结果输出（一个规则对应多个 result 时拒绝并说明）；**`result_bus` 与 FlowSpec 顶层 `dag` 互斥**（决策 338：一条 DAG 任务有多个结果 sink，首版不生成投影任务，按 `result_bus` 拒绝）；结果 topic 与账本 topic 不得相同；投影任务与 webhook dispatch 一样是**本地 data-dir** 形态（FlowSpec 的 cluster-data 形态尚未实现，见 §12）。
+- MQTT topic 的 `<pipeline>` 段 = 计算任务名：单规则流是 `<flow-id>`，无 `dag` 的多规则流是 `<flow-id>-r<i>`，带顶层 `dag` 的单任务 DAG 是 `<flow-id>`（`result_bus`+`dag` 被拒，因此实际不支持 DAG 投影）；事件的 `source.pipeline` 同值。
 
 ## 5. Projection Gate
 

@@ -42,6 +42,9 @@ for op, want in expected.items():
     got = manifest["state"]
     assert got["keyed"] is True, (op, got)
     assert got["encodingVersion"] == want, (op, got)
+    # E2 capability contract: every key_ttl_ms-capable operator declares it.
+    assert got.get("ttl") is True, (op, got)
+    assert set(got) == {"keyed", "encodingVersion", "ttl"}, (op, got)
 
 text = pathlib.Path("apps/moonflux/operator_catalog.mbt").read_text()
 m = re.search(r"#\|(\{.*\})", text)
@@ -50,16 +53,22 @@ catalog = json.loads(m.group(1))
 by_id = {entry["id"]: entry for entry in catalog["operators"]}
 for op, want in expected.items():
     got = by_id[op]["state"]
-    assert got == {"keyed": True, "encodingVersion": want}, (op, got)
+    assert got == {"keyed": True, "encodingVersion": want, "ttl": True}, (op, got)
 
-# Stateless operators still declare encodingVersion 0.
+# Stateless operators still declare encodingVersion 0 and no TTL capability;
+# keyed operators outside the TTL table must not claim it.
 for entry in catalog["operators"]:
     st = entry["state"]
-    assert set(st) == {"keyed", "encodingVersion"}, (entry["id"], st)
+    assert set(st) <= {"keyed", "encodingVersion", "ttl"}, (entry["id"], st)
     if not st["keyed"]:
         assert st["encodingVersion"] == 0, (entry["id"], st)
+        assert st.get("ttl", False) is False, (entry["id"], st)
+    if entry["id"] in expected:
+        assert st.get("ttl") is True, (entry["id"], st)
+    else:
+        assert st.get("ttl", False) is False, (entry["id"], st)
 print("state encoding contract verified for", len(expected), "operators")
 PY
-pass "2. aggregate=6, threshold-run=2, sequence=3, analytic=2, counter/dedupe=2, timeseries/timeout=1 are in manifest and embedded catalog"
+pass "2. aggregate=6, threshold-run=2, sequence=3, analytic=2, counter/dedupe=2, timeseries/timeout=1 are in manifest and embedded catalog; each declares state.ttl=true and no other operator claims it"
 
 echo "E2E-P210-STATE-ENCODING-CONTRACT: $PASS/2 passed"

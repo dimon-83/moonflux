@@ -1,8 +1,8 @@
 # 架构级语义：恰好一次/事务、leader epoch 与通用 DAG
 
-> 定位：记录恰好一次/事务、leader epoch 两项**尚未实现**的架构级语义，以及 B1–B4 已落地的通用静态 DAG（非原子范围）、后续收口、集群侧 plan/diff、MCP graph、keyed/barrier merge 与列式图执行的当前边界、剩余差距与重审条件（README 决策 260、325–335）。
-> 规约依据：[`AGENTS.md`](../AGENTS.md) 的 P3/P9/P13/P19 纪律、README 决策 18/32/78/162/166/167/325–335。
-> 边界：当前投递语义是**至少一次**，数据面**没有 leader epoch**；线性 pipeline 是**线性链 + sink fanout**，opt-in `spec.graph` 提供通用静态无环图（条件路由、union 汇合、逐分支状态/outbox，**跨分支/多 sink 不原子**）。本文记录现状与未实现项的开工条件；未实现能力必须先有独立决策、协议/编译/运行期设计与可证伪门禁。
+> 定位：记录恰好一次/事务、leader epoch 两项**尚未实现**的架构级语义，以及 B1–B4 已落地的通用静态 DAG（非原子范围）、后续收口、集群侧 plan/diff、MCP graph、keyed/barrier merge、列式图执行、分区/并行图执行、分布式 stage 与 FlowSpec E2/单任务 DAG 的当前边界、剩余差距与重审条件（README 决策 260、325–338）。
+> 规约依据：[`AGENTS.md`](../AGENTS.md) 的 P3/P9/P13/P19 纪律、README 决策 18/32/78/162/166/167/325–338。
+> 边界：当前投递语义是**至少一次**，数据面**没有 leader epoch**；线性 pipeline 是**线性链 + sink fanout**，opt-in `spec.graph` 提供通用静态无环图（条件路由、union 汇合、逐分支状态/outbox，**跨分支/多 sink 不原子**）；FlowSpec 多规则带顶层 `dag` 时编译为**一个** `spec.graph` 任务，走同一图运行时与同一非原子边界（无 `dag` 时仍是任务间 topic 接力）。本文记录现状与未实现项的开工条件；未实现能力必须先有独立决策、协议/编译/运行期设计与可证伪门禁。
 
 ## 0. 本轮结论
 
@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- |
 | 恰好一次 / 事务 | 至少一次、投递无缺口；重试和崩溃可重复 | `pipeline plan` 声明 `exactly_once=unsupported`/`transactions=unsupported`；p172 钉住声明并拒绝相关字段 | 事务性 produce、读已提交、幂等生产者序号、消费偏移入事务、外部副作用事务 |
 | leader epoch | 数据面无 epoch；新 leader 的 LEO 是截断唯一权威 | 声明 `leader_epoch=absent`；p172 钉住并拒绝 `leader_epoch` 字段；文档列出门禁形态 | epoch 元数据/线协议/选举递增/截断比较/跨版本兼容 |
-| 通用 DAG / 分支 | 线性链 + sink fanout；B1–B4 起 opt-in `spec.graph` 支持通用静态无环图（条件路由、union/keyed/barrier merge 汇合、逐分支状态/outbox；非原子）；W2 起可选 key 分区 lane（`partitions`/`partition_by`；独立状态命名空间；行式执行）；W2 起线性 pipeline 可拆成多个 stage 任务经内部 topic 跨 worker 执行（`pipeline stages`；local/cluster 数据面） | 线性声明旧行；graph 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported`；p172 钉住两条，p214–p226 为功能门禁 | 跨分支/多 sink 原子提交（C5）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染、图 DAG 的跨 stage 分布、SC task-set 调度 stage 任务、单进程内物理并行（分区 lane 与线性分布式 stage 已落，见 README 336/337） |
+| 通用 DAG / 分支 | 线性链 + sink fanout；B1–B4 起 opt-in `spec.graph` 支持通用静态无环图（条件路由、union/keyed/barrier merge 汇合、逐分支状态/outbox；非原子）；W2 起可选 key 分区 lane（`partitions`/`partition_by`；独立状态命名空间；行式执行）；W2 起线性 pipeline 可拆成多个 stage 任务经内部 topic 跨 worker 执行（`pipeline stages`；local/cluster 数据面）；W3 起 FlowSpec 多规则/多结果带顶层 `dag` 时编译为一个 `<flow-id>` `spec.graph` 任务（规则链/边条件/union 合流/分支/结果 sink；无 `dag` 多规则仍是任务级 topic 接力） | 线性声明旧行；graph 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported`；p172 钉住两条，p214–p227 为功能门禁（p227 为 FlowSpec E2/单任务 DAG）；FlowSpec `dag` 不新增语义 token | 跨分支/多 sink 原子提交（C5）、通用 keyed/barrier join、编辑器图渲染、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布、图 DAG 的跨 stage 分布、SC task-set 调度 stage 任务、单进程内物理并行（分区 lane 与线性分布式 stage 已落，见 README 336/337） |
 
 **为什么本轮不直接实现**：三者各自都不是 connector 参数，而是需要跨协议、编译器和运行期同时成立的新语义；任何一个的半成品都会比明确的“不支持”更难识别。先把现状变成可执行契约，再分别立项，避免用配置字段冒充能力。
 
@@ -51,7 +51,8 @@ sinks（1..N，同一批输出的 fanout）
 - 分区/并行图执行已实现（README 336）：`spec.graph.partitions`（1..16）与可选 `partition_by` 把记录按 key（或 mbel 表达式的 JSON 文本）FNV-1a 分派到 N 个独立 lane；每 lane 有独立编译实例、`{state_scope}/part/{p}/dag/{node}` 状态/barrier 命名空间与 join/as-of 右源子集；输出按 lane 顺序拼接、计数/`node_ms` 聚合；分区图只在行式引擎（auto 回退、columnar 按名拒绝）。本切片按 lane 顺序单进程调度，**不启用物理并发**；跨 lane 不原子，改变分区配置不迁移旧状态。
 - 分布式 stage 已实现（README 337，线性 pipeline）：`pipeline stages -f <spec> --stages N [--targets a,b] [--data-plane local|cluster] [--format plan|set]` 把线性 transforms 连续切片成 N 个普通 stage 任务（`<name>-stage-<i>`），中间以内部 topic 继电；每 stage 派生 state topic；local 模式在共享 data dir 用 `runner --worker` 分进程运行；cluster 模式要求 topic 源 + topic 汇 + 每 stage 一个 target，stage 1+ 用 consumer group source（提交 offset 续读），worker 以 `runner --cluster-data` 读本地 task set 并把数据/topic/state/group 放集群。**cluster stage 不发布到 SC task set**（数据节点会采纳已发布 chain 在 fetch 时施加读路径变换，与 stage 自身 chain 冲突）；因此是静态 target 本地放置，SC 只做 topic/state/group/run 协调。图的跨 stage 分布/SC 调度/跨 stage 原子未做；stage 边界至少一次，stage 0 topic source 无提交 offset，local 中间 topic 无提交 offset。
 - 图引擎选择：行式图运行时是语义权威；`--engine auto` 默认先尝试列式图子集（README 335），子集外/运行期拒绝时在暂存状态前整批回退行式，`--engine columnar` 按名拒绝子集外图形；分区图直接走行式。
-- 多步流程可以用两个 task 通过 topic 串联（FlowSpec 的多规则/多结果也编译成任务与结果主题），但那是**任务间接力**，不是单个 task 内的通用 DAG；任务边界就是至少一次边界。
+- FlowSpec 单任务 DAG（W3，README 338）：多规则/多结果 FlowSpec 带顶层 `dag` 时编译为**一个** `<flow-id>` 任务，运行时文档即 `spec.graph`（`edge_routing`、`on_no_match`、规则链 `when`→`std.keyfield`→规则算子→post、结果 sink 自动生成；多入 = union 合流、多出 = 分支、边 `when` 条件路由；`on_no_match=dead_letter` 需顶层 `dead_letter.topic`；单主源；`result_bus`+`dag`/`steps`+`dag` 拒绝）。状态在 `{state_scope}/dag/{node_id}`、state topic 用 `execution.state.topic` 本体（不派生 `-r<i>`）；行式图运行时（auto 回退、columnar 按名拒绝）；仍至少一次、跨分支不原子。**无 `dag` 的多规则 FlowSpec** 仍是每规则一个 compute task、经结果 topic 接力（任务边界就是至少一次边界）。这是 DSL 编译到既有图 IR，不是第二套图语义。
+- 多步流程可以用两个 task 通过 topic 串联（无 `dag` 的 FlowSpec 多规则/多结果也编译成任务与结果主题），但那是**任务间接力**，不是单个 task 内的通用 DAG；任务边界就是至少一次边界。
 - `pipeline view` 对线性 spec 输出旧拓扑视图；对 graph 输出 `topology:"general-dag"` 的节点/边视图（merge 节点、route 边带 `when`）；两者都由编译结果派生，没有第二套图语义。
 
 ## 2. 恰好一次 / 事务
@@ -134,13 +135,14 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 - **汇合**：`merge` union（B3；边序、显式重复保留、单输入）、keyed（按 key 分组、不等待）、barrier（每 key 等齐所有入边后按边序整组释放；状态持久化跨运行；EOF pending 报告），见 README 334 与 [`dag-b2-runtime.md`](dag-b2-runtime.md) §9。
 - **执行**：行式图运行时仍是语义权威；`--engine auto` 在数据批上先尝试列式图执行器（列式边路由、union/keyed merge、多 sink、状态内置算子、计数器/状态对齐；README 335），每条源→sink 路径须有值重建 transform 以保字节，否则整图留行式；子集外或运行期拒绝在暂存状态前整批回退，`--engine columnar` 按名拒绝；EOF/finish 与空拉取留在行式；分区图只在行式执行（auto 回退、columnar 按名拒绝）。线性 pipeline 的分布式 stage 走普通任务/runner 路径（`pipeline stages`；`--cluster-data` 显式 worker 数据面；README 337）。
 - **暴露**：`pipeline plan` 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported` 并列出节点/边（带 `when`），`partitions > 1` 时增 `graph partitioning: partitions=N; by=...`，`on_no_match=dead_letter` 时增 `graph policy:`；`apply`/`list`/`--set`/`run --name`/`view`（分区图增 `partitioning`）与图 diff（含 `~ policy:`、`~ partitioning:`）；graph↔linear 同名任务切换输出 `topology switch: ... (full replace)`；集群 `apply --remote`（单 spec 与 `--set`）/`list --remote`/节点采纳/本地 `run --name` 同样接受 graph，SC 与节点校验边条件与 `partition_by`；MCP `moonflux_pipeline_plan`/`apply` 同样接受 graph（README 333：plan 返回 graph/结构化 diff/`topology_switch` 与共享 `plan` 行，`plan_id` 含整份 graph 与 data dir，apply 与 CLI 等价；分区图增 `graph.partitioning`）；`pipeline stages` 提供线性 stage 计划/set（README 337）；`p172` 钉住线性 + opt-in graph 两条声明；`p214`–`p226` 为功能门禁。
+- **FlowSpec E2/单任务 DAG（README 338）**：`kind:"operator"` 规则把 catalog 中键控且有 `state.ttl` 的 8 个算子接进 FlowSpec 并暴露 `key_ttl`；多规则/多结果带顶层 `dag` 时编译为上面的 `spec.graph` 任务（规则可为 `operator` 或四种子规则、单任务、`{state_scope}/dag/{node_id}`、行式图运行时、auto 回退、columnar 按名拒绝、`result_bus`+`dag` 拒绝）。旧 FlowSpec（`steps`、无 `dag` 多规则）逐字节不变；`flow plan` 打印 `dag`/`dag rule`/`node`/`edge` 行，MCP `moonflux_flow_plan` 在 `data.tasks[i].dag` 返回 `{routing,on_no_match,nodes,edges,rules}`，`flow apply` 写入一个 graph 任务，`flow run`/`pipeline run --name` 执行。`p227` 为功能门禁（6 腿，all pass）。
 
 仍不等价/未做：
 
 - **跨分支/多 sink 原子提交**：分支 A 成功、B 失败时 A 可能重放；`dag_atomicity=unsupported`，属 C5，依赖 C4。
 - **通用 keyed/barrier join**：`merge` 只提供 union/keyed/barrier 汇合（README 334），没有窗口、水位、多侧匹配或内外连接输出；真正的 keyed/barrier join 仍需独立设计，不能把 merge 当 join。
 - 集群 plan/diff 已落地（README 332）：`pipeline plan --remote <sc> -f <spec> [--set|--replace]` 只读对比 SC 已存任务集，重用本地任务/图 diff 词汇；`plan_id` 可由 `apply --remote --plan-id` 钉住，stale 拒绝不写。边界：不支持 `--points` 机群计划、本地 plan 仍只 upsert、部署期 traps 仅 apply 写日志、stale 检查非事务/CAS。per-node/edge drop/matched/rejected 与 sink 重试指标已落地（闭集索引标签），但无 histogram/跨进程聚合，transform/边错误是终止性 fail-closed（无 node retry）。
-- FlowSpec DAG 与编辑器 graph 渲染未做；MCP 只暴露 plan/apply（不做图编辑/渲染、不连远程集群、不支持 `--replace/--set/--points`）；图执行仍在单进程内：未分区图按拓扑序逐批执行，分区图按 lane 顺序逐 lane 执行（lane 是独立实例、可并行调度，但未启用 OS 线程/子进程物理并行）。线性 pipeline 的分布式 stage 已可跨 worker 进程执行（`pipeline stages`；cluster 模式走 topic/group/state，静态 target 本地放置，不发布到 SC task set）；图的跨 stage 分布、SC 调度 stage 任务、跨 stage 原子未做。
+- 编辑器 graph 渲染与 FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布未做（FlowSpec `dag` 已编译到同一图运行时）；MCP 只暴露 plan/apply（不做图编辑/渲染、不连远程集群、不支持 `--replace/--set/--points`）；图执行仍在单进程内：未分区图按拓扑序逐批执行，分区图按 lane 顺序逐 lane 执行（lane 是独立实例、可并行调度，但未启用 OS 线程/子进程物理并行）。线性 pipeline 的分布式 stage 已可跨 worker 进程执行（`pipeline stages`；cluster 模式走 topic/group/state，静态 target 本地放置，不发布到 SC task set）；图的跨 stage 分布、SC 调度 stage 任务、跨 stage 原子未做。
 - **分区 lane 的状态布局**：`partitions`/`partition_by` 变化不会迁移或清空旧状态行；新布局从空状态开始。需要连续状态时应停写并清理/迁移到新 state topic；plan 的 `~ partitioning:` diff 是操作者可见的唯一提示（不自动迁移）。
 - 单 task 内任意 join 重排、CBO、环（仍拒绝）、跨分区全局顺序不做。
 
@@ -149,16 +151,16 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 - **跨分支原子**：若要声明“分支汇合/多 sink 原子提交”，必须建立在第 2 节的事务原语上，走 C4/C5 门禁；不能在 DAG 层伪造。
 - **通用 keyed/barrier join**：定义 key/窗口/水位、两侧到达顺序、重复与背压、状态恢复、失败语义，并补拒绝/实现门禁；merge 的 keyed/barrier 汇合不是它的替代。
 - **可观测性**：更细的 per-edge 指标与跨进程聚合、per-branch（非 sink）重试语义（若改变当前整批 fail-closed）。
-- **FlowSpec/编辑器**：若接入同一 IR，需保证旧 spec 逐字节兼容、编译器/plan/view 同源、编辑器不私自拼图。
+- **FlowSpec/编辑器**：FlowSpec `dag` 已接入同一 IR（决策 338：多规则/多结果编为一个 `spec.graph` 任务、旧无 `dag` 形态与 `steps` 形态不变、编译器/plan/view 同源）；仍未做的是编辑器图渲染、FlowSpec DAG 的 `result_bus`、分区 lane 与跨 stage 分布；编辑器不得私自拼图。
 - **资源与后端**：全目标编译矩阵、节点/边上限与背压、单线程事件循环下无饿死；分区 lane 已落（每 lane 独立实例/状态命名空间，上限 16）；线性 pipeline 分布式 stage 已落（2..16 stage 任务，local 共享 data dir 或 cluster topic/group/state，静态 target 本地放置）；单进程内物理并行调度与图 DAG 跨 stage 分布另立；列式图仅覆盖声明子集（barrier/dead_letter/join/as-of/watermark/分区 lane 仍行式）。
 
 **重审触发**：出现跨分支原子或 keyed join 的真实需求；先写独立决策与可证伪门禁，不把 union/fanout 当原子或 keyed join。
 
 ## 5. 推进顺序与不要做的事
 
-- 通用静态 DAG 的非原子范围（B1–B4）、后续收口（plan 边校验/跨形态、图内 join/as-of/DLQ、no-hit 指标）、集群 plan/diff（决策 332）、MCP graph（决策 333）、keyed/barrier merge（决策 334）、列式图执行（决策 335）、分区/并行图执行（决策 336：分区 lane 语义）与分布式 stage（决策 337：线性 pipeline 的 stage 拆分与跨 worker topic 接力）已落地；剩余“跨分支/多 sink 原子提交”依赖 EOS 原语（C5），单进程内物理并行调度、图 DAG 的跨 stage 分布/SC 调度 stage 任务、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染未做，按需另立。
+- 通用静态 DAG 的非原子范围（B1–B4）、后续收口（plan 边校验/跨形态、图内 join/as-of/DLQ、no-hit 指标）、集群 plan/diff（决策 332）、MCP graph（决策 333）、keyed/barrier merge（决策 334）、列式图执行（决策 335）、分区/并行图执行（决策 336：分区 lane 语义）、分布式 stage（决策 337：线性 pipeline 的 stage 拆分与跨 worker topic 接力）与 FlowSpec E2 通用算子规则 + W3 单任务 DAG（决策 338：DSL 编译到同一图运行时）已落地；剩余“跨分支/多 sink 原子提交”依赖 EOS 原语（C5），单进程内物理并行调度、图 DAG 的跨 stage 分布/SC 调度 stage 任务、通用 keyed/barrier join、编辑器图渲染、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布未做，按需另立。
 - 若 EOS 与 leader epoch 都立项，优先把各自的第一步帧/元数据版本决策写清楚；不要把两个协议版本混在一个补丁里，否则无法判断失败来自哪条语义。
-- 任何未实现能力开工前先写独立的 README 决策和功能门禁；p172 只是**声明与拒绝的守门**，EOS/epoch 的功能证据见各自门禁，DAG、集群 plan、MCP graph、keyed/barrier merge、列式图执行、分区/并行图执行与分布式 stage 的功能证据见 p214–p226。
+- 任何未实现能力开工前先写独立的 README 决策和功能门禁；p172 只是**声明与拒绝的守门**，EOS/epoch 的功能证据见各自门禁，DAG、集群 plan、MCP graph、keyed/barrier merge、列式图执行、分区/并行图执行、分布式 stage 与 FlowSpec E2/单任务 DAG 的功能证据见 p214–p227。
 - 不要做：给 connector 加 `exactly_once=true`、在应用层打补丁冒充事务、只加 epoch 字段却不改选举/截断、用 sink fanout 或 union 汇合冒充原子提交、用 keyed join 需求模糊地扩大 `merge` 语义。这些都会把未实现的语义伪装成已支持。
 
 ## 6. 当前可执行的契约
@@ -179,4 +181,5 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 
 - 上述两条声明由 `scripts/e2e-p172-architecture-semantics.sh` 钉住；该门禁同时确认线性单 sink、两 sink + outbox（`sinks=2; outbox=on`）仍打印旧线性行，opt-in graph 打印图行并在 apply 后存储，且两者都继续在 `pipeline apply` 时拒绝 `exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches`（`unknown-field`）。graph 的 plan/apply 都校验边条件；同名 graph↔linear 切换在 plan 中以 `topology switch: ... (full replace)` 表示；`spec.graph.on_no_match` 默认 drop，`dead_letter` 时必须配置 `spec.dead_letter.topic`（plan/apply 按 `$.spec.graph.on_no_match` 拒绝），DLQ 仍是至少一次而非事务。
 - 图的结构校验与暴露由 `e2e-p214`（plan 接受合法图、环路按路径拒绝）、`e2e-p217`（暴露面与非法边）、`e2e-p215`/`p216`（运行期与 union 汇合）补充功能证据；`p172` 本身仍只是声明与拒绝的守门。
-- 这里的“拒绝”是现状的 fail-closed：相关字段不是被解析后忽略，也不是隐藏的兼容别名；无法表达的能力会明确报错。若未来要实现跨分支原子、通用 keyed/barrier join、FlowSpec DAG、EOS 或 leader epoch，必须新增决策、扩协议/编译器并补充功能门禁，同时更新本契约与 p172。
+- 这里的“拒绝”是现状的 fail-closed：相关字段不是被解析后忽略，也不是隐藏的兼容别名；无法表达的能力会明确报错。若未来要实现跨分支原子、通用 keyed/barrier join、编辑器图渲染、FlowSpec DAG 的 `result_bus`/分区 lane/跨 stage 分布、EOS 或 leader epoch，必须新增决策、扩协议/编译器并补充功能门禁，同时更新本契约与 p172。
+- **FlowSpec `dag` 不改变本契约**：带顶层 `dag` 的 FlowSpec 编译为一个 `<flow-id>` 的 `spec.graph` 任务，它的 `pipeline plan`/`view` 打印的仍是上面第二条 graph 声明（`general_dag=supported`、`dag_atomicity=unsupported`）；`p172` 的两条声明与拒绝字段不变，不新增 `semantics` token。无 `dag` 的 FlowSpec 多规则仍是任务级 topic 接力，不是单 task DAG。功能证据由 `e2e-p227-flow-dag-operator.sh`（6 腿，all pass）提供，`p172` 仍只是声明与拒绝的守门。

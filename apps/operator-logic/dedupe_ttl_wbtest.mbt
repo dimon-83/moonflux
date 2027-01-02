@@ -51,6 +51,40 @@ test "empty dedupe config keeps legacy first-seen behavior and ignores control" 
 }
 
 ///|
+test "dedupe key_ttl_ms 0 is accepted as TTL-disabled and keeps legacy encoding" {
+  let c = dcfg("{\"time_field\":\"ts\",\"key_ttl_ms\":0}")
+  assert_false(c.enabled)
+  // Legacy state value "1" and first-seen-only output.
+  let (s, o) = dunwrap(
+    dedupe_process_with_config(c, [], [drec("a", 1), drec("a", 2), dwm(5)]),
+  )
+  assert_eq(o.length(), 1)
+  assert_eq(s.length(), 1)
+  assert_eq(@utf8.decode_lossy(s[0].value[0:s[0].value.length()]), "1")
+  // The watermark control record is ignored: it writes no tombstone and does
+  // not expire the key, so key a is still already-seen afterwards.
+  let (s2, o2) = dunwrap(
+    dedupe_process_with_config(c, s, [dwm(9999), drec("a", 10000)]),
+  )
+  assert_eq(o2.length(), 0)
+  assert_eq(s2.length(), 0)
+}
+
+///|
+test "dedupe config still requires time_field and key_ttl_ms when non-empty" {
+  assert_false(dedupe_config_from_bytes(b"{\"time_field\":\"ts\"}") is Ok(_))
+  assert_false(dedupe_config_from_bytes(b"{\"key_ttl_ms\":0}") is Ok(_))
+  assert_false(
+    dedupe_config_from_bytes(b"{\"time_field\":\"ts\",\"key_ttl_ms\":-1}")
+    is Ok(_),
+  )
+  assert_true(
+    dedupe_config_from_bytes(b"{\"time_field\":\"ts\",\"key_ttl_ms\":1000}")
+    is Ok(_),
+  )
+}
+
+///|
 test "dedupe TTL expires a key with tombstone and allows it again" {
   let c = dcfg("{\"time_field\":\"ts\",\"key_ttl_ms\":1000}")
   let (s1, o1) = dunwrap(

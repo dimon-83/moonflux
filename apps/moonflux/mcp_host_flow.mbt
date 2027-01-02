@@ -98,6 +98,18 @@ fn flow_precheck(
   let mut dispatch_base = 0
   let mut projection_base = 0
   for flow in tasks {
+    match flow_operator_rules_error(flow) {
+      Some(e) => return Err(host_error("rejected", e))
+      None => ()
+    }
+    match flow.dag {
+      Some(_) =>
+        match flow_dag_document_text(flow) {
+          Ok(_) => ()
+          Err(e) => return Err(host_error("rejected", e))
+        }
+      None => ()
+    }
     for t in flow.transforms {
       let spec = "\{t.operator_id}@\{t.version}"
       let entry = match operator_catalog_find(spec) {
@@ -218,6 +230,61 @@ fn flow_plan_tasks_json(
     }
     task["transforms"] = Json::array(transforms)
     task["post_transforms"] = Json::array(flow.post_transforms)
+    match flow.dag {
+      Some(dag) => {
+        let dmap : Map[String, Json] = {}
+        dmap["routing"] = Json::string(dag.routing)
+        dmap["on_no_match"] = Json::string(dag.on_no_match)
+        let nodes_json : Array[Json] = []
+        for node in dag.nodes {
+          let nm : Map[String, Json] = {}
+          nm["id"] = Json::string(node.id)
+          match node.kind {
+            DagOperator(t) => {
+              let rt = match flow_transform_runtime_json(t) {
+                Ok(rt) => rt
+                Err(e) => return Err(host_error("rejected", e))
+              }
+              nm["kind"] = Json::string("transform")
+              nm["transform"] = rt
+            }
+            DagRaw(raw) => {
+              nm["kind"] = Json::string("transform")
+              nm["transform"] = raw
+            }
+            DagSink(sink) => {
+              nm["kind"] = Json::string("sink")
+              nm["sink"] = sink
+            }
+          }
+          nodes_json.push(Json::object(nm))
+        }
+        dmap["nodes"] = Json::array(nodes_json)
+        let edges_json : Array[Json] = []
+        for edge in dag.edges {
+          let em : Map[String, Json] = {}
+          em["from"] = Json::string(edge.from)
+          em["to"] = Json::string(edge.to)
+          match edge.when {
+            Some(when) => em["when"] = Json::string(when)
+            None => ()
+          }
+          edges_json.push(Json::object(em))
+        }
+        dmap["edges"] = Json::array(edges_json)
+        let rules_json : Array[Json] = []
+        for rule in dag.rules {
+          let rm : Map[String, Json] = {}
+          rm["name"] = Json::string(rule.name)
+          rm["first_node"] = Json::string(rule.first_node)
+          rm["tail_node"] = Json::string(rule.tail_node)
+          rules_json.push(Json::object(rm))
+        }
+        dmap["rules"] = Json::array(rules_json)
+        task["dag"] = Json::object(dmap)
+      }
+      None => ()
+    }
     let result_topics : Array[Json] = []
     for result in flow.outputs {
       result_topics.push(Json::string(result.topic))
@@ -359,6 +426,32 @@ fn flow_task_from_json_checked(
   text : String,
   now : Int64,
 ) -> Result[TaskDoc, HostError] {
+  let json = @json.parse(text) catch {
+    e =>
+      return Err(
+        host_error("internal", "generated pipeline '\{name}' is not JSON: \{e}"),
+      )
+  }
+  let has_graph = match json {
+    Object(doc) =>
+      match doc.get("spec") {
+        Some(Object(body)) => body.contains("graph")
+        _ => false
+      }
+    _ => false
+  }
+  if has_graph {
+    let (spec, graph) = match parse_task_spec(json) {
+      Ok(pair) => pair
+      Err(e) =>
+        return Err(
+          host_error("rejected", "generated pipeline '\{name}' rejected: \{e}"),
+        )
+    }
+    return host_prepare_pipeline_task(
+      store, data_dir, name, spec, graph, json, now,
+    )
+  }
   let spec = match @spec.parse_spec(text) {
     Ok(spec) => spec
     Err(errors) => {
@@ -370,12 +463,6 @@ fn flow_task_from_json_checked(
         ),
       )
     }
-  }
-  let json = @json.parse(text) catch {
-    e =>
-      return Err(
-        host_error("internal", "generated pipeline '\{name}' is not JSON: \{e}"),
-      )
   }
   host_prepare_pipeline_task(store, data_dir, name, spec, None, json, now)
 }

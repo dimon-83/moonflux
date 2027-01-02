@@ -215,54 +215,85 @@ fn operator_wasm_path(entry : Json) -> Result[String, String] {
 }
 
 ///|
+/// Human-readable state capability line for a catalog-resolved describe:
+/// whether the state is keyed, the current state encoding generation, and
+/// whether the operator implements the event-time key TTL contract
+/// (`state.ttl` in the manifest/catalog, the TTL_CAPABLE table in
+/// tools/gen_operator_catalog.py).
+fn operator_state_label(entry : Json) -> String {
+  let state = match entry.value("state") {
+    Some(Object(obj)) => obj
+    _ => return "state       keyed=false; encodingVersion=0; ttl=unsupported"
+  }
+  let keyed = match state.get("keyed") {
+    Some(True) => true
+    _ => false
+  }
+  let encoding = match state.get("encodingVersion") {
+    Some(Number(n, ..)) => n.to_int64().to_string()
+    _ => "0"
+  }
+  let ttl = match state.get("ttl") {
+    Some(True) => "supported"
+    _ => "unsupported"
+  }
+  "state       keyed=\{keyed}; encodingVersion=\{encoding}; ttl=\{ttl}"
+}
+
+///|
 /// `moonflux operator describe <path.wasm>` — what the host learned:
 /// ABI version, the budget envelope a data-path deployment would use,
 /// and the file's size. Budget numbers come from core/operator (the
 /// same constants the runtime enforces), so they cannot drift from it.
+/// A catalog-resolved describe (`--operator <id>[@version]`, builtin or
+/// wasm) also prints the operator's declared state capability; a `--file`
+/// describe has no catalog entry and therefore prints no state line.
 fn operator_describe(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
-  // A builtin has no artifact to load: describe what the binary carries.
-  // --file still describes a concrete wasm module, builtin or not.
-  if flags.get("file") is None {
+  // Resolve the catalog entry when describing by id. `--file` describes a
+  // concrete wasm module with no catalog entry, so no state line is printed.
+  let entry : Json? = if flags.get("file") is None {
     match flags.get("operator") {
       Some(spec) =>
         match operator_catalog_find(spec) {
-          Ok(entry) =>
-            if operator_native_available(entry) {
-              println(
-                "module      builtin (compiled into this moonflux binary)",
-              )
-              println(
-                "operator    \{operator_catalog_string(entry, "id")}@\{operator_catalog_string(entry, "version")}",
-              )
-              println("runtime     native")
-              println(
-                "chunk       up to \{op_batch_records()} records per call (MOONFLUX_OP_BATCH_RECORDS; default \{DEFAULT_OP_BATCH_RECORDS})",
-              )
-              println(
-                "budget      no wasm fuel meter: a native operator is trusted platform code, reviewed and tested like the rest of the host",
-              )
-              println(
-                "note        config is validated at apply time; an unknown id, a non-builtin id or a rejected config never reaches a stream",
-              )
-              cli_exit(0)
-            }
+          Ok(entry) => Some(entry)
           Err(e) => fail("describe: \{e}")
         }
-      None => ()
+      None => None
     }
+  } else {
+    None
+  }
+  // A builtin has no artifact to load: describe what the binary carries.
+  // --file still describes a concrete wasm module, builtin or not.
+  match entry {
+    Some(e) if operator_native_available(e) => {
+      println("module      builtin (compiled into this moonflux binary)")
+      println(
+        "operator    \{operator_catalog_string(e, "id")}@\{operator_catalog_string(e, "version")}",
+      )
+      println("runtime     native")
+      println(operator_state_label(e))
+      println(
+        "chunk       up to \{op_batch_records()} records per call (MOONFLUX_OP_BATCH_RECORDS; default \{DEFAULT_OP_BATCH_RECORDS})",
+      )
+      println(
+        "budget      no wasm fuel meter: a native operator is trusted platform code, reviewed and tested like the rest of the host",
+      )
+      println(
+        "note        config is validated at apply time; an unknown id, a non-builtin id or a rejected config never reaches a stream",
+      )
+      cli_exit(0)
+    }
+    _ => ()
   }
   let path = match flags.get("file") {
     Some(path) => path
     None =>
-      match flags.get("operator") {
-        Some(spec) =>
-          match operator_catalog_find(spec) {
-            Ok(entry) =>
-              match operator_wasm_path(entry) {
-                Ok(path) => path
-                Err(e) => fail("describe: \{e}")
-              }
+      match entry {
+        Some(e) =>
+          match operator_wasm_path(e) {
+            Ok(path) => path
             Err(e) => fail("describe: \{e}")
           }
         None =>
@@ -286,6 +317,10 @@ fn operator_describe(argv : Array[String]) -> Unit {
   println(
     "abi_version \{instance.abi_version} (host speaks \{@operator.ABI_VERSION})",
   )
+  match entry {
+    Some(e) => println(operator_state_label(e))
+    None => ()
+  }
   println(
     "budget      internal: \{@operator.max_records_per_call(Internal)} records / \{@operator.fuel_per_call(Internal)} fuel per call",
   )

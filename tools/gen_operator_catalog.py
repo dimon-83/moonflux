@@ -45,6 +45,24 @@ STATE_ENCODING_VERSION = {
     "std.topn": 1,
     "std.topwords": 1,
 }
+# Keyed operators that implement the event-time key TTL contract
+# (`key_ttl_ms` config, watermark-driven expiry with tombstone deletion).
+# `state.ttl` in the manifest is the queryable capability fact: it must be
+# `true` for exactly these ids and absent (or false) for every other keyed
+# operator, and a stateless operator must never declare it. Like
+# STATE_ENCODING_VERSION this is a contract, not a generated value: adding a
+# TTL-capable operator requires an explicit decision here, and `--check`
+# fails if manifest and table disagree.
+TTL_CAPABLE = {
+    "std.aggregate",
+    "std.analytic",
+    "std.counter",
+    "std.dedupe",
+    "std.sequence",
+    "std.threshold-run",
+    "std.timeout",
+    "std.timeseries",
+}
 
 
 def fail(msg: str) -> None:
@@ -54,6 +72,7 @@ def fail(msg: str) -> None:
 def collect() -> str:
     entries = []
     ids = set()
+    keyed_ids = set()
     for manifest in sorted((ROOT / "apps").glob("operator-*/operator.json")):
         try:
             data = json.loads(manifest.read_text(encoding="utf-8"))
@@ -74,18 +93,43 @@ def collect() -> str:
             fail(f"{manifest}: duplicate operator id {data['id']!r}")
         ids.add(data["id"])
         state = data.get("state")
-        if not isinstance(state, dict) or set(state) != {"keyed", "encodingVersion"}:
+        if (
+            not isinstance(state, dict)
+            or not {"keyed", "encodingVersion"} <= set(state)
+            or not set(state) <= {"keyed", "encodingVersion", "ttl"}
+        ):
             fail(
-                f"{manifest}: state must be {{'keyed': bool, 'encodingVersion': int}}"
+                f"{manifest}: state must be {{'keyed': bool, 'encodingVersion': int}} plus optional 'ttl': bool"
             )
         if not isinstance(state["keyed"], bool):
             fail(f"{manifest}: state.keyed must be a boolean")
         if type(state["encodingVersion"]) is not int:
             fail(f"{manifest}: state.encodingVersion must be an integer")
+        if "ttl" in state and not isinstance(state["ttl"], bool):
+            fail(f"{manifest}: state.ttl must be a boolean")
         if state["keyed"] and state["encodingVersion"] <= 0:
             fail(f"{manifest}: keyed state needs a positive state.encodingVersion")
         if not state["keyed"] and state["encodingVersion"] != 0:
             fail(f"{manifest}: stateless operator must declare encodingVersion 0")
+        if state["keyed"]:
+            keyed_ids.add(data["id"])
+        else:
+            if "ttl" in state:
+                fail(f"{manifest}: stateless operator must not declare state.ttl")
+            if data["id"] in TTL_CAPABLE:
+                fail(
+                    f"{manifest}: TTL_CAPABLE lists {data['id']} but its manifest is stateless"
+                )
+        if state["keyed"]:
+            declared_ttl = state.get("ttl", False)
+            if data["id"] in TTL_CAPABLE and declared_ttl is not True:
+                fail(
+                    f"{manifest}: {data['id']} is in TTL_CAPABLE and must declare state.ttl: true"
+                )
+            if data["id"] not in TTL_CAPABLE and declared_ttl:
+                fail(
+                    f"{manifest}: state.ttl says {data['id']} is TTL-capable but TTL_CAPABLE does not list it"
+                )
         expected = STATE_ENCODING_VERSION.get(data["id"])
         if state["keyed"]:
             if expected is None:
@@ -105,6 +149,8 @@ def collect() -> str:
         entries.append(data)
     if not entries:
         fail("no operator manifests found under apps/operator-*/operator.json")
+    for op in sorted(TTL_CAPABLE - keyed_ids):
+        fail(f"TTL_CAPABLE lists {op} but no keyed manifest declares it")
     payload = {"operators": entries}
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     lines = [
