@@ -17,6 +17,10 @@
 #      accepts it and stores it as a graph task.
 #   4. exactly_once, transactions, delivery.exactly_once, leader_epoch, nodes,
 #      edges and branches are unknown fields (fail closed), not silent knobs.
+#   5. delivery.transactional is no longer an unknown field: it is the C4
+#      opt-in narrow loop and is refused by name for unsupported shapes
+#      (here a file source / stdout sink); the default semantics line stays
+#      at-least-once + transactions=unsupported.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -114,6 +118,9 @@ for key, value in fields.items():
 doc = json.loads(json.dumps(refuse))
 doc["spec"]["delivery"] = {"outbox": True, "exactly_once": True}
 json.dump(doc, open(work + "/refuse-delivery-exactly_once.json", "w"))
+doc = json.loads(json.dumps(refuse))
+doc["spec"]["delivery"] = {"transactional": True}
+json.dump(doc, open(work + "/refuse-delivery-transactional.json", "w"))
 PY
 
 "$EXE" pipeline plan -f "$WORK/single.json" --data-dir "$WORK/single-data" \
@@ -161,5 +168,19 @@ fi
 grep -qF '$.spec.delivery.exactly_once: [unknown-field] not allowed here' "$WORK/refuse-delivery-exactly_once.out" ||
   fail "delivery.exactly_once refusal does not name the unknown field: $(cat "$WORK/refuse-delivery-exactly_once.out")"
 pass "4. exactly_once, transactions, delivery.exactly_once, leader_epoch, nodes, edges and branches are refused as unknown fields"
+
+if "$EXE" pipeline apply -f "$WORK/refuse-delivery-transactional.json" --data-dir "$WORK/refuse-data" \
+  > "$WORK/refuse-delivery-transactional.out" 2>&1; then
+  fail "delivery.transactional was accepted for a file -> stdout shape"
+fi
+grep -qF '$.spec.delivery.transactional: [unsupported-transactional]' "$WORK/refuse-delivery-transactional.out" ||
+  fail "delivery.transactional did not name the unsupported shape: $(cat "$WORK/refuse-delivery-transactional.out")"
+grep -qF 'transactional mode supports only a topic or group source' "$WORK/refuse-delivery-transactional.out" ||
+  fail "delivery.transactional refusal did not name the source/sink boundary: $(cat "$WORK/refuse-delivery-transactional.out")"
+# The default contract line remains at-least-once; the opt-in is the only
+# way a plan prints transactions=supported.
+grep -qF 'semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported;' "$WORK/single.plan" ||
+  fail "default plan no longer declares at-least-once + unsupported EOS"
+pass "5. delivery.transactional is opt-in only for the narrow topic/group -> topic loop and refuses other shapes by name"
 
 echo "E2E-P172-ARCHITECTURE-SEMANTICS: $PASS passed"

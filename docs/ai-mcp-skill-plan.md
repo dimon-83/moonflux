@@ -161,7 +161,7 @@ scripts/e2e-p191/192/193-*.sh    三组门禁
 - **认证轮转**：MCP HTTP 启动时读一次 `auth.json`；未接 P24 的 mtime 热重载（与现有 server 的 rotation 机制可后续复用）。
 - **多实例/多租户全局持锁**：单进程单 `--data-dir`；多进程共享同一 data-dir 的写并发不在本切片。
 - **指标**：MCP 未暴露 `/metrics` 或按工具计数。
-- **EOS/事务面**：MCP 不暴露事务工具（无 `CMD_TXN_*` begin/add/commit/abort/status/marker/log-state，无 read_committed 选项）与 `read_committed` 读面；`moonflux_pipeline_plan` 仍返回 `exactly_once=unsupported; transactions=unsupported`。内部 EOS 已落地 C1 幂等生产、C2 事务协调者 + 分区标记 + LSO 视图、C3 `read_committed`/LSO 读可见性与状态重放已提交视图三片原语（README 323/324/340/341），走协议命令、CLI `consume --read-committed` 与独立探针（`scripts/txn_probe.py`）；C3 只是 opt-in 可见性（旧未提交读与 `--committed` 仍暴露事务数据），pipeline/FlowSpec/编辑器/MCP 不 opt-in；C4 offset/状态/输出同事务与 `delivery.transactional`（仍 `unknown-field` 拒绝）、C5 多 sink/跨分支原子与 Kafka/外部 sink EOS 未实现。
+- **EOS/事务面**：MCP 不暴露事务工具（无 `CMD_TXN_*` begin/add/commit/abort/status/marker/log-state，无 read_committed 选项）与 `read_committed` 读面，也不提供事务化流水线运行面；默认 `moonflux_pipeline_plan` 仍返回 `exactly_once=unsupported; transactions=unsupported`。内部 EOS 已落地 C1 幂等生产、C2 事务协调者 + 分区标记 + LSO 视图、C3 `read_committed`/LSO 读可见性与状态重放、C4 事务化流水线窄闭环（opt-in；`delivery.transactional: true`；README 323/324/340/341/342），走协议命令、CLI `consume --read-committed`/`pipeline run` 与独立探针（`scripts/txn_probe.py`）；C3 只是 opt-in 可见性（旧未提交读与 `--committed` 仍暴露事务数据）；C4 运行路径只有 CLI `pipeline run`（本地或 `--control`+`--cluster-data`），**SC 调度/runner 托管执行 fail-closed 不支持**；FlowSpec/编辑器/MCP 不表达/渲染 `delivery.transactional`，非事务 pipeline 不 opt-in `read_committed`；C5 多 sink/跨分支原子与 Kafka/外部 sink EOS 未实现。
 
 ## 12. 决策与证据索引
 

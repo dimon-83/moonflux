@@ -119,6 +119,26 @@ fn task_plan_body(
     None => {
       let new_topology = @pipeline.compile(spec)
       lines.push(pipeline_semantics_text(spec))
+      if spec.transactional {
+        let source_text = match spec.source {
+          @spec.TopicSource(name, _) =>
+            "topic:\{name} (resume progress in the state topic)"
+          @spec.GroupSource(name, group) =>
+            "group \{group} on topic:\{name} (offsets in the transaction coordinator)"
+          _ => "unsupported"
+        }
+        let sink_text = match spec.sink {
+          @spec.TopicSink(name) => "topic:\{name}"
+          _ => "unsupported"
+        }
+        let state_text = match spec.state {
+          Some(topic) => "topic:\{topic} (1 partition)"
+          None => "(none)"
+        }
+        lines.push(
+          "transactional: opt-in; source=\{source_text}; sink=\{sink_text}; state=\{state_text}; engine=row; outcome visible only at the commit marker (read_committed); progress/state/sink committed in one transaction",
+        )
+      }
       lines.push("processes:")
       for process in new_topology.processes {
         lines.push(

@@ -1722,7 +1722,8 @@ fn dispatch_control_frame(
           0,
           @client.HELLO_CAP_IDEMPOTENT_PRODUCER |
           @client.HELLO_CAP_TRANSACTIONS |
-          @client.HELLO_CAP_READ_COMMITTED,
+          @client.HELLO_CAP_READ_COMMITTED |
+          @client.HELLO_CAP_TXN_PIPELINE,
         ),
       )
     }
@@ -2677,13 +2678,14 @@ fn dispatch_control_frame(
     @client.CMD_TXN_BEGIN =>
       match parse_txn_begin_request(frame.payload) {
         Err(e) => Err(e)
-        Ok((producer_id, producer_epoch, timeout_ms)) =>
+        Ok(req) =>
           match
-            txn_begin(
+            txn_begin_owned(
               data_dir,
-              producer_id,
-              producer_epoch,
-              timeout_ms,
+              req.producer_id,
+              req.producer_epoch,
+              req.timeout_ms,
+              req.owner,
               now_ms(),
               producer_fence,
             ) {
@@ -2710,20 +2712,50 @@ fn dispatch_control_frame(
           }
       }
     @client.CMD_TXN_COMMIT =>
-      match parse_txn_decide_request(frame.payload) {
+      match parse_txn_commit_request(frame.payload) {
         Err(e) => Err(e)
-        Ok((txn_id, producer_id, producer_epoch)) =>
-          match
-            txn_commit(
-              data_dir,
-              txn_id,
-              producer_id,
-              producer_epoch,
-              now_ms(),
-              producer_fence,
-            ) {
-            Ok(record) => Ok(txn_record_reply(record))
-            Err(e) => Err(txn_error_reply(e))
+        Ok(req) =>
+          if req.group.length() > 0 {
+            match
+              groups.check_txn_commit_fence(
+                store,
+                req.group,
+                req.member_id,
+                req.generation,
+                req.offsets,
+              ) {
+              Err(msg) => Err((@client.ERR_GROUP, msg))
+              Ok(_) =>
+                match
+                  txn_commit_with_offsets(
+                    data_dir,
+                    req.txn_id,
+                    req.producer_id,
+                    req.producer_epoch,
+                    req.group,
+                    req.offsets,
+                    now_ms(),
+                    producer_fence,
+                  ) {
+                  Ok(record) => Ok(txn_record_reply(record))
+                  Err(e) => Err(txn_error_reply(e))
+                }
+            }
+          } else {
+            match
+              txn_commit_with_offsets(
+                data_dir,
+                req.txn_id,
+                req.producer_id,
+                req.producer_epoch,
+                "",
+                [],
+                now_ms(),
+                producer_fence,
+              ) {
+              Ok(record) => Ok(txn_record_reply(record))
+              Err(e) => Err(txn_error_reply(e))
+            }
           }
       }
     @client.CMD_TXN_ABORT =>
@@ -2749,6 +2781,32 @@ fn dispatch_control_frame(
         Ok(txn_id) =>
           match txn_status(data_dir, txn_id, now_ms(), producer_fence) {
             Ok(record) => Ok(txn_record_reply(record))
+            Err(e) => Err(txn_error_reply(e))
+          }
+      }
+    @client.CMD_TXN_LIST =>
+      match parse_txn_list_request(frame.payload) {
+        Err(e) => Err(e)
+        Ok(req) =>
+          match
+            txn_list_owned(
+              data_dir,
+              req.owner,
+              req.state,
+              now_ms(),
+              producer_fence,
+            ) {
+            Ok(records) => Ok(txn_list_reply(records))
+            Err(e) => Err(txn_error_reply(e))
+          }
+      }
+    @client.CMD_TXN_OFFSET_FETCH =>
+      match parse_txn_offsets_fetch_request(frame.payload) {
+        Err(e) => Err(e)
+        Ok(group) =>
+          match
+            txn_offsets_for_group(data_dir, group, now_ms(), producer_fence) {
+            Ok(offsets) => Ok(txn_offsets_reply(group, offsets))
             Err(e) => Err(txn_error_reply(e))
           }
       }
@@ -5269,7 +5327,8 @@ fn dispatch_data_frame(
           0,
           @client.HELLO_CAP_IDEMPOTENT_PRODUCER |
           @client.HELLO_CAP_TRANSACTIONS |
-          @client.HELLO_CAP_READ_COMMITTED,
+          @client.HELLO_CAP_READ_COMMITTED |
+          @client.HELLO_CAP_TXN_PIPELINE,
         ),
       )
     }
@@ -5886,7 +5945,9 @@ fn dispatch_data_frame(
     | @client.CMD_TXN_ADD_PARTITIONS
     | @client.CMD_TXN_COMMIT
     | @client.CMD_TXN_ABORT
-    | @client.CMD_TXN_STATUS =>
+    | @client.CMD_TXN_STATUS
+    | @client.CMD_TXN_LIST
+    | @client.CMD_TXN_OFFSET_FETCH =>
       (
         @client.CMD_ERR,
         @client.encode_error(

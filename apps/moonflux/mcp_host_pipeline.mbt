@@ -85,9 +85,18 @@ fn diff_json(ops : Array[@pipeline.DiffOp]) -> Json {
 ///|
 fn pipeline_semantics_json(spec : @spec.PipelineSpec) -> Json {
   let map : Map[String, Json] = {}
-  map["delivery"] = Json::string("at-least-once")
-  map["exactly_once"] = Json::string("unsupported")
-  map["transactions"] = Json::string("unsupported")
+  // C4: the machine-readable fields must agree with pipeline_semantics_text;
+  // an opt-in transactional spec declares delivery=transactional and
+  // exactly_once/transactions=supported. The default stays at-least-once.
+  if spec.transactional {
+    map["delivery"] = Json::string("transactional")
+    map["exactly_once"] = Json::string("supported")
+    map["transactions"] = Json::string("supported")
+  } else {
+    map["delivery"] = Json::string("at-least-once")
+    map["exactly_once"] = Json::string("unsupported")
+    map["transactions"] = Json::string("unsupported")
+  }
   map["leader_epoch"] = Json::string("absent")
   map["topology"] = Json::string("linear-chain-with-fanout")
   map["branching"] = Json::string("sink-fanout-only")

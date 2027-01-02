@@ -24,7 +24,7 @@
 #      re-initialized producer fences the old epoch.
 #   5. contract guard: pipeline plan still declares
 #      exactly_once=unsupported; transactions=unsupported, and
-#      delivery.transactional is refused as an unknown field.
+#      delivery.transactional is refused by name for an unsupported shape (C4 opt-in only).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -886,8 +886,10 @@ grep -qxF "semantics: delivery=at-least-once; exactly_once=unsupported; transact
 if "$EXE" pipeline apply -f "$WORK/refuse.json" --data-dir "$WORK/refuse-data" > "$WORK/refuse.out" 2>&1; then
   fail "5: delivery.transactional was accepted"
 fi
-grep -qF '$.spec.delivery.transactional: [unknown-field] not allowed here' "$WORK/refuse.out" ||
-  fail "5: delivery.transactional refusal did not name the unknown field: $(cat "$WORK/refuse.out")"
-pass "5: contract guard — EOS/transactions still unsupported, delivery.transactional unknown"
+grep -qF '$.spec.delivery.transactional: [unsupported-transactional]' "$WORK/refuse.out" ||
+  fail "5: delivery.transactional refusal did not name the unsupported shape: $(cat "$WORK/refuse.out")"
+grep -qF 'transactional mode supports only a topic or group source' "$WORK/refuse.out" ||
+  fail "5: delivery.transactional refusal did not name the source/sink boundary: $(cat "$WORK/refuse.out")"
+pass "5: contract guard — default EOS/transactions still unsupported; delivery.transactional opt-in refuses unsupported shapes"
 
 echo "E2E-P229-EOS-TRANSACTIONS: $PASS passed"

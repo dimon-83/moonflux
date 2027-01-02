@@ -21,6 +21,12 @@ Commands:
     logstate <addr> --topic T --partition P
         CMD_TXN_* against a partition leader (standalone serve or data node).
 
+    begin ... [--owner O]; commit ... [--offset G:T:P:N ...] [--group G
+    --member M --generation E]; list <addr> --owner O [--state S];
+    offsets <addr> --group G
+        C4 coordinator extensions: owner/group/offset fields, group-fenced
+        commits, owner transaction listing and committed-offset lookup.
+
     fetch-rc <addr> --topic T [--partition P] [--from N] [--max N]
         CMD_FETCH_READ_COMMITTED / CMD_FETCH_PARTITION_READ_COMMITTED (C3
         opt-in visibility): decodes the returned MFB frames itself and prints
@@ -60,10 +66,12 @@ from idempotent_probe import (
 
 HELLO_CAP_TRANSACTIONS = 2
 HELLO_CAP_READ_COMMITTED = 4
+HELLO_CAP_TXN_PIPELINE = 8
 HELLO_CAP_BOTH = (
     HELLO_CAP_IDEMPOTENT_PRODUCER
     | HELLO_CAP_TRANSACTIONS
     | HELLO_CAP_READ_COMMITTED
+    | HELLO_CAP_TXN_PIPELINE
 )
 
 CMD_TXN_BEGIN = 56
@@ -75,6 +83,8 @@ CMD_TXN_MARKER = 61
 CMD_TXN_LOG_STATE = 62
 CMD_FETCH_READ_COMMITTED = 63
 CMD_FETCH_PARTITION_READ_COMMITTED = 64
+CMD_TXN_LIST = 65
+CMD_TXN_OFFSET_FETCH = 66
 
 
 def emit(result: dict) -> int:
@@ -131,6 +141,8 @@ def cmd_begin(args) -> int:
     }
     if args.timeout_ms is not None:
         obj["timeout_ms"] = args.timeout_ms
+    if args.owner is not None:
+        obj["owner"] = args.owner
     return call_json(args.addr, CMD_TXN_BEGIN, obj, args.request_caps, args.token)
 
 
@@ -153,8 +165,54 @@ def cmd_decide(args, cmd: int) -> int:
     return call_json(args.addr, cmd, obj, args.request_caps, args.token)
 
 
+def parse_offsets(values: list[str] | None) -> list[dict]:
+    out = []
+    for value in values or []:
+        # group:topic:partition:offset (topic cannot contain ':')
+        parts = value.split(":")
+        if len(parts) != 4:
+            raise ValueError(f"--offset must be group:topic:partition:offset, got {value!r}")
+        group, topic, partition, offset = parts
+        out.append({
+            "group": group,
+            "topic": topic,
+            "partition": int(partition),
+            "offset": int(offset),
+        })
+    return out
+
+
 def cmd_commit(args) -> int:
+    if args.offset or args.group or args.member:
+        obj = {
+            "txn_id": args.txn_id,
+            "producer_id": args.producer_id,
+            "producer_epoch": args.epoch,
+        }
+        offsets = parse_offsets(args.offset)
+        if offsets:
+            obj["offsets"] = offsets
+        if args.group is not None:
+            obj["group"] = args.group
+        if args.member is not None:
+            obj["member"] = args.member
+        if args.generation is not None:
+            obj["generation"] = args.generation
+        return call_json(args.addr, CMD_TXN_COMMIT, obj, args.request_caps, args.token)
     return cmd_decide(args, CMD_TXN_COMMIT)
+
+
+def cmd_list(args) -> int:
+    obj = {"owner": args.owner}
+    if args.state is not None:
+        obj["state"] = args.state
+    return call_json(args.addr, CMD_TXN_LIST, obj, args.request_caps, args.token)
+
+
+def cmd_offsets(args) -> int:
+    return call_json(
+        args.addr, CMD_TXN_OFFSET_FETCH, {"group": args.group}, args.request_caps, args.token
+    )
 
 
 def cmd_abort(args) -> int:
@@ -400,6 +458,7 @@ def main() -> int:
     begin.add_argument("--producer-id", type=int, required=True)
     begin.add_argument("--epoch", type=int, required=True)
     begin.add_argument("--timeout-ms", type=int, default=None)
+    begin.add_argument("--owner", default=None)
     begin.set_defaults(func=cmd_begin)
 
     add = sub.add_parser("add")
@@ -416,7 +475,23 @@ def main() -> int:
         p.add_argument("--txn-id", required=True)
         p.add_argument("--producer-id", type=int, required=True)
         p.add_argument("--epoch", type=int, required=True)
+        if name == "commit":
+            p.add_argument("--offset", action="append", default=[])
+            p.add_argument("--group", default=None)
+            p.add_argument("--member", default=None)
+            p.add_argument("--generation", type=int, default=None)
         p.set_defaults(func=func)
+
+    lst = sub.add_parser("list")
+    common(lst)
+    lst.add_argument("--owner", required=True)
+    lst.add_argument("--state", default="all")
+    lst.set_defaults(func=cmd_list)
+
+    offs = sub.add_parser("offsets")
+    common(offs)
+    offs.add_argument("--group", required=True)
+    offs.set_defaults(func=cmd_offsets)
 
     status = sub.add_parser("status")
     common(status)

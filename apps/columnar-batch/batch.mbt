@@ -319,6 +319,7 @@ pub fn run_stages(
     watermark_eof_flush: false,
     watermark_event_time: None,
     outbox: false,
+    transactional: false,
   }
   match run_batch(merged, options) {
     Ok(report) => Ok(report)

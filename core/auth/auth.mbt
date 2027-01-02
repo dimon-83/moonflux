@@ -137,6 +137,11 @@ pub fn permit(role : Role, cmd : Int32) -> Bool {
       cmd == @client.CMD_TXN_COMMIT ||
       cmd == @client.CMD_TXN_ABORT ||
       cmd == @client.CMD_TXN_MARKER ||
+      // C4 transactional pipeline control: owner-scoped transaction listing
+      // (crash recovery) and T1 committed-offset lookup. Read-only clients
+      // do not read coordinator transaction/offset state.
+      cmd == @client.CMD_TXN_LIST ||
+      cmd == @client.CMD_TXN_OFFSET_FETCH ||
       cmd == @client.CMD_COMPACT ||
       is_group_member_command(cmd)
     ReadOnly => is_data_read(cmd)

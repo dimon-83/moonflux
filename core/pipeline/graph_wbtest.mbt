@@ -662,3 +662,21 @@ test "graph_partition_of is deterministic FNV-1a modulo lanes and pins the empty
   assert_eq(graph_partition_of(b"user-1", 16), 4)
   assert_eq(graph_partition_of(b"user-2", 16), 13)
 }
+
+///|
+test "C4: a graph document carrying delivery.transactional is refused by name" {
+  let text = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"events\",\"from\":\"beginning\"},\"topic\":{\"name\":\"events\"},\"state\":{\"topic\":\"dag-state\"},\"delivery\":{\"transactional\":true},\"graph\":{\"edge_routing\":\"first-match\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"topic\",\"name\":\"out-topic\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}}}"
+  match parse_graph_document(text) {
+    Err(errors) => {
+      assert_eq(errors.length(), 1)
+      assert_eq(errors[0].path, "$.spec.delivery.transactional")
+      assert_eq(errors[0].code, "unsupported-transactional")
+      assert_true(
+        errors[0].message.contains(
+          "transactional mode supports linear pipelines only",
+        ),
+      )
+    }
+    Ok(_) => abort("a graph document with delivery.transactional was accepted")
+  }
+}

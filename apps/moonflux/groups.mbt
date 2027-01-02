@@ -413,6 +413,58 @@ fn GroupRegistry::commit(
 }
 
 ///|
+/// C4 group fence for a transactional commit: the member must still exist in
+/// the group, carry the current generation, and hold every partition whose
+/// offset the transaction commits. The offsets themselves are authoritative in
+/// the transaction coordinator (T1); `groups.json` keeps membership and the
+/// generation. Checked by the coordinator host immediately before the durable
+/// commit decision, so a rebalance between the last heartbeat and the commit
+/// refuses an old member instead of letting it commit.
+fn GroupRegistry::check_txn_commit_fence(
+  self : GroupRegistry,
+  store : MetadataStore,
+  group : String,
+  member : String,
+  generation : Int64,
+  offsets : Array[TxnOffset],
+) -> Result[Unit, String] {
+  let state = match self.find(group) {
+    Some(state) => state
+    None => return Err("no such group \{group}")
+  }
+  if generation != state.epoch {
+    return Err(
+      "group \{group} is at generation \{state.epoch}; this commit carries generation \{generation} (a rebalance moved the group)",
+    )
+  }
+  let mut known = false
+  for m in state.members {
+    if m.id == member {
+      known = true
+    }
+  }
+  if !known {
+    return Err("member \{member} is not in group \{group}")
+  }
+  let partitions = group_partitions(self.data_dir, state.topics, store)
+  let assigned = @group.assignment_of(state, member, partitions)
+  for offset in offsets {
+    let mut holds = false
+    for p in assigned {
+      if p.topic == offset.topic && p.index == offset.partition {
+        holds = true
+      }
+    }
+    if !holds {
+      return Err(
+        "member \{member} does not hold \{offset.topic}[\{offset.partition}] in group \{group}",
+      )
+    }
+  }
+  Ok(())
+}
+
+///|
 /// Drops members that have gone silent. Returns `(group, member)` pairs
 /// so the caller reports each departure once.
 fn GroupRegistry::sweep(

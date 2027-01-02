@@ -185,15 +185,27 @@ fn txn_req_partitions(
 }
 
 ///|
-/// `{producer_id, producer_epoch, timeout_ms?}`.
+/// C4 begin request shape: producer identity, optional timeout, optional
+/// owner (`pipeline:<name>`; used for crash recovery and listing).
+#derive(Debug, Eq)
+pub(all) struct TxnBeginRequest {
+  producer_id : Int64
+  producer_epoch : Int32
+  timeout_ms : Int64
+  owner : String
+}
+
+///|
+/// `{producer_id, producer_epoch, timeout_ms?, owner?}`.
 pub fn parse_txn_begin_request(
   payload : Bytes,
-) -> Result[(Int64, Int32, Int64), (Int32, String)] {
+) -> Result[TxnBeginRequest, (Int32, String)] {
   let obj = match txn_payload_object(payload) {
     Ok(obj) => obj
     Err(e) => return Err(e)
   }
-  match txn_only_keys(obj, ["producer_id", "producer_epoch", "timeout_ms"]) {
+  match
+    txn_only_keys(obj, ["producer_id", "producer_epoch", "timeout_ms", "owner"]) {
     Ok(_) => ()
     Err(e) => return Err(e)
   }
@@ -213,7 +225,295 @@ pub fn parse_txn_begin_request(
         Err(e) => return Err(e)
       }
   }
-  Ok((producer_id, producer_epoch, timeout_ms))
+  let owner = match obj.get("owner") {
+    None => ""
+    Some(_) =>
+      match txn_req_string(obj, "owner") {
+        Ok(v) =>
+          if v.length() == 0 || v.length() > 160 {
+            return Err(
+              (
+                @client.ERR_BAD_PAYLOAD,
+                "transaction owner must be 1..160 characters",
+              ),
+            )
+          } else {
+            v
+          }
+        Err(e) => return Err(e)
+      }
+  }
+  Ok(TxnBeginRequest::{ producer_id, producer_epoch, timeout_ms, owner, })
+}
+
+///|
+/// C4 commit request shape: the C2 decision fields plus optional group offsets
+/// and the member/generation that must still match the group coordinator when
+/// the decision is made.
+#derive(Debug, Eq)
+pub(all) struct TxnCommitRequest {
+  txn_id : String
+  producer_id : Int64
+  producer_epoch : Int32
+  group : String
+  member_id : String
+  generation : Int64
+  offsets : Array[TxnOffset]
+}
+
+///|
+/// Parses one committed-offset entry (group/topic/partition/offset).
+fn txn_req_offsets(
+  obj : Map[String, Json],
+) -> Result[Array[TxnOffset], (Int32, String)] {
+  let items = match obj.get("offsets") {
+    Some(Array(items)) => items
+    Some(_) =>
+      return Err(
+        (
+          @client.ERR_BAD_PAYLOAD,
+          "transaction field 'offsets' must be an array",
+        ),
+      )
+    None => return Ok([])
+  }
+  if items.length() > 256 {
+    return Err(
+      (@client.ERR_BAD_PAYLOAD, "transaction may carry at most 256 offsets"),
+    )
+  }
+  let out : Array[TxnOffset] = []
+  for item in items {
+    let offset = match item {
+      Object(item_obj) => {
+        for key, _ in item_obj {
+          if key != "group" &&
+            key != "topic" &&
+            key != "partition" &&
+            key != "offset" {
+            return Err(
+              (
+                @client.ERR_BAD_PAYLOAD,
+                "transaction offset has unknown field '\{key}'",
+              ),
+            )
+          }
+        }
+        match txn_offset_from_json(item) {
+          Ok(offset) => offset
+          Err(TxnBad(msg)) => return Err((@client.ERR_BAD_PAYLOAD, msg))
+          Err(_) =>
+            return Err(
+              (@client.ERR_BAD_PAYLOAD, "transaction offset is invalid"),
+            )
+        }
+      }
+      _ =>
+        return Err(
+          (@client.ERR_BAD_PAYLOAD, "transaction offset must be an object"),
+        )
+    }
+    for existing in out {
+      if existing.group == offset.group &&
+        existing.topic == offset.topic &&
+        existing.partition == offset.partition {
+        return Err(
+          (
+            @client.ERR_BAD_PAYLOAD,
+            "transaction has a duplicate committed offset",
+          ),
+        )
+      }
+    }
+    out.push(offset)
+  }
+  Ok(out)
+}
+
+///|
+/// `{txn_id, producer_id, producer_epoch, offsets?, group?, member?, generation?}`.
+pub fn parse_txn_commit_request(
+  payload : Bytes,
+) -> Result[TxnCommitRequest, (Int32, String)] {
+  let obj = match txn_payload_object(payload) {
+    Ok(obj) => obj
+    Err(e) => return Err(e)
+  }
+  match
+    txn_only_keys(obj, [
+      "txn_id", "producer_id", "producer_epoch", "offsets", "group", "member", "generation",
+    ]) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let txn_id = match txn_req_txn_id(obj) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let producer_id = match txn_req_i64(obj, "producer_id") {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let producer_epoch = match txn_req_i32(obj, "producer_epoch") {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let offsets = match txn_req_offsets(obj) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let group = match obj.get("group") {
+    None => ""
+    Some(_) =>
+      match txn_req_string(obj, "group") {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+  }
+  let member_id = match obj.get("member") {
+    None => ""
+    Some(_) =>
+      match txn_req_string(obj, "member") {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+  }
+  let generation = match obj.get("generation") {
+    None => 0L
+    Some(_) =>
+      match txn_req_i64(obj, "generation") {
+        Ok(v) =>
+          if v < 0L {
+            return Err(
+              (
+                @client.ERR_BAD_PAYLOAD,
+                "transaction field 'generation' must be non-negative",
+              ),
+            )
+          } else {
+            v
+          }
+        Err(e) => return Err(e)
+      }
+  }
+  if offsets.length() > 0 || group.length() > 0 {
+    if group.length() == 0 || group.length() > 128 {
+      return Err(
+        (
+          @client.ERR_BAD_PAYLOAD,
+          "a commit carrying group offsets needs a 1..128-character group",
+        ),
+      )
+    }
+    if member_id.length() == 0 || generation == 0L {
+      return Err(
+        (
+          @client.ERR_BAD_PAYLOAD,
+          "a commit carrying group offsets needs the member and generation that hold them (group fence)",
+        ),
+      )
+    }
+    for offset in offsets {
+      if offset.group != group {
+        return Err(
+          (
+            @client.ERR_BAD_PAYLOAD,
+            "transaction offset belongs to group '\{offset.group}', not '\{group}'",
+          ),
+        )
+      }
+    }
+  }
+  Ok(TxnCommitRequest::{
+    txn_id,
+    producer_id,
+    producer_epoch,
+    group,
+    member_id,
+    generation,
+    offsets,
+  })
+}
+
+///|
+/// C4 transaction-list request: owner filter (required) and optional state.
+#derive(Debug, Eq)
+pub(all) struct TxnListRequest {
+  owner : String
+  state : String
+}
+
+///|
+/// `{owner, state?}` for CMD_TXN_LIST (recovery + inspection).
+pub fn parse_txn_list_request(
+  payload : Bytes,
+) -> Result[TxnListRequest, (Int32, String)] {
+  let obj = match txn_payload_object(payload) {
+    Ok(obj) => obj
+    Err(e) => return Err(e)
+  }
+  match txn_only_keys(obj, ["owner", "state"]) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let owner = match txn_req_string(obj, "owner") {
+    Ok(v) =>
+      if v.length() == 0 || v.length() > 160 {
+        return Err(
+          (
+            @client.ERR_BAD_PAYLOAD,
+            "transaction list owner must be 1..160 characters",
+          ),
+        )
+      } else {
+        v
+      }
+    Err(e) => return Err(e)
+  }
+  let state = match obj.get("state") {
+    None => "all"
+    Some(_) =>
+      match txn_req_string(obj, "state") {
+        Ok(v) =>
+          match v {
+            "all" | "open" | "committed" | "aborted" => v
+            _ =>
+              return Err(
+                (
+                  @client.ERR_BAD_PAYLOAD,
+                  "transaction list state must be all, open, committed or aborted",
+                ),
+              )
+          }
+        Err(e) => return Err(e)
+      }
+  }
+  Ok(TxnListRequest::{ owner, state, })
+}
+
+///|
+/// `{group}` for CMD_TXN_OFFSET_FETCH.
+pub fn parse_txn_offsets_fetch_request(
+  payload : Bytes,
+) -> Result[String, (Int32, String)] {
+  let obj = match txn_payload_object(payload) {
+    Ok(obj) => obj
+    Err(e) => return Err(e)
+  }
+  match txn_only_keys(obj, ["group"]) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let group = match txn_req_string(obj, "group") {
+    Ok(v) =>
+      if v.length() == 0 || v.length() > 128 {
+        return Err((@client.ERR_BAD_PAYLOAD, "group must be 1..128 characters"))
+      } else {
+        v
+      }
+    Err(e) => return Err(e)
+  }
+  Ok(group)
 }
 
 ///|
@@ -418,6 +718,121 @@ pub fn parse_txn_record_reply(
 ///|
 pub fn txn_record_reply(record : TxnRecord) -> Bytes {
   txn_json_bytes(txn_record_json(record))
+}
+
+///|
+/// `{transactions:[record...]}` for CMD_TXN_LIST.
+pub fn txn_list_reply(records : Array[TxnRecord]) -> Bytes {
+  let items : Array[Json] = []
+  for record in records {
+    items.push(txn_record_json(record))
+  }
+  let obj : Map[String, Json] = {}
+  obj["transactions"] = Json::array(items)
+  txn_json_bytes(Json::object(obj))
+}
+
+///|
+pub fn parse_txn_list_reply(
+  payload : Bytes,
+) -> Result[Array[TxnRecord], (Int32, String)] {
+  let text = @utf8.decode_lossy(payload[0:payload.length()])
+  let json = @json.parse(text[0:text.length()]) catch {
+    e =>
+      return Err(
+        (@client.ERR_STORAGE, "transaction list reply is not valid JSON: \{e}"),
+      )
+  }
+  let items = match json {
+    Object(obj) =>
+      match obj.get("transactions") {
+        Some(Array(items)) => items
+        _ =>
+          return Err(
+            (
+              @client.ERR_STORAGE,
+              "transaction list reply has no transactions array",
+            ),
+          )
+      }
+    _ =>
+      return Err(
+        (@client.ERR_STORAGE, "transaction list reply must be a JSON object"),
+      )
+  }
+  let out : Array[TxnRecord] = []
+  for item in items {
+    match txn_record_from_json(item) {
+      Ok(record) => out.push(record)
+      Err(TxnBad(msg)) =>
+        return Err(
+          (@client.ERR_STORAGE, "transaction list reply is invalid: \{msg}"),
+        )
+      Err(e) => {
+        let (code, msg) = txn_error_reply(e)
+        return Err((code, msg))
+      }
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// `{group, offsets:[{group,topic,partition,offset}...]}` for CMD_TXN_OFFSET_FETCH.
+pub fn txn_offsets_reply(group : String, offsets : Array[TxnOffset]) -> Bytes {
+  let items : Array[Json] = []
+  for offset in offsets {
+    items.push(txn_offset_to_json(offset))
+  }
+  let obj : Map[String, Json] = {}
+  obj["group"] = Json::string(group)
+  obj["offsets"] = Json::array(items)
+  txn_json_bytes(Json::object(obj))
+}
+
+///|
+pub fn parse_txn_offsets_reply(
+  payload : Bytes,
+) -> Result[Array[TxnOffset], (Int32, String)] {
+  let text = @utf8.decode_lossy(payload[0:payload.length()])
+  let json = @json.parse(text[0:text.length()]) catch {
+    e =>
+      return Err(
+        (
+          @client.ERR_STORAGE,
+          "transaction offsets reply is not valid JSON: \{e}",
+        ),
+      )
+  }
+  let obj = match json {
+    Object(obj) => obj
+    _ =>
+      return Err(
+        (@client.ERR_STORAGE, "transaction offsets reply must be a JSON object"),
+      )
+  }
+  let items = match obj.get("offsets") {
+    Some(Array(items)) => items
+    _ =>
+      return Err(
+        (@client.ERR_STORAGE, "transaction offsets reply has no offsets array"),
+      )
+  }
+  let out : Array[TxnOffset] = []
+  for item in items {
+    match txn_offset_from_json(item) {
+      Ok(offset) => out.push(offset)
+      Err(TxnBad(msg)) =>
+        return Err(
+          (@client.ERR_STORAGE, "transaction offsets reply is invalid: \{msg}"),
+        )
+      Err(e) => {
+        let (code, msg) = txn_error_reply(e)
+        return Err((code, msg))
+      }
+    }
+  }
+  Ok(out)
 }
 
 ///|
@@ -639,4 +1054,116 @@ pub fn txn_log_state_bytes(
     Ok(state) => Ok(txn_log_state_reply(topic, partition, state))
     Err(e) => Err((@client.ERR_STORAGE, "transaction log state: \{e}"))
   }
+}
+
+///|
+/// C4 client-side request bodies (shared by the transactional pipeline and
+/// tests; the probe builds the same JSON independently).
+pub fn txn_begin_request_bytes(
+  producer_id : Int64,
+  producer_epoch : Int32,
+  timeout_ms : Int64,
+  owner : String,
+) -> Bytes {
+  let obj : Map[String, Json] = {}
+  obj["producer_id"] = Json::number(producer_id.to_double())
+  obj["producer_epoch"] = Json::number(producer_epoch.to_double())
+  obj["timeout_ms"] = Json::number(timeout_ms.to_double())
+  if owner.length() > 0 {
+    obj["owner"] = Json::string(owner)
+  }
+  txn_json_bytes(Json::object(obj))
+}
+
+///|
+pub fn txn_add_partitions_request_bytes(
+  txn_id : String,
+  producer_id : Int64,
+  producer_epoch : Int32,
+  partitions : Array[TxnPartition],
+) -> Bytes {
+  let obj : Map[String, Json] = {}
+  obj["txn_id"] = Json::string(txn_id)
+  obj["producer_id"] = Json::number(producer_id.to_double())
+  obj["producer_epoch"] = Json::number(producer_epoch.to_double())
+  let parts : Array[Json] = []
+  for part in partitions {
+    parts.push(txn_partition_to_json(part))
+  }
+  obj["partitions"] = Json::array(parts)
+  txn_json_bytes(Json::object(obj))
+}
+
+///|
+pub fn txn_commit_request_bytes(
+  txn_id : String,
+  producer_id : Int64,
+  producer_epoch : Int32,
+  group : String,
+  member_id : String,
+  generation : Int64,
+  offsets : Array[TxnOffset],
+) -> Bytes {
+  let obj : Map[String, Json] = {}
+  obj["txn_id"] = Json::string(txn_id)
+  obj["producer_id"] = Json::number(producer_id.to_double())
+  obj["producer_epoch"] = Json::number(producer_epoch.to_double())
+  if group.length() > 0 {
+    obj["group"] = Json::string(group)
+  }
+  if member_id.length() > 0 {
+    obj["member"] = Json::string(member_id)
+    obj["generation"] = Json::number(generation.to_double())
+  }
+  if offsets.length() > 0 {
+    let items : Array[Json] = []
+    for offset in offsets {
+      items.push(txn_offset_to_json(offset))
+    }
+    obj["offsets"] = Json::array(items)
+  }
+  txn_json_bytes(Json::object(obj))
+}
+
+///|
+pub fn txn_abort_request_bytes(
+  txn_id : String,
+  producer_id : Int64,
+  producer_epoch : Int32,
+) -> Bytes {
+  let obj : Map[String, Json] = {}
+  obj["txn_id"] = Json::string(txn_id)
+  obj["producer_id"] = Json::number(producer_id.to_double())
+  obj["producer_epoch"] = Json::number(producer_epoch.to_double())
+  txn_json_bytes(Json::object(obj))
+}
+
+///|
+pub fn txn_marker_request_bytes(
+  topic : String,
+  partition : Int32,
+  txn_id : String,
+  commit : Bool,
+) -> Bytes {
+  let obj : Map[String, Json] = {}
+  obj["topic"] = Json::string(topic)
+  obj["partition"] = Json::number(partition.to_double())
+  obj["txn_id"] = Json::string(txn_id)
+  obj["kind"] = Json::string(if commit { "commit" } else { "abort" })
+  txn_json_bytes(Json::object(obj))
+}
+
+///|
+pub fn txn_list_request_bytes(owner : String, state : String) -> Bytes {
+  let obj : Map[String, Json] = {}
+  obj["owner"] = Json::string(owner)
+  obj["state"] = Json::string(state)
+  txn_json_bytes(Json::object(obj))
+}
+
+///|
+pub fn txn_offsets_fetch_request_bytes(group : String) -> Bytes {
+  let obj : Map[String, Json] = {}
+  obj["group"] = Json::string(group)
+  txn_json_bytes(Json::object(obj))
 }

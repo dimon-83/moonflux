@@ -700,6 +700,11 @@ if [ "$MODE" != "fast" ]; then
   # commit visible at the marker, aborted skipped, old read modes unchanged,
   # window progress, concurrent readers, restarts, leader move, state replay
   step "e2e-p230-eos-read-committed.sh" scripts/e2e-p230-eos-read-committed.sh
+  # C4 transactional pipeline closed loop: opt-in delivery.transactional,
+  # one transaction per batch (output/state/progress/offsets), local crash
+  # matrix, cluster group source RF=2 with coordinator offsets, rebalance
+  # fence, SC restart + leader move recovery, and the legacy semantics guard
+  step "e2e-p231-eos-transactional-pipeline.sh" scripts/e2e-p231-eos-transactional-pipeline.sh
   # B1 static DAG IR/compiler: goldens, validation, host expression hook;
   # B4 plan exposure + cycle refusal; legacy semantics unchanged
   step "e2e-p214-dag-compile.sh" scripts/e2e-p214-dag-compile.sh

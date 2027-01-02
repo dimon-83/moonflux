@@ -147,7 +147,8 @@ test "idempotent producer negotiates capability, initializes and sends v2 batche
         caps,
         HELLO_CAP_IDEMPOTENT_PRODUCER |
         HELLO_CAP_TRANSACTIONS |
-        HELLO_CAP_READ_COMMITTED,
+        HELLO_CAP_READ_COMMITTED |
+        HELLO_CAP_TXN_PIPELINE,
       )
     }
     Err(e) => abort("hello caps: \{e}")
@@ -251,6 +252,200 @@ test "idempotent producer negotiates capability, initializes and sends v2 batche
   match @protocol.decode_frame_strict(frame1) {
     Ok(batch) => assert_eq(batch.base_sequence, 2)
     Err(e) => abort("decode second v2 batch: \{e}")
+  }
+  producer.close()
+}
+
+///|
+test "transactional producer sends DATA on an explicit partition and advances the sequence only on OK" {
+  let (client_conn, server_conn) = Conn::memory_pair()
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_WELCOME,
+      rid: 0,
+      payload: encode_hello_caps(
+        1,
+        0,
+        HELLO_CAP_IDEMPOTENT_PRODUCER |
+        HELLO_CAP_TRANSACTIONS |
+        HELLO_CAP_READ_COMMITTED |
+        HELLO_CAP_TXN_PIPELINE,
+      ),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed welcome: \{e}")
+  }
+  let producer = match Producer::from_conn(client_conn) {
+    Ok(producer) => producer
+    Err(e) => abort("handshake: \{e}")
+  }
+  let hello = match server_conn.recv_frame() {
+    Ok(Some(frame)) => frame
+    _ => abort("missing hello")
+  }
+  assert_eq(hello.cmd, CMD_HELLO)
+  match decode_hello_caps(hello.payload) {
+    Ok((_, _, caps)) => assert_eq(caps, 15)
+    Err(e) => abort("hello caps: \{e}")
+  }
+  // without an initialized producer the call refuses by name
+  match
+    producer.send_transactional_batch_partition("events", 0, [rec("a")], b"t1") {
+    Err(Protocol(msg)) => assert_true(msg.contains("init_idempotent"))
+    other => abort("expected a Protocol refusal, got \{other}")
+  }
+  // InitProducerId: server allocates producer 9, epoch 0.
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_OK,
+      rid: 1,
+      payload: encode_producer_identity(9L, 0),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed init reply: \{e}")
+  }
+  assert_eq(producer.init_idempotent(), Ok((9L, 0)))
+  let init_frame = match server_conn.recv_frame() {
+    Ok(Some(frame)) => frame
+    _ => abort("missing init frame")
+  }
+  assert_eq(init_frame.cmd, CMD_INIT_PRODUCER)
+  // argument validation happens before a frame is written
+  match
+    producer.send_transactional_batch_partition("events", 0, [rec("a")], b"") {
+    Err(Protocol(msg)) => assert_true(msg.contains("txn_id"))
+    other => abort("empty txn_id: expected Protocol refusal, got \{other}")
+  }
+  match producer.send_transactional_batch_partition("events", 0, [], b"t1") {
+    Err(Protocol(msg)) => assert_true(msg.contains("at least one record"))
+    other => abort("empty batch: expected Protocol refusal, got \{other}")
+  }
+  // A server refusal surfaces as Server and leaves the sequence untouched.
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_ERR,
+      rid: 2,
+      payload: encode_error(ERR_BAD_PAYLOAD, "transaction is not open"),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed error reply: \{e}")
+  }
+  match
+    producer.send_transactional_batch_partition(
+      "events",
+      0,
+      [rec("a"), rec("b")],
+      b"t1",
+    ) {
+    Err(Server(code, msg)) => {
+      assert_eq(code, ERR_BAD_PAYLOAD)
+      assert_true(msg.contains("not open"))
+    }
+    other => abort("expected a Server refusal, got \{other}")
+  }
+  let refused = match server_conn.recv_frame() {
+    Ok(Some(frame)) => frame
+    _ => abort("missing refused produce")
+  }
+  assert_eq(refused.cmd, CMD_PRODUCE_PARTITION)
+  assert_eq(refused.rid, 2)
+  assert_eq(producer.producer_identity(), Some((9L, 0, 0)))
+  // First accepted batch: DATA + txn_id, explicit partition 3, sequence 0.
+  let reply = Buffer::Buffer()
+  reply.write_int64_be(20L)
+  reply.write_uint_be(2U)
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_OK,
+      rid: 3,
+      payload: reply.to_bytes(),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed produce reply: \{e}")
+  }
+  assert_eq(
+    producer.send_transactional_batch_partition(
+      "events",
+      3,
+      [rec("a"), rec("b")],
+      b"t1",
+    ),
+    Ok((20L, 2)),
+  )
+  assert_eq(producer.producer_identity(), Some((9L, 0, 2)))
+  let p0 = match server_conn.recv_frame() {
+    Ok(Some(frame)) => frame
+    _ => abort("missing transactional produce")
+  }
+  assert_eq(p0.cmd, CMD_PRODUCE_PARTITION)
+  assert_eq(p0.rid, 3)
+  let r0 = @codec.Reader::new(p0.payload)
+  let tlen = match r0.read_uleb128_len() {
+    Ok(len) => len
+    Err(_) => abort("bad topic")
+  }
+  let _ = r0.read_bytes(tlen)
+  match r0.read_uleb128_len() {
+    Ok(part) => assert_eq(part, 3)
+    Err(_) => abort("bad partition")
+  }
+  let frame0 = match r0.read_bytes(r0.remaining()) {
+    Ok(bytes) => bytes
+    Err(_) => abort("bad batch")
+  }
+  match @protocol.decode_frame_strict(frame0) {
+    Ok(batch) => {
+      assert_eq(batch.version, 2)
+      assert_eq(batch.producer_id, 9L)
+      assert_eq(batch.producer_epoch, 0)
+      assert_eq(batch.base_sequence, 0)
+      assert_eq(batch.txn_flags, @protocol.MFB_TXN_FLAG_DATA)
+      assert_eq(batch.txn_id, b"t1")
+      assert_eq(batch.records.length(), 2)
+    }
+    Err(e) => abort("decode transactional batch: \{e}")
+  }
+  // Second batch continues the producer sequence after the acknowledged count
+  // and carries the next transaction id.
+  let reply1 = Buffer::Buffer()
+  reply1.write_int64_be(22L)
+  reply1.write_uint_be(1U)
+  match
+    server_conn.send_frame(Frame::{
+      cmd: CMD_OK,
+      rid: 4,
+      payload: reply1.to_bytes(),
+    }) {
+    Ok(_) => ()
+    Err(e) => abort("seed second reply: \{e}")
+  }
+  assert_eq(
+    producer.send_transactional_batch_partition("events", 3, [rec("c")], b"t2"),
+    Ok((22L, 1)),
+  )
+  assert_eq(producer.producer_identity(), Some((9L, 0, 3)))
+  let p1 = match server_conn.recv_frame() {
+    Ok(Some(frame)) => frame
+    _ => abort("missing second transactional produce")
+  }
+  let r1 = @codec.Reader::new(p1.payload)
+  let tlen1 = match r1.read_uleb128_len() {
+    Ok(len) => len
+    Err(_) => abort("bad topic")
+  }
+  let _ = r1.read_bytes(tlen1)
+  let _ = r1.read_uleb128_len()
+  let frame1 = match r1.read_bytes(r1.remaining()) {
+    Ok(bytes) => bytes
+    Err(_) => abort("bad batch")
+  }
+  match @protocol.decode_frame_strict(frame1) {
+    Ok(batch) => {
+      assert_eq(batch.base_sequence, 2)
+      assert_eq(batch.txn_flags, @protocol.MFB_TXN_FLAG_DATA)
+      assert_eq(batch.txn_id, b"t2")
+    }
+    Err(e) => abort("decode second transactional batch: \{e}")
   }
   producer.close()
 }

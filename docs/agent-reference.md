@@ -194,19 +194,25 @@ the `state` object carries `ttl`).
 - No MySQL/Postgres/Kafka/MQTT calls from the MCP server; those stay in
   PipelineSpec connectors executed by the CLI.
 - No transaction/EOS tools: the server exposes no `CMD_TXN_*` commands
-  (begin/add-partitions/commit/abort/status/marker/log-state) and no
-  read-committed mode, and `moonflux_pipeline_plan` still reports
-  `exactly_once=unsupported; transactions=unsupported`. C1 idempotent produce,
-  C2 transaction coordinator + partition markers and C3 opt-in read_committed
-  visibility are internal protocol/CLI primitives (`scripts/idempotent_probe.py`,
-  `scripts/txn_probe.py`; `consume --read-committed`), not MCP tools. C3 only
-  filters the opt-in read path (its two fetch commands, `consume --read-committed`
-  and state replay); legacy uncommitted and `--committed` (HW-bounded) reads still
-  expose open/committed/aborted transactional data, and there is no
-  `read_committed` surface in pipeline/FlowSpec/MCP/editor. C4 offsets/state/output
-  in one transaction (`delivery.transactional` is still refused as
-  `unknown-field`) and C5 cross-branch/multi-sink atomicity plus Kafka/external
-  sink EOS are not implemented.
+  (begin/add-partitions/commit/abort/status/marker/log-state), no read-committed
+  mode and no transactional pipeline runner; default `moonflux_pipeline_plan`
+  still reports `exactly_once=unsupported; transactions=unsupported`. C1
+  idempotent produce, C2 transaction coordinator + partition markers, C3 opt-in
+  read_committed visibility and C4 opt-in transactional pipeline narrow loop
+  (`delivery.transactional: true`, CLI `pipeline run` only) are internal
+  protocol/CLI primitives (`scripts/idempotent_probe.py`, `scripts/txn_probe.py`;
+  `consume --read-committed`), not MCP tools. C3 only filters the opt-in read path
+  (its two fetch commands, `consume --read-committed` and state replay); legacy
+  uncommitted and `--committed` (HW-bounded) reads still expose open/committed/
+  aborted transactional data, and there is no `read_committed` surface in
+  pipeline/FlowSpec/MCP/editor. C4 is the opt-in narrow loop only (topic/group
+  source → row transforms → one internal topic sink + optional single-partition
+  state; default paths stay at-least-once) and its runner is the CLI
+  `pipeline run` (local or `--control`/`--cluster-data`); SC-scheduled/runner-
+  hosted execution of transactional specs is fail-closed unsupported, and
+  FlowSpec/editor do not express or render `delivery.transactional`. C5
+  cross-branch/multi-sink atomicity plus Kafka/external sink EOS are not
+  implemented.
 - MCP is not a data-plane protocol: no MFS command, data-path semantics, or
   browser editor change.
 - Local, bounded, deterministic: one server instance owns one data directory;

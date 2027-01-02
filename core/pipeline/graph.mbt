@@ -850,6 +850,16 @@ pub fn parse_graph_document(
       return Err(mapped)
     }
   }
+  if base_spec.transactional {
+    // C4: transactional mode is the linear closed loop only. A graph document
+    // carrying delivery.transactional is refused by name here, before an
+    // apply can store a flag the graph runtime never honors.
+    errors.push(
+      graph_error(
+        "$.spec.delivery.transactional", "unsupported-transactional", "transactional mode supports linear pipelines only; delivery.transactional cannot be combined with spec.graph",
+      ),
+    )
+  }
   if on_no_match is DeadLetter && base_spec.dead_letter is None {
     errors.push(
       graph_error(

@@ -21,6 +21,19 @@ pub(all) struct TxnPartition {
 }
 
 ///|
+/// One committed consumer offset carried by a C4 transaction. `offset` is the
+/// NEXT offset to read (the same convention as a group commit): a committed
+/// transaction with offset N means everything below N was folded into this
+/// transaction's output/state and need not be re-read.
+#derive(Debug, Eq)
+pub(all) struct TxnOffset {
+  group : String
+  topic : String
+  partition : Int32
+  offset : Int64
+}
+
+///|
 #derive(Debug, Eq)
 pub(all) struct TxnRecord {
   txn_id : String
@@ -35,6 +48,17 @@ pub(all) struct TxnRecord {
   /// "" | "explicit" | "timeout"
   mut reason : String
   partitions : Array[TxnPartition]
+  /// C4: who this transaction belongs to (`pipeline:<name>`). Used to find
+  /// committed/aborted decisions whose markers still need finishing after a
+  /// crash, and to list an owner's transactions. Empty for C2 transactions.
+  owner : String
+  /// C4: consumer group whose offsets this transaction commits. Empty when
+  /// the transaction carries no group offsets (e.g. a topic-source run whose
+  /// progress lives in the state topic).
+  mut group : String
+  /// C4: committed next offsets for a group source. Empty for C2/C3
+  /// transactions and for topic-source transactions.
+  mut offsets : Array[TxnOffset]
 }
 
 ///|
@@ -123,6 +147,67 @@ fn txn_partition_from_json(json : Json) -> Result[TxnPartition, TxnError] {
 }
 
 ///|
+fn txn_offset_to_json(offset : TxnOffset) -> Json {
+  let obj : Map[String, Json] = {}
+  obj["group"] = Json::string(offset.group)
+  obj["topic"] = Json::string(offset.topic)
+  obj["partition"] = Json::number(offset.partition.to_double())
+  obj["offset"] = Json::number(offset.offset.to_double())
+  Json::object(obj)
+}
+
+///|
+fn txn_offset_from_json(json : Json) -> Result[TxnOffset, TxnError] {
+  let obj = match json {
+    Object(obj) => obj
+    _ => return Err(TxnBad("transaction offset must be an object"))
+  }
+  for key, _ in obj {
+    if key != "group" && key != "topic" && key != "partition" && key != "offset" {
+      return Err(TxnBad("transaction offset has unknown field '\{key}'"))
+    }
+  }
+  let group = match obj.get("group") {
+    Some(String(text)) if text.length() > 0 && text.length() <= 128 => text
+    Some(String(_)) =>
+      return Err(TxnBad("transaction offset group must be 1..128 characters"))
+    _ => return Err(TxnBad("transaction offset has no string group"))
+  }
+  let topic = match obj.get("topic") {
+    Some(String(topic)) =>
+      if @spec.valid_topic_name(topic) {
+        topic
+      } else {
+        return Err(TxnBad("transaction offset topic '\{topic}' is invalid"))
+      }
+    _ => return Err(TxnBad("transaction offset has no string topic"))
+  }
+  let partition = match obj.get("partition") {
+    Some(Number(n, ..)) => {
+      let i = n.to_int()
+      if !n.is_finite() || i.to_double() != n || i < 0 {
+        return Err(
+          TxnBad("transaction offset partition must be a non-negative integer"),
+        )
+      }
+      i
+    }
+    _ => return Err(TxnBad("transaction offset has no numeric partition"))
+  }
+  let offset = match obj.get("offset") {
+    Some(Number(n, ..)) => {
+      let v = n.to_int64()
+      if !n.is_finite() || v.to_double() != n || v < 0L {
+        return Err(TxnBad("transaction offset must be a non-negative integer"))
+      }
+      v
+    }
+    _ => return Err(TxnBad("transaction offset has no numeric offset"))
+  }
+  Ok(TxnOffset::{ group, topic, partition, offset, })
+}
+
+///|
 /// The wire/state shape of one transaction record.
 pub fn txn_record_json(record : TxnRecord) -> Json {
   let obj : Map[String, Json] = {}
@@ -140,6 +225,13 @@ pub fn txn_record_json(record : TxnRecord) -> Json {
     parts.push(txn_partition_to_json(part))
   }
   obj["partitions"] = Json::array(parts)
+  obj["owner"] = Json::string(record.owner)
+  obj["group"] = Json::string(record.group)
+  let offs : Array[Json] = []
+  for offset in record.offsets {
+    offs.push(txn_offset_to_json(offset))
+  }
+  obj["offsets"] = Json::array(offs)
   Json::object(obj)
 }
 
@@ -154,7 +246,7 @@ pub fn txn_record_from_json(json : Json) -> Result[TxnRecord, TxnError] {
   }
   let allowed = [
     "txn_id", "producer_id", "producer_epoch", "txn_epoch", "state", "timeout_ms",
-    "created_ms", "updated_ms", "reason", "partitions",
+    "created_ms", "updated_ms", "reason", "partitions", "owner", "group", "offsets",
   ]
   for key in obj.keys() {
     if !allowed.contains(key) {
@@ -246,6 +338,61 @@ pub fn txn_record_from_json(json : Json) -> Result[TxnRecord, TxnError] {
       }
     _ => return Err(TxnBad("transaction record has no partitions array"))
   }
+  // C4 fields are optional for records written by C2/C3 (defaults empty).
+  let owner = match obj.get("owner") {
+    None => ""
+    Some(String(text)) =>
+      if text.length() <= 160 {
+        text
+      } else {
+        return Err(TxnBad("transaction owner is longer than 160 bytes"))
+      }
+    _ => return Err(TxnBad("transaction owner must be a string"))
+  }
+  let group = match obj.get("group") {
+    None => ""
+    Some(String(text)) =>
+      if text.length() <= 128 {
+        text
+      } else {
+        return Err(TxnBad("transaction group is longer than 128 bytes"))
+      }
+    _ => return Err(TxnBad("transaction group must be a string"))
+  }
+  let offsets : Array[TxnOffset] = []
+  match obj.get("offsets") {
+    None => ()
+    Some(Array(items)) =>
+      for item in items {
+        let offset = match txn_offset_from_json(item) {
+          Ok(offset) => offset
+          Err(e) => return Err(e)
+        }
+        for existing in offsets {
+          if existing.group == offset.group &&
+            existing.topic == offset.topic &&
+            existing.partition == offset.partition {
+            return Err(TxnBad("transaction has a duplicate committed offset"))
+          }
+        }
+        offsets.push(offset)
+      }
+    _ => return Err(TxnBad("transaction offsets must be an array"))
+  }
+  if offsets.length() > 0 {
+    if group.length() == 0 {
+      return Err(TxnBad("transaction with offsets must name its group"))
+    }
+    for offset in offsets {
+      if offset.group != group {
+        return Err(
+          TxnBad(
+            "transaction offset belongs to group '\{offset.group}', not '\{group}'",
+          ),
+        )
+      }
+    }
+  }
   match (state, reason) {
     ("open", "") => ()
     ("committed", "") => ()
@@ -269,6 +416,9 @@ pub fn txn_record_from_json(json : Json) -> Result[TxnRecord, TxnError] {
     updated_ms,
     reason,
     partitions,
+    owner,
+    group,
+    offsets,
   })
 }
 
@@ -497,15 +647,20 @@ fn txn_find_or_error(
 ///|
 /// Begins a transaction for the coordinator's current producer epoch. The
 /// coordinator allocates txn_id and txn_epoch=0; the record is persisted before
-/// the reply, so a returned txn_id is durable.
-pub fn txn_begin(
+/// the reply, so a returned txn_id is durable. `owner` is the C4 pipeline
+/// identity used by recovery (`pipeline:<name>`); empty keeps the C2 shape.
+pub fn txn_begin_owned(
   data_dir : String,
   producer_id : Int64,
   producer_epoch : Int32,
   timeout_ms : Int64,
+  owner : String,
   now_ms : Int64,
   fence : () -> Result[Unit, String],
 ) -> Result[TxnRecord, TxnError] {
+  if owner.length() > 160 {
+    return Err(TxnBad("transaction owner is longer than 160 bytes"))
+  }
   match txn_check_producer_epoch(data_dir, producer_id, producer_epoch) {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -539,6 +694,9 @@ pub fn txn_begin(
     updated_ms: now_ms,
     reason: "",
     partitions: [],
+    owner,
+    group: "",
+    offsets: [],
   }
   coordinator.txns.push(record)
   match save_txn_coordinator(data_dir, coordinator, fence) {
@@ -546,6 +704,20 @@ pub fn txn_begin(
     Err(e) => return Err(e)
   }
   Ok(record)
+}
+
+///|
+pub fn txn_begin(
+  data_dir : String,
+  producer_id : Int64,
+  producer_epoch : Int32,
+  timeout_ms : Int64,
+  now_ms : Int64,
+  fence : () -> Result[Unit, String],
+) -> Result[TxnRecord, TxnError] {
+  txn_begin_owned(
+    data_dir, producer_id, producer_epoch, timeout_ms, "", now_ms, fence,
+  )
 }
 
 ///|
@@ -627,19 +799,101 @@ pub fn txn_add_partitions(
 }
 
 ///|
-/// The commit path: durable decision first (Committed in transactions.json),
-/// then the caller writes commit markers to the participant leaders. A repeat
-/// commit of a committed transaction is idempotent and returns the same record;
-/// an aborted/timed-out transaction can never be committed; a fenced producer
-/// epoch cannot commit.
-pub fn txn_commit(
+fn txn_offsets_equal(a : Array[TxnOffset], b : Array[TxnOffset]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for x in a {
+    let mut found = false
+    for y in b {
+      if x.group == y.group &&
+        x.topic == y.topic &&
+        x.partition == y.partition &&
+        x.offset == y.offset {
+        found = true
+      }
+    }
+    if !found {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The highest committed next-offset the coordinator already holds for one
+/// group/topic/partition, or 0 when none. T1 puts committed offsets in the
+/// committed transaction records themselves; a commit that would move one
+/// backwards is refused like a group regression.
+fn committed_offset_max(
+  coordinator : TxnCoordinator,
+  group : String,
+  topic : String,
+  partition : Int32,
+) -> Int64 {
+  let mut best = 0L
+  for record in coordinator.txns {
+    if record.state == "committed" {
+      for offset in record.offsets {
+        if offset.group == group &&
+          offset.topic == topic &&
+          offset.partition == partition &&
+          offset.offset > best {
+          best = offset.offset
+        }
+      }
+    }
+  }
+  best
+}
+
+///|
+fn txn_commit_impl(
   data_dir : String,
   txn_id : String,
   producer_id : Int64,
   producer_epoch : Int32,
+  group : String,
+  offsets : Array[TxnOffset],
   now_ms : Int64,
   fence : () -> Result[Unit, String],
 ) -> Result[TxnRecord, TxnError] {
+  if group.length() > 128 {
+    return Err(TxnBad("transaction group is longer than 128 bytes"))
+  }
+  if offsets.length() > 0 {
+    if group.length() == 0 {
+      return Err(TxnBad("a transaction carrying offsets must name its group"))
+    }
+    if offsets.length() > 256 {
+      return Err(TxnBad("a transaction may carry at most 256 offsets"))
+    }
+    for offset in offsets {
+      if offset.group != group {
+        return Err(
+          TxnBad(
+            "transaction offset belongs to group '\{offset.group}', not '\{group}'",
+          ),
+        )
+      }
+      if offset.topic.length() == 0 ||
+        offset.partition < 0 ||
+        offset.offset < 0L {
+        return Err(TxnBad("transaction offset is not a valid group offset"))
+      }
+    }
+    // Duplicate (group, topic, partition) would make the committed offset
+    // ambiguous; the state parser enforces this too, so a hand-edited
+    // document cannot slip past.
+    for i = 0; i < offsets.length(); i = i + 1 {
+      for j = i + 1; j < offsets.length(); j = j + 1 {
+        if offsets[i].topic == offsets[j].topic &&
+          offsets[i].partition == offsets[j].partition {
+          return Err(TxnBad("transaction carries duplicate committed offsets"))
+        }
+      }
+    }
+  }
   let coordinator = match load_txn_coordinator(data_dir) {
     Ok(coordinator) => coordinator
     Err(e) => return Err(e)
@@ -668,6 +922,24 @@ pub fn txn_commit(
     Err(e) => return Err(e)
   }
   if record.state == "committed" {
+    // Idempotent repeat: the decision is durable. A retry may carry the same
+    // offsets (the pipeline's recovery retry does); different offsets or a
+    // different group are a client bug and refused rather than silently
+    // ignored.
+    if offsets.length() > 0 && !txn_offsets_equal(record.offsets, offsets) {
+      return Err(
+        TxnSequence(
+          "transaction '\{txn_id}' is already committed with different offsets",
+        ),
+      )
+    }
+    if group.length() > 0 && record.group.length() > 0 && record.group != group {
+      return Err(
+        TxnSequence(
+          "transaction '\{txn_id}' is already committed for group '\{record.group}'",
+        ),
+      )
+    }
     if swept {
       match save_txn_coordinator(data_dir, coordinator, fence) {
         Ok(_) => ()
@@ -689,12 +961,34 @@ pub fn txn_commit(
     )
   }
   // Open, not expired (sweep would have aborted it above).
-  if record.partitions.length() == 0 {
+  if record.partitions.length() == 0 && offsets.length() == 0 {
     return Err(
       TxnBad(
         "transaction '\{txn_id}' has no participant partitions; call AddPartitions before commit",
       ),
     )
+  }
+  // T1 monotonicity: a committed group offset never goes backwards.
+  for offset in offsets {
+    let previous = committed_offset_max(
+      coordinator,
+      offset.group,
+      offset.topic,
+      offset.partition,
+    )
+    if offset.offset < previous {
+      return Err(
+        TxnSequence(
+          "group \{offset.group} \{offset.topic}[\{offset.partition}] is committed at \{previous}; \{offset.offset} would go backwards",
+        ),
+      )
+    }
+  }
+  if group.length() > 0 {
+    record.group = group
+  }
+  if offsets.length() > 0 {
+    record.offsets = offsets
   }
   record.state = "committed"
   record.reason = ""
@@ -704,6 +998,52 @@ pub fn txn_commit(
     Err(e) => return Err(e)
   }
   Ok(record)
+}
+
+///|
+/// The commit path: durable decision first (Committed in transactions.json),
+/// then the caller writes commit markers to the participant leaders. A repeat
+/// commit of a committed transaction is idempotent and returns the same record;
+/// an aborted/timed-out transaction can never be committed; a fenced producer
+/// epoch cannot commit.
+pub fn txn_commit(
+  data_dir : String,
+  txn_id : String,
+  producer_id : Int64,
+  producer_epoch : Int32,
+  now_ms : Int64,
+  fence : () -> Result[Unit, String],
+) -> Result[TxnRecord, TxnError] {
+  txn_commit_impl(
+    data_dir,
+    txn_id,
+    producer_id,
+    producer_epoch,
+    "",
+    [],
+    now_ms,
+    fence,
+  )
+}
+
+///|
+/// C4 commit: the durable decision also records the transaction's group
+/// committed offsets (T1). Markers are still written afterwards by the caller;
+/// the offsets become visible to `txn_offsets_for_group` only once the
+/// transaction record says committed.
+pub fn txn_commit_with_offsets(
+  data_dir : String,
+  txn_id : String,
+  producer_id : Int64,
+  producer_epoch : Int32,
+  group : String,
+  offsets : Array[TxnOffset],
+  now_ms : Int64,
+  fence : () -> Result[Unit, String],
+) -> Result[TxnRecord, TxnError] {
+  txn_commit_impl(
+    data_dir, txn_id, producer_id, producer_epoch, group, offsets, now_ms, fence,
+  )
 }
 
 ///|
@@ -803,4 +1143,109 @@ pub fn txn_status(
     }
   }
   Ok(record)
+}
+
+///|
+/// Lists the transactions belonging to one C4 owner (or all when `owner` is
+/// empty), optionally filtered by state. Timeouts are observed and persisted
+/// like STATUS, so a recovery reader sees stale open transactions as aborted.
+pub fn txn_list_owned(
+  data_dir : String,
+  owner : String,
+  state_filter : String,
+  now_ms : Int64,
+  fence : () -> Result[Unit, String],
+) -> Result[Array[TxnRecord], TxnError] {
+  match state_filter {
+    "" | "all" | "open" | "committed" | "aborted" => ()
+    _ =>
+      return Err(TxnBad("state filter must be all, open, committed or aborted"))
+  }
+  let coordinator = match load_txn_coordinator(data_dir) {
+    Ok(coordinator) => coordinator
+    Err(e) => return Err(e)
+  }
+  let swept = sweep_expired_txns(coordinator, now_ms)
+  if swept {
+    match save_txn_coordinator(data_dir, coordinator, fence) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  let out : Array[TxnRecord] = []
+  for record in coordinator.txns {
+    if owner.length() == 0 || record.owner == owner {
+      if state_filter == "" ||
+        state_filter == "all" ||
+        record.state == state_filter {
+        out.push(record)
+      }
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// The committed next-offset per (topic, partition) for one group, read from
+/// the coordinator's committed transactions (offset T1). The maximum across
+/// committed transactions wins, so the answer is monotonic even though every
+/// transaction records its own offsets; only committed transactions are
+/// visible, never open or aborted ones.
+pub fn txn_offsets_for_group(
+  data_dir : String,
+  group : String,
+  now_ms : Int64,
+  fence : () -> Result[Unit, String],
+) -> Result[Array[TxnOffset], TxnError] {
+  if group.length() == 0 || group.length() > 128 {
+    return Err(TxnBad("group must be 1..128 characters"))
+  }
+  let coordinator = match load_txn_coordinator(data_dir) {
+    Ok(coordinator) => coordinator
+    Err(e) => return Err(e)
+  }
+  let swept = sweep_expired_txns(coordinator, now_ms)
+  if swept {
+    match save_txn_coordinator(data_dir, coordinator, fence) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  let collected : Array[TxnOffset] = []
+  for record in coordinator.txns {
+    if record.state == "committed" {
+      for offset in record.offsets {
+        if offset.group == group {
+          let mut replaced = false
+          for i = 0; i < collected.length(); i = i + 1 {
+            let seen = collected[i]
+            if seen.topic == offset.topic && seen.partition == offset.partition {
+              if offset.offset > seen.offset {
+                collected[i] = offset
+              }
+              replaced = true
+            }
+          }
+          if !replaced {
+            collected.push(offset)
+          }
+        }
+      }
+    }
+  }
+  // deterministic order: topic, then partition
+  let out : Array[TxnOffset] = []
+  while collected.length() > 0 {
+    let mut best = 0
+    for i = 1; i < collected.length(); i = i + 1 {
+      let a = collected[i]
+      let b = collected[best]
+      if a.topic < b.topic || (a.topic == b.topic && a.partition < b.partition) {
+        best = i
+      }
+    }
+    out.push(collected[best])
+    let _ = collected.remove(best)
+  }
+  Ok(out)
 }

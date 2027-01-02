@@ -1879,3 +1879,142 @@ test "event-time watermark policy refuses missing, malformed and unknown fields 
     Ok(_) => abort("unknown event_time key accepted")
   }
 }
+
+///|
+test "C4 delivery.transactional parses the narrow loop and refuses other shapes by name" {
+  let base = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}"
+  match parse_spec(base) {
+    Ok(spec) => {
+      assert_true(spec.transactional)
+      assert_true(!spec.outbox)
+    }
+    Err(errors) => abort("valid transactional spec rejected: \{errors}")
+  }
+  let group = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"group\",\"name\":\"src\",\"group\":\"g\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}"
+  match parse_spec(group) {
+    Ok(spec) => assert_true(spec.transactional)
+    Err(errors) => abort("valid transactional group spec rejected: \{errors}")
+  }
+  let legacy = "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}"
+  match parse_spec(legacy) {
+    Ok(spec) => assert_true(!spec.transactional)
+    Err(errors) => abort("legacy spec rejected: \{errors}")
+  }
+  let check = fn(text : String, needle : String) {
+    match parse_spec(text) {
+      Err(errors) => {
+        let mut found = false
+        for e in errors {
+          if e.path == "$.spec.delivery.transactional" &&
+            e.code == "unsupported-transactional" &&
+            e.message.contains(needle) {
+            found = true
+          }
+        }
+        if !found {
+          abort(
+            "expected [unsupported-transactional] mentioning '\{needle}', got \{errors}",
+          )
+        }
+      }
+      Ok(_) => abort("unsupported transactional shape accepted ('\{needle}')")
+    }
+  }
+  // a non-topic/group source
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
+    "supports only a topic or group source",
+  )
+  // an external sink
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"stdout\"},\"delivery\":{\"transactional\":true}}}",
+    "supports only a single internal topic sink",
+  )
+  // more than one sink
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sinks\":[{\"type\":\"topic\",\"name\":\"out\"},{\"type\":\"topic\",\"name\":\"out2\"}],\"delivery\":{\"transactional\":true}}}",
+    "supports exactly one internal topic sink",
+  )
+  // extra sources
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"sources\":{\"side\":{\"type\":\"file\",\"path\":\"in.txt\"}},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
+    "does not support extra sources/joins",
+  )
+  // dead letter
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"dead_letter\":{\"topic\":\"dlq\"},\"delivery\":{\"transactional\":true}}}",
+    "does not include dead-letter writes",
+  )
+  // outbox + transactional
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true,\"outbox\":true}}}",
+    "replaces delivery.outbox",
+  )
+  // watermark policy
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"watermark\":{\"idle_ms\":100},\"delivery\":{\"transactional\":true}}}",
+    "does not support watermark policies yet",
+  )
+  // source == sink
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"src\"},\"delivery\":{\"transactional\":true}}}",
+    "cannot read and write the same topic",
+  )
+  // state == sink
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"out\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
+    "requires the state topic and sink topic to differ",
+  )
+  // state == source is refused by the generic state rule before the
+  // transactional closure is reached (the state field parses as absent)
+  match
+    parse_spec(
+      "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"src\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
+    ) {
+    Err(errors) => {
+      let mut found = false
+      for e in errors {
+        if e.path == "$.spec.state.topic" &&
+          e.code == "bad-value" &&
+          e.message.contains("state topic must differ from the data topic") {
+          found = true
+        }
+      }
+      assert_true(found)
+    }
+    Ok(_) => abort("state == source was accepted")
+  }
+  // host callout
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"transforms\":[{\"type\":\"callout\",\"method\":\"GET\",\"url\":\"http://127.0.0.1:1/x\",\"mode\":\"live\"}],\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
+    "does not include host HTTP callouts",
+  )
+  // join
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"sources\":{\"rights\":{\"type\":\"topic\",\"name\":\"right\",\"from\":\"beginning\"}},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"transforms\":[{\"type\":\"join\",\"right\":\"rights\",\"how\":\"inner\",\"on\":\"left.payload.id == right.payload.id\",\"window_ms\":1000,\"left_key\":\"payload.id\",\"right_key\":\"payload.id\",\"left_time_field\":\"ts\",\"right_time_field\":\"ts\",\"time_format\":\"epoch_ms\"}],\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
+    "does not support join transforms",
+  )
+  // as-of
+  check(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"sources\":{\"prices\":{\"type\":\"topic\",\"name\":\"price\",\"from\":\"beginning\"}},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"transforms\":[{\"type\":\"as-of\",\"id\":\"lookup\",\"table\":\"prices\",\"probe_key\":\"payload.k\",\"table_key\":\"payload.k\",\"probe_time_field\":\"t\",\"table_time_field\":\"t\",\"max_versions\":8}],\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
+    "does not support as-of transforms",
+  )
+  // non-boolean flag is a type error at its own path
+  match
+    parse_spec(
+      "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":\"yes\"}}}",
+    ) {
+    Err(errors) => {
+      let mut found = false
+      for e in errors {
+        if e.path == "$.spec.delivery.transactional" &&
+          e.code == "bad-type" &&
+          e.message.contains("transactional must be a boolean") {
+          found = true
+        }
+      }
+      assert_true(found)
+    }
+    Ok(_) => abort("non-boolean transactional was accepted")
+  }
+}

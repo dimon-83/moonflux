@@ -279,10 +279,11 @@ test "txn wire: strict request parsing and marker/data validation" {
     b"{\"producer_id\":1,\"producer_epoch\":0}",
   )
   match begin {
-    Ok((pid, epoch, timeout)) => {
-      assert_eq(pid, 1L)
-      assert_eq(epoch, 0)
-      assert_eq(timeout, 0L)
+    Ok(req) => {
+      assert_eq(req.producer_id, 1L)
+      assert_eq(req.producer_epoch, 0)
+      assert_eq(req.timeout_ms, 0L)
+      assert_eq(req.owner, "")
     }
     Err(_) => abort("valid begin request was refused")
   }
@@ -335,6 +336,9 @@ test "txn wire: strict request parsing and marker/data validation" {
     updated_ms: 1L,
     reason: "",
     partitions: [TxnPartition::{ topic: "t", partition: 0, }],
+    owner: "",
+    group: "",
+    offsets: [],
   }
   assert_true(txn_validate_data(open, "1", 7L, 2, "t", 0) is Ok(_))
   match txn_validate_data(open, "1", 7L, 2, "t", 1) {
@@ -371,6 +375,9 @@ test "txn wire: strict request parsing and marker/data validation" {
     updated_ms: 2L,
     reason: "",
     partitions: [TxnPartition::{ topic: "t", partition: 0, }],
+    owner: "",
+    group: "",
+    offsets: [],
   }
   assert_true(txn_validate_marker(committed, "1", "t", 0, true) is Ok(_))
   match txn_validate_marker(committed, "1", "t", 0, false) {
@@ -404,4 +411,273 @@ test "txn wire: strict request parsing and marker/data validation" {
     Err((code, _)) => assert_eq(code, @client.ERR_BAD_PAYLOAD)
     _ => abort("invalid UTF-8 txn_id was accepted")
   }
+}
+
+///|
+test "txn coordinator C4: owner, group offsets, list and committed-offset lookup" {
+  let dir = txn_dir("c4-offsets")
+  let (pid, epoch) = txn_new_producer(dir)
+  // owner is durable on the record; the C2 wrapper keeps it empty
+  let owned = match
+    txn_begin_owned(
+      dir, pid, epoch, 60000L, "pipeline:alpha", 1000L, txn_ok_fence,
+    ) {
+    Ok(record) => record
+    Err(e) => abort("owned begin failed: \{e}")
+  }
+  assert_eq(owned.owner, "pipeline:alpha")
+  assert_eq(owned.group, "")
+  assert_eq(owned.offsets.length(), 0)
+  let plain = match txn_begin(dir, pid, epoch, 60000L, 1001L, txn_ok_fence) {
+    Ok(record) => record
+    Err(e) => abort("plain begin failed: \{e}")
+  }
+  assert_eq(plain.owner, "")
+
+  // An only-offsets transaction (no participant partitions) is allowed, and
+  // its offsets are durable on the committed record.
+  let offsets_only = [
+    TxnOffset::{ group: "g1", topic: "src", partition: 0, offset: 5L, },
+  ]
+  let ok = match
+    txn_commit_with_offsets(
+      dir, "2", pid, epoch, "g1", offsets_only, 1002L, txn_ok_fence,
+    ) {
+    Ok(record) => record
+    Err(e) => abort("only-offsets commit failed: \{e}")
+  }
+  assert_eq(ok.state, "committed")
+  assert_eq(ok.group, "g1")
+  assert_eq(ok.offsets.length(), 1)
+  assert_eq(ok.offsets[0].offset, 5L)
+
+  // The open transaction with owner alpha commits its own group offsets.
+  let p = TxnPartition::{ topic: "out", partition: 0, }
+  let _ = match
+    txn_add_partitions(dir, "1", pid, epoch, [p], 1003L, txn_ok_fence) {
+    Ok(record) => record
+    Err(e) => abort("add failed: \{e}")
+  }
+  // validation: offsets need a group; the group must own every offset;
+  // duplicate partitions and backwards moves are refused before deciding
+  match
+    txn_commit_with_offsets(
+      dir, "1", pid, epoch, "", offsets_only, 1004L, txn_ok_fence,
+    ) {
+    Err(TxnBad(msg)) => assert_true(msg.contains("must name its group"))
+    _ => abort("offsets without a group were accepted")
+  }
+  match
+    txn_commit_with_offsets(
+      dir, "1", pid, epoch, "g2", offsets_only, 1005L, txn_ok_fence,
+    ) {
+    Err(TxnBad(msg)) => assert_true(msg.contains("belongs to group"))
+    _ => abort("offsets of another group were accepted")
+  }
+  let duplicate = [
+    TxnOffset::{ group: "g1", topic: "src", partition: 0, offset: 6L, },
+    TxnOffset::{ group: "g1", topic: "src", partition: 0, offset: 7L, },
+  ]
+  match
+    txn_commit_with_offsets(
+      dir, "1", pid, epoch, "g1", duplicate, 1006L, txn_ok_fence,
+    ) {
+    Err(TxnBad(msg)) => assert_true(msg.contains("duplicate committed offsets"))
+    _ => abort("duplicate committed offsets were accepted")
+  }
+  let backwards = [
+    TxnOffset::{ group: "g1", topic: "src", partition: 0, offset: 4L, },
+  ]
+  match
+    txn_commit_with_offsets(
+      dir, "1", pid, epoch, "g1", backwards, 1007L, txn_ok_fence,
+    ) {
+    Err(TxnSequence(msg)) => assert_true(msg.contains("would go backwards"))
+    _ => abort("a backwards group offset was accepted")
+  }
+  let ahead = [
+    TxnOffset::{ group: "g1", topic: "aaa", partition: 0, offset: 3L, },
+    TxnOffset::{ group: "g1", topic: "zzz", partition: 0, offset: 8L, },
+  ]
+  let committed = match
+    txn_commit_with_offsets(
+      dir, "1", pid, epoch, "g1", ahead, 1008L, txn_ok_fence,
+    ) {
+    Ok(record) => record
+    Err(e) => abort("group commit failed: \{e}")
+  }
+  assert_eq(committed.state, "committed")
+  assert_eq(committed.group, "g1")
+  assert_eq(committed.offsets.length(), 2)
+  // idempotent repeat with the same offsets; different offsets/group are refused
+  let repeat = match
+    txn_commit_with_offsets(
+      dir, "1", pid, epoch, "g1", ahead, 1009L, txn_ok_fence,
+    ) {
+    Ok(record) => record
+    Err(e) => abort("idempotent group commit failed: \{e}")
+  }
+  assert_eq(repeat.updated_ms, 1008L)
+  match
+    txn_commit_with_offsets(
+      dir,
+      "1",
+      pid,
+      epoch,
+      "g1",
+      [TxnOffset::{ group: "g1", topic: "aaa", partition: 0, offset: 9L, }],
+      1010L,
+      txn_ok_fence,
+    ) {
+    Err(TxnSequence(msg)) => assert_true(msg.contains("different offsets"))
+    _ => abort("a committed transaction accepted different offsets")
+  }
+  match
+    txn_commit_with_offsets(dir, "1", pid, epoch, "g2", [], 1011L, txn_ok_fence) {
+    Err(TxnSequence(msg)) =>
+      assert_true(msg.contains("already committed for group"))
+    _ => abort("a committed transaction accepted a different group")
+  }
+
+  // list: owner filter, state filter, and the committed-offset lookup
+  let mine = match
+    txn_list_owned(dir, "pipeline:alpha", "all", 1012L, txn_ok_fence) {
+    Ok(records) => records
+    Err(e) => abort("list failed: \{e}")
+  }
+  assert_eq(mine.length(), 1)
+  assert_eq(mine[0].txn_id, "1")
+  let committed_list = match
+    txn_list_owned(dir, "pipeline:alpha", "committed", 1013L, txn_ok_fence) {
+    Ok(records) => records
+    Err(e) => abort("committed list failed: \{e}")
+  }
+  assert_eq(committed_list.length(), 1)
+  let open_list = match
+    txn_list_owned(dir, "pipeline:alpha", "open", 1014L, txn_ok_fence) {
+    Ok(records) => records
+    Err(e) => abort("open list failed: \{e}")
+  }
+  assert_eq(open_list.length(), 0)
+  let beta = match
+    txn_list_owned(dir, "pipeline:beta", "all", 1015L, txn_ok_fence) {
+    Ok(records) => records
+    Err(e) => abort("beta list failed: \{e}")
+  }
+  assert_eq(beta.length(), 0)
+  let all = match txn_list_owned(dir, "", "all", 1016L, txn_ok_fence) {
+    Ok(records) => records
+    Err(e) => abort("all list failed: \{e}")
+  }
+  assert_eq(all.length(), 2)
+  match txn_list_owned(dir, "", "bogus", 1017L, txn_ok_fence) {
+    Err(TxnBad(msg)) => assert_true(msg.contains("state filter"))
+    _ => abort("an unknown state filter was accepted")
+  }
+  // the highest committed offset per (topic, partition), deterministic order
+  let group_offsets = match
+    txn_offsets_for_group(dir, "g1", 1018L, txn_ok_fence) {
+    Ok(offsets) => offsets
+    Err(e) => abort("offset lookup failed: \{e}")
+  }
+  assert_eq(group_offsets.length(), 3)
+  assert_eq(group_offsets[0].topic, "aaa")
+  assert_eq(group_offsets[0].offset, 3L)
+  assert_eq(group_offsets[1].topic, "src")
+  assert_eq(group_offsets[1].offset, 5L)
+  assert_eq(group_offsets[2].topic, "zzz")
+  assert_eq(group_offsets[2].offset, 8L)
+  let none = match txn_offsets_for_group(dir, "none", 1019L, txn_ok_fence) {
+    Ok(offsets) => offsets
+    Err(e) => abort("unknown-group lookup failed: \{e}")
+  }
+  assert_eq(none.length(), 0)
+}
+
+///|
+test "C4 group fence: generation, membership and assignment gate a commit" {
+  let (registry, store) = group_fixture("c4-fence", "events")
+  let view = match
+    registry.join(join_req("g", "m1", ["events"]), store, 1000L) {
+    Ok(view) => view
+    Err(e) => abort("join: \{e}")
+  }
+  let epoch1 = view.epoch
+  let events0 = [
+    TxnOffset::{ group: "g", topic: "events", partition: 0, offset: 5L, },
+  ]
+  assert_true(
+    registry.check_txn_commit_fence(store, "g", "m1", epoch1, events0) is Ok(_),
+  )
+  // stale generation (a rebalance moved the group)
+  match
+    registry.check_txn_commit_fence(store, "g", "m1", epoch1 - 1L, events0) {
+    Err(e) => assert_true(e.contains("generation"))
+    Ok(_) => abort("a stale generation passed the transactional fence")
+  }
+  // a member the coordinator does not know
+  match registry.check_txn_commit_fence(store, "g", "ghost", epoch1, events0) {
+    Err(e) => assert_true(e.contains("not in group"))
+    Ok(_) => abort("an unknown member passed the transactional fence")
+  }
+  // a group that does not exist
+  match registry.check_txn_commit_fence(store, "nope", "m1", epoch1, events0) {
+    Err(e) => assert_true(e.contains("no such group"))
+    Ok(_) => abort("an unknown group passed the transactional fence")
+  }
+  // the second member owns events[1]; events[0] is m1's, so m2's offset
+  // on partition 0 is refused even at the current generation
+  let view2 = match
+    registry.join(join_req("g", "m2", ["events"]), store, 1100L) {
+    Ok(view) => view
+    Err(e) => abort("second join: \{e}")
+  }
+  let epoch2 = view2.epoch
+  let events1 = [
+    TxnOffset::{ group: "g", topic: "events", partition: 1, offset: 3L, },
+  ]
+  assert_true(
+    registry.check_txn_commit_fence(store, "g", "m2", epoch2, events1) is Ok(_),
+  )
+  match registry.check_txn_commit_fence(store, "g", "m2", epoch2, events0) {
+    Err(e) => assert_true(e.contains("does not hold events[0]"))
+    Ok(_) => abort("m2 committed an offset on a partition it does not hold")
+  }
+  // a mixed offsets array is refused as a whole: one unheld partition fails it
+  match
+    registry.check_txn_commit_fence(store, "g", "m2", epoch2, [
+      TxnOffset::{ group: "g", topic: "events", partition: 1, offset: 3L, },
+      TxnOffset::{ group: "g", topic: "events", partition: 0, offset: 4L, },
+    ]) {
+    Err(e) => assert_true(e.contains("does not hold events[0]"))
+    Ok(_) => abort("a mixed assignment passed the transactional fence")
+  }
+}
+
+///|
+test "C4: MCP semantics JSON agrees with the transactional plan text" {
+  let spec = match
+    @spec.parse_spec(
+      "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"txn\"},\"spec\":{\"source\":{\"type\":\"topic\",\"name\":\"src\",\"from\":\"beginning\"},\"topic\":{\"name\":\"src\"},\"state\":{\"topic\":\"st\"},\"sink\":{\"type\":\"topic\",\"name\":\"out\"},\"delivery\":{\"transactional\":true}}}",
+    ) {
+    Ok(spec) => spec
+    Err(errors) => abort("transactional spec rejected: \{errors}")
+  }
+  let json = pipeline_semantics_json(spec).stringify()
+  assert_true(json.contains("\"delivery\":\"transactional\""))
+  assert_true(json.contains("\"exactly_once\":\"supported\""))
+  assert_true(json.contains("\"transactions\":\"supported\""))
+  assert_true(json.contains("delivery=transactional"))
+  let legacy = match
+    @spec.parse_spec(
+      "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"plain\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.txt\"},\"topic\":{\"name\":\"t\"},\"sink\":{\"type\":\"stdout\"}}}",
+    ) {
+    Ok(spec) => spec
+    Err(errors) => abort("legacy spec rejected: \{errors}")
+  }
+  let plain = pipeline_semantics_json(legacy).stringify()
+  assert_true(plain.contains("\"delivery\":\"at-least-once\""))
+  assert_true(plain.contains("\"exactly_once\":\"unsupported\""))
+  assert_true(plain.contains("\"transactions\":\"unsupported\""))
+  assert_true(plain.contains("delivery=at-least-once"))
 }

@@ -375,7 +375,8 @@ fn dispatch_session_frame(
           0,
           @client.HELLO_CAP_IDEMPOTENT_PRODUCER |
           @client.HELLO_CAP_TRANSACTIONS |
-          @client.HELLO_CAP_READ_COMMITTED,
+          @client.HELLO_CAP_READ_COMMITTED |
+          @client.HELLO_CAP_TXN_PIPELINE,
         ),
       }
     }
@@ -480,13 +481,14 @@ fn dispatch_session_frame(
     @client.CMD_TXN_BEGIN =>
       match parse_txn_begin_request(frame.payload) {
         Err((code, msg)) => err_frame(frame.rid, code, msg)
-        Ok((producer_id, producer_epoch, timeout_ms)) =>
+        Ok(req) =>
           match
-            txn_begin(
+            txn_begin_owned(
               data_dir,
-              producer_id,
-              producer_epoch,
-              timeout_ms,
+              req.producer_id,
+              req.producer_epoch,
+              req.timeout_ms,
+              req.owner,
               now_ms(),
               fn() { Ok(()) },
             ) {
@@ -521,23 +523,61 @@ fn dispatch_session_frame(
           }
       }
     @client.CMD_TXN_COMMIT =>
-      match parse_txn_decide_request(frame.payload) {
+      match parse_txn_commit_request(frame.payload) {
         Err((code, msg)) => err_frame(frame.rid, code, msg)
-        Ok((txn_id, producer_id, producer_epoch)) =>
-          match
-            txn_commit(
-              data_dir,
-              txn_id,
-              producer_id,
-              producer_epoch,
-              now_ms(),
-              fn() { Ok(()) },
-            ) {
-            Ok(record) =>
-              reply_frame(frame.rid, @client.CMD_OK, txn_record_reply(record))
-            Err(e) => {
-              let (code, msg) = txn_error_reply(e)
-              err_frame(frame.rid, code, msg)
+        Ok(req) =>
+          if req.group.length() > 0 {
+            match
+              groups.check_txn_commit_fence(
+                file_metadata_store(data_dir),
+                req.group,
+                req.member_id,
+                req.generation,
+                req.offsets,
+              ) {
+              Err(msg) => err_frame(frame.rid, @client.ERR_GROUP, msg)
+              Ok(_) =>
+                match
+                  txn_commit_with_offsets(
+                    data_dir,
+                    req.txn_id,
+                    req.producer_id,
+                    req.producer_epoch,
+                    req.group,
+                    req.offsets,
+                    now_ms(),
+                    fn() { Ok(()) },
+                  ) {
+                  Ok(record) =>
+                    reply_frame(
+                      frame.rid,
+                      @client.CMD_OK,
+                      txn_record_reply(record),
+                    )
+                  Err(e) => {
+                    let (code, msg) = txn_error_reply(e)
+                    err_frame(frame.rid, code, msg)
+                  }
+                }
+            }
+          } else {
+            match
+              txn_commit_with_offsets(
+                data_dir,
+                req.txn_id,
+                req.producer_id,
+                req.producer_epoch,
+                "",
+                [],
+                now_ms(),
+                fn() { Ok(()) },
+              ) {
+              Ok(record) =>
+                reply_frame(frame.rid, @client.CMD_OK, txn_record_reply(record))
+              Err(e) => {
+                let (code, msg) = txn_error_reply(e)
+                err_frame(frame.rid, code, msg)
+              }
             }
           }
       }
@@ -564,6 +604,40 @@ fn dispatch_session_frame(
           match txn_status(data_dir, txn_id, now_ms(), fn() { Ok(()) }) {
             Ok(record) =>
               reply_frame(frame.rid, @client.CMD_OK, txn_record_reply(record))
+            Err(e) => {
+              let (code, msg) = txn_error_reply(e)
+              err_frame(frame.rid, code, msg)
+            }
+          }
+      }
+    @client.CMD_TXN_LIST =>
+      match parse_txn_list_request(frame.payload) {
+        Err((code, msg)) => err_frame(frame.rid, code, msg)
+        Ok(req) =>
+          match
+            txn_list_owned(data_dir, req.owner, req.state, now_ms(), fn() {
+              Ok(())
+            }) {
+            Ok(records) =>
+              reply_frame(frame.rid, @client.CMD_OK, txn_list_reply(records))
+            Err(e) => {
+              let (code, msg) = txn_error_reply(e)
+              err_frame(frame.rid, code, msg)
+            }
+          }
+      }
+    @client.CMD_TXN_OFFSET_FETCH =>
+      match parse_txn_offsets_fetch_request(frame.payload) {
+        Err((code, msg)) => err_frame(frame.rid, code, msg)
+        Ok(group) =>
+          match
+            txn_offsets_for_group(data_dir, group, now_ms(), fn() { Ok(()) }) {
+            Ok(offsets) =>
+              reply_frame(
+                frame.rid,
+                @client.CMD_OK,
+                txn_offsets_reply(group, offsets),
+              )
             Err(e) => {
               let (code, msg) = txn_error_reply(e)
               err_frame(frame.rid, code, msg)

@@ -150,9 +150,13 @@ pub const CMD_TXN_BEGIN : Int32 = 56
 
 pub const CMD_TXN_COMMIT : Int32 = 58
 
+pub const CMD_TXN_LIST : Int32 = 65
+
 pub const CMD_TXN_LOG_STATE : Int32 = 62
 
 pub const CMD_TXN_MARKER : Int32 = 61
+
+pub const CMD_TXN_OFFSET_FETCH : Int32 = 66
 
 pub const CMD_TXN_STATUS : Int32 = 60
 
@@ -191,6 +195,8 @@ pub const HELLO_CAP_IDEMPOTENT_PRODUCER : Int32 = 1
 pub const HELLO_CAP_READ_COMMITTED : Int32 = 4
 
 pub const HELLO_CAP_TRANSACTIONS : Int32 = 2
+
+pub const HELLO_CAP_TXN_PIPELINE : Int32 = 8
 
 pub const LEADER_MOVE_CANCEL : Int32 = 2
 
@@ -721,6 +727,7 @@ pub fn Producer::send(Self, String, Array[@protocol.Record]) -> Result[(Int64, I
 pub fn Producer::send_idempotent_batch(Self, String, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
 pub fn Producer::send_idempotent_batch_partition(Self, String, Int32, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
 pub fn Producer::send_partition(Self, String, Int32, Array[@protocol.Record]) -> Result[(Int64, Int32), ClientError]
+pub fn Producer::send_transactional_batch_partition(Self, String, Int32, Array[@protocol.Record], Bytes) -> Result[(Int64, Int32), ClientError]
 pub fn Producer::session_version(Self) -> (Int32, Int32)
 pub fn Producer::supports_idempotent(Self) -> Bool
 

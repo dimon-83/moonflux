@@ -131,6 +131,7 @@ pub(all) struct PipelineSpec {
   watermark_eof_flush : Bool
   watermark_event_time : WatermarkEventTime?
   outbox : Bool
+  transactional : Bool
 }
 
 #derive(Eq, Show, @debug.Debug)

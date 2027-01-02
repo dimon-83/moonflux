@@ -518,7 +518,14 @@ fn load_run_spec_doc(
 /// scripts/e2e-p172-architecture-semantics.sh.
 fn pipeline_semantics_text(spec : @spec.PipelineSpec) -> String {
   let outbox = if spec.outbox { "on" } else { "off" }
-  "semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=\{spec.sources.length()}; sinks=\{spec.sinks.length()}; outbox=\{outbox}"
+  if spec.transactional {
+    // C4: only the parser-accepted narrow closed loop can carry this flag
+    // (topic/group source, row transforms, one internal topic sink); the
+    // default (flag absent) keeps the at-least-once line above unchanged.
+    "semantics: delivery=transactional; exactly_once=supported; transactions=supported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=0; sinks=1; outbox=off"
+  } else {
+    "semantics: delivery=at-least-once; exactly_once=unsupported; transactions=unsupported; leader_epoch=absent; topology=linear-chain-with-fanout; branching=sink-fanout-only; general_dag=unsupported; extra_sources=\{spec.sources.length()}; sinks=\{spec.sinks.length()}; outbox=\{outbox}"
+  }
 }
 
 ///|
@@ -4647,6 +4654,14 @@ fn pipeline_run(argv : Array[String]) -> Unit {
         }
       }
     }
+  }
+  // C4 opt-in transactional mode: one batch = one transaction over the
+  // narrow closed loop. It has its own runner (separate from the
+  // at-least-once BatchDelivery path) and never falls back to it.
+  if applied.spec.transactional {
+    txn_pipeline_run(
+      applied, chain, data_dir, control, cluster_data, resume, flags, session,
+    )
   }
   let now = @env.now().reinterpret_as_int64()
   // A topic source is not a connector: the records already live in this

@@ -137,6 +137,15 @@ pub const HELLO_CAP_TRANSACTIONS : Int32 = 2
 pub const HELLO_CAP_READ_COMMITTED : Int32 = 4
 
 ///|
+/// Additive HELLO/WELCOME capability: this coordinator serves the C4
+/// transactional-pipeline extensions — transaction records with `owner`,
+/// `group` and committed `offsets`, group-fenced commits, owner transaction
+/// listing (recovery) and committed-offset lookup. A C4 pipeline needs a
+/// coordinator advertising this bit; an old C2/C3 coordinator advertises only
+/// bits 0–2 and rejects the new commands/fields by name.
+pub const HELLO_CAP_TXN_PIPELINE : Int32 = 8
+
+///|
 /// A candidate telling the control plane it has taken a partition.
 /// Authority still arrives only by nomination — the control plane
 /// advertises the nomination in its leader reply (see `PartitionView`)
@@ -2265,6 +2274,21 @@ pub const CMD_FETCH_READ_COMMITTED = 63
 
 ///|
 pub const CMD_FETCH_PARTITION_READ_COMMITTED = 64
+
+///|
+/// C4 recovery/inspection: list one owner's transactions (`{owner, state?}`),
+/// returning full transaction records. Used by a transactional pipeline at
+/// startup to finish marker writes for committed/aborted decisions and abort
+/// open ones left by a crashed run. ReadWrite/Root; not tenant-scoped in the
+/// C4 first slice (documented boundary).
+pub const CMD_TXN_LIST = 65
+
+///|
+/// C4 T1 committed-offset lookup: `{group}` returns the maximum committed
+/// next-offset per topic/partition over the group's committed transactions.
+/// Used by a transactional group source at startup/rebalance instead of
+/// reading `groups.json`.
+pub const CMD_TXN_OFFSET_FETCH = 66
 
 ///|
 /// The control plane's dry-run plan reply: the revision the plan was computed

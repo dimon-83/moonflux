@@ -1147,6 +1147,13 @@ pub(all) struct PipelineSpec {
   /// topic so a crash resumes only unfinished sinks, and each batch carries a
   /// stable idempotency key for receivers that deduplicate.
   outbox : Bool
+  /// C4 opt-in transactional mode (`delivery.transactional: true`). Only the
+  /// narrow closed loop is accepted: a topic or group source, row transforms
+  /// (stateless or stateful guests), one internal topic sink, no extra sources,
+  /// DLQ, callout, outbox, watermark or multi-sink. The pipeline runner writes
+  /// output, state and offsets in one C2/C3 transaction; default paths stay
+  /// at-least-once and report `transactions=unsupported` in the plan.
+  transactional : Bool
 }
 
 ///|
@@ -1959,6 +1966,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             watermark_eof_flush,
             watermark_event_time,
             outbox,
+            transactional,
           ),
         ),
       ) => {
@@ -2000,6 +2008,112 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             message: "outbox requires spec.state.topic (delivery progress lives in the state topic)",
           })
         }
+        if transactional {
+          // C4 narrow closed loop: topic/group source -> row transforms ->
+          // one internal topic sink. Everything outside it is refused by
+          // name here, before an apply or a plan can accept it.
+          let txn_err = fn(message : String) {
+            errors.push(SpecError::{
+              path: "$.spec.delivery.transactional",
+              code: "unsupported-transactional",
+              message,
+            })
+          }
+          let src_topic = match source {
+            TopicSource(name, _) => Some(name)
+            GroupSource(name, _) => Some(name)
+            _ => {
+              txn_err(
+                "transactional mode supports only a topic or group source; this spec's source is not one",
+              )
+              None
+            }
+          }
+          if sinks.length() != 1 {
+            txn_err(
+              "transactional mode supports exactly one internal topic sink; this spec declares \{sinks.length()} sink(s)",
+            )
+          } else {
+            match sink {
+              TopicSink(name) =>
+                match src_topic {
+                  Some(src) =>
+                    if src == name {
+                      txn_err(
+                        "transactional mode cannot read and write the same topic ('\{name}'): the input and sink topics must differ",
+                      )
+                    }
+                  None => ()
+                }
+              _ =>
+                txn_err(
+                  "transactional mode supports only a single internal topic sink (sink.type = \"topic\"); external/file/stdout/MQTT/WS/Kafka/result sinks are not transactional",
+                )
+            }
+          }
+          if sources.length() > 0 {
+            txn_err(
+              "transactional mode does not support extra sources/joins; remove spec.sources",
+            )
+          }
+          if cursors.length() > 0 {
+            txn_err(
+              "transactional mode does not support source cursors; remove spec.cursors",
+            )
+          }
+          if dead_letter is Some(_) {
+            txn_err(
+              "transactional mode does not include dead-letter writes; remove spec.dead_letter",
+            )
+          }
+          if outbox {
+            txn_err(
+              "transactional mode replaces delivery.outbox; delivery.outbox and delivery.transactional cannot both be true",
+            )
+          }
+          if watermark_idle_ms is Some(_) ||
+            watermark_eof_flush ||
+            watermark_event_time is Some(_) {
+            txn_err(
+              "transactional mode does not support watermark policies yet; remove spec.watermark",
+            )
+          }
+          for t in transforms {
+            match t {
+              CalloutTransform(_) =>
+                txn_err(
+                  "transactional mode does not include host HTTP callouts; remove the callout transform",
+                )
+              JoinTransform(_) =>
+                txn_err(
+                  "transactional mode does not support join transforms; remove the join transform",
+                )
+              AsOfTransform(_) =>
+                txn_err(
+                  "transactional mode does not support as-of transforms; remove the as-of transform",
+                )
+              _ => ()
+            }
+          }
+          match (state, sinks) {
+            (Some(state_topic), [TopicSink(sink_topic)]) =>
+              if state_topic == sink_topic {
+                txn_err(
+                  "transactional mode requires the state topic and sink topic to differ ('\{state_topic}')",
+                )
+              }
+            _ => ()
+          }
+          match (state, src_topic) {
+            (Some(state_topic), Some(src)) =>
+              if state_topic == src {
+                txn_err(
+                  "transactional mode requires the state topic and source topic to differ ('\{state_topic}')",
+                )
+              }
+            _ => ()
+          }
+        }
         if errors.is_empty() {
           Ok(PipelineSpec::{
             metadata_name: name,
@@ -2017,6 +2131,7 @@ pub fn parse_spec(text : String) -> Result[PipelineSpec, Array[SpecError]] {
             watermark_eof_flush,
             watermark_event_time,
             outbox,
+            transactional,
           })
         } else {
           Err(errors)
@@ -3898,6 +4013,7 @@ fn parse_body(
   Bool,
   WatermarkEventTime?,
   Bool,
+  Bool,
 )? {
   let watermark_idle_ms : Int64? = match body.get("watermark") {
     None => None
@@ -4095,11 +4211,16 @@ fn parse_body(
       }
     _ => ()
   }
-  let outbox : Bool = match body.get("delivery") {
-    None => false
+  let (outbox, transactional) : (Bool, Bool) = match body.get("delivery") {
+    None => (false, false)
     Some(Object(d)) => {
-      reject_unknown_keys("$.spec.delivery", d, ["outbox"], errors)
-      match d.get("outbox") {
+      reject_unknown_keys(
+        "$.spec.delivery",
+        d,
+        ["outbox", "transactional"],
+        errors,
+      )
+      let outbox = match d.get("outbox") {
         None => false
         Some(True) => true
         Some(False) => false
@@ -4112,14 +4233,28 @@ fn parse_body(
           false
         }
       }
+      let transactional = match d.get("transactional") {
+        None => false
+        Some(True) => true
+        Some(False) => false
+        Some(_) => {
+          errors.push(SpecError::{
+            path: "$.spec.delivery.transactional",
+            code: "bad-type",
+            message: "transactional must be a boolean",
+          })
+          false
+        }
+      }
+      (outbox, transactional)
     }
     Some(_) => {
       errors.push(SpecError::{
         path: "$.spec.delivery",
         code: "bad-type",
-        message: "must be an object {\"outbox\": <bool>}",
+        message: "must be an object {\"outbox\": <bool>, \"transactional\": <bool>}",
       })
-      false
+      (false, false)
     }
   }
   // source
@@ -4956,7 +5091,7 @@ fn parse_body(
         (
           source, sources, cursors, transforms, topic, sink, sinks, state, state_scope,
           dead_letter, watermark_idle_ms, watermark_eof_flush, watermark_event_time,
-          outbox,
+          outbox, transactional,
         ),
       )
     }

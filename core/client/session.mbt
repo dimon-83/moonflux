@@ -129,7 +129,8 @@ fn hello_exchange(conn : Conn) -> Result[(Int32, Int32, Int32), ClientError] {
         0,
         HELLO_CAP_IDEMPOTENT_PRODUCER |
         HELLO_CAP_TRANSACTIONS |
-        HELLO_CAP_READ_COMMITTED,
+        HELLO_CAP_READ_COMMITTED |
+        HELLO_CAP_TXN_PIPELINE,
       ),
     }) {
     Ok(_) => ()
@@ -355,6 +356,96 @@ pub fn Producer::send_idempotent_batch_partition(
   records : Array[@protocol.Record],
 ) -> Result[(Int64, Int32), ClientError] {
   self.send_idempotent_batch_impl(topic, Some(partition), records)
+}
+
+///|
+/// C4: sends one transactional MFB v2 batch (txn_flags=DATA + txn_id) to an
+/// explicit partition and advances the producer sequence only after an OK
+/// reply. The partition leader validates the coordinator's durable open
+/// transaction, the producer identity/epoch and participant membership; the
+/// caller owns begin/commit/markers. Records that would split into multiple
+/// frames are refused: a transaction batch has one base sequence.
+pub fn Producer::send_transactional_batch_partition(
+  self : Producer,
+  topic : String,
+  partition : Int32,
+  records : Array[@protocol.Record],
+  txn_id : Bytes,
+) -> Result[(Int64, Int32), ClientError] {
+  if self.producer_id < 0L {
+    return Err(
+      Protocol(
+        "transactional send requires init_idempotent() or attach_idempotent() first",
+      ),
+    )
+  }
+  if txn_id.length() == 0 || txn_id.length() > 256 {
+    return Err(Protocol("transactional batch needs a txn_id of 1..256 bytes"))
+  }
+  if records.length() == 0 {
+    return Err(Protocol("transactional batch needs at least one record"))
+  }
+  for record in records {
+    match @protocol.record_size_violation(record) {
+      Some(reason) => return Err(Protocol(reason))
+      None => ()
+    }
+  }
+  if @protocol.split_batches(records, PRODUCE_CHUNK_BYTES).length() > 1 {
+    return Err(
+      Protocol(
+        "transactional send accepts one batch; split the input so one transaction carries one batch",
+      ),
+    )
+  }
+  let payload = Buffer::Buffer()
+  let topic_bytes = @utf8.encode(topic[0:topic.length()])
+  payload.write_leb128(topic_bytes.length())
+  payload.write_bytes(topic_bytes[0:topic_bytes.length()])
+  payload.write_leb128(partition)
+  let batch = @protocol.encode_transactional_frame(
+    -1L,
+    records,
+    self.producer_id,
+    self.producer_epoch,
+    self.next_sequence,
+    txn_id,
+  )
+  payload.write_bytes(batch[0:batch.length()])
+  let rid = self.next_rid
+  self.next_rid += 1
+  let reply = match
+    request(self.conn, rid, CMD_PRODUCE_PARTITION, payload.to_bytes()) {
+    Ok(reply) => reply
+    Err(e) => return Err(e)
+  }
+  match reply.cmd {
+    CMD_OK => {
+      let reader = @codec.Reader::new(reply.payload)
+      let base = match reader.read_i64_be() {
+        Ok(base) => base
+        Err(_) => return Err(Protocol("bad produce reply"))
+      }
+      let count = match reader.read_u32_be() {
+        Ok(count) => count.reinterpret_as_int()
+        Err(_) => return Err(Protocol("bad produce reply"))
+      }
+      if count != records.length() {
+        return Err(
+          Protocol(
+            "transactional produce reply count \{count} does not match the sent batch of \{records.length()} records",
+          ),
+        )
+      }
+      self.next_sequence += count
+      Ok((base, count))
+    }
+    CMD_ERR => {
+      let (code, message) = decode_error(reply.payload)
+      Err(Server(code, message))
+    }
+    _ => Err(Protocol("unexpected reply cmd \{reply.cmd}"))
+  }
 }
 
 ///|

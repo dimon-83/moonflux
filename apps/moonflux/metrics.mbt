@@ -500,6 +500,8 @@ pub fn preregister_server_counters(metrics : Metrics) -> Unit {
       @client.CMD_TXN_STATUS,
       @client.CMD_TXN_MARKER,
       @client.CMD_TXN_LOG_STATE,
+      @client.CMD_TXN_LIST,
+      @client.CMD_TXN_OFFSET_FETCH,
       @client.CMD_AUTH,
     ] {
     metrics.inc_by(command_counter(cmd), 0L)
