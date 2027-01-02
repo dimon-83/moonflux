@@ -173,7 +173,7 @@ fn mcp_builtin_tools() -> Result[Array[McpTool], String] {
     spec: @mcp.read_only_tool(
       "moonflux_pipeline_plan",
       Some("Plan pipeline"),
-      "Compile a PipelineSpec JSON object and return processes, the diff against the server's current applied state, semantics, warnings and a plan_id. Read-only: never writes topology. Use before moonflux_pipeline_apply or when diagnosing a spec. The data directory is fixed by the server.",
+      "Compile a PipelineSpec JSON object (linear, or opt-in spec.graph static DAG) and return processes or graph nodes/edges, the diff against the server's current applied state (graph diff for DAGs; topology_switch for graph/linear task switches), semantics, warnings, a human-readable plan and a plan_id. Read-only: never writes topology. Use before moonflux_pipeline_apply or when diagnosing a spec. The data directory is fixed by the server.",
       mcp_schema_object(
         "Pipeline plan parameters.",
         [
@@ -251,7 +251,7 @@ fn mcp_builtin_tools() -> Result[Array[McpTool], String] {
     spec: @mcp.write_tool(
       "moonflux_pipeline_apply",
       Some("Apply pipeline"),
-      "Apply one PipelineSpec to the server's local data directory after a matching plan. ONLY call after the user has reviewed the plan and explicitly confirmed: pass the exact plan_id from moonflux_pipeline_plan and confirm=true. Requires --allow-write (and HTTP role read-write/root). A stale plan_id is rejected and writes nothing. Runs the same publish-time checks as CLI pipeline apply and upserts one task; it does not replace the whole task set or delete anything.",
+      "Apply one PipelineSpec (linear, or opt-in spec.graph static DAG) to the server's local data directory after a matching plan. ONLY call after the user has reviewed the plan and explicitly confirmed: pass the exact plan_id from moonflux_pipeline_plan and confirm=true. Requires --allow-write (and HTTP role read-write/root). A stale plan_id is rejected and writes nothing. Runs the same publish-time checks as CLI pipeline apply (transforms, function sets and graph edge conditions) and upserts one task; it does not replace the whole task set or delete anything.",
       mcp_schema_object(
         "Pipeline apply parameters.",
         [

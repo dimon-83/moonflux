@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Structured pipeline plan/apply for MCP (and the parity reference for the
-// CLI). The pure work is the same @spec parse, @pipeline compile/diff and
-// publish-time checks the CLI uses; this layer only adds stable error codes,
-// the canonical plan_id, and a no-print contract.
+// CLI). The pure work is the same @spec/@pipeline parse, @pipeline
+// compile/diff, shared plan renderer (planning.mbt) and publish-time checks
+// the CLI uses; this layer only adds stable error codes, the canonical
+// plan_id, and a no-print contract.
 
 ///|
 priv struct PipelinePlanInfo {
   data : Json
   plan_id : String
   spec : @spec.PipelineSpec
+  graph : @pipeline.Graph?
   state : Json
   set : TaskSet
   pipeline : String
@@ -98,6 +100,202 @@ fn pipeline_semantics_json(spec : @spec.PipelineSpec) -> Json {
 }
 
 ///|
+fn pipeline_semantics_graph_json(
+  spec : @spec.PipelineSpec,
+  graph : @pipeline.Graph,
+) -> Json {
+  let map : Map[String, Json] = {}
+  map["delivery"] = Json::string("at-least-once")
+  map["exactly_once"] = Json::string("unsupported")
+  map["transactions"] = Json::string("unsupported")
+  map["leader_epoch"] = Json::string("absent")
+  map["topology"] = Json::string("general-dag")
+  map["branching"] = Json::string("edge-routing")
+  map["edge_routing"] = Json::string(graph_routing_text(graph))
+  map["general_dag"] = Json::string("supported")
+  map["dag_atomicity"] = Json::string("unsupported")
+  map["extra_sources"] = Json::number(spec.sources.length().to_double())
+  map["sinks"] = Json::number(spec.sinks.length().to_double())
+  map["outbox"] = Json::boolean(spec.outbox)
+  map["text"] = Json::string(pipeline_semantics_text_graph(spec, graph))
+  Json::object(map)
+}
+
+///|
+fn graph_node_json(node : @pipeline.GraphNode) -> Json {
+  let map : Map[String, Json] = {}
+  map["id"] = Json::string(node.id)
+  map["kind"] = Json::string(graph_node_kind_text(node))
+  Json::object(map)
+}
+
+///|
+fn graph_edge_json(edge : @pipeline.GraphEdge) -> Json {
+  let map : Map[String, Json] = {}
+  map["from"] = Json::string(edge.from)
+  map["to"] = Json::string(edge.to)
+  match edge.when {
+    Some(condition) => map["when"] = Json::string(condition)
+    None => ()
+  }
+  Json::object(map)
+}
+
+///|
+fn graph_json(graph : @pipeline.Graph) -> Json {
+  let nodes : Array[Json] = []
+  for node in graph.nodes {
+    nodes.push(graph_node_json(node))
+  }
+  let edges : Array[Json] = []
+  for edge in graph.edges {
+    edges.push(graph_edge_json(edge))
+  }
+  let map : Map[String, Json] = {}
+  map["routing"] = Json::string(graph_routing_text(graph))
+  map["on_no_match"] = Json::string(graph_no_match_text(graph.on_no_match))
+  map["nodes"] = Json::array(nodes)
+  map["edges"] = Json::array(edges)
+  Json::object(map)
+}
+
+///|
+fn empty_graph_diff_json() -> Json {
+  let nodes : Map[String, Json] = {}
+  nodes["add"] = Json::array([])
+  nodes["update"] = Json::array([])
+  nodes["remove"] = Json::array([])
+  let edges : Map[String, Json] = {}
+  edges["add"] = Json::array([])
+  edges["update"] = Json::array([])
+  edges["remove"] = Json::array([])
+  let map : Map[String, Json] = {}
+  map["nodes"] = Json::object(nodes)
+  map["edges"] = Json::object(edges)
+  Json::object(map)
+}
+
+///|
+/// Structured counterpart of graph_diff_lines: same comparisons and ordering
+/// (declaration order for adds/changes, old order for removes), and the same
+/// policy delta. An absent old graph is a full create, so the diff is empty
+/// just like the text plan.
+fn graph_diff_json(
+  old_graph : @pipeline.Graph?,
+  new_graph : @pipeline.Graph,
+) -> Json {
+  match old_graph {
+    None => empty_graph_diff_json()
+    Some(old) => {
+      let node_adds : Array[Json] = []
+      let node_updates : Array[Json] = []
+      let node_removes : Array[Json] = []
+      for node in new_graph.nodes {
+        match find_graph_node(old, node.id) {
+          None => node_adds.push(graph_node_json(node))
+          Some(previous) =>
+            if previous != node {
+              let item : Map[String, Json] = {}
+              item["id"] = Json::string(node.id)
+              item["before"] = Json::string(graph_node_kind_text(previous))
+              item["after"] = Json::string(graph_node_kind_text(node))
+              node_updates.push(Json::object(item))
+            }
+        }
+      }
+      for node in old.nodes {
+        match find_graph_node(new_graph, node.id) {
+          None => node_removes.push(graph_node_json(node))
+          Some(_) => ()
+        }
+      }
+      let edge_adds : Array[Json] = []
+      let edge_updates : Array[Json] = []
+      let edge_removes : Array[Json] = []
+      for edge in new_graph.edges {
+        match find_graph_edge(old, edge.from, edge.to) {
+          None => edge_adds.push(graph_edge_json(edge))
+          Some(previous) =>
+            if previous.when != edge.when {
+              let item : Map[String, Json] = {}
+              item["from"] = Json::string(edge.from)
+              item["to"] = Json::string(edge.to)
+              item["before"] = Json::string(
+                match previous.when {
+                  Some(w) => w
+                  None => "(none)"
+                },
+              )
+              item["after"] = Json::string(
+                match edge.when {
+                  Some(w) => w
+                  None => "(none)"
+                },
+              )
+              edge_updates.push(Json::object(item))
+            }
+        }
+      }
+      for edge in old.edges {
+        match find_graph_edge(new_graph, edge.from, edge.to) {
+          None => edge_removes.push(graph_edge_json(edge))
+          Some(_) => ()
+        }
+      }
+      let nodes : Map[String, Json] = {}
+      nodes["add"] = Json::array(node_adds)
+      nodes["update"] = Json::array(node_updates)
+      nodes["remove"] = Json::array(node_removes)
+      let edges : Map[String, Json] = {}
+      edges["add"] = Json::array(edge_adds)
+      edges["update"] = Json::array(edge_updates)
+      edges["remove"] = Json::array(edge_removes)
+      let map : Map[String, Json] = {}
+      map["nodes"] = Json::object(nodes)
+      map["edges"] = Json::object(edges)
+      if old.on_no_match != new_graph.on_no_match {
+        let policy : Map[String, Json] = {}
+        policy["before"] = Json::string(graph_no_match_text(old.on_no_match))
+        policy["after"] = Json::string(
+          graph_no_match_text(new_graph.on_no_match),
+        )
+        map["policy"] = Json::object(policy)
+      }
+      Json::object(map)
+    }
+  }
+}
+
+///|
+/// The cross-kind switch, as structured data beside the shared
+/// `topology switch: ... (full replace)` plan line. Absent for same-kind plans.
+fn topology_switch_pair(
+  graph : @pipeline.Graph?,
+  existing : TaskDoc?,
+) -> (String, String)? {
+  match graph {
+    Some(_) =>
+      match existing {
+        Some(doc) =>
+          match doc.graph {
+            None => Some(("linear-chain-with-fanout", "general-dag"))
+            Some(_) => None
+          }
+        None => None
+      }
+    None =>
+      match existing {
+        Some(doc) =>
+          match doc.graph {
+            Some(_) => Some(("general-dag", "linear-chain-with-fanout"))
+            None => None
+          }
+        None => None
+      }
+  }
+}
+
+///|
 /// Canonical state a pipeline plan was computed against: the whole applied
 /// task set (all siblings, not only the target task) so an edit to a sibling
 /// that could affect validation invalidates the plan too.
@@ -134,38 +332,157 @@ fn parse_pipeline_spec(
 }
 
 ///|
+/// Accepts both pipeline shapes the CLI accepts: a linear PipelineSpec
+/// (`@spec.parse_spec`) and an opt-in `spec.graph` static DAG
+/// (`@pipeline.parse_graph_document`). The detection matches
+/// `parse_task_spec`, so plan and apply agree with the stored task reader.
+fn parse_pipeline_doc(
+  spec_json : Json,
+) -> Result[(@spec.PipelineSpec, @pipeline.Graph?), HostError] {
+  match spec_json {
+    Object(obj) => {
+      let is_graph = match obj.get("spec") {
+        Some(Object(body)) => body.contains("graph")
+        Some(_) => false
+        None => obj.contains("graph")
+      }
+      if is_graph {
+        let text = spec_json.stringify()
+        match @pipeline.parse_graph_document(text) {
+          Ok(document) => Ok((document.pipeline, Some(document.graph)))
+          Err(errors) => Err(host_errors_from_spec(errors))
+        }
+      } else {
+        match parse_pipeline_spec(spec_json) {
+          Ok(spec) => Ok((spec, None))
+          Err(e) => Err(e)
+        }
+      }
+    }
+    _ => Err(host_error_at("bad_type", "spec must be a JSON object", "$.spec"))
+  }
+}
+
+///|
+/// Host validation for graph edge conditions at plan/apply time, using the
+/// same mbel front end as CLI validate_graph_edges_host. The first error's
+/// path/code are exposed structurally and the message carries the CLI's
+/// `task <name>: graph edge rejected: <path>: <message>` wording.
+fn validate_graph_edges_mcp(
+  name : String,
+  graph : @pipeline.Graph,
+) -> Result[Unit, HostError] {
+  let errors = @pipeline.validate_graph_conditions(graph, fn(expr) {
+    match @transform.compile_record(Some(expr), [], None, None, []) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
+    }
+  })
+  if errors.is_empty() {
+    Ok(())
+  } else {
+    let first = errors[0]
+    let details : Array[Json] = []
+    for e in errors {
+      let item : Map[String, Json] = {}
+      item["path"] = Json::string(e.path)
+      item["code"] = Json::string(e.code)
+      item["message"] = Json::string(e.message)
+      details.push(Json::object(item))
+    }
+    Err(HostError::{
+      code: first.code,
+      message: "task \{name}: graph edge rejected: \{first.path}: \{first.message}",
+      path: Some(first.path),
+      details: Some(Json::array(details)),
+    })
+  }
+}
+
+///|
 fn pipeline_plan_info(
   spec_json : Json,
   data_dir : String,
 ) -> Result[PipelinePlanInfo, HostError] {
-  let spec = match parse_pipeline_spec(spec_json) {
-    Ok(spec) => spec
+  let (spec, graph) = match parse_pipeline_doc(spec_json) {
+    Ok(parsed) => parsed
     Err(e) => return Err(e)
   }
-  let new_topology = @pipeline.compile(spec)
+  let name = spec.metadata_name
+  match graph {
+    Some(graph) =>
+      match validate_graph_edges_mcp(name, graph) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    None => ()
+  }
   let set = match try_load_task_set(data_dir) {
     Ok(set) => set
     Err(e) =>
       return Err(host_error("internal", "cannot read applied state: \{e}"))
   }
-  let existing = set.find(new_topology.pipeline)
-  let old : @pipeline.Topology? = match existing {
-    Some(doc) => Some(@pipeline.compile(doc.spec))
-    None => None
-  }
-  let ops = @pipeline.diff(old, new_topology)
+  let existing = set.find(name)
   let state = pipeline_plan_state(set)
   let plan = @mcp.plan_id("pipeline", spec_json, state, data_dir)
+  let switch = topology_switch_pair(graph, existing)
   let data : Map[String, Json] = {}
-  data["pipeline"] = Json::string(new_topology.pipeline)
-  let processes : Array[Json] = []
-  for p in new_topology.processes {
-    processes.push(process_json(p))
-  }
-  data["processes"] = Json::array(processes)
-  data["diff"] = diff_json(ops)
-  data["semantics"] = pipeline_semantics_json(spec)
+  data["pipeline"] = Json::string(name)
   data["plan_id"] = Json::string(plan)
+  data["topology"] = Json::string(
+    match graph {
+      Some(_) => "general-dag"
+      None => "linear-chain-with-fanout"
+    },
+  )
+  match graph {
+    Some(graph) => {
+      data["semantics"] = pipeline_semantics_graph_json(spec, graph)
+      data["graph"] = graph_json(graph)
+      let old_graph : @pipeline.Graph? = match existing {
+        Some(doc) => doc.graph
+        None => None
+      }
+      data["diff"] = match switch {
+        Some(_) => empty_graph_diff_json()
+        None => graph_diff_json(old_graph, graph)
+      }
+    }
+    None => {
+      let new_topology = @pipeline.compile(spec)
+      let processes : Array[Json] = []
+      for p in new_topology.processes {
+        processes.push(process_json(p))
+      }
+      data["processes"] = Json::array(processes)
+      data["semantics"] = pipeline_semantics_json(spec)
+      let ops = match switch {
+        Some(_) => []
+        None => {
+          let old : @pipeline.Topology? = match existing {
+            Some(doc) =>
+              match doc.graph {
+                None => Some(@pipeline.compile(doc.spec))
+                Some(_) => None
+              }
+            None => None
+          }
+          @pipeline.diff(old, new_topology)
+        }
+      }
+      data["diff"] = diff_json(ops)
+    }
+  }
+  match switch {
+    Some((from, to)) => {
+      let item : Map[String, Json] = {}
+      item["from"] = Json::string(from)
+      item["to"] = Json::string(to)
+      item["full_replace"] = Json::boolean(true)
+      data["topology_switch"] = Json::object(item)
+    }
+    None => ()
+  }
   match existing {
     Some(doc) => {
       let applied : Map[String, Json] = {}
@@ -187,20 +504,35 @@ fn pipeline_plan_info(
     warnings.push(Json::string(warning))
   }
   data["warnings"] = Json::array(warnings)
+  let lines_json : Array[Json] = []
+  for
+    line in task_plan_lines(
+      name,
+      spec,
+      graph,
+      existing,
+      "pipeline \{name} (mcp)",
+    ) {
+    lines_json.push(Json::string(line))
+  }
+  data["plan"] = Json::array(lines_json)
   Ok(PipelinePlanInfo::{
     data: Json::object(data),
     plan_id: plan,
     spec,
+    graph,
     state,
     set,
-    pipeline: new_topology.pipeline,
+    pipeline: name,
     existing,
   })
 }
 
 ///|
-/// `moonflux_pipeline_plan` data: processes, diff, semantics and plan_id.
-/// Strictly read-only: it compiles and diffs, never writes the task set.
+/// `moonflux_pipeline_plan` data: processes (linear) or graph nodes/edges
+/// (opt-in spec.graph), the diff against the applied task set, semantics,
+/// warnings, a human-readable `plan` and the plan_id. Strictly read-only: it
+/// compiles and diffs, never writes the task set.
 pub fn host_pipeline_plan(
   spec_json : Json,
   data_dir : String,
@@ -214,13 +546,16 @@ pub fn host_pipeline_plan(
 
 ///|
 /// Publish-time checks, returned instead of calling fail(). This mirrors
-/// prepare_task (same compile_node + resolved_function_sets + task_json
-/// steps) so a rejected transform never reaches the stored task set.
+/// prepare_task (same compile_node + graph edge + resolved_function_sets +
+/// task_json steps) so a rejected transform or graph edge never reaches the
+/// stored task set. Graph edge conditions are re-checked here because apply
+/// must not trust the earlier plan call.
 fn host_prepare_pipeline_task(
   store : MetadataStore,
   data_dir : String,
   name : String,
   spec : @spec.PipelineSpec,
+  graph : @pipeline.Graph?,
   spec_json : Json,
   now : Int64,
 ) -> Result[TaskDoc, HostError] {
@@ -233,6 +568,14 @@ fn host_prepare_pipeline_task(
         )
     }
   }
+  match graph {
+    Some(graph) =>
+      match validate_graph_edges_mcp(name, graph) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    None => ()
+  }
   let function_sets = match resolved_function_sets(spec, store) {
     Ok(sets) => sets
     Err(e) =>
@@ -243,7 +586,7 @@ fn host_prepare_pipeline_task(
   Ok(TaskDoc::{
     name,
     spec,
-    graph: None,
+    graph,
     json: task_json(
       name,
       spec_json,
@@ -272,7 +615,8 @@ fn host_prepare_pipeline_task(
 /// `moonflux_pipeline_apply`: requires confirm=true and the exact plan_id
 /// recomputed from the current state. A mismatch is stale_plan and writes
 /// nothing. On success it upserts one task (CLI's default single-spec
-/// behavior) and returns the same summary facts the CLI prints.
+/// behavior, linear or opt-in graph) and returns the same summary facts the
+/// CLI prints.
 pub fn host_pipeline_apply(
   spec_json : Json,
   data_dir : String,
@@ -313,6 +657,7 @@ pub fn host_pipeline_apply(
       data_dir,
       info.pipeline,
       info.spec,
+      info.graph,
       spec_json,
       now,
     ) {
@@ -355,11 +700,25 @@ pub fn host_pipeline_apply(
   let summary : Map[String, Json] = {}
   summary["pipeline"] = Json::string(info.pipeline)
   summary["action"] = Json::string(if replaced { "updated" } else { "added" })
-  let process_count = match info.data.value("processes") {
-    Some(Array(ps)) => ps.length().to_double()
-    _ => 0.0
+  summary["topology"] = Json::string(
+    match info.graph {
+      Some(_) => "general-dag"
+      None => "linear-chain-with-fanout"
+    },
+  )
+  match info.graph {
+    Some(graph) => {
+      summary["nodes"] = Json::number(graph.nodes.length().to_double())
+      summary["edges"] = Json::number(graph.edges.length().to_double())
+    }
+    None => {
+      let process_count = match info.data.value("processes") {
+        Some(Array(ps)) => ps.length().to_double()
+        _ => 0.0
+      }
+      summary["processes"] = Json::number(process_count)
+    }
   }
-  summary["processes"] = Json::number(process_count)
   summary["total_tasks"] = Json::number(merged.length().to_double())
   summary["applied_at"] = Json::number(now.to_double())
   summary["plan_id"] = Json::string(info.plan_id)

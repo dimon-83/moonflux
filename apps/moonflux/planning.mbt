@@ -132,6 +132,28 @@ fn task_plan_body(
 }
 
 ///|
+/// Flattened shared plan lines for structured consumers (MCP): the same task
+/// block local plan prints, with embedded trailing newlines normalized into
+/// separate lines and the caller-supplied header first. Empty lines are
+/// dropped; the CLI keeps its own println loop and byte-for-byte output.
+fn task_plan_lines(
+  name : String,
+  spec : @spec.PipelineSpec,
+  graph : @pipeline.Graph?,
+  old : TaskDoc?,
+  header : String,
+) -> Array[String] {
+  let (_, raw) = task_plan_body(name, spec, graph, old, header)
+  let out : Array[String] = []
+  for line in raw.join("\n").split("\n") {
+    if line.length() > 0 {
+      out.push(line.to_owned())
+    }
+  }
+  out
+}
+
+///|
 /// One planned task action. `new_task` is None only for a removal entry (the
 /// removed tasks are kept separately, so entries always carry the incoming
 /// task).

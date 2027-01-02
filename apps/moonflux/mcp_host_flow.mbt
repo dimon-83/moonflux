@@ -377,7 +377,7 @@ fn flow_task_from_json_checked(
         host_error("internal", "generated pipeline '\{name}' is not JSON: \{e}"),
       )
   }
-  host_prepare_pipeline_task(store, data_dir, name, spec, json, now)
+  host_prepare_pipeline_task(store, data_dir, name, spec, None, json, now)
 }
 
 ///|

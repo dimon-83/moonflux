@@ -82,7 +82,7 @@ Read metadata (all non-node credentials; local mode needs no flag):
 | `moonflux_doctor` | Platform facts: flush mode, wasmtime lib path. |
 | `moonflux_operator_list` | Embedded operator catalog with health status. |
 | `moonflux_operator_describe` | One operator by catalog id (`id[@version]`): ABI, runtime, budgets. |
-| `moonflux_pipeline_plan` | Compile a PipelineSpec object; returns processes, diff, semantics, plan_id. Read-only. |
+| `moonflux_pipeline_plan` | Compile a PipelineSpec object (linear or opt-in `spec.graph` static DAG); returns processes or graph nodes/edges, diff, semantics, `plan` lines, plan_id. Read-only. |
 | `moonflux_flow_plan` | Compile a FlowSpec object; returns tasks, transforms, dispatches, projections, plan_id. Read-only. |
 | `moonflux_topic_list` | Local declared ∪ disk topics with partition counts. Tenant-filtered. |
 | `moonflux_skill_list` | Skills: id, kind, produces, tool name. |
@@ -93,7 +93,7 @@ Write (require `--allow-write`; over authenticated HTTP also read-write/root):
 
 | Tool | Use |
 | :--- | :--- |
-| `moonflux_pipeline_apply` | Upsert one PipelineSpec with matching `plan_id` + `confirm:true`. |
+| `moonflux_pipeline_apply` | Upsert one linear or `spec.graph` PipelineSpec with matching `plan_id` + `confirm:true` (same publish-time checks as CLI). |
 | `moonflux_flow_apply` | Apply one FlowSpec with matching `plan_id` + `confirm:true`. |
 
 Data (require `--allow-read-data`; tenant/grant check applies):
@@ -168,16 +168,20 @@ stage, evidence, likely cause, unknowns, and a next action for the human. Do
 not apply, delete, restart, or follow a stream as part of diagnosis.
 
 **Check topology before writing.** Plans never write. `pipeline_plan` diffs
-the task of the same name against the applied task set; `flow_plan` includes
-the current flow record revision in its `plan_id` state, so any applied-state
-change between plan and apply yields `stale_plan` rather than a silent write.
+the task of the same name against the applied task set (a graph document
+returns graph nodes/edges, a structured node/edge/policy diff and the shared
+plan lines; cross-kind graph<->linear switches report `topology_switch`);
+`flow_plan` includes the current flow record revision in its `plan_id` state,
+so any applied-state change between plan and apply yields `stale_plan` rather
+than a silent write. `moonflux_pipeline_plan`/`apply` accept `spec.graph`; the
+`plan_id` covers the whole graph document and the target data dir.
 
 ## Boundaries
 
 - No LLM calls, sampling, roots, elicitation, or tasks extension.
 - No remote cluster operations, topic create/delete, task start/stop,
   function-set management, pipeline delete, or long-running run/follow tools.
-- No arbitrary DAG, SQL, join template, or operator upload.
+- No arbitrary DAG beyond the opt-in static `spec.graph` accepted by `moonflux_pipeline_plan`/`apply`; no editor graph rendering, FlowSpec DAG, SQL, join template, or operator upload.
 - No MySQL/Postgres/Kafka/MQTT calls from the MCP server; those stay in
   PipelineSpec connectors executed by the CLI.
 - MCP is not a data-plane protocol: no MFS command, data-path semantics, or

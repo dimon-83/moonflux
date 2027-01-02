@@ -1,13 +1,13 @@
 # B2/B3 图运行时与 B4 通用静态图暴露
 
-> **状态**：B2/B3 已实现（2027-01-02，README 决策 326/327），B4 的 plan/apply/task-set/view 暴露已实现（README 328），后核对收口见 README 330（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁、no-hit 指标），DAG 观测收口见 README 331（`on_no_match` DLQ、per-node/edge 指标、sink 重试指标），统一 Plan 内核与集群侧 plan/diff 见 README 332（§7）。入口：`pipeline run --spec <graph-doc>` 与 `pipeline run --name`（存储的 graph 任务）；`pipeline plan`/`apply`/`view` 与 task set 通过独立 `parse_graph_document` 接受 `spec.graph`（`parse_spec` 仍拒绝 graph，线性路径不变）。配套：[`dag-b1-design.md`](dag-b1-design.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md) §3.2、[`architecture-semantics.md`](architecture-semantics.md) §6。
+> **状态**：B2/B3 已实现（2027-01-02，README 决策 326/327），B4 的 plan/apply/task-set/view 暴露已实现（README 328），后核对收口见 README 330（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁、no-hit 指标），DAG 观测收口见 README 331（`on_no_match` DLQ、per-node/edge 指标、sink 重试指标），统一 Plan 内核与集群侧 plan/diff 见 README 332（§7），MCP graph 见 README 333（§8）。入口：`pipeline run --spec <graph-doc>` 与 `pipeline run --name`（存储的 graph 任务）；`pipeline plan`/`apply`/`view` 与 task set 通过独立 `parse_graph_document` 接受 `spec.graph`（`parse_spec` 仍拒绝 graph，线性路径不变）。配套：[`dag-b1-design.md`](dag-b1-design.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md) §3.2、[`architecture-semantics.md`](architecture-semantics.md) §6。
 
 ## 1. 入口与范围
 
 - **B2**：单任务静态图运行期。`pipeline run --spec` 识别 `spec.graph`，走 `load_run_spec_doc` + `GraphRuntime`；旧线性 spec 继续走原 `BatchDelivery`。
 - **B3**：`merge` 节点 `mode:"union"` 的运行时语义。
 - **B4**：`pipeline plan`/`apply`/`view`、task set、`run --name` 与集群 `apply --remote`/`list --remote`/节点采纳对 graph 的接受；图语义声明、图 diff 与 view model（§5）。
-- **不包含**：跨分支/多 sink 原子提交（C5）、keyed/barrier join（另立）、环/CBO/任意 join 重排、FlowSpec 规则改成 DAG、MCP/编辑器图暴露（按需另立）、图执行分布化/列式；集群侧 plan/diff 已由 `README 332`（§7）落地。
+- **不包含**：跨分支/多 sink 原子提交（C5）、keyed/barrier join（另立）、环/CBO/任意 join 重排、FlowSpec 规则改成 DAG、编辑器图暴露（按需另立）、图执行分布化/列式；集群侧 plan/diff 已由 `README 332`（§7）落地，MCP plan/apply 已由 `README 333`（§8）落地。
 - **执行器**：图路径始终使用行式引擎；`--engine columnar` 在启动时按名拒绝，`auto` 对图选择行式。旧线性路径的列式优化保持不变。
 - **默认语义**：至少一次。分支 A 的 sink 成功、分支 B 失败时可能重放 A（`delivery.outbox` 可让 A 跳过）；不宣称跨分支原子。
 
@@ -38,8 +38,8 @@
 
 - **B4 已实现**：通用静态图进入 `pipeline plan`/`apply`/`view`、task set、`run --name` 与集群发布/采纳（§5）；p172 已更新为线性 + opt-in graph 两条声明，p214 更新为 plan 接受合法 graph、环路按路径拒绝。后续收口（README 330）：plan 现在也执行边条件校验；同名 graph/linear 任务切换输出 `topology switch: ... (full replace)`，不再误报 `none` 或线性 diff。
 - **图内 join/as-of 与失败路径**：`e2e-p218` 覆盖图内 join（具名附加源）、两个 as-of 节点共享 state topic 时的逐节点 state scope 与跨重启持久化、图内 `on_error=dead_letter`（信封 `pipeline` 为节点 scope，如 `dag-dlq/dag/f`）以及默认 fail 模式整批失败/无输出。
-- **FlowSpec/MCP/编辑器**：不在此切片；FlowSpec 仍只有规则级 `when`；MCP/editor 仍基于线性 view（MCP 的 plan/apply 仍用 `parse_spec`，graph 按 unknown-field 拒绝）；graph 的 CLI `pipeline view` 已输出 merge/route/`when`（§5）。
-- **集群 plan/diff**：`apply --remote`/`list --remote`/节点采纳/本地 `run --name` 已支持 graph，但 `pipeline plan` 仍只对比本机 data dir，没有集群期望态的 plan/diff（线性亦同）。
+- **FlowSpec/编辑器**：不在此切片；FlowSpec 仍只有规则级 `when`；编辑器仍基于线性 view；graph 的 CLI `pipeline view` 已输出 merge/route/`when`（§5）；MCP 的 plan/apply 已接受 graph（§8）。
+- **集群 plan/diff**：已由 README 332（§7）落地：`pipeline plan --remote <sc> -f <spec> [--set|--replace]` 只读对比 SC 已存任务集，`apply --remote --plan-id` 可钉住计划；边界是不支持 `--points` 机群计划、本地 plan 仍只 upsert、不声明原子/CAS。
 - **观测收口（README 331）**：`on_no_match` 默认 drop，可 opt-in `dead_letter`（需 `spec.dead_letter.topic`）；`/metrics` 有 `moonflux_pipeline_dropped_total`、`moonflux_pipeline_graph_node_dropped_total{node}`、`moonflux_pipeline_graph_edge_matched_total{edge}`、`_edge_rejected_total{edge}`、`_edge_dropped_total{edge}`、`moonflux_pipeline_sink_retries_total{sink}`、`_sink_retry_success_total{sink}`（均为闭集索引标签）；telemetry 带节点/边明细。sink 重试是当前真实的重试粒度（outbox 跳过已完成 sink）；transform/边求值错误终止性 fail-closed，没有 node retry 计数。无 histogram、无跨进程聚合。
 - **执行形态**：整张图在单个 `pipeline run` 进程内按拓扑序逐批执行（逻辑并行、物理串行），无分布式/并行分支调度或列式路径。
 - **跨分支原子**：属于 C5，依赖 C4。不要把本文件的 union/fanout 当成事务原子性；graph 的 plan 明确声明 `dag_atomicity=unsupported`。
@@ -71,7 +71,7 @@
 - **view**：`pipeline view --file <graph-doc>` 输出 `topology:"general-dag"` 的 JSON：节点带 `id`/`role`/`kind`/`capability`/`detail`/`runnable`（merge 节点为 `merge-runner`、`merge: union`），边带 `kind:"route"` 与可选 `when`，并带 `on_no_match`（drop/dead_letter）；线性 view 模型不变（无 `topology` 键）。
 - **校验**：plan/apply 用宿主 mbel 前端（`@transform.compile_record`）校验边 `when`；非法表达式按 `graph edge rejected: $.spec.graph.edges[i].when: invalid edge condition: ...` 拒绝且不落盘；B1 结构校验（环/悬空/可达/merge schema/上限等）继续生效。
 - **契约**：`p172` 钉住线性与 opt-in graph 两条声明，并继续拒绝 `exactly_once`/`transactions`/`delivery.exactly_once`/`leader_epoch`/`nodes`/`edges`/`branches`；`p214` 更新为 plan 接受合法 graph、环路按路径拒绝；`e2e-p217` 覆盖暴露面。`parse_spec` 仍拒绝 graph，`--engine columnar` 仍按名拒绝 graph。
-- **边界**：不含跨分支/多 sink 原子（C5）、keyed/barrier join、FlowSpec DAG、MCP/编辑器图渲染、分布化/列式图执行；集群 plan 的 `--points` 与本地 plan 的 `--set`/`--replace` 不做，部署期 traps 只在 apply 写日志；no-hit 默认 drop、可 opt-in DLQ（至少一次，重试可能重复）；默认至少一次。
+- **边界**：不含跨分支/多 sink 原子（C5）、keyed/barrier join、FlowSpec DAG、编辑器图渲染、分布化/列式图执行；MCP 只暴露 plan/apply（不做图编辑/渲染、不含远程/`--replace/--set/--points`）；集群 plan 的 `--points` 与本地 plan 的 `--set`/`--replace` 不做，部署期 traps 只在 apply 写日志；no-hit 默认 drop、可 opt-in DLQ（至少一次，重试可能重复）；默认至少一次。
 
 ## 7. 统一 Plan 内核与集群侧 plan/diff（README 332）
 
@@ -91,3 +91,12 @@
 - **telemetry**：`pipeline_batch` JSON 增 `dropped_by_node`（`{node,index,count}`）、`edge_matches`、`edge_rejections`、`edge_drops`（按边索引的数组），与 `dropped`/`dropped_total`/`dead_letters`/`dead_letters_total` 并列。
 - **重试语义**：sink 重试是当前唯一的分支级重试；`delivery.outbox` 跳过已完成 sink。transform 或边条件求值错误返回错误并使进程 fail-closed，不重试、不新增 node retry 计数。
 - **门禁**：`e2e-p219` 5/5、`e2e-p220` 5/5。
+
+## 8. MCP 暴露（README 333）
+
+- **入口**：`moonflux_pipeline_plan` 与 `moonflux_pipeline_apply` 接受 opt-in `spec.graph`（与任务集读同一检测：`spec.graph` → `@pipeline.parse_graph_document`；线性仍 `@spec.parse_spec`）。MCP 只操作服务器本地 data dir：不支持远程集群、`--replace`/`--set`/`--points`、删除/启停/长时运行；写工具仍由 `--allow-write` 与 HTTP 角色共同门控，read-only 服务器在 `tools/list` 隐藏 `moonflux_pipeline_apply`。
+- **plan 输出**：线性文档保持 `processes` 与 process diff；graph 文档返回 `topology:"general-dag"`、`semantics`（含 `edge_routing`/`general_dag=supported`/`dag_atomicity=unsupported` 与 CLI 逐字相同的 `text`）、`graph`（`routing`/`on_no_match`/`nodes[{id,kind}]`/`edges[{from,to,when?}]`）、结构化 `diff`（`nodes`/`edges` 各 `add`/`update`/`remove`，策略变化带 `policy:{before,after}`；新建与跨形态切换不伪造 diff）。两种形态都带 `topology` 与共享 `task_plan_body` 渲染的 `plan` 行（首行 `pipeline <name> (mcp)`，其余与 CLI plan 一致；graph plan 无 `processes`）。graph↔linear 同名任务计划返回 `topology_switch:{from,to,full_replace:true}` 与 CLI 同词的 `topology switch: ... (full replace)` 行。
+- **校验**：plan 与 apply 都用宿主 mbel 前端校验边 `when`；非法边返回 `code:"bad-value"`、`path:"$.spec.graph.edges[i].when"`、消息 `task <name>: graph edge rejected: <path>: invalid edge condition: ...`；悬空边回指 `$.spec.graph.edges[i].to`；`on_no_match=dead_letter` 缺 `spec.dead_letter.topic` 回指 `$.spec.graph.on_no_match`；结构/环/merge 错误保留 `parse_graph_document` 的 path/code。
+- **两段式写入**：`plan_id = sha256:` + 规范化 `{kind:"pipeline", spec, state, data_dir}`，`spec` 是整份文档（graph 节点/边/策略或 data dir 变化即失效）；`confirm=false` → `rejected`（`path:"$.confirm"`）、空 `plan_id` 由 schema 拒绝、stale → `stale_plan`，均不写。匹配的 `plan_id` + `confirm:true` 经与 CLI `prepare_task` 同序的发布期检查（transform 编译、graph 边条件、函数集解析）后 upsert 一个任务，保存 graph IR 与原文档；summary 增 `topology`，graph 报 `nodes`/`edges`（线性仍报 `processes`）。
+- **边界**：不含编辑器 graph 渲染、FlowSpec DAG、任意 DAG 编辑或 Skill 模板生成 graph（现有模板仍线性）；不改变 at-least-once 与 `dag_atomicity=unsupported`，不声明跨分支/多 sink 原子或 EOS。
+- **门禁**：`scripts/e2e-p222-mcp-graph.sh` 6 腿（只读 plan/CLI 行一致、plan_id 绑定与 confirm/stale、apply/CLI 任务等价与 `run --name`、graph diff+policy、坏边/悬空边/缺 DLQ、graph↔linear 双向切换）；回归 `e2e-p191` 8 腿、`e2e-p192` 7 腿、`e2e-p193` 8 腿。
