@@ -65,6 +65,7 @@ priv struct PipelineMetricState {
   mut records_in_total : Int64
   mut records_out_total : Int64
   mut dead_letters_total : Int64
+  mut dropped_total : Int64
   mut last_apply_ms : Int64
   mut last_node_ms : Array[Int64]
   mut node_count : Int32
@@ -95,6 +96,7 @@ let pipeline_metric_state : PipelineMetricState = PipelineMetricState::{
   records_in_total: 0L,
   records_out_total: 0L,
   dead_letters_total: 0L,
+  dropped_total: 0L,
   last_apply_ms: 0L,
   last_node_ms: [],
   node_count: 0,
@@ -133,6 +135,7 @@ fn pipeline_metrics_reset() -> Unit {
   pipeline_metric_state.records_in_total = 0L
   pipeline_metric_state.records_out_total = 0L
   pipeline_metric_state.dead_letters_total = 0L
+  pipeline_metric_state.dropped_total = 0L
   pipeline_metric_state.last_apply_ms = 0L
   pipeline_metric_state.last_node_ms = []
   pipeline_metric_state.node_count = 0
@@ -189,6 +192,7 @@ fn pipeline_metrics_init(
   metrics.inc_by("moonflux_pipeline_records_in_total", 0L)
   metrics.inc_by("moonflux_pipeline_records_out_total", 0L)
   metrics.inc_by("moonflux_pipeline_dead_letters_total", 0L)
+  metrics.inc_by("moonflux_pipeline_dropped_total", 0L)
   metrics.inc_by("moonflux_pipeline_pulled_records_total", 0L)
   metrics.inc_by("moonflux_pipeline_alerts_fired_total", 0L)
   metrics.inc_by("moonflux_pipeline_alerts_resolved_total", 0L)
@@ -587,10 +591,24 @@ fn pipeline_plan(argv : Array[String]) -> Unit {
   match graph {
     Some(graph) => {
       let name = spec.metadata_name
+      // plan is a publish-time gate too: an invalid edge condition must be
+      // refused here, not only at apply or when the runtime starts.
+      match validate_graph_edges_host(graph) {
+        Ok(_) => ()
+        Err(e) => fail("task \{name}: graph edge rejected: \{e}")
+      }
       let applied = load_task_set(data_dir).find(name)
       let old_graph : @pipeline.Graph? = match applied {
         Some(task) => task.graph
         None => None
+      }
+      let replaces_linear = match applied {
+        Some(task) =>
+          match task.graph {
+            None => true
+            Some(_) => false
+          }
+        None => false
       }
       println("pipeline \{name} (spec \{spec_path})")
       println(pipeline_semantics_text_graph(spec, graph))
@@ -605,15 +623,23 @@ fn pipeline_plan(argv : Array[String]) -> Unit {
       for edge in graph.edges {
         println(graph_edge_text(edge))
       }
-      match old_graph {
+      match applied {
         None => println("applied state: none (full create)")
         Some(_) => println("applied state: \{name}")
       }
-      let lines = graph_diff_lines(old_graph, graph)
-      if lines.length() > 0 {
-        println("graph diff:")
-        for line in lines {
-          println(line)
+      if replaces_linear {
+        // The applied task of this name is a linear chain, so there is no
+        // graph IR to diff against; apply replaces the task wholesale.
+        println(
+          "topology switch: linear-chain-with-fanout -> general-dag (full replace)",
+        )
+      } else {
+        let lines = graph_diff_lines(old_graph, graph)
+        if lines.length() > 0 {
+          println("graph diff:")
+          for line in lines {
+            println(line)
+          }
         }
       }
       cli_exit(0)
@@ -624,8 +650,20 @@ fn pipeline_plan(argv : Array[String]) -> Unit {
   // diff against the task of the SAME NAME in the applied set (P37):
   // planning task B must not be diffed against task A
   let applied = load_task_set(data_dir).find(new_topology.pipeline)
+  let replaces_graph = match applied {
+    Some(a) =>
+      match a.graph {
+        Some(_) => true
+        None => false
+      }
+    None => false
+  }
   let old : @pipeline.Topology? = match applied {
-    Some(a) => Some(@pipeline.compile(a.spec))
+    Some(a) =>
+      match a.graph {
+        Some(_) => None
+        None => Some(@pipeline.compile(a.spec))
+      }
     None => None
   }
   let ops = @pipeline.diff(old, new_topology)
@@ -635,11 +673,20 @@ fn pipeline_plan(argv : Array[String]) -> Unit {
   for p in new_topology.processes {
     println("  \{p.name} [\{p.capability}] (\{p.role}): \{p.detail}")
   }
-  match old {
+  match applied {
     None => println("applied state: none (full create)")
-    Some(t) => println("applied state: \{t.pipeline}")
+    Some(_) => println("applied state: \{new_topology.pipeline}")
   }
-  println(@pipeline.render_diff(ops))
+  if replaces_graph {
+    // The applied task of this name is a graph; a linear spec replaces it
+    // wholesale, so a process-level diff against the graph's base spec would
+    // be meaningless.
+    println(
+      "topology switch: general-dag -> linear-chain-with-fanout (full replace)",
+    )
+  } else {
+    println(@pipeline.render_diff(ops))
+  }
   cli_exit(0)
 }
 
@@ -2966,6 +3013,27 @@ fn BatchDelivery::flush_sinks(
 /// payload with every other sink. Outbox progress is per sink node, with a
 /// per-sink idempotency key; a sink that already succeeded is not called
 /// again while retrying the others. At-least-once, per-branch, non-atomic.
+/// One end-of-batch drop report for graph routing. Drops are expected for
+/// first-match/all edges whose conditions did not select a record; the report
+/// names the routing node(s) so an operator can tell which edge set is wrong.
+fn warn_graph_dropped(batch : GraphAppliedBatch) -> Unit {
+  if batch.dropped > 0L {
+    let detail : Array[String] = []
+    for item in batch.dropped_by_node {
+      let (node, count) = item
+      detail.push("\{node}=\{count}")
+    }
+    if detail.length() > 0 {
+      warn(
+        "graph: dropped \{batch.dropped} record(s) with no matching edge (nodes: \{detail.join(", ")})\n",
+      )
+    } else {
+      warn("graph: dropped \{batch.dropped} record(s) with no matching edge\n")
+    }
+  }
+}
+
+///|
 fn BatchDelivery::flush_graph_sinks(
   self : BatchDelivery,
   sink_records : Array[Array[@protocol.Record]],
@@ -3085,6 +3153,7 @@ priv struct BatchDelivery {
   mut records_in_total : Int64
   mut records_out_total : Int64
   mut dead_letters_total : Int64
+  mut dropped_total : Int64
   /// The last host idle watermark (epoch ms) this delivery injected, 0 when
   /// none. Report-only telemetry; the kernel and guests still never read a
   /// clock (the host does, as the watermark policy allows).
@@ -3156,6 +3225,7 @@ fn BatchDelivery::new(
     records_in_total: 0L,
     records_out_total: 0L,
     dead_letters_total: 0L,
+    dropped_total: 0L,
     last_watermark_ms: 0L,
     event_time_max_ms: None,
     last_emitted_watermark_ms: None,
@@ -3185,6 +3255,7 @@ fn BatchDelivery::record_telemetry(
   records_in : Int64,
   records_out : Int64,
   dead_letters : Int64,
+  dropped : Int64,
   apply_ms : Int64,
   node_ms : Array[Int64],
 ) -> Unit {
@@ -3192,6 +3263,7 @@ fn BatchDelivery::record_telemetry(
   self.records_in_total += records_in
   self.records_out_total += records_out
   self.dead_letters_total += dead_letters
+  self.dropped_total += dropped
   let metrics_on = pipeline_metrics_surface.metrics is Some(_)
   let need_state = self.telemetry || metrics_on || pipeline_alerts_active()
   let (state_keys, state_bytes) = if need_state {
@@ -3210,6 +3282,8 @@ fn BatchDelivery::record_telemetry(
   pipeline_metric_state.records_in_total += records_in
   pipeline_metric_state.records_out_total += records_out
   pipeline_metric_state.dead_letters_total += dead_letters
+  pipeline_metric_state.dropped_total = pipeline_metric_state.dropped_total +
+    dropped
   pipeline_metric_state.last_apply_ms = apply_ms
   pipeline_metric_state.last_node_ms = node_ms.copy()
   pipeline_metric_state.node_count = self.chain.length()
@@ -3226,6 +3300,7 @@ fn BatchDelivery::record_telemetry(
         metrics.inc_by("moonflux_pipeline_records_in_total", records_in)
         metrics.inc_by("moonflux_pipeline_records_out_total", records_out)
         metrics.inc_by("moonflux_pipeline_dead_letters_total", dead_letters)
+        metrics.inc_by("moonflux_pipeline_dropped_total", dropped)
       }
       None => ()
     }
@@ -3241,7 +3316,7 @@ fn BatchDelivery::record_telemetry(
     }
     node_json.write_string("]")
     warn(
-      "{\"event\":\"pipeline_batch\",\"pipeline\":\"\{self.applied.pipeline}\",\"batch_seq\":\{self.batch_seq},\"records_in\":\{records_in},\"records_out\":\{records_out},\"dead_letters\":\{dead_letters},\"batches_total\":\{self.batches_total},\"records_in_total\":\{self.records_in_total},\"records_out_total\":\{self.records_out_total},\"dead_letters_total\":\{self.dead_letters_total},\"outbox\":\{if self.outbox_enabled { "true" } else { "false" }},\"apply_ms\":\{apply_ms},\"node_ms\":\{node_json.to_string()},\"node_count\":\{self.chain.length()},\"state_keys\":\{state_keys},\"state_bytes\":\{state_bytes},\"watermark_ms\":\{self.last_watermark_ms},\"watermark_idle_ms\":\{watermark_idle}}\n",
+      "{\"event\":\"pipeline_batch\",\"pipeline\":\"\{self.applied.pipeline}\",\"batch_seq\":\{self.batch_seq},\"records_in\":\{records_in},\"records_out\":\{records_out},\"dead_letters\":\{dead_letters},\"dropped\":\{dropped},\"batches_total\":\{self.batches_total},\"records_in_total\":\{self.records_in_total},\"records_out_total\":\{self.records_out_total},\"dead_letters_total\":\{self.dead_letters_total},\"dropped_total\":\{self.dropped_total},\"outbox\":\{if self.outbox_enabled { "true" } else { "false" }},\"apply_ms\":\{apply_ms},\"node_ms\":\{node_json.to_string()},\"node_count\":\{self.chain.length()},\"state_keys\":\{state_keys},\"state_bytes\":\{state_bytes},\"watermark_ms\":\{self.last_watermark_ms},\"watermark_idle_ms\":\{watermark_idle}}\n",
     )
   }
   pipeline_alerts_observe(self.applied.pipeline, AlertValues::{
@@ -3655,13 +3730,12 @@ fn BatchDelivery::deliver_graph(
     }
     None => ()
   }
-  if batch.dropped > 0L {
-    warn("graph: dropped \{batch.dropped} record(s) with no matching edge\n")
-  }
+  warn_graph_dropped(batch)
   self.record_telemetry(
     pulled.length().to_int64(),
     total_out,
     batch.dead_letters.length().to_int64(),
+    batch.dropped,
     apply_ms,
     batch.node_ms,
   )
@@ -3756,6 +3830,7 @@ fn BatchDelivery::deliver(
     pulled.length().to_int64(),
     batch.records.length().to_int64(),
     batch.dead_letters.length().to_int64(),
+    0L,
     apply_ms,
     batch.node_ms,
   )
@@ -3854,6 +3929,7 @@ fn BatchDelivery::maybe_idle_watermark(
     0L,
     batch.records.length().to_int64(),
     batch.dead_letters.length().to_int64(),
+    0L,
     apply_ms,
     batch.node_ms,
   )
@@ -3927,13 +4003,12 @@ fn BatchDelivery::maybe_idle_watermark_graph(
   self.batch_seq = seq + 1L
   self.last_emitted_watermark_ms = Some(watermark)
   self.last_watermark_ms = watermark
-  if batch.dropped > 0L {
-    warn("graph: dropped \{batch.dropped} record(s) with no matching edge\n")
-  }
+  warn_graph_dropped(batch)
   self.record_telemetry(
     0L,
     total_out,
     batch.dead_letters.length().to_int64(),
+    batch.dropped,
     apply_ms,
     batch.node_ms,
   )

@@ -697,8 +697,15 @@ if [ "$MODE" != "fast" ]; then
   # B4 exposure: graph plan contract, apply/list/upsert/replace, task sets
   # with bare+stored graph tasks, run --name, diff, view, bad edge refusal,
   # legacy linear plan/view/apply/run unchanged; cluster remote apply/adopt
-  # and node-side bad-edge refusal
+  # and node-side bad-edge refusal; plan-side edge validation and honest
+  # graph<->linear replacement reporting
   step "e2e-p217-dag-expose.sh" scripts/e2e-p217-dag-expose.sh
+  # DAG hardening: join/as-of nodes in a graph (named extra sources, per-node
+  # state scope and restart persistence); graph dead-letter and fail-closed
+  step "e2e-p218-dag-join-dlq.sh" scripts/e2e-p218-dag-join-dlq.sh
+  # DAG no-hit observability: per-node drop report, dropped_total counter,
+  # batch telemetry fields, zero-drop baseline
+  step "e2e-p219-dag-metrics.sh" scripts/e2e-p219-dag-metrics.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

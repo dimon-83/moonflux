@@ -23,6 +23,9 @@
 #      (upsert and --set), `list --remote`, node adoption, running the adopted
 #      task by name; an invalid edge condition is refused by the control plane,
 #      and a node refuses a set whose graph has a bad edge (keeping its old set).
+#   9. `pipeline plan` itself refuses an invalid edge condition by path, and
+#      reports a graph<->linear replacement honestly (no misleading "none"
+#      applied state and no process diff against the old graph's base spec).
 #
 # The runtime semantics (routing, state, outbox, merge) are pinned by
 # p215/p216; the architecture contract is p172.
@@ -483,4 +486,53 @@ PY
   fail "8: the adopted graph run did not split records along its edges"
 pass "8: cluster remote apply/list/adopt/run --name work for graph; bad edges are refused at SC and at the node"
 
-echo "E2E-P217-DAG-EXPOSE: $PASS/8 passed"
+# ---- 9. plan validates edges and reports graph<->linear replacement --------
+if "$EXE" pipeline plan --file "$WORK/bad.json" --data-dir "$WORK/d-plan-bad" \
+    > "$WORK/plan-bad.out" 2>&1; then
+  cat "$WORK/plan-bad.out" >&2
+  fail "9: pipeline plan accepted a graph with an invalid edge condition"
+fi
+grep -qF 'graph edge rejected' "$WORK/plan-bad.out" &&
+  grep -qF '$.spec.graph.edges[0].when' "$WORK/plan-bad.out" ||
+  { cat "$WORK/plan-bad.out" >&2; fail "9: plan edge refusal did not name the edge condition"; }
+
+python3 - "$WORK" <<'PY'
+import json, sys
+w = sys.argv[1]
+linear = json.load(open(w + "/linear.json"))
+linear["metadata"]["name"] = "dag-switch"
+linear["spec"]["topic"]["name"] = "dag-switch-in"
+json.dump(linear, open(w + "/switch-linear.json", "w"))
+g = json.load(open(w + "/graph.json"))
+g["metadata"]["name"] = "dag-switch"
+g["spec"]["topic"]["name"] = "dag-switch-in"
+json.dump(g, open(w + "/switch-graph.json", "w"))
+PY
+
+# linear applied -> plan graph of the same name: full replacement, not "none"
+"$EXE" pipeline apply --file "$WORK/switch-linear.json" --data-dir "$WORK/d-switch-lin" \
+  > /dev/null 2>&1 || fail "9: could not apply the linear task for the switch test"
+"$EXE" pipeline plan --file "$WORK/switch-graph.json" --data-dir "$WORK/d-switch-lin" \
+  > "$WORK/plan-switch-graph.out" 2>&1 ||
+  { cat "$WORK/plan-switch-graph.out" >&2; fail "9: plan of a graph replacing a linear task failed"; }
+grep -qxF 'applied state: dag-switch' "$WORK/plan-switch-graph.out" &&
+  grep -qxF 'topology switch: linear-chain-with-fanout -> general-dag (full replace)' "$WORK/plan-switch-graph.out" &&
+  ! grep -qF 'applied state: none' "$WORK/plan-switch-graph.out" ||
+  { cat "$WORK/plan-switch-graph.out" >&2; fail "9: linear->graph plan reported a misleading applied state"; }
+
+# graph applied -> plan linear of the same name: full replacement, no bogus diff
+"$EXE" pipeline apply --file "$WORK/switch-graph.json" --data-dir "$WORK/d-switch-graph" \
+  > /dev/null 2>&1 || fail "9: could not apply the graph task for the switch test"
+"$EXE" pipeline plan --file "$WORK/switch-linear.json" --data-dir "$WORK/d-switch-graph" \
+  > "$WORK/plan-switch-linear.out" 2>&1 ||
+  { cat "$WORK/plan-switch-linear.out" >&2; fail "9: plan of a linear task replacing a graph failed"; }
+grep -qxF 'applied state: dag-switch' "$WORK/plan-switch-linear.out" &&
+  grep -qxF 'topology switch: general-dag -> linear-chain-with-fanout (full replace)' "$WORK/plan-switch-linear.out" ||
+  { cat "$WORK/plan-switch-linear.out" >&2; fail "9: graph->linear plan did not report the topology switch"; }
+if grep -qE '^  [~+-] broker|^diff:|^graph diff:' "$WORK/plan-switch-linear.out"; then
+  cat "$WORK/plan-switch-linear.out" >&2
+  fail "9: graph->linear plan emitted a meaningless process/graph diff"
+fi
+pass "9: plan refuses bad edge conditions and reports graph<->linear replacement without bogus diffs"
+
+echo "E2E-P217-DAG-EXPOSE: $PASS/9 passed"

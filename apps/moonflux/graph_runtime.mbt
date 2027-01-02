@@ -37,6 +37,9 @@ priv struct GraphAppliedBatch {
   node_ms : Array[Int64]
   /// Records dropped because no outgoing edge matched (first-match or all).
   dropped : Int64
+  /// The same drops grouped by the node that routed them, in graph-node
+  /// declaration order; nodes with no drops are omitted.
+  dropped_by_node : Array[(String, Int64)]
 }
 
 ///|
@@ -250,6 +253,7 @@ fn GraphRuntime::apply(
   let dead_letters : Array[@protocol.Record] = []
   let node_ms : Array[Int64] = []
   let mut dropped = 0L
+  let dropped_counts : Array[Int64] = Array::make(n, 0L)
   let finish_windows = finish && self.eof_flush
   for current in self.order {
     let input : Array[@protocol.Record] = []
@@ -325,7 +329,14 @@ fn GraphRuntime::apply(
       }
       if !matched {
         dropped += 1L
+        dropped_counts[current] = dropped_counts[current] + 1L
       }
+    }
+  }
+  let dropped_by_node : Array[(String, Int64)] = []
+  for i, count in dropped_counts {
+    if count > 0L {
+      dropped_by_node.push((self.graph.nodes[i].id, count))
     }
   }
   Ok(GraphAppliedBatch::{
@@ -334,5 +345,6 @@ fn GraphRuntime::apply(
     dead_letters,
     node_ms,
     dropped,
+    dropped_by_node,
   })
 }
