@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: Apache-2.0
+// B1 whitebox tests: legacy sugar, graph parsing, validation and the
+// host-expression hook. The parser delegates node validation to
+// @spec.parse_spec (through a synthetic linear document) and owns the
+// graph-only invariants.
+
+///|
+fn graph_doc(body : String) -> String {
+  "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-b1\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"events\"}," +
+  body +
+  "}}"
+}
+
+///|
+fn graph_doc_state(body : String) -> String {
+  "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-b1\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"sources\":{\"lookup\":{\"type\":\"file\",\"path\":\"lookup.jsonl\"}},\"state\":{\"topic\":\"dag-state\"},\"topic\":{\"name\":\"events\"}," +
+  body +
+  "}}"
+}
+
+///|
+fn valid_branch_graph() -> String {
+  graph_doc(
+    "\"graph\":{\"edge_routing\":\"first-match\",\"nodes\":[" +
+    "{\"id\":\"high\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.score >= 80\",\"project\":{\"score\":\"payload.score\"}}}," +
+    "{\"id\":\"low\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.score < 80\",\"project\":{\"score\":\"payload.score\"}}}," +
+    "{\"id\":\"merge\",\"kind\":\"merge\",\"mode\":\"union\"}," +
+    "{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+    "\"edges\":[{\"from\":\"$source\",\"to\":\"high\",\"when\":\"payload.score >= 80\"}," +
+    "{\"from\":\"$source\",\"to\":\"low\",\"when\":\"payload.score < 80\"}," +
+    "{\"from\":\"high\",\"to\":\"merge\"},{\"from\":\"low\",\"to\":\"merge\"}," +
+    "{\"from\":\"merge\",\"to\":\"out\"}]}",
+  )
+}
+
+///|
+fn expect_graph_error(text : String, path : String, fragment : String) -> Unit {
+  match parse_graph_document(text) {
+    Ok(_) => abort("graph unexpectedly accepted (wanted \{path}: \{fragment})")
+    Err(errors) => {
+      let matched = errors
+        .iter()
+        .any(fn(error) {
+          error.path == path && error.message.contains(fragment)
+        })
+      if !matched {
+        abort("no error at \{path} mentioning '\{fragment}'; got \{errors}")
+      }
+    }
+  }
+}
+
+///|
+fn legacy_spec() -> @spec.PipelineSpec {
+  match
+    @spec.parse_spec(
+      "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-b1\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"transforms\":[{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}],\"topic\":{\"name\":\"events\"},\"sink\":{\"type\":\"stdout\"}}}",
+    ) {
+    Ok(spec) => spec
+    Err(errors) => abort("legacy fixture invalid: \{errors}")
+  }
+}
+
+///|
+test "legacy linear spec compiles to the equivalent chain IR" {
+  let graph = graph_from_legacy(legacy_spec())
+  assert_eq(graph.routing, FirstMatch)
+  assert_eq(graph.nodes.length(), 3)
+  assert_eq(graph.nodes[0].id, "$source")
+  assert_true(graph.nodes[0].kind is Source)
+  assert_eq(graph.nodes[1].id, "transform-0")
+  assert_true(graph.nodes[1].kind is Transform(_))
+  assert_eq(graph.nodes[2].id, "sink-0")
+  assert_true(graph.nodes[2].kind is Sink(_))
+  assert_eq(graph.edges.length(), 2)
+  assert_eq(graph.edges[0], GraphEdge::{
+    from: "$source",
+    to: "transform-0",
+    when: None,
+  })
+  assert_eq(graph.edges[1], GraphEdge::{
+    from: "transform-0",
+    to: "sink-0",
+    when: None,
+  })
+}
+
+///|
+test "legacy sink fanout becomes unconditional edges with All routing" {
+  let spec = match
+    @spec.parse_spec(
+      "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-b1\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"transforms\":[{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}],\"topic\":{\"name\":\"events\"},\"sinks\":[{\"type\":\"stdout\"},{\"type\":\"file\",\"path\":\"out.jsonl\"}]}}",
+    ) {
+    Ok(spec) => spec
+    Err(errors) => abort("fanout fixture invalid: \{errors}")
+  }
+  let graph = graph_from_legacy(spec)
+  assert_eq(graph.routing, All)
+  assert_eq(graph.nodes.length(), 4)
+  assert_eq(graph.edges, [
+    GraphEdge::{ from: "$source", to: "transform-0", when: None, },
+    GraphEdge::{ from: "transform-0", to: "sink-0", when: None, },
+    GraphEdge::{ from: "transform-0", to: "sink-1", when: None, },
+  ])
+}
+
+///|
+test "B1 does not expose graph through the apply/run spec parser" {
+  match @spec.parse_spec(valid_branch_graph()) {
+    Ok(_) => abort("parse_spec accepted graph during B1")
+    Err(errors) => {
+      let rejected = errors
+        .iter()
+        .any(fn(error) {
+          error.path == "$.spec.graph" && error.code == "unknown-field"
+        })
+      assert_true(rejected)
+    }
+  }
+  // The legacy compile path is untouched during B1.
+  let spec = legacy_spec()
+  let topology = compile(spec)
+  assert_eq(topology.processes.length(), 4)
+  assert_eq(topology.processes[0].name, "broker")
+  assert_eq(topology.processes[1].name, "source-runner")
+  assert_eq(topology.processes[2].name, "transform-0")
+  assert_eq(topology.processes[3].name, "sink-runner")
+}
+
+///|
+test "graph document compiles to source + branches + union merge + sink" {
+  let document = match parse_graph_document(valid_branch_graph()) {
+    Ok(document) => document
+    Err(errors) => abort("valid graph rejected: \{errors}")
+  }
+  assert_eq(document.graph.routing, FirstMatch)
+  assert_eq(document.graph.nodes.length(), 5)
+  assert_eq(document.graph.nodes[0].id, "$source")
+  assert_eq(document.graph.nodes[1].id, "high")
+  assert_eq(document.graph.nodes[2].id, "low")
+  assert_eq(document.graph.nodes[3].id, "merge")
+  assert_true(document.graph.nodes[3].kind is Merge("union"))
+  assert_eq(document.graph.nodes[4].id, "out")
+  assert_true(document.graph.nodes[4].kind is Sink(_))
+  assert_eq(document.graph.edges.length(), 5)
+  assert_eq(document.graph.edges[0].when, Some("payload.score >= 80"))
+  // The base spec fields came through the same strict parser.
+  assert_eq(document.pipeline.metadata_name, "dag-b1")
+  assert_eq(document.pipeline.topic.name, "events")
+  assert_eq(document.pipeline.transforms.length(), 2)
+  assert_eq(document.pipeline.sinks.length(), 1)
+  // The graph's own conditions are validated through the host hook.
+  let errors = validate_graph_conditions(document.graph, fn(expr) {
+    if expr.contains("payload") {
+      Ok(())
+    } else {
+      Err("unknown field")
+    }
+  })
+  assert_eq(errors.length(), 0)
+}
+
+///|
+test "a graph with direct source-to-sink is valid and merge accepts one input" {
+  let direct = graph_doc(
+    "\"graph\":{\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+  )
+  match parse_graph_document(direct) {
+    Ok(document) => {
+      assert_eq(document.graph.routing, FirstMatch)
+      assert_eq(document.graph.nodes.length(), 2)
+    }
+    Err(errors) => abort("direct graph rejected: \{errors}")
+  }
+  let one_input = graph_doc(
+    "\"graph\":{\"nodes\":[{\"id\":\"t\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}}," +
+    "{\"id\":\"m\",\"kind\":\"merge\",\"mode\":\"union\"},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+    "\"edges\":[{\"from\":\"$source\",\"to\":\"t\"},{\"from\":\"t\",\"to\":\"m\"},{\"from\":\"m\",\"to\":\"out\"}]}",
+  )
+  match parse_graph_document(one_input) {
+    Ok(_) => ()
+    Err(errors) => abort("single-input merge rejected: \{errors}")
+  }
+}
+
+///|
+test "graph rejects unknown fields, bad ids, unknown kinds and bad merge modes" {
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"bogus\":1,\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.bogus",
+    "unknown field",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"Out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"Out\"}]}",
+    ),
+    "$.spec.graph.nodes[0].id",
+    "1..64",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"$source\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[]}",
+    ),
+    "$.spec.graph.nodes[0].id",
+    "reserved",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"x\",\"kind\":\"route\"}],\"edges\":[]}",
+    ),
+    "$.spec.graph.nodes[0].kind",
+    "unsupported node kind",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"m\",\"kind\":\"merge\",\"mode\":\"join\"}],\"edges\":[]}",
+    ),
+    "$.spec.graph.nodes[0].mode",
+    "only supports 'union'",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"t\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"},\"when\":\"x\"}],\"edges\":[]}",
+    ),
+    "$.spec.graph.nodes[0].when",
+    "unknown field",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"edge_routing\":\"round-robin\",\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.edge_routing",
+    "unsupported edge_routing",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\",\"bogus\":1}]}",
+    ),
+    "$.spec.graph.edges[0].bogus",
+    "unknown field",
+  )
+}
+
+///|
+test "graph accepts nested multi-level chains and explicit all routing" {
+  let nested = graph_doc(
+    "\"graph\":{\"edge_routing\":\"all\",\"nodes\":[" +
+    "{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}}," +
+    "{\"id\":\"b\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 2\"}}," +
+    "{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+    "\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"b\"},{\"from\":\"b\",\"to\":\"out\"}]}",
+  )
+  match parse_graph_document(nested) {
+    Ok(document) => {
+      assert_eq(document.graph.routing, All)
+      assert_eq(document.graph.nodes.length(), 4)
+      assert_eq(document.graph.edges.length(), 3)
+    }
+    Err(errors) => abort("nested chain rejected: \{errors}")
+  }
+}
+
+///|
+test "graph rejects mixing graph with transforms/sink and unknown top-level graph fields" {
+  expect_graph_error(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-b1\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"events\"},\"transforms\":[],\"sink\":{\"type\":\"stdout\"},\"graph\":{\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"}]}}}",
+    "$.spec.transforms", "must omit",
+  )
+  expect_graph_error(
+    "{\"apiVersion\":\"moonflux.io/v1alpha1\",\"kind\":\"Pipeline\",\"metadata\":{\"name\":\"dag-b1\"},\"spec\":{\"source\":{\"type\":\"file\",\"path\":\"in.jsonl\"},\"topic\":{\"name\":\"events\"}}}",
+    "$.spec.graph", "requires spec.graph",
+  )
+}
+
+///|
+test "graph rejects duplicate ids, dangling edges, self-loops, sink fanout as source and duplicate edges" {
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}},{\"id\":\"a\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"a\"}]}",
+    ),
+    "$.spec.graph.nodes[1].id",
+    "duplicate node id",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"missing\"}]}",
+    ),
+    "$.spec.graph.edges[0].to",
+    "not a node id",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.edges[1]",
+    "self-loop",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}},{\"id\":\"t\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"out\"},{\"from\":\"out\",\"to\":\"t\"},{\"from\":\"t\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.edges[1].from",
+    "cannot have outgoing",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.edges[1]",
+    "duplicate edge",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"$source\"},{\"from\":\"a\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.edges[1].to",
+    "cannot have incoming",
+  )
+}
+
+///|
+test "graph rejects cycles, unreachable nodes, no-sink and dead ends" {
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}},{\"id\":\"b\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x < 1\"}},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"b\"},{\"from\":\"b\",\"to\":\"a\"},{\"from\":\"b\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.edges",
+    "directed cycle",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}},{\"id\":\"orphan\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x < 1\"}},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"out\"},{\"from\":\"orphan\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.nodes[1]",
+    "not reachable",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"}]}",
+    ),
+    "$.spec.graph.nodes",
+    "at least one sink",
+  )
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\"}},{\"id\":\"b\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x < 1\"}},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"b\"},{\"from\":\"a\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.nodes[1]",
+    "no path to a sink",
+  )
+}
+
+///|
+test "graph rejects a sink with no incoming edge" {
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[]}",
+    ),
+    "$.spec.graph.nodes[0]",
+    "no incoming edge",
+  )
+}
+
+///|
+test "graph rejects incompatible merge schemas but accepts equal projected shapes" {
+  let incompatible = graph_doc(
+    "\"graph\":{\"nodes\":[" +
+    "{\"id\":\"high\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.score >= 80\",\"project\":{\"score\":\"payload.score\"}}}," +
+    "{\"id\":\"low\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.score < 80\",\"project\":{\"level\":\"payload.level\"}}}," +
+    "{\"id\":\"merge\",\"kind\":\"merge\",\"mode\":\"union\"}," +
+    "{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+    "\"edges\":[{\"from\":\"$source\",\"to\":\"high\"},{\"from\":\"$source\",\"to\":\"low\"}," +
+    "{\"from\":\"high\",\"to\":\"merge\"},{\"from\":\"low\",\"to\":\"merge\"},{\"from\":\"merge\",\"to\":\"out\"}]}",
+  )
+  expect_graph_error(
+    incompatible, "$.spec.graph.nodes[2]", "incompatible input schemas",
+  )
+  match parse_graph_document(valid_branch_graph()) {
+    Ok(_) => ()
+    Err(errors) => abort("equal projected schemas rejected: \{errors}")
+  }
+}
+
+///|
+test "graph node transform errors are remapped from the synthetic linear path" {
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"t\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"payload.x > 1\",\"bogus\":1}},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}],\"edges\":[{\"from\":\"$source\",\"to\":\"t\"},{\"from\":\"t\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.nodes[0].bogus",
+    "not allowed here",
+  )
+}
+
+///|
+test "graph merges join and as-of fixed schemas and rejects a mismatch" {
+  let join_vs_asof = graph_doc_state(
+    "\"graph\":{\"nodes\":[" +
+    "{\"id\":\"j\",\"kind\":\"transform\",\"transform\":{\"type\":\"join\",\"right\":\"lookup\",\"how\":\"inner\",\"on\":\"left.payload.id == right.payload.id\",\"window_ms\":1000}}," +
+    "{\"id\":\"m\",\"kind\":\"merge\",\"mode\":\"union\"},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+    "\"edges\":[{\"from\":\"$source\",\"to\":\"j\"},{\"from\":\"j\",\"to\":\"m\"},{\"from\":\"m\",\"to\":\"out\"}]}",
+  )
+  // A one-input merge inherits the join's known schema, so this is valid.
+  match parse_graph_document(join_vs_asof) {
+    Ok(_) => ()
+    Err(errors) => abort("one-input join merge rejected: \{errors}")
+  }
+  // Join {left,right} vs AsOf {probe,table,as_of} through a two-input merge
+  // is a clear mismatch.
+  let real_mismatch = graph_doc_state(
+    "\"graph\":{\"nodes\":[" +
+    "{\"id\":\"j\",\"kind\":\"transform\",\"transform\":{\"type\":\"join\",\"right\":\"lookup\",\"how\":\"inner\",\"on\":\"left.payload.id == right.payload.id\",\"window_ms\":1000}}," +
+    "{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"as-of\",\"id\":\"a1\",\"table\":\"lookup\",\"probe_key\":\"payload.id\",\"table_key\":\"payload.id\"}}," +
+    "{\"id\":\"m\",\"kind\":\"merge\",\"mode\":\"union\"},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+    "\"edges\":[{\"from\":\"$source\",\"to\":\"j\"},{\"from\":\"$source\",\"to\":\"a\"}," +
+    "{\"from\":\"j\",\"to\":\"m\"},{\"from\":\"a\",\"to\":\"m\"},{\"from\":\"m\",\"to\":\"out\"}]}",
+  )
+  expect_graph_error(
+    real_mismatch, "$.spec.graph.nodes[2]", "incompatible input schemas",
+  )
+}
+
+///|
+test "host expression hook reports each invalid edge condition at its graph path" {
+  let document = match parse_graph_document(valid_branch_graph()) {
+    Ok(document) => document
+    Err(errors) => abort("valid graph rejected: \{errors}")
+  }
+  let errors = validate_graph_conditions(document.graph, fn(expr) {
+    if expr.contains("$source") || expr.contains("bad") {
+      Err("unknown identifier")
+    } else {
+      Ok(())
+    }
+  })
+  // None of the valid graph's conditions contains "$source"/"bad".
+  assert_eq(errors.length(), 0)
+  let graph = document.graph
+  let broken = Graph::{
+    routing: graph.routing,
+    nodes: graph.nodes,
+    edges: [
+      GraphEdge::{ from: "$source", to: "high", when: Some("bad syntax"), },
+      GraphEdge::{
+        from: "$source",
+        to: "low",
+        when: Some("payload.score < 80"),
+      },
+      GraphEdge::{ from: "high", to: "merge", when: None, },
+      GraphEdge::{ from: "low", to: "merge", when: None, },
+      GraphEdge::{ from: "merge", to: "out", when: None, },
+    ],
+  }
+  let bad = validate_graph_conditions(broken, fn(expr) {
+    if expr.contains("bad") {
+      Err("unknown identifier")
+    } else {
+      Ok(())
+    }
+  })
+  assert_eq(bad.length(), 1)
+  assert_eq(bad[0].path, "$.spec.graph.edges[0].when")
+  assert_true(bad[0].message.contains("unknown identifier"))
+}

@@ -8,6 +8,14 @@ import {
 }
 
 // Values
+pub const GRAPH_MAX_EDGES : Int32 = 512
+
+pub const GRAPH_MAX_NODES : Int32 = 128
+
+pub const GRAPH_MAX_WHEN_CHARS : Int32 = 1024
+
+pub const GRAPH_SOURCE_ID : String = "$source"
+
 pub const VIEW_MODEL_VERSION : Int32 = 1
 
 pub fn capability_runnable(String) -> Bool
@@ -16,9 +24,15 @@ pub fn compile(@spec.PipelineSpec) -> Topology
 
 pub fn diff(Topology?, Topology) -> Array[DiffOp]
 
+pub fn graph_from_legacy(@spec.PipelineSpec) -> Graph
+
+pub fn parse_graph_document(String) -> Result[GraphDocument, Array[@spec.SpecError]]
+
 pub fn render_diff(Array[DiffOp]) -> String
 
 pub fn runnable(Topology) -> Bool
+
+pub fn validate_graph_conditions(Graph, (String) -> Result[Unit, String]) -> Array[@spec.SpecError]
 
 pub fn view_model(@spec.PipelineSpec, Topology) -> @json.Json
 
@@ -35,12 +49,58 @@ pub(all) enum DiffOp {
 }
 
 #derive(Eq, Show, @debug.Debug)
+pub(all) struct Graph {
+  routing : GraphRouting
+  nodes : Array[GraphNode]
+  edges : Array[GraphEdge]
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct GraphDocument {
+  pipeline : @spec.PipelineSpec
+  graph : Graph
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct GraphEdge {
+  from : String
+  to : String
+  when : String?
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct GraphNode {
+  id : String
+  kind : GraphNodeKind
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) enum GraphNodeKind {
+  Source
+  Transform(@spec.TransformSpec)
+  Merge(String)
+  Sink(@spec.SinkSpec)
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) enum GraphRouting {
+  FirstMatch
+  All
+}
+
+#derive(Eq, Show, @debug.Debug)
 pub(all) struct Process {
   name : String
   role : String
   capability : String
   detail : String
 }
+
+type RawGraphNode
+
+type RawGraphNodeKind
+
+type ResolvedEdge
 
 #derive(Eq, Show, @debug.Debug)
 pub(all) struct Topology {

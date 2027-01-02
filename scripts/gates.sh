@@ -685,6 +685,9 @@ if [ "$MODE" != "fast" ]; then
   # C1 cluster slice: SC-issued producer identity, node v2 produce, leader
   # move recovery, coordinator restart and immediate epoch fencing
   step "e2e-p213-cluster-idempotent-producer.sh" scripts/e2e-p213-cluster-idempotent-producer.sh
+  # B1 static DAG IR/compiler: goldens, validation, host expression hook;
+  # spec.graph still refused at plan/apply and legacy semantics unchanged
+  step "e2e-p214-dag-compile.sh" scripts/e2e-p214-dag-compile.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh
