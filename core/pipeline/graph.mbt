@@ -45,8 +45,9 @@ pub(all) enum GraphNoMatchPolicy {
 }
 
 ///|
-/// One graph node: the virtual source, a transform, a union merge, or a
-/// sink. Node order is declaration order; ids are stable lookups.
+/// One graph node: the virtual source, a transform, a merge (union, keyed
+/// or barrier), or a sink. Node order is declaration order; ids are stable
+/// lookups.
 #derive(Debug, Eq, Show)
 pub(all) enum GraphNodeKind {
   Source
@@ -300,12 +301,14 @@ fn parse_raw_graph_node(
       reject_graph_keys(path, obj, ["id", "kind", "mode"], errors)
       let mode = match obj.get("mode") {
         Some(String("union")) => "union"
+        Some(String("keyed")) => "keyed"
+        Some(String("barrier")) => "barrier"
         Some(String(other)) => {
           errors.push(
             graph_error(
               "\{path}.mode",
               "bad-value",
-              "unsupported merge mode '\{other}' (B1 only supports 'union')",
+              "unsupported merge mode '\{other}' (supported: union, keyed, barrier)",
             ),
           )
           return None
@@ -315,7 +318,7 @@ fn parse_raw_graph_node(
             graph_error(
               "\{path}.mode",
               "bad-type",
-              "mode must be a string (B1 only supports 'union')",
+              "mode must be a string (union, keyed or barrier)",
             ),
           )
           return None
@@ -325,7 +328,7 @@ fn parse_raw_graph_node(
             graph_error(
               "\{path}.mode",
               "missing-field",
-              "merge requires mode ('union' in B1)",
+              "merge requires mode (union, keyed or barrier)",
             ),
           )
           return None
@@ -773,6 +776,23 @@ pub fn parse_graph_document(
   if !graph_errors.is_empty() {
     return Err(graph_errors)
   }
+  // Barrier buffers are durable per-key host state; without a state topic
+  // there is nowhere to persist a partially filled barrier between batches
+  // (the same rule as join/as-of).
+  let mut barrier_merge = false
+  for node in graph.nodes {
+    match node.kind {
+      Merge("barrier") => barrier_merge = true
+      _ => ()
+    }
+  }
+  if barrier_merge && base_spec.state is None {
+    return Err([
+      graph_error(
+        "$.spec.state", "missing-field", "barrier merge requires a state topic (barrier buffers are persisted there)",
+      ),
+    ])
+  }
   Ok(GraphDocument::{ pipeline: base_spec, graph, })
 }
 
@@ -940,6 +960,23 @@ fn validate_graph(graph : Graph) -> Array[@spec.SpecError] {
           "node '\{graph.nodes[i].id}' has no incoming edge",
         ),
       )
+    }
+  }
+  // Barrier merge waits for one record from every incoming edge; one input
+  // has nothing to wait for and would silently behave like a keyed pass.
+  for i, node in graph.nodes {
+    match node.kind {
+      Merge(mode) =>
+        if mode == "barrier" && in_count[i] < 2 {
+          errors.push(
+            graph_error(
+              "\{graph_node_path(i)}.mode",
+              "bad-value",
+              "barrier merge requires at least 2 incoming edges",
+            ),
+          )
+        }
+      _ => ()
     }
   }
   // Kahn topological order: a leftover node means a directed cycle.

@@ -138,6 +138,7 @@ priv struct GraphBatchTelemetry {
   edge_matches : Array[Int64]
   edge_rejections : Array[Int64]
   edge_drops : Array[Int64]
+  barrier_pending : Array[(Int32, String, Int64, Int64)]
 }
 
 ///|
@@ -3113,6 +3114,28 @@ fn warn_graph_dropped(batch : GraphAppliedBatch) -> Unit {
 }
 
 ///|
+/// Reports barrier merge buffers still held when the input is exhausted.
+/// Pending records were not emitted and stay in the state topic for a later
+/// run; the warning makes that visible instead of looking like a clean end.
+fn warn_graph_barrier_pending(batch : GraphAppliedBatch, finish : Bool) -> Unit {
+  if !finish || batch.barrier_pending.length() == 0 {
+    return
+  }
+  let mut total_keys = 0L
+  let mut total_records = 0L
+  let detail : Array[String] = []
+  for item in batch.barrier_pending {
+    let (_, node, keys, records) = item
+    total_keys += keys
+    total_records += records
+    detail.push("\{node}=\{records}/\{keys}")
+  }
+  warn(
+    "graph: barrier merge pending \{total_records} record(s) in \{total_keys} key(s) at finish (nodes: \{detail.join(", ")})\n",
+  )
+}
+
+///|
 fn BatchDelivery::flush_graph_sinks(
   self : BatchDelivery,
   sink_records : Array[Array[@protocol.Record]],
@@ -3463,6 +3486,18 @@ fn BatchDelivery::record_telemetry(
             sb.write_string(",")
           }
           sb.write_string(count.to_string())
+        }
+        sb.write_string("],\"barrier_pending\":[")
+        for i, item in g.barrier_pending {
+          let (idx, node, keys, records) = item
+          if i > 0 {
+            sb.write_string(",")
+          }
+          sb.write_string("{\"node\":")
+          sb.write_string(Json::string(node).stringify())
+          sb.write_string(
+            ",\"index\":\{idx},\"keys\":\{keys},\"records\":\{records}}",
+          )
         }
         sb.write_string("]")
         sb.to_string()
@@ -3887,6 +3922,7 @@ fn BatchDelivery::deliver_graph(
     None => ()
   }
   warn_graph_dropped(batch)
+  warn_graph_barrier_pending(batch, finish)
   self.record_telemetry(
     pulled.length().to_int64(),
     total_out,
@@ -3899,6 +3935,7 @@ fn BatchDelivery::deliver_graph(
       edge_matches: batch.edge_matches,
       edge_rejections: batch.edge_rejections,
       edge_drops: batch.edge_drops,
+      barrier_pending: batch.barrier_pending,
     }),
   )
   Ok(true)
@@ -4182,6 +4219,7 @@ fn BatchDelivery::maybe_idle_watermark_graph(
       edge_matches: batch.edge_matches,
       edge_rejections: batch.edge_rejections,
       edge_drops: batch.edge_drops,
+      barrier_pending: batch.barrier_pending,
     }),
   )
   Ok(true)

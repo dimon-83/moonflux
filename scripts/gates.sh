@@ -718,6 +718,9 @@ if [ "$MODE" != "fast" ]; then
   # graph document, confirm/stale refusal, apply + run --name, graph diff and
   # policy, graph error paths, graph<->linear topology switch
   step "e2e-p222-mcp-graph.sh" scripts/e2e-p222-mcp-graph.sh
+  # keyed/barrier merge: keyed grouping, barrier rounds with durable state and
+  # pending reporting, mode in plan/view/diff, validation, bounded buffers
+  step "e2e-p223-dag-keyed-barrier-merge.sh" scripts/e2e-p223-dag-keyed-barrier-merge.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

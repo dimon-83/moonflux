@@ -7,6 +7,10 @@
 // Semantics in this slice:
 //   * nodes execute in topological order; a record entering a node is the
 //     union of the incoming edges' records in edge-declaration order;
+//   * merge nodes have three modes: `union` (the B3 default), `keyed`
+//     (records grouped by key, no waiting) and `barrier` (per-key wait until
+//     every incoming edge has at least one record; held records are durable
+//     host state and release together when the barrier completes);
 //   * first-match routes a record to the first matching outgoing edge and
 //     drops it (and counts it) when none matches; all routes it to every
 //     matching edge;
@@ -20,10 +24,17 @@
 //     not atomic (that is C5).
 
 ///|
+/// Maximum records a barrier merge holds for one key before failing closed.
+/// A key whose inputs never arrive would otherwise grow without bound.
+const GRAPH_BARRIER_MAX_RECORDS_PER_KEY : Int32 = 1024
+
+///|
 priv enum GraphRuntimeNode {
   GSource
   GTransform(Int32)
-  GMerge
+  GMergeUnion
+  GMergeKeyed
+  GMergeBarrier
   GSink(Int32)
 }
 
@@ -61,6 +72,9 @@ priv struct GraphAppliedBatch {
   edge_matches : Array[Int64]
   edge_rejections : Array[Int64]
   edge_drops : Array[Int64]
+  /// Barrier buffers still held after this batch, per barrier merge node:
+  /// (node index, node id, buffered key count, buffered record count).
+  barrier_pending : Array[(Int32, String, Int64, Int64)]
 }
 
 ///|
@@ -83,6 +97,371 @@ priv struct GraphRuntime {
   /// Pipeline/state scope used to derive `{base_scope}/dag/{node}` for every
   /// node (same string as transform state scopes, and the graph DLQ scope).
   base_scope : String
+  /// Per-barrier-node held records, indexed by graph node index:
+  /// record key -> one record array per incoming edge (edge order). Empty
+  /// maps for non-barrier nodes.
+  barrier_buffers : Array[Map[String, Array[Array[@protocol.Record]]]]
+}
+
+///|
+fn barrier_state_prefix(base_scope : String, node_index : Int32) -> String {
+  "\{HOST_STATE_PREFIX}graph_merge/\{base_scope}/\{node_index}/"
+}
+
+///|
+fn barrier_state_key(prefix : String, key : String) -> String {
+  "\{prefix}\{base64_encode(@utf8.encode(key))}"
+}
+
+///|
+fn barrier_key_from_state_key(
+  prefix : String,
+  state_key : String,
+) -> Result[String, String] {
+  if !state_key.has_prefix(prefix) {
+    return Err("barrier state key is outside its merge prefix")
+  }
+  let suffix = state_key[prefix.length():state_key.length()].to_owned()
+  let bytes = match decode_base64_ws(suffix) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("barrier state key is not valid base64")
+  }
+  match (Ok(@utf8.decode(bytes[0:bytes.length()])) catch { e => Err(e) }) {
+    Ok(text) => Ok(text)
+    Err(_) => Err("barrier state key is not UTF-8 text")
+  }
+}
+
+///|
+/// The keyed/barrier record key contract: non-empty UTF-8 text, the same
+/// key shape the state topic requires. The error names the merge node and
+/// mode; it never silently groups a missing key with other missing keys.
+fn barrier_record_key(
+  record : @protocol.Record,
+  node_id : String,
+  mode : String,
+) -> Result[String, String] {
+  if record.key.length() == 0 {
+    return Err(
+      "merge node '\{node_id}': \{mode} merge requires a non-empty UTF-8 record key",
+    )
+  }
+  match
+    (Ok(@utf8.decode(record.key[0:record.key.length()])) catch { e => Err(e) }) {
+    Ok(text) => Ok(text)
+    Err(_) =>
+      Err(
+        "merge node '\{node_id}': \{mode} merge requires a non-empty UTF-8 record key",
+      )
+  }
+}
+
+///|
+fn barrier_record_to_json(record : @protocol.Record) -> Json {
+  let map : Map[String, Json] = {}
+  map["k"] = Json::string(base64_encode(record.key))
+  map["v"] = Json::string(base64_encode(record.value))
+  map["t"] = Json::string(record.timestamp.to_string())
+  let headers : Array[Json] = []
+  for pair in record.headers {
+    let item : Array[Json] = [
+      Json::string(base64_encode(pair.0)),
+      Json::string(base64_encode(pair.1)),
+    ]
+    headers.push(Json::array(item))
+  }
+  map["h"] = Json::array(headers)
+  Json::object(map)
+}
+
+///|
+fn barrier_json_field(
+  obj : Map[String, Json],
+  field : String,
+) -> Result[String, String] {
+  match obj.get(field) {
+    Some(String(text)) => Ok(text)
+    Some(_) => Err("barrier state record field '\{field}' must be a string")
+    None => Err("barrier state record is missing '\{field}'")
+  }
+}
+
+///|
+fn barrier_record_from_json(value : Json) -> Result[@protocol.Record, String] {
+  let obj = match value {
+    Object(obj) => obj
+    _ => return Err("barrier state record must be an object")
+  }
+  let key_text = match barrier_json_field(obj, "k") {
+    Ok(text) => text
+    Err(e) => return Err(e)
+  }
+  let key = match decode_base64_ws(key_text) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("barrier state holds invalid base64 in a record field")
+  }
+  let value_text = match barrier_json_field(obj, "v") {
+    Ok(text) => text
+    Err(e) => return Err(e)
+  }
+  let payload = match decode_base64_ws(value_text) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("barrier state holds invalid base64 in a record field")
+  }
+  let ts_text = match barrier_json_field(obj, "t") {
+    Ok(text) => text
+    Err(e) => return Err(e)
+  }
+  let timestamp = match
+    (Ok(@string.parse_int64(ts_text[0:ts_text.length()])) catch { e => Err(e) }) {
+    Ok(n) => n
+    Err(_) => return Err("barrier state record timestamp is not an integer")
+  }
+  let headers : Array[(Bytes, Bytes)] = []
+  match obj.get("h") {
+    Some(Array(items)) =>
+      for item in items {
+        match item {
+          Array(pair) =>
+            if pair.length() != 2 {
+              return Err("barrier state record header must be a pair")
+            } else {
+              let name = match pair[0] {
+                String(text) => text
+                _ =>
+                  return Err(
+                    "barrier state record header name must be a string",
+                  )
+              }
+              let header_value = match pair[1] {
+                String(text) => text
+                _ =>
+                  return Err(
+                    "barrier state record header value must be a string",
+                  )
+              }
+              let name_bytes = match decode_base64_ws(name) {
+                Ok(bytes) => bytes
+                Err(_) =>
+                  return Err(
+                    "barrier state holds invalid base64 in a record field",
+                  )
+              }
+              let value_bytes = match decode_base64_ws(header_value) {
+                Ok(bytes) => bytes
+                Err(_) =>
+                  return Err(
+                    "barrier state holds invalid base64 in a record field",
+                  )
+              }
+              headers.push((name_bytes, value_bytes))
+            }
+          _ => return Err("barrier state record header must be a pair")
+        }
+      }
+    Some(_) => return Err("barrier state record headers must be an array")
+    None => ()
+  }
+  Ok(@protocol.Record::{ timestamp, key, value: payload, headers, })
+}
+
+///|
+fn encode_barrier_round(round : Array[Array[@protocol.Record]]) -> String {
+  let edges : Array[Json] = []
+  for records in round {
+    let items : Array[Json] = []
+    for record in records {
+      items.push(barrier_record_to_json(record))
+    }
+    edges.push(Json::array(items))
+  }
+  Json::array(edges).stringify()
+}
+
+///|
+fn decode_barrier_round(
+  value : Bytes,
+  edge_count : Int32,
+) -> Result[Array[Array[@protocol.Record]], String] {
+  let text = @utf8.decode_lossy(value)
+  let parsed = match
+    (Ok(@json.parse(text[0:text.length()])) catch { e => Err(e) }) {
+    Ok(json) => json
+    Err(_) => return Err("barrier state is not valid JSON")
+  }
+  let edges = match parsed {
+    Array(items) => items
+    _ => return Err("barrier state must be an edge-bucket array")
+  }
+  if edges.length() != edge_count {
+    return Err(
+      "barrier state has \{edges.length()} edge bucket(s) but the graph has \{edge_count} incoming edge(s)",
+    )
+  }
+  let round : Array[Array[@protocol.Record]] = []
+  for edge in edges {
+    let items = match edge {
+      Array(items) => items
+      _ => return Err("barrier state edge bucket must be an array")
+    }
+    let records : Array[@protocol.Record] = []
+    for item in items {
+      match barrier_record_from_json(item) {
+        Ok(record) => records.push(record)
+        Err(e) => return Err(e)
+      }
+    }
+    round.push(records)
+  }
+  Ok(round)
+}
+
+///|
+fn keyed_merge_output(
+  node_id : String,
+  input : Array[@protocol.Record],
+) -> Result[Array[@protocol.Record], String] {
+  let order : Array[String] = []
+  let groups : Map[String, Array[@protocol.Record]] = Map([])
+  for record in input {
+    let key = match barrier_record_key(record, node_id, "keyed") {
+      Ok(key) => key
+      Err(e) => return Err(e)
+    }
+    match groups.get(key) {
+      Some(group) => group.push(record)
+      None => {
+        let group : Array[@protocol.Record] = [record]
+        groups[key] = group
+        order.push(key)
+      }
+    }
+  }
+  let out : Array[@protocol.Record] = []
+  for key in order {
+    match groups.get(key) {
+      Some(group) =>
+        for record in group {
+          out.push(record)
+        }
+      None => ()
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// One batch through a barrier merge: append this batch's records to each
+/// key's per-edge round, release fully satisfied keys (all incoming edges
+/// have at least one record) in edge-declaration order, and stage the
+/// remaining rounds as host state. A key with no record on some incoming
+/// edge keeps its whole round buffered across batches/runs; records arriving
+/// after a release start the next round.
+fn barrier_merge_batch(
+  node_id : String,
+  prefix : String,
+  incoming_edges : Array[Int32],
+  edge_records : Array[Array[@protocol.Record]],
+  buffer : Map[String, Array[Array[@protocol.Record]]],
+  state : StateContext?,
+  staged : Array[@operator.StateEntry],
+) -> Result[Array[@protocol.Record], String] {
+  let edge_count = incoming_edges.length()
+  let touched_order : Array[String] = []
+  let rounds : Map[String, Array[Array[@protocol.Record]]] = Map([])
+  for pos, edge_index in incoming_edges {
+    for record in edge_records[edge_index] {
+      let key = match barrier_record_key(record, node_id, "barrier") {
+        Ok(key) => key
+        Err(e) => return Err(e)
+      }
+      let round = match rounds.get(key) {
+        Some(round) => round
+        None => {
+          let start : Array[Array[@protocol.Record]] = match buffer.get(key) {
+            Some(previous) => previous
+            None => {
+              let fresh : Array[Array[@protocol.Record]] = []
+              for _ in 0..<edge_count {
+                fresh.push([])
+              }
+              fresh
+            }
+          }
+          if start.length() != edge_count {
+            return Err(
+              "merge node '\{node_id}': barrier state has \{start.length()} edge bucket(s) but the graph has \{edge_count} incoming edge(s)",
+            )
+          }
+          rounds[key] = start
+          touched_order.push(key)
+          start
+        }
+      }
+      round[pos].push(record)
+    }
+  }
+  let out : Array[@protocol.Record] = []
+  let updates : Array[@operator.StateEntry] = []
+  for key in touched_order {
+    let round = match rounds.get(key) {
+      Some(round) => round
+      None =>
+        return Err("merge node '\{node_id}': internal barrier buffer error")
+    }
+    let mut complete = true
+    let mut held = 0
+    for pos in 0..<edge_count {
+      if round[pos].length() == 0 {
+        complete = false
+      }
+      held += round[pos].length()
+    }
+    let state_key = barrier_state_key(prefix, key)
+    if complete {
+      for pos in 0..<edge_count {
+        for record in round[pos] {
+          out.push(record)
+        }
+      }
+      let was_buffered = buffer.contains(key)
+      let _ = buffer.remove(key)
+      if was_buffered {
+        updates.push(@operator.StateEntry::{
+          key: @utf8.encode(state_key),
+          value: b"",
+        })
+      }
+    } else {
+      if held > GRAPH_BARRIER_MAX_RECORDS_PER_KEY {
+        return Err(
+          "merge node '\{node_id}': barrier buffer for one key holds more than \{GRAPH_BARRIER_MAX_RECORDS_PER_KEY} record(s); no output was written",
+        )
+      }
+      buffer[key] = round
+      updates.push(@operator.StateEntry::{
+        key: @utf8.encode(state_key),
+        value: @utf8.encode(encode_barrier_round(round)),
+      })
+    }
+  }
+  if updates.length() > 0 {
+    match state {
+      Some(ctx) =>
+        match ctx.stage_host(updates) {
+          Ok(entries) =>
+            for entry in entries {
+              staged.push(entry)
+            }
+          Err(e) => return Err("merge node '\{node_id}': \{e}")
+        }
+      None =>
+        return Err(
+          "merge node '\{node_id}': barrier merge requires a state topic",
+        )
+    }
+  }
+  Ok(out)
 }
 
 ///|
@@ -116,7 +495,16 @@ fn GraphRuntime::build(
         transform_count += 1
         (GTransform(transform_count - 1), scope)
       }
-      Merge(_) => (GMerge, "")
+      Merge(mode) =>
+        match mode {
+          "union" => (GMergeUnion, "")
+          "keyed" => (GMergeKeyed, "")
+          "barrier" => (GMergeBarrier, "")
+          _ =>
+            return Err(
+              "merge node '\{node.id}': unsupported merge mode '\{mode}'",
+            )
+        }
       Sink(_) => {
         let index = sink_count
         sink_count += 1
@@ -222,6 +610,51 @@ fn GraphRuntime::build(
       _ => ()
     }
   }
+  // Barrier merge state: one durable host-state row per held key, under a
+  // node-indexed prefix derived from the pipeline/state scope. A changed
+  // incoming edge count is refused rather than silently reinterpreted.
+  let barrier_buffers : Array[Map[String, Array[Array[@protocol.Record]]]] = []
+  for _ in 0..<n {
+    let empty : Map[String, Array[Array[@protocol.Record]]] = Map([])
+    barrier_buffers.push(empty)
+  }
+  for i, _node in graph.nodes {
+    match nodes[i] {
+      GMergeBarrier => {
+        let prefix = barrier_state_prefix(base_scope, i)
+        let entries : Array[(String, Bytes)] = match state {
+          Some(ctx) => ctx.entries_with_prefix(prefix)
+          None =>
+            return Err(
+              "merge node '\{graph.nodes[i].id}': barrier merge requires a state topic",
+            )
+        }
+        let edge_count = incoming[i].length()
+        for entry in entries {
+          let (state_key, value) = entry
+          let key = match barrier_key_from_state_key(prefix, state_key) {
+            Ok(key) => key
+            Err(e) => return Err("merge node '\{graph.nodes[i].id}': \{e}")
+          }
+          let round = match decode_barrier_round(value, edge_count) {
+            Ok(round) => round
+            Err(e) => return Err("merge node '\{graph.nodes[i].id}': \{e}")
+          }
+          let mut held = 0
+          for bucket in round {
+            held += bucket.length()
+          }
+          if held > GRAPH_BARRIER_MAX_RECORDS_PER_KEY {
+            return Err(
+              "merge node '\{graph.nodes[i].id}': barrier state holds more than \{GRAPH_BARRIER_MAX_RECORDS_PER_KEY} record(s) for one key",
+            )
+          }
+          barrier_buffers[i][key] = round
+        }
+      }
+      _ => ()
+    }
+  }
   Ok(GraphRuntime::{
     graph,
     chain,
@@ -234,6 +667,7 @@ fn GraphRuntime::build(
     sink_count,
     eof_flush,
     base_scope,
+    barrier_buffers,
   })
 }
 
@@ -309,7 +743,26 @@ fn GraphRuntime::apply(
     let mut output : Array[@protocol.Record] = []
     match self.nodes[current] {
       GSource => output = input
-      GMerge => output = input
+      GMergeUnion => output = input
+      GMergeKeyed =>
+        match keyed_merge_output(self.graph.nodes[current].id, input) {
+          Ok(records) => output = records
+          Err(e) => return Err(e)
+        }
+      GMergeBarrier =>
+        match
+          barrier_merge_batch(
+            self.graph.nodes[current].id,
+            barrier_state_prefix(self.base_scope, current),
+            self.incoming[current],
+            edge_records,
+            self.barrier_buffers[current],
+            state,
+            staged,
+          ) {
+          Ok(records) => output = records
+          Err(e) => return Err(e)
+        }
       GSink(index) => sink_records[index] = input
       GTransform(chain_index) => {
         let singleton : Array[CompiledNode] = [self.chain[chain_index]]
@@ -393,6 +846,25 @@ fn GraphRuntime::apply(
       dropped_by_node.push((i, self.graph.nodes[i].id, count))
     }
   }
+  let barrier_pending : Array[(Int32, String, Int64, Int64)] = []
+  for i, node in self.graph.nodes {
+    match self.nodes[i] {
+      GMergeBarrier => {
+        let mut keys = 0L
+        let mut records = 0L
+        for _key, round in self.barrier_buffers[i] {
+          keys += 1L
+          for bucket in round {
+            records += bucket.length().to_int64()
+          }
+        }
+        if keys > 0L {
+          barrier_pending.push((i, node.id, keys, records))
+        }
+      }
+      _ => ()
+    }
+  }
   Ok(GraphAppliedBatch::{
     sink_records,
     staged,
@@ -404,5 +876,6 @@ fn GraphRuntime::apply(
     edge_matches: edge_match_counts,
     edge_rejections: edge_rejection_counts,
     edge_drops: edge_drop_counts,
+    barrier_pending,
   })
 }

@@ -1,7 +1,7 @@
 # 架构级语义：恰好一次/事务、leader epoch 与通用 DAG
 
-> 定位：记录恰好一次/事务、leader epoch 两项**尚未实现**的架构级语义，以及 B1–B4 已落地的通用静态 DAG（非原子范围）、后续收口、集群侧 plan/diff 与 MCP graph 的当前边界、剩余差距与重审条件（README 决策 260、325–333）。
-> 规约依据：[`AGENTS.md`](../AGENTS.md) 的 P3/P9/P13/P19 纪律、README 决策 18/32/78/162/166/167/325–333。
+> 定位：记录恰好一次/事务、leader epoch 两项**尚未实现**的架构级语义，以及 B1–B4 已落地的通用静态 DAG（非原子范围）、后续收口、集群侧 plan/diff、MCP graph 与 keyed/barrier merge 的当前边界、剩余差距与重审条件（README 决策 260、325–334）。
+> 规约依据：[`AGENTS.md`](../AGENTS.md) 的 P3/P9/P13/P19 纪律、README 决策 18/32/78/162/166/167/325–334。
 > 边界：当前投递语义是**至少一次**，数据面**没有 leader epoch**；线性 pipeline 是**线性链 + sink fanout**，opt-in `spec.graph` 提供通用静态无环图（条件路由、union 汇合、逐分支状态/outbox，**跨分支/多 sink 不原子**）。本文记录现状与未实现项的开工条件；未实现能力必须先有独立决策、协议/编译/运行期设计与可证伪门禁。
 
 ## 0. 本轮结论
@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- |
 | 恰好一次 / 事务 | 至少一次、投递无缺口；重试和崩溃可重复 | `pipeline plan` 声明 `exactly_once=unsupported`/`transactions=unsupported`；p172 钉住声明并拒绝相关字段 | 事务性 produce、读已提交、幂等生产者序号、消费偏移入事务、外部副作用事务 |
 | leader epoch | 数据面无 epoch；新 leader 的 LEO 是截断唯一权威 | 声明 `leader_epoch=absent`；p172 钉住并拒绝 `leader_epoch` 字段；文档列出门禁形态 | epoch 元数据/线协议/选举递增/截断比较/跨版本兼容 |
-| 通用 DAG / 分支 | 线性链 + sink fanout；B1–B4 起 opt-in `spec.graph` 支持通用静态无环图（条件路由、union 汇合、逐分支状态/outbox；非原子） | 线性声明旧行；graph 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported`；p172 钉住两条，p214–p222 为功能门禁 | 跨分支/多 sink 原子提交（C5）、keyed/barrier join、FlowSpec DAG、编辑器图渲染、分布化/列式图执行 |
+| 通用 DAG / 分支 | 线性链 + sink fanout；B1–B4 起 opt-in `spec.graph` 支持通用静态无环图（条件路由、union/keyed/barrier merge 汇合、逐分支状态/outbox；非原子） | 线性声明旧行；graph 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported`；p172 钉住两条，p214–p223 为功能门禁 | 跨分支/多 sink 原子提交（C5）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染、分布化/列式图执行 |
 
 **为什么本轮不直接实现**：三者各自都不是 connector 参数，而是需要跨协议、编译器和运行期同时成立的新语义；任何一个的半成品都会比明确的“不支持”更难识别。先把现状变成可执行契约，再分别立项，避免用配置字段冒充能力。
 
@@ -46,8 +46,8 @@ sinks（1..N，同一批输出的 fanout）
 
 - 具名附加源是 join 的右输入（决策 144 等），不会形成任意二叉树；主 source 仍是左/流式输入。
 - 多个 sink 接收同一份变换输出，重试状态按 sink 隔离；线性形状没有“每条记录按条件去不同变换链/汇”的路由节点。
-- 条件路由与汇合由 opt-in `spec.graph` 表达（B1–B4 及收口，README 325–330）：`$source` + `transform`/`merge(union)`/`sink` 节点与有向边，`edge_routing=first-match|all`；旧线性 spec 由 `graph_from_legacy` 编成同一 IR，线性路径字节不变（[`dag-b1-design.md`](dag-b1-design.md)、[`dag-b2-runtime.md`](dag-b2-runtime.md)）。
-- 图内每个 transform 节点有独立 state scope `{state_scope}/dag/{node_id}`，每个 sink 有独立进度/outbox；但跨分支/多 sink **不原子**（`dag_atomicity=unsupported`，属 C5），keyed/barrier join 未实现（按名拒绝），图路径只走行式引擎（`--engine columnar` 按名拒绝）。
+- 条件路由与汇合由 opt-in `spec.graph` 表达（B1–B4 及收口，README 325–334）：`$source` + `transform`/`merge(union|keyed|barrier)`/`sink` 节点与有向边，`edge_routing=first-match|all`；旧线性 spec 由 `graph_from_legacy` 编成同一 IR，线性路径字节不变（[`dag-b1-design.md`](dag-b1-design.md)、[`dag-b2-runtime.md`](dag-b2-runtime.md)）。
+- 图内每个 transform 节点有独立 state scope `{state_scope}/dag/{node_id}`，每个 sink 有独立进度/outbox；`merge` 的 `keyed`/`barrier` 模式已实现（README 334：keyed 无状态按 key 分组；barrier 每 key 等齐所有入边后整组释放，需 state 主题并把轮次持久化跨运行，EOF 未完成保留并报 pending），**通用 keyed/barrier join 未实现**；跨分支/多 sink **不原子**（`dag_atomicity=unsupported`，属 C5），图路径只走行式引擎（`--engine columnar` 按名拒绝）。
 - 多步流程可以用两个 task 通过 topic 串联（FlowSpec 的多规则/多结果也编译成任务与结果主题），但那是**任务间接力**，不是单个 task 内的通用 DAG；任务边界就是至少一次边界。
 - `pipeline view` 对线性 spec 输出旧拓扑视图；对 graph 输出 `topology:"general-dag"` 的节点/边视图（merge 节点、route 边带 `when`）；两者都由编译结果派生，没有第二套图语义。
 
@@ -119,21 +119,22 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 
 **重审触发**：需要跨集群镜像/偏移映射、需要以 epoch 判断旧 leader 的写入合法性、需要事务/读已提交依赖领导任期，或现有租约自围栏被证明不足以覆盖实际故障模型。仅仅因为 Kafka 有 leader epoch，不构成理由。
 
-## 4. 通用 DAG / 分支（B1–B4 已实现非原子范围；原子与 keyed/barrier join 未做）
+## 4. 通用 DAG / 分支（B1–B4 已实现非原子范围；跨分支原子与通用 keyed/barrier join 未做）
 
 ### 4.1 已实现能力与剩余差距
 
-已实现（README 325–333、[`dag-b1-design.md`](dag-b1-design.md)、[`dag-b2-runtime.md`](dag-b2-runtime.md)）：
+已实现（README 325–334、[`dag-b1-design.md`](dag-b1-design.md)、[`dag-b2-runtime.md`](dag-b2-runtime.md)）：
 
 - **spec/IR**：opt-in `spec.graph`（`edge_routing=first-match|all`、`$source`、`transform`/`merge(mode:"union")`/`sink` 节点与有向边）；旧线性 spec 由 `graph_from_legacy` 编成同一 IR；`parse_spec` 仍拒绝 graph，线性路径不变。
 - **编译期**：环、悬空边、重名、不可达、无 sink/无入边/死端、重复边、节点/边上限、保守 merge schema 按名拒绝；边 `when` 用宿主 mbel 前端校验，错误回指 `$.spec.graph.edges[i].when`；plan 与 apply 都执行边条件校验（README 330）。
 - **运行期**：Kahn 拓扑执行；按记录条件路由（first-match 首个真边、all 全部真边）；无命中默认 drop（计数 + stderr 按路由节点报告 + telemetry `dropped_by_node`），可 opt-in `on_no_match=dead_letter` 写入 `spec.dead_letter.topic`（需 `spec.dead_letter.topic`；v1 信封 + `task`/`node`/`reason`/`graph-route#<idx>`，原字节保留；至少一次，重试可能重复）；`/metrics` 提供 `moonflux_pipeline_dropped_total` 与闭集索引标签的 node dropped、edge matched/rejected/dropped，以及 sink 重试/恢复计数；逐节点 state scope `{state_scope}/dag/{node_id}`（join/as-of 已有专项门禁 `e2e-p218`）；每节点 watermark/finish；按 sink 的 outbox/重试与幂等键 `{pipeline}:{seq}:sink-{i}`；union 汇合按边声明顺序拼接、显式重复保留；`--engine columnar` 对图按名拒绝。
-- **暴露**：`pipeline plan` 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported` 并列出节点/边（带 `when`），`on_no_match=dead_letter` 时增 `graph policy:`；`apply`/`list`/`--set`/`run --name`/`view` 与图 diff（含 `~ policy:`）；graph↔linear 同名任务切换输出 `topology switch: ... (full replace)`；集群 `apply --remote`（单 spec 与 `--set`）/`list --remote`/节点采纳/本地 `run --name` 同样接受 graph，SC 与节点校验边条件；MCP `moonflux_pipeline_plan`/`apply` 同样接受 graph（README 333：plan 返回 graph/结构化 diff/`topology_switch` 与共享 `plan` 行，`plan_id` 含整份 graph 与 data dir，apply 与 CLI 等价）；`p172` 钉住线性 + opt-in graph 两条声明；`p214`–`p222` 为功能门禁。
+- **汇合**：`merge` union（B3；边序、显式重复保留、单输入）、keyed（按 key 分组、不等待）、barrier（每 key 等齐所有入边后按边序整组释放；状态持久化跨运行；EOF pending 报告），见 README 334 与 [`dag-b2-runtime.md`](dag-b2-runtime.md) §9。
+- **暴露**：`pipeline plan` 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported` 并列出节点/边（带 `when`），`on_no_match=dead_letter` 时增 `graph policy:`；`apply`/`list`/`--set`/`run --name`/`view` 与图 diff（含 `~ policy:`）；graph↔linear 同名任务切换输出 `topology switch: ... (full replace)`；集群 `apply --remote`（单 spec 与 `--set`）/`list --remote`/节点采纳/本地 `run --name` 同样接受 graph，SC 与节点校验边条件；MCP `moonflux_pipeline_plan`/`apply` 同样接受 graph（README 333：plan 返回 graph/结构化 diff/`topology_switch` 与共享 `plan` 行，`plan_id` 含整份 graph 与 data dir，apply 与 CLI 等价）；`p172` 钉住线性 + opt-in graph 两条声明；`p214`–`p223` 为功能门禁。
 
 仍不等价/未做：
 
 - **跨分支/多 sink 原子提交**：分支 A 成功、B 失败时 A 可能重放；`dag_atomicity=unsupported`，属 C5，依赖 C4。
-- **keyed/barrier join**：`merge` 只支持 `union`；keyed/barrier 模式按名拒绝，需要独立设计（窗口、水位、重复顺序）。
+- **通用 keyed/barrier join**：`merge` 只提供 union/keyed/barrier 汇合（README 334），没有窗口、水位、多侧匹配或内外连接输出；真正的 keyed/barrier join 仍需独立设计，不能把 merge 当 join。
 - 集群 plan/diff 已落地（README 332）：`pipeline plan --remote <sc> -f <spec> [--set|--replace]` 只读对比 SC 已存任务集，重用本地任务/图 diff 词汇；`plan_id` 可由 `apply --remote --plan-id` 钉住，stale 拒绝不写。边界：不支持 `--points` 机群计划、本地 plan 仍只 upsert、部署期 traps 仅 apply 写日志、stale 检查非事务/CAS。per-node/edge drop/matched/rejected 与 sink 重试指标已落地（闭集索引标签），但无 histogram/跨进程聚合，transform/边错误是终止性 fail-closed（无 node retry）。
 - FlowSpec DAG 与编辑器 graph 渲染未做；MCP 只暴露 plan/apply（不做图编辑/渲染、不连远程集群、不支持 `--replace/--set/--points`）；图路径只走行式引擎，整图在单进程内按拓扑序逐批执行。
 - 单 task 内任意 join 重排、CBO、环（仍拒绝）、跨分区全局顺序不做。
@@ -141,7 +142,7 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 ### 4.2 后续设计必须覆盖（仅未做部分）
 
 - **跨分支原子**：若要声明“分支汇合/多 sink 原子提交”，必须建立在第 2 节的事务原语上，走 C4/C5 门禁；不能在 DAG 层伪造。
-- **keyed/barrier join**：定义 key/窗口/水位、两侧到达顺序、重复与背压、状态恢复、失败语义，并补拒绝/实现门禁。
+- **通用 keyed/barrier join**：定义 key/窗口/水位、两侧到达顺序、重复与背压、状态恢复、失败语义，并补拒绝/实现门禁；merge 的 keyed/barrier 汇合不是它的替代。
 - **可观测性**：更细的 per-edge 指标与跨进程聚合、per-branch（非 sink）重试语义（若改变当前整批 fail-closed）。
 - **FlowSpec/编辑器**：若接入同一 IR，需保证旧 spec 逐字节兼容、编译器/plan/view 同源、编辑器不私自拼图。
 - **资源与后端**：全目标编译矩阵、节点/边上限与背压、单线程事件循环下无饿死；图执行的分布化/并行调度与列式路径另立。
@@ -150,9 +151,9 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 
 ## 5. 推进顺序与不要做的事
 
-- 通用静态 DAG 的非原子范围（B1–B4）、后续收口（plan 边校验/跨形态、图内 join/as-of/DLQ、no-hit 指标）、集群 plan/diff（决策 332）与 MCP graph（决策 333）已落地；剩余“跨分支/多 sink 原子提交”依赖 EOS 原语（C5），keyed/barrier join、FlowSpec DAG、编辑器图渲染未做，按需另立。
+- 通用静态 DAG 的非原子范围（B1–B4）、后续收口（plan 边校验/跨形态、图内 join/as-of/DLQ、no-hit 指标）、集群 plan/diff（决策 332）、MCP graph（决策 333）与 keyed/barrier merge（决策 334）已落地；剩余“跨分支/多 sink 原子提交”依赖 EOS 原语（C5），通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染未做，按需另立。
 - 若 EOS 与 leader epoch 都立项，优先把各自的第一步帧/元数据版本决策写清楚；不要把两个协议版本混在一个补丁里，否则无法判断失败来自哪条语义。
-- 任何未实现能力开工前先写独立的 README 决策和功能门禁；p172 只是**声明与拒绝的守门**，EOS/epoch 的功能证据见各自门禁，DAG、集群 plan 与 MCP graph 的功能证据见 p214–p222。
+- 任何未实现能力开工前先写独立的 README 决策和功能门禁；p172 只是**声明与拒绝的守门**，EOS/epoch 的功能证据见各自门禁，DAG、集群 plan、MCP graph 与 keyed/barrier merge 的功能证据见 p214–p223。
 - 不要做：给 connector 加 `exactly_once=true`、在应用层打补丁冒充事务、只加 epoch 字段却不改选举/截断、用 sink fanout 或 union 汇合冒充原子提交、用 keyed join 需求模糊地扩大 `merge` 语义。这些都会把未实现的语义伪装成已支持。
 
 ## 6. 当前可执行的契约
@@ -173,4 +174,4 @@ leader epoch（领导任期号）让系统能区分“同一个分区的第几�
 
 - 上述两条声明由 `scripts/e2e-p172-architecture-semantics.sh` 钉住；该门禁同时确认线性单 sink、两 sink + outbox（`sinks=2; outbox=on`）仍打印旧线性行，opt-in graph 打印图行并在 apply 后存储，且两者都继续在 `pipeline apply` 时拒绝 `exactly_once`、`transactions`、`delivery.exactly_once`、`leader_epoch`、`nodes`、`edges`、`branches`（`unknown-field`）。graph 的 plan/apply 都校验边条件；同名 graph↔linear 切换在 plan 中以 `topology switch: ... (full replace)` 表示；`spec.graph.on_no_match` 默认 drop，`dead_letter` 时必须配置 `spec.dead_letter.topic`（plan/apply 按 `$.spec.graph.on_no_match` 拒绝），DLQ 仍是至少一次而非事务。
 - 图的结构校验与暴露由 `e2e-p214`（plan 接受合法图、环路按路径拒绝）、`e2e-p217`（暴露面与非法边）、`e2e-p215`/`p216`（运行期与 union 汇合）补充功能证据；`p172` 本身仍只是声明与拒绝的守门。
-- 这里的“拒绝”是现状的 fail-closed：相关字段不是被解析后忽略，也不是隐藏的兼容别名；无法表达的能力会明确报错。若未来要实现跨分支原子、keyed/barrier join、FlowSpec DAG、EOS 或 leader epoch，必须新增决策、扩协议/编译器并补充功能门禁，同时更新本契约与 p172。
+- 这里的“拒绝”是现状的 fail-closed：相关字段不是被解析后忽略，也不是隐藏的兼容别名；无法表达的能力会明确报错。若未来要实现跨分支原子、通用 keyed/barrier join、FlowSpec DAG、EOS 或 leader epoch，必须新增决策、扩协议/编译器并补充功能门禁，同时更新本契约与 p172。

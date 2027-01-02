@@ -53,7 +53,7 @@
 - `$source` 是虚拟主源节点；join 的附加源仍由顶层 `sources` 声明，join 仍是一个 `transform` 节点。
 - `edge_routing`：`"first-match"`（默认；按边声明顺序，首个条件为真的边接收记录；无命中丢弃并计数）或 `"all"`（每个真边都收到记录；显式 fanout）。B1 只定义并编译；B2 运行时必须按声明实现，不能含糊。不设节点级覆盖。
 - 边的 `when` 是 mbel 布尔表达式（与 FlowSpec `when`/mbel-record 同一语义）；空串/非法表达式拒绝。B1 的结构校验在编译层，表达式校验由宿主 mbel 同一前端完成（不另写解析器）；host 通过 `validate_graph_conditions` 注入校验回调。
-- 节点类型（B1 定稿）：`transform`（复用现有 TransformSpec，含 join；`when` 在边上，不在节点上）、`merge`（B1 仅 `mode:"union"`，1..N 输入；keyed/barrier join 另立）、`sink`（复用 SinkSpec）。源/汇的既有环与 topic 约束仍适用。
+- 节点类型（B1 定稿）：`transform`（复用现有 TransformSpec，含 join；`when` 在边上，不在节点上）、`merge`（B1 初始仅 `mode:"union"`，1..N 输入；后续 B3 实现 union，README 334 扩展 keyed/barrier merge——不是通用 keyed/barrier join，后者另立）、`sink`（复用 SinkSpec）。源/汇的既有环与 topic 约束仍适用。
 - 写了 `graph` 时，顶层 `transforms`/`sink`/`sinks` 必须省略（不能混两套语义）；`source`/`sources`/`topic`/`state`/`watermark`/`delivery` 等仍按现有语义。`graph` 与 `sinks` 的迁移规则在 B2 前不开放 apply。
 - 稳定 id：`[a-z0-9._-]`，1..64，保留 `$source`；id 唯一。节点按声明顺序进入 IR（虚拟 `$source` 固定首位），边按声明顺序保留；边 `from`/`to` 必须指向 `$source` 或显式节点，重复 `(from,to)` 边按名拒绝。
 - 资源上限：显式节点 ≤ 128、边 ≤ 512、单条边 `when` ≤ 1024 字符；超限按名拒绝。
@@ -108,7 +108,7 @@ GraphEdge = {from, to, when?}
 1. 字段名：`spec.graph`（不采用顶层 `nodes`/`edges`，避免与扁平字段和 p172 契约纠缠）。
 2. `edge_routing`：默认 `first-match`；可选 `all`；不设节点级覆盖；无命中在 B2 运行时丢弃并计数。
 3. 边 `when`：mbel 布尔表达式；IR 保存原始表达式，宿主通过 `validate_graph_conditions` 注入 `@transform.compile_record` 的前端校验（B1 已由 host 测试覆盖）。
-4. merge：仅 `union`；允许 1..N 输入；B1 采用 §5 的保守 schema 形状检查，未知形状留给 B2 运行时；keyed/barrier join 另立。
+4. merge：B1 初始仅 `union`；允许 1..N 输入；B1 采用 §5 的保守 schema 形状检查，未知形状留给 B2 运行时。后续 README 334 增加 `keyed`/`barrier` 模式（barrier 需 ≥2 入边与 state topic），通用 keyed/barrier join 仍另立。
 5. 节点/边上限：128 / 512；`when` ≤ 1024 字符；sink/topic/state 环约束继续复用 `@spec.parse_spec`。
 6. graph 只读暴露：B1 不做；plan/view 仍输出旧线性模型。B2 运行期门禁通过后再决定 B2/B4 的暴露方式。
 

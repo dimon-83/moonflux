@@ -1,20 +1,20 @@
 # B2/B3 图运行时与 B4 通用静态图暴露
 
-> **状态**：B2/B3 已实现（2027-01-02，README 决策 326/327），B4 的 plan/apply/task-set/view 暴露已实现（README 328），后核对收口见 README 330（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁、no-hit 指标），DAG 观测收口见 README 331（`on_no_match` DLQ、per-node/edge 指标、sink 重试指标），统一 Plan 内核与集群侧 plan/diff 见 README 332（§7），MCP graph 见 README 333（§8）。入口：`pipeline run --spec <graph-doc>` 与 `pipeline run --name`（存储的 graph 任务）；`pipeline plan`/`apply`/`view` 与 task set 通过独立 `parse_graph_document` 接受 `spec.graph`（`parse_spec` 仍拒绝 graph，线性路径不变）。配套：[`dag-b1-design.md`](dag-b1-design.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md) §3.2、[`architecture-semantics.md`](architecture-semantics.md) §6。
+> **状态**：B2/B3 已实现（2027-01-02，README 决策 326/327），B4 的 plan/apply/task-set/view 暴露已实现（README 328），后核对收口见 README 330（plan 边校验/跨形态、图内 join/as-of 与 DLQ 门禁、no-hit 指标），DAG 观测收口见 README 331（`on_no_match` DLQ、per-node/edge 指标、sink 重试指标），统一 Plan 内核与集群侧 plan/diff 见 README 332（§7），MCP graph 见 README 333（§8），W2 keyed/barrier merge 见 README 334（§9）。入口：`pipeline run --spec <graph-doc>` 与 `pipeline run --name`（存储的 graph 任务）；`pipeline plan`/`apply`/`view` 与 task set 通过独立 `parse_graph_document` 接受 `spec.graph`（`parse_spec` 仍拒绝 graph，线性路径不变）。配套：[`dag-b1-design.md`](dag-b1-design.md)、[`rules-roadmap-ii-plan.md`](rules-roadmap-ii-plan.md) §3.2、[`architecture-semantics.md`](architecture-semantics.md) §6。
 
 ## 1. 入口与范围
 
 - **B2**：单任务静态图运行期。`pipeline run --spec` 识别 `spec.graph`，走 `load_run_spec_doc` + `GraphRuntime`；旧线性 spec 继续走原 `BatchDelivery`。
-- **B3**：`merge` 节点 `mode:"union"` 的运行时语义。
+- **B3**：`merge` 节点 `mode:"union"` 的运行时语义；`keyed`/`barrier` 模式见 §9（README 334）。
 - **B4**：`pipeline plan`/`apply`/`view`、task set、`run --name` 与集群 `apply --remote`/`list --remote`/节点采纳对 graph 的接受；图语义声明、图 diff 与 view model（§5）。
-- **不包含**：跨分支/多 sink 原子提交（C5）、keyed/barrier join（另立）、环/CBO/任意 join 重排、FlowSpec 规则改成 DAG、编辑器图暴露（按需另立）、图执行分布化/列式；集群侧 plan/diff 已由 `README 332`（§7）落地，MCP plan/apply 已由 `README 333`（§8）落地。
+- **不包含**：跨分支/多 sink 原子提交（C5）、通用 keyed/barrier join（另立；merge 的 keyed/barrier 模式见 §9）、环/CBO/任意 join 重排、FlowSpec 规则改成 DAG、编辑器图暴露（按需另立）、图执行分布化/列式；集群侧 plan/diff 已由 `README 332`（§7）落地，MCP plan/apply 已由 `README 333`（§8）落地。
 - **执行器**：图路径始终使用行式引擎；`--engine columnar` 在启动时按名拒绝，`auto` 对图选择行式。旧线性路径的列式优化保持不变。
 - **默认语义**：至少一次。分支 A 的 sink 成功、分支 B 失败时可能重放 A（`delivery.outbox` 可让 A 跳过）；不宣称跨分支原子。
 
 ## 2. 运行语义
 
 - **拓扑序**：`GraphRuntime` 对节点做 Kahn 拓扑排序（节点按声明顺序打破平局，边按声明顺序），每个节点每次批处理只执行一次。
-- **输入**：非源节点的输入是各入边记录的并集，按**边声明顺序**拼接；`merge` 与普通 transform 的多入边行为一致（B1 校验要求非源节点有入边，merge union 允许 1..N）。
+- **输入**：非源节点的输入是各入边记录的并集，按**边声明顺序**拼接；`merge(union)` 与普通 transform 的多入边行为一致（B1 校验要求非源节点有入边，merge union 允许 1..N）；`merge(keyed)` 在入边并集上按 key 分组，`merge(barrier)` 按入边分桶等待（§9）。
 - **路由**：节点输出沿其出边按 `edge_routing` 分发：
   - `first-match`：按边声明顺序，第一条条件为真的边接收记录，后续边不再看；
   - `all`：所有条件为真的边都接收（同一记录可被复制）；
@@ -26,7 +26,7 @@
   - as-of 状态按 `{scope}/dag/{node}/<id>/v/...`；
   - 共享同一 key 的不同分支不会互相覆盖（`e2e-p215` 第 2 腿）。
 - **水位与完成**：每个 transform 节点都收到同批的 `watermark`/`finish` 控制（即使该节点本批无记录），因此忙分支上的 TTL、`absent`、窗口关闭仍会推进；`finish_windows` 仍由 `watermark.eof_flush` 控制，join 的 finish 沿用旧语义。
-- **union merge**：节点输出即入边记录的按序拼接；不做去重。`all` 路由产生的显式重复会保留（`e2e-p216` 第 2 腿）；单输入 merge 合法；`mode` 非 `union` 在解析/编译期按名拒绝。
+- **union merge**：节点输出即入边记录的按序拼接；不做去重。`all` 路由产生的显式重复会保留（`e2e-p216` 第 2 腿）；单输入 union 合法。`merge` 的 `mode` 支持 `union|keyed|barrier`（§9）；未知模式在解析期按名拒绝。
 - **sink 与 outbox**：每个 sink 节点有自己的记录数组；`flush_graph_sinks` 只向有记录/未完成的 sink 调用一次。`delivery.outbox:true` 时：
   - 每个 sink 节点按 `outbox_sink_key(pipeline, seq, sink_index)` 记录完成；
   - 幂等键为 `"{pipeline}:{seq}:sink-{sink_index}"`（与旧线性路径的 `{pipeline}:{seq}` 不同，避免两个不同分支写同一接收端时被误去重）；
@@ -43,13 +43,14 @@
 - **观测收口（README 331）**：`on_no_match` 默认 drop，可 opt-in `dead_letter`（需 `spec.dead_letter.topic`）；`/metrics` 有 `moonflux_pipeline_dropped_total`、`moonflux_pipeline_graph_node_dropped_total{node}`、`moonflux_pipeline_graph_edge_matched_total{edge}`、`_edge_rejected_total{edge}`、`_edge_dropped_total{edge}`、`moonflux_pipeline_sink_retries_total{sink}`、`_sink_retry_success_total{sink}`（均为闭集索引标签）；telemetry 带节点/边明细。sink 重试是当前真实的重试粒度（outbox 跳过已完成 sink）；transform/边求值错误终止性 fail-closed，没有 node retry 计数。无 histogram、无跨进程聚合。
 - **执行形态**：整张图在单个 `pipeline run` 进程内按拓扑序逐批执行（逻辑并行、物理串行），无分布式/并行分支调度或列式路径。
 - **跨分支原子**：属于 C5，依赖 C4。不要把本文件的 union/fanout 当成事务原子性；graph 的 plan 明确声明 `dag_atomicity=unsupported`。
-- **keyed/barrier join**：未实现，按名拒绝；另立设计。
+- **通用 keyed/barrier join**：未实现（无窗口/多侧匹配/内外连接输出）；`merge` 的 `keyed`/`barrier` 模式已实现（§9），但不要把 merge 当 join。
 
 ## 4. 验证
 
 - `scripts/e2e-p214-dag-compile.sh` 4/4：B1 编译/IR/条件 hook；B4 后负责 plan 接受合法 graph、环路按路径拒绝、线性 semantics 不变、p172 回归。
 - `scripts/e2e-p215-dag-branch.sh` 5/5：条件路由与 no-hit 计数、逐分支状态隔离、`all` fanout、graph outbox 崩溃/重启、列式拒绝与旧线性回归。
-- `scripts/e2e-p216-dag-merge.sh` 3/3：union 边序、显式重复、单输入 merge、keyed/barrier 拒绝。
+- `scripts/e2e-p216-dag-merge.sh` 3/3：union 边序、显式重复、单输入 merge、未知 merge 模式拒绝（keyed/barrier 见 `e2e-p223`）。
+- `scripts/e2e-p223-dag-keyed-barrier-merge.sh` 5/5：keyed 首见顺序/边内顺序与 plan/view 模式；keyed/barrier 缺 key fail-closed 且无输出；barrier 整组释放、跨两次运行从状态完成、EOF pending 的 stderr 与 telemetry；无 state/单入边/未知模式拒绝与 keyed→barrier diff、apply/list；1025 条单 key 超限与 `MOONFLUX_STATE_KEYS=1` 超限均无输出。
 - `scripts/e2e-p217-dag-expose.sh` 9/9：graph plan 契约与节点/边；apply/list/upsert/replace 与 `run --name`；bare+stored graph 与 legacy 混合 task set；图 diff；view 的 merge/route/`when`；非法边按名拒绝且不落盘；线性 plan/view/apply/run 回归；集群 `--remote` 单 spec/`--set` 发布、`list --remote`、节点采纳与本地 `run --name`，SC 拒绝坏边且不推进修订，节点拒绝坏边注入并保留旧集；plan 拒绝非法边、graph↔linear 同名切换输出 full replace。
 - `scripts/e2e-p218-dag-join-dlq.sh` 4/4：图内 join 使用具名附加源并匹配；两个 as-of 分支的逐节点状态隔离与空表重启后的持久化状态恢复；图内 `on_error=dead_letter`（坏记录进 DLQ，好记录继续）；默认 fail 整批失败无输出。
 - `scripts/e2e-p219-dag-metrics.sh` 5/5：按节点 drop 报告（a=1,b=2）、`/metrics` 的 `moonflux_pipeline_dropped_total=3` 与批次/记录计数器、per-node dropped / per-edge matched/rejected/dropped（闭集索引标签）、telemetry 的 `dropped`/`dropped_total`/边与节点明细、零 drop 基线为 0、HTTP sink 两次失败+恢复的 sink 重试/成功计数。
@@ -71,7 +72,7 @@
 - **view**：`pipeline view --file <graph-doc>` 输出 `topology:"general-dag"` 的 JSON：节点带 `id`/`role`/`kind`/`capability`/`detail`/`runnable`（merge 节点为 `merge-runner`、`merge: union`），边带 `kind:"route"` 与可选 `when`，并带 `on_no_match`（drop/dead_letter）；线性 view 模型不变（无 `topology` 键）。
 - **校验**：plan/apply 用宿主 mbel 前端（`@transform.compile_record`）校验边 `when`；非法表达式按 `graph edge rejected: $.spec.graph.edges[i].when: invalid edge condition: ...` 拒绝且不落盘；B1 结构校验（环/悬空/可达/merge schema/上限等）继续生效。
 - **契约**：`p172` 钉住线性与 opt-in graph 两条声明，并继续拒绝 `exactly_once`/`transactions`/`delivery.exactly_once`/`leader_epoch`/`nodes`/`edges`/`branches`；`p214` 更新为 plan 接受合法 graph、环路按路径拒绝；`e2e-p217` 覆盖暴露面。`parse_spec` 仍拒绝 graph，`--engine columnar` 仍按名拒绝 graph。
-- **边界**：不含跨分支/多 sink 原子（C5）、keyed/barrier join、FlowSpec DAG、编辑器图渲染、分布化/列式图执行；MCP 只暴露 plan/apply（不做图编辑/渲染、不含远程/`--replace/--set/--points`）；集群 plan 的 `--points` 与本地 plan 的 `--set`/`--replace` 不做，部署期 traps 只在 apply 写日志；no-hit 默认 drop、可 opt-in DLQ（至少一次，重试可能重复）；默认至少一次。
+- **边界**：不含跨分支/多 sink 原子（C5）、通用 keyed/barrier join、FlowSpec DAG、编辑器图渲染、分布化/列式图执行；merge 的 keyed/barrier 模式见 §9（仍至少一次、跨分支不原子）；MCP 只暴露 plan/apply（不做图编辑/渲染、不含远程/`--replace/--set/--points`）；集群 plan 的 `--points` 与本地 plan 的 `--set`/`--replace` 不做，部署期 traps 只在 apply 写日志；no-hit 默认 drop、可 opt-in DLQ（至少一次，重试可能重复）；默认至少一次。
 
 ## 7. 统一 Plan 内核与集群侧 plan/diff（README 332）
 
@@ -100,3 +101,15 @@
 - **两段式写入**：`plan_id = sha256:` + 规范化 `{kind:"pipeline", spec, state, data_dir}`，`spec` 是整份文档（graph 节点/边/策略或 data dir 变化即失效）；`confirm=false` → `rejected`（`path:"$.confirm"`）、空 `plan_id` 由 schema 拒绝、stale → `stale_plan`，均不写。匹配的 `plan_id` + `confirm:true` 经与 CLI `prepare_task` 同序的发布期检查（transform 编译、graph 边条件、函数集解析）后 upsert 一个任务，保存 graph IR 与原文档；summary 增 `topology`，graph 报 `nodes`/`edges`（线性仍报 `processes`）。
 - **边界**：不含编辑器 graph 渲染、FlowSpec DAG、任意 DAG 编辑或 Skill 模板生成 graph（现有模板仍线性）；不改变 at-least-once 与 `dag_atomicity=unsupported`，不声明跨分支/多 sink 原子或 EOS。
 - **门禁**：`scripts/e2e-p222-mcp-graph.sh` 6 腿（只读 plan/CLI 行一致、plan_id 绑定与 confirm/stale、apply/CLI 任务等价与 `run --name`、graph diff+policy、坏边/悬空边/缺 DLQ、graph↔linear 双向切换）；回归 `e2e-p191` 8 腿、`e2e-p192` 7 腿、`e2e-p193` 8 腿。
+
+## 9. keyed/barrier merge（README 334）
+
+- **入口与模式**：`merge` 节点的 `mode` 为 `union`（原语义）、`keyed` 或 `barrier`；未知模式在 plan/apply 按 `$.spec.graph.nodes[i].mode` 拒绝（`supported: union, keyed, barrier`）；`keyed` 允许 1..N 入边，`barrier` 要求至少 2 条入边（否则按节点 `.mode` 拒绝）。线性路径、union 输出与既有图门禁不变。
+- **key 契约**：keyed/barrier 都要求每条记录带非空 UTF-8 key；缺失/非法在运行期 fail-closed：`merge node '<id>': <mode> merge requires a non-empty UTF-8 record key`。不是静默按空 key 分组。
+- **keyed**：无状态分组。按入边声明顺序遍历入边记录，key 按首次出现顺序输出；同一 key 内保持边顺序与记录顺序；不去重（`all` 扇出重复保留）。
+- **barrier**：每个 key 维护按入边分桶的轮次。一批先按入边顺序把记录并入轮次（含状态中恢复的上一轮）；当且仅当每条入边在该轮都至少有一条记录时，整组按入边声明顺序、桶内到达顺序释放，并删除该 key 的状态；否则整轮（受 1024 条/ key 上限约束）作为宿主持久状态保留。释放后同一 key 的后续记录开始新一轮。批内 key 顺序由入边顺序决定（先扫到的入边中的 key 先出现）。`barrier` 必须声明 `spec.state.topic`（缺失按 `$.spec.state` 拒绝）。
+- **状态格式与提交**：状态键为 `__moonflux_host__/graph_merge/<base_scope>/<node index>/<base64(record key)>`，值为该轮按入边索引的 JSON 桶；每条记录保存 key/value/timestamp/headers 的原字节（base64/字符串）。经 `StateContext::stage_host` 在 sink flush 后与同批状态一起提交，启动时由 `GraphRuntime::build` 恢复；损坏状态、入边数量变化或超过每 key 上限按名 fail-closed。`MOONFLUX_STATE_KEYS` 上限由 `stage_host` 在写入前检查。
+- **EOF**：`finish` 时未完成的轮次不伪造输出、也不丢弃：保留在状态主题中供后续运行完成；stderr 报 `graph: barrier merge pending <records> record(s) in <keys> key(s) at finish (nodes: <id>=<records>/<keys>)`；`MOONFLUX_TELEMETRY` 的 `pipeline_batch` JSON 增 `barrier_pending:[{node,index,keys,records}]`（图批次始终带空数组或明细）。不完整 key 无 TTL/自动过期。
+- **呈现**：plan 打印 `m [merge(keyed)]`/`[merge(barrier)]`；view 节点 detail 为 `merge: <mode>`；graph diff 显示模式变化（`~ node m: [merge(keyed)] -> [merge(barrier)]`）。
+- **边界**：这是 merge 的 keyed/barrier 语义，不是通用 keyed/barrier join（无时间窗口、多侧匹配、内外连接输出）；barrier 整组释放不是跨 sink/状态的原子事务（仍至少一次，崩溃重放可能重复）；无 idle/超时关闭未完成 barrier；图路径仍只走行式引擎。
+- **门禁**：`scripts/e2e-p223-dag-keyed-barrier-merge.sh` 5/5；`scripts/e2e-p216-dag-merge.sh` 3/3；`core/pipeline` 白盒 30/30。

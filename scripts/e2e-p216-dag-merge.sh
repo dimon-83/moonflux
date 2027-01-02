@@ -6,8 +6,8 @@
 #      first, then lo records).
 #   2. edge_routing=all sends one record to both branches; the union merge
 #      emits both copies (duplicates are explicit, not deduplicated).
-#   3. a one-input union merge is accepted; a keyed/barrier mode is refused
-#      by name (it is a separate design).
+#   3. a one-input union merge is accepted; an unknown merge mode is refused
+#      by name. keyed/barrier modes are covered by e2e-p223.
 #
 # Outbox/retry and branch state isolation use the B2 delivery path (p215);
 # union merge is not atomic across branches.
@@ -53,7 +53,7 @@ JSON
   { cat "$WORK/dup.jsonl" >&2; fail "2: union merge did not preserve both fanout copies"; }
 pass "2: union merge preserves explicit duplicates from all-routing fanout"
 
-# ---- 3. one-input merge accepted; keyed/barrier mode refused ---------------
+# ---- 3. one-input merge accepted; unknown merge mode refused ----------------
 cat > "$WORK/one.json" <<JSON
 {"apiVersion":"moonflux.io/v1alpha1","kind":"Pipeline","metadata":{"name":"dag-b3-one"},"spec":{"source":{"type":"file","path":"$WORK/in2.jsonl"},"topic":{"name":"dag-b3-one-in"},"graph":{"nodes":[{"id":"t","kind":"transform","transform":{"type":"mbel-record","filter":"true"}},{"id":"m","kind":"merge","mode":"union"},{"id":"out","kind":"sink","sink":{"type":"file","path":"$WORK/one.jsonl"}}],"edges":[{"from":"\$source","to":"t"},{"from":"t","to":"m"},{"from":"m","to":"out"}]}}}
 JSON
@@ -61,13 +61,13 @@ JSON
   > "$WORK/one.out" 2> "$WORK/one.err" ||
   { tail -20 "$WORK/one.err" >&2; fail "3: one-input union merge failed"; }
 grep -qF '{"v":1}' "$WORK/one.jsonl" || { cat "$WORK/one.jsonl" >&2; fail "3: one-input merge lost the record"; }
-sed 's/"mode":"union"/"mode":"keyed"/' "$WORK/one.json" > "$WORK/keyed.json"
-if "$EXE" pipeline run --spec "$WORK/keyed.json" --data-dir "$WORK/d-keyed" \
-    > "$WORK/keyed.out" 2> "$WORK/keyed.err"; then
-  fail "3: keyed merge mode was accepted"
+sed 's/"mode":"union"/"mode":"zip"/' "$WORK/one.json" > "$WORK/zip.json"
+if "$EXE" pipeline run --spec "$WORK/zip.json" --data-dir "$WORK/d-zip" \
+    > "$WORK/zip.out" 2> "$WORK/zip.err"; then
+  fail "3: unknown merge mode was accepted"
 fi
-grep -qF "only supports 'union'" "$WORK/keyed.err" ||
-  { cat "$WORK/keyed.err" >&2; fail "3: keyed merge refusal did not name the union-only boundary"; }
-pass "3: one-input union merge works; keyed/barrier merge is refused by name"
+grep -qF "unsupported merge mode 'zip' (supported: union, keyed, barrier)" "$WORK/zip.err" ||
+  { cat "$WORK/zip.err" >&2; fail "3: unknown merge refusal did not name the supported modes"; }
+pass "3: one-input union merge works; an unknown merge mode is refused by name"
 
 echo "E2E-P216-DAG-MERGE: $PASS/3 passed"

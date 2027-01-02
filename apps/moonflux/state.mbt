@@ -559,6 +559,47 @@ fn StateContext::stage_scoped(
 }
 
 ///|
+/// Stages host-owned state (keys under `HOST_STATE_PREFIX`) in the view and
+/// returns the entries to append after the sink flush. Host features such as
+/// the graph barrier merge bypass the guest reservation rules but keep the
+/// same cap check and one-append-per-batch staging: no half-applied state,
+/// and a later node in the same batch sees the staged rows.
+fn StateContext::stage_host(
+  self : StateContext,
+  updates : Array[@operator.StateEntry],
+) -> Result[Array[@operator.StateEntry], String] {
+  let cap = state_view_cap()
+  let mut live = self.view.length()
+  for u in updates {
+    let key = match
+      (Ok(@utf8.decode(u.key[0:u.key.length()])) catch { e => Err(e) }) {
+      Ok(text) => text
+      Err(_) => return Err("the host returned a non-UTF-8 state key")
+    }
+    if key.length() == 0 || !key.has_prefix(HOST_STATE_PREFIX) {
+      return Err("host state key '\{key}' must start with \{HOST_STATE_PREFIX}")
+    }
+    if !self.view.contains(key) && u.value.length() > 0 {
+      live = live + 1
+    }
+  }
+  if live > cap {
+    return Err(
+      "state view is full (\{live} keys would exceed \{cap}; raise MOONFLUX_STATE_KEYS or rethink the key space) — no state was written",
+    )
+  }
+  for u in updates {
+    let key = @utf8.decode_lossy(u.key[0:u.key.length()])
+    if u.value.length() == 0 {
+      let _ = self.view.remove(key)
+    } else {
+      self.view[key] = u.value
+    }
+  }
+  Ok(updates)
+}
+
+///|
 /// Makes a batch's state durable: the entries every stateful node in the chain
 /// staged, plus the runner's progress marker when there is one (a topic source
 /// has offsets; a file has none). The local and single-partition paths use ONE

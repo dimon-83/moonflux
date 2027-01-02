@@ -218,7 +218,7 @@ test "graph rejects unknown fields, bad ids, unknown kinds and bad merge modes" 
       "\"graph\":{\"nodes\":[{\"id\":\"m\",\"kind\":\"merge\",\"mode\":\"join\"}],\"edges\":[]}",
     ),
     "$.spec.graph.nodes[0].mode",
-    "only supports 'union'",
+    "unsupported merge mode 'join'",
   )
   expect_graph_error(
     graph_doc(
@@ -495,5 +495,58 @@ test "graph on_no_match defaults to drop and dead_letter requires a DLQ topic" {
     ),
     "$.spec.graph.on_no_match",
     "unsupported on_no_match",
+  )
+}
+
+///|
+test "merge accepts keyed and barrier modes; barrier needs two inputs and a state topic" {
+  let keyed = graph_doc(
+    "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"true\"}}," +
+    "{\"id\":\"b\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"true\"}}," +
+    "{\"id\":\"m\",\"kind\":\"merge\",\"mode\":\"keyed\"},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+    "\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"$source\",\"to\":\"b\"},{\"from\":\"a\",\"to\":\"m\"},{\"from\":\"b\",\"to\":\"m\"},{\"from\":\"m\",\"to\":\"out\"}]}",
+  )
+  match parse_graph_document(keyed) {
+    Ok(document) =>
+      match document.graph.nodes[3].kind {
+        Merge(mode) => assert_eq(mode, "keyed")
+        _ => abort("keyed merge did not keep its mode")
+      }
+    Err(errors) => abort("keyed merge rejected: \{errors}")
+  }
+  let barrier = graph_doc_state(
+    "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"true\"}}," +
+    "{\"id\":\"b\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"true\"}}," +
+    "{\"id\":\"m\",\"kind\":\"merge\",\"mode\":\"barrier\"},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+    "\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"$source\",\"to\":\"b\"},{\"from\":\"a\",\"to\":\"m\"},{\"from\":\"b\",\"to\":\"m\"},{\"from\":\"m\",\"to\":\"out\"}]}",
+  )
+  match parse_graph_document(barrier) {
+    Ok(document) =>
+      match document.graph.nodes[3].kind {
+        Merge(mode) => assert_eq(mode, "barrier")
+        _ => abort("barrier merge did not keep its mode")
+      }
+    Err(errors) => abort("barrier merge rejected: \{errors}")
+  }
+  // barrier with only one incoming edge is refused by name at the node path.
+  expect_graph_error(
+    graph_doc_state(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"true\"}}," +
+      "{\"id\":\"m\",\"kind\":\"merge\",\"mode\":\"barrier\"},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+      "\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"a\",\"to\":\"m\"},{\"from\":\"m\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.graph.nodes[1].mode",
+    "barrier merge requires at least 2 incoming edges",
+  )
+  // barrier buffers live in the state topic (same rule as join/as-of).
+  expect_graph_error(
+    graph_doc(
+      "\"graph\":{\"nodes\":[{\"id\":\"a\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"true\"}}," +
+      "{\"id\":\"b\",\"kind\":\"transform\",\"transform\":{\"type\":\"mbel-record\",\"filter\":\"true\"}}," +
+      "{\"id\":\"m\",\"kind\":\"merge\",\"mode\":\"barrier\"},{\"id\":\"out\",\"kind\":\"sink\",\"sink\":{\"type\":\"stdout\"}}]," +
+      "\"edges\":[{\"from\":\"$source\",\"to\":\"a\"},{\"from\":\"$source\",\"to\":\"b\"},{\"from\":\"a\",\"to\":\"m\"},{\"from\":\"b\",\"to\":\"m\"},{\"from\":\"m\",\"to\":\"out\"}]}",
+    ),
+    "$.spec.state",
+    "barrier merge requires a state topic",
   )
 }
