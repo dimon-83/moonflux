@@ -4,7 +4,7 @@
 >
 > 基线：`main@ad987c8`（`v0.1.8` + 发布结果记录，包含 `feature/rules-roadmap@f06a894`）。
 >
-> **本轮选择（2027-01-01）**：`1=C`、`2=A`、`4=B`、`5=A`；第 3 项（Kafka 标准消费组互操作）尚未选择，暂按「本期不做、按触发」记录，待确认。选择已写入 README 决策 318–331 并同步 roadmap；C0 推荐项见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)，C1 第一片见 README 323、集群第二片见 README 324，B1 图 IR/编译器见 README 325，B2/B3 图运行时见 README 326/327，B4 通用图暴露见 README 328；DAG 收口与观测收口见 README 330/331；EOS 的详细解释见 [`eos-primer.md`](eos-primer.md)。
+> **本轮选择（2027-01-01）**：`1=C`、`2=A`、`4=B`、`5=A`；第 3 项（Kafka 标准消费组互操作）尚未选择，暂按「本期不做、按触发」记录，待确认。选择已写入 README 决策 318–332 并同步 roadmap；C0 推荐项见 README 322 与 [`eos-c0-design.md`](eos-c0-design.md)，C1 第一片见 README 323、集群第二片见 README 324，B1 图 IR/编译器见 README 325，B2/B3 图运行时见 README 326/327，B4 通用图暴露见 README 328；DAG 收口与观测收口见 README 330/331，统一 Plan 内核与集群 plan/diff 见 README 332；EOS 的详细解释见 [`eos-primer.md`](eos-primer.md)。
 >
 > **一句话总览**：这 5 项不是「加不加功能」的偏好题，而是范围、边界与顺序的选择。本轮结果：**1 按真实需求重开 DAG/EOS；2 窄闭环；3 暂缓、按触发；4 已选 B，FlowSpec 可达性单独立项；5 暂缓、只做护栏。**
 
@@ -234,10 +234,11 @@
 6. B3 union merge 已落地（README 327）：merge 输出入边并集（边声明顺序）、显式重复保留、单输入合法、keyed/barrier 按名拒绝；新增 `e2e-p216` 3/3。跨分支不原子。
 7. B4 通用图暴露已落地（README 328）：`pipeline plan`/`apply`/`view` 与 task set 接受 `spec.graph`；graph plan 声明 `topology=general-dag; branching=edge-routing; general_dag=supported; dag_atomicity=unsupported` 并列出节点/边；apply/list/upsert/replace、`--set` 的 bare+stored graph 任务、`run --name`、图 diff、view 的 merge/route/`when`、非法边按名拒绝；集群 `apply --remote`（单 spec 与 `--set`）/`list --remote`/节点采纳/本地 `run --name` 同样支持 graph，SC 与节点校验边条件；线性路径/字节不变；`p172` 更新为线性 + opt-in graph 两条声明，`p214` 同步；`e2e-p217` 当前 9/9。**后续收口见 8**。
 8. DAG 收口已落地（README 330）：plan 边校验（非法 `when` 在 plan 阶段按名拒绝）与 graph↔linear 同名任务切换输出 `topology switch: ... (full replace)`；新增 `e2e-p218` 4/4（图内 join 具名附加源、两个 as-of 节点逐节点状态隔离与跨重启持久化、图内 DLQ 与默认 fail-closed）与 `e2e-p219`（当前 5/5：按节点 no-hit stderr 报告、`moonflux_pipeline_dropped_total`、telemetry 的 `dropped`/`dropped_total` 及后续 per-node/edge 指标、sink 重试）；`e2e-p217` 9/9。
-9. DAG 观测收口已落地（README 331）：`spec.graph.on_no_match`（默认 drop / opt-in dead_letter，需要 `spec.dead_letter.topic`）、no-match DLQ 信封（`task`/`node`/`reason`/`graph-route#<idx>`，保留原始字节）、plan/view/diff 策略呈现、无界闭集标签的 per-node dropped / per-edge matched/rejected/dropped 与 sink 重试指标、telemetry 明细；新增 `e2e-p220` 5/5、`e2e-p219` 5/5。**仍未做**：跨分支/多 sink 原子（C5）、keyed/barrier join、集群侧 plan/diff、FlowSpec DAG、MCP/编辑器图渲染、分布化/列式图执行。
+9. DAG 观测收口已落地（README 331）：`spec.graph.on_no_match`（默认 drop / opt-in dead_letter，需要 `spec.dead_letter.topic`）、no-match DLQ 信封（`task`/`node`/`reason`/`graph-route#<idx>`，保留原始字节）、plan/view/diff 策略呈现、无界闭集标签的 per-node dropped / per-edge matched/rejected/dropped 与 sink 重试指标、telemetry 明细；新增 `e2e-p220` 5/5、`e2e-p219` 5/5。**仍未做**：跨分支/多 sink 原子（C5）、keyed/barrier join、FlowSpec DAG、MCP graph、编辑器图渲染、分布化/列式图执行。
+10. 统一 Plan 内核与集群 plan/diff 已落地（README 332）：`planning.mbt` 共享 `task_plan_body`/`plan_task_set`/`render_task_set_plan`（本地 plan 输出逐字不变）；`CMD_CLUSTER_PIPELINE_PLAN`（Root-only）与 `pipeline plan --remote <sc> [--set|--replace]` 只读计算（不写不 bump、坏图按边路径拒绝且 revision 不变）；`plan_id` 可由 `apply --remote --plan-id` 钉住，stale 按 `stale_plan:` 拒绝不写；新增 `e2e-p221` 7/7。**边界**：不支持 `--points` 集群计划、本地 plan 仍只 upsert、部署期 traps 仅 apply 写日志、不声明原子/CAS。
 
 **下一步待做**：
 
 1. 对第 3 项（Kafka 标准 consumer group 互操作）给出明确选择：本期做 D3，还是按触发条件另立项。
 2. C1 剩余门禁：追加后应答前 kill、截断/对抗性换主、混版节点二进制矩阵、SC-HA 专项 producer 门禁、producer 状态快照与回收；每批查询 SC/读注册表的性能优化。未完成前不要写 C2 事务命令，也不要对外宣称 EOS。
-3. 按计划推进：集群侧 plan/diff（apply/list/adopt 已支持 graph）、DAG 观测收口的后续（集群侧 plan/diff、per-branch 重试语义另立）；C5 跨分支/多 sink 原子（依赖 C4，未完成前不得声明）、keyed/barrier join、FlowSpec DAG、MCP/编辑器图渲染、分布化/列式图执行按需另立；E2（FlowSpec operator step）开实现；A0 的批大小/跨重启/FlowSpec 自动映射等剩余项按设计稿后续处理。
+3. 按计划推进：MCP graph；DAG 观测收口的后续（per-branch 重试语义另立）；C5 跨分支/多 sink 原子（依赖 C4，未完成前不得声明）、keyed/barrier join、FlowSpec DAG、编辑器图渲染、分布化/列式图执行按需另立；E2（FlowSpec operator step）开实现；A0 的批大小/跨重启/FlowSpec 自动映射等剩余项按设计稿后续处理。

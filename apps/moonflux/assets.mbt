@@ -160,6 +160,93 @@ fn ClusterAsset::save(self : ClusterAsset) -> Result[Unit, String] {
 }
 
 ///|
+/// Parses the incoming document for one publish/plan shape: a set document for
+/// Set, one spec document for Replace/Upsert. Kept separate from the merge so
+/// a cluster plan can diff the incoming tasks against the stored set without
+/// writing anything.
+fn incoming_publish_tasks(
+  text : String,
+  mode : PublishMode,
+) -> Result[Array[TaskDoc], String] {
+  match mode {
+    Set =>
+      match task_docs_from_set_text(text, "the published set") {
+        Ok(docs) => Ok(docs)
+        Err(e) => Err(e)
+      }
+    Replace =>
+      match parse_published_spec(text) {
+        Ok(spec) => Ok([spec])
+        Err(e) => Err(e)
+      }
+    Upsert =>
+      match parse_published_spec(text) {
+        Ok(task) => Ok([task])
+        Err(e) => Err(e)
+      }
+  }
+}
+
+///|
+/// Applies the publish shape to the stored tasks: Upsert replaces/adds one
+/// task and preserves siblings; Replace and Set take the incoming tasks as the
+/// whole new set.
+fn merge_publish_tasks(
+  existing : Array[TaskDoc],
+  incoming : Array[TaskDoc],
+  mode : PublishMode,
+) -> Array[TaskDoc] {
+  match mode {
+    Upsert => {
+      let merged : Array[TaskDoc] = []
+      for old in existing {
+        if !task_doc_exists(incoming, old.name) {
+          merged.push(old)
+        }
+      }
+      for task in incoming {
+        merged.push(task)
+      }
+      merged
+    }
+    Replace => incoming
+    Set => incoming
+  }
+}
+
+///|
+/// Publish-time validation shared by apply and plan: unique names/data topics,
+/// every transform compiles, and graph edges pass the host mbel check. A plan
+/// that passes here has the same publish gate the guard does.
+fn validate_publish_tasks(
+  tasks : Array[TaskDoc],
+  data_dir : String,
+  store : MetadataStore,
+) -> Result[Unit, String] {
+  match validate_tasks(tasks, data_dir) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  for task in tasks {
+    for t in task.spec.transforms {
+      match compile_node(store, data_dir, t) {
+        Ok(_) => ()
+        Err(e) => return Err("task \{task.name}: \{e}")
+      }
+    }
+    match task.graph {
+      Some(graph) =>
+        match validate_graph_edges_host(graph) {
+          Ok(_) => ()
+          Err(e) => return Err("task \{task.name}: graph edge rejected: \{e}")
+        }
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+///|
 /// Publishes to the cluster, in one of three shapes (P37). Validates first —
 /// names unique, data topics unique, every transform compiles — then stores,
 /// then bumps. A rejected document leaves the stored revision untouched, which
@@ -175,59 +262,14 @@ fn ClusterAsset::publish(
     Ok(tasks) => tasks
     Err(_) => [] // an empty or legacy document starts a fresh set
   }
-  let tasks : Array[TaskDoc] = match mode {
-    Set =>
-      match task_docs_from_set_text(text, "the published set") {
-        Ok(docs) => docs
-        Err(e) => return Err(e)
-      }
-    Replace => {
-      let spec = match parse_published_spec(text) {
-        Ok(spec) => spec
-        Err(e) => return Err(e)
-      }
-      [spec]
-    }
-    Upsert => {
-      let task = match parse_published_spec(text) {
-        Ok(task) => task
-        Err(e) => return Err(e)
-      }
-      let merged : Array[TaskDoc] = []
-      let mut replaced = false
-      for old in existing {
-        if old.name == task.name {
-          merged.push(task)
-          replaced = true
-        } else {
-          merged.push(old)
-        }
-      }
-      if !replaced {
-        merged.push(task)
-      }
-      merged
-    }
-  }
-  match validate_tasks(tasks, self.data_dir) {
-    Ok(_) => ()
+  let incoming = match incoming_publish_tasks(text, mode) {
+    Ok(tasks) => tasks
     Err(e) => return Err(e)
   }
-  for task in tasks {
-    for t in task.spec.transforms {
-      match compile_node(store, self.data_dir, t) {
-        Ok(_) => ()
-        Err(e) => return Err("task \{task.name}: \{e}")
-      }
-    }
-    match task.graph {
-      Some(graph) =>
-        match validate_graph_edges_host(graph) {
-          Ok(_) => ()
-          Err(e) => return Err("task \{task.name}: graph edge rejected: \{e}")
-        }
-      None => ()
-    }
+  let tasks = merge_publish_tasks(existing, incoming, mode)
+  match validate_publish_tasks(tasks, self.data_dir, store) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   let items : Array[Json] = []
   let names : Array[String] = []
@@ -241,6 +283,39 @@ fn ClusterAsset::publish(
     Ok(_) => Ok((self.revision, names))
     Err(e) => Err(e)
   }
+}
+
+///|
+/// Read-only dry-run of a publish: the same incoming parsing, merge and
+/// publish-time validation as `publish`, but it never mutates `self`, never
+/// bumps the revision and never writes pipeline.json. A corrupt stored set is
+/// refused (fail-closed) instead of planned against an empty set.
+fn ClusterAsset::plan(
+  self : ClusterAsset,
+  text : String,
+  mode : PublishMode,
+  store : MetadataStore,
+) -> Result[(TaskSetPlan, String), String] {
+  let existing = if self.document.length() == 0 {
+    []
+  } else {
+    match cluster_tasks_of(self.document, "the stored task set") {
+      Ok(tasks) => tasks
+      Err(e) => return Err(e)
+    }
+  }
+  let incoming = match incoming_publish_tasks(text, mode) {
+    Ok(tasks) => tasks
+    Err(e) => return Err(e)
+  }
+  let tasks = merge_publish_tasks(existing, incoming, mode)
+  match validate_publish_tasks(tasks, self.data_dir, store) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let plan = plan_task_set(self.revision, existing, incoming, mode)
+  let plan_id = cluster_plan_id(mode, self.revision, self.document, text)
+  Ok((plan, plan_id))
 }
 
 ///|

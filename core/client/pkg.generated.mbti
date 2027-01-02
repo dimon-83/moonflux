@@ -46,6 +46,8 @@ pub const CMD_CLUSTER_PIPELINE_DELETE : Int32 = 37
 
 pub const CMD_CLUSTER_PIPELINE_FETCH : Int32 = 33
 
+pub const CMD_CLUSTER_PIPELINE_PLAN : Int32 = 55
+
 pub const CMD_CLUSTER_REBALANCE : Int32 = 48
 
 pub const CMD_COMPACT : Int32 = 36
@@ -220,6 +222,8 @@ pub fn decode_balance_request(Bytes) -> Result[BalanceRequest, String]
 
 pub fn decode_cluster_pipeline(Bytes) -> Result[ClusterPipeline, String]
 
+pub fn decode_cluster_plan(Bytes) -> Result[ClusterPlan, String]
+
 pub fn decode_confirmation(Bytes) -> Result[Confirmation, String]
 
 pub fn decode_error(Bytes) -> (Int32, String)
@@ -331,6 +335,8 @@ pub fn encode_balance_reply(BalanceReply) -> Bytes
 pub fn encode_balance_request(BalanceRequest) -> Bytes
 
 pub fn encode_cluster_pipeline(ClusterPipeline) -> Bytes
+
+pub fn encode_cluster_plan(ClusterPlan) -> Bytes
 
 pub fn encode_confirmation(Confirmation) -> Bytes
 
@@ -496,6 +502,13 @@ pub(all) struct BalanceRequest {
 pub(all) struct ClusterPipeline {
   revision : Int64
   document : String
+}
+
+#derive(Eq, Show, @debug.Debug)
+pub(all) struct ClusterPlan {
+  revision : Int64
+  plan_id : String
+  text : String
 }
 
 #derive(Eq, Show, @debug.Debug)

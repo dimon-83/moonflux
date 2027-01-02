@@ -711,6 +711,9 @@ if [ "$MODE" != "fast" ]; then
   # plan/view/diff policy, default drop unchanged, envelope fields, combined
   # transform+no-match DLQ
   step "e2e-p220-dag-no-match-dlq.sh" scripts/e2e-p220-dag-no-match-dlq.sh
+  # cluster plan/diff: read-only graph/linear/set/replace plans against the
+  # stored task set, stable plan_id, stale apply refusal, bad edge refusal
+  step "e2e-p221-cluster-dag-plan.sh" scripts/e2e-p221-cluster-dag-plan.sh
   # industrial scenarios: monitoring alert, complex rule, enrichment, aggregation
   step "e2e-p78-industrial-scenarios.sh" scripts/e2e-p78-industrial-scenarios.sh
   step "e2e-p41-deploy.sh" scripts/e2e-p41-deploy.sh

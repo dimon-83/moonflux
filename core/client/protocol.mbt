@@ -2188,6 +2188,52 @@ pub const CMD_NODE_DRAIN = 44
 pub const CMD_FUNCTION_SET_FETCH = 34
 
 ///|
+/// Ask the control plane for a dry-run plan of a task-set change: the same
+/// three shapes as CMD_CLUSTER_PIPELINE_APPLY, but read-only. The reply is a
+/// ClusterPlan (base revision, plan_id and rendered diff). Root-only by
+/// omission from the non-root tables: the cluster task set is an operator
+/// surface, like apply/delete, and a plan must not widen who can see it.
+pub const CMD_CLUSTER_PIPELINE_PLAN = 55
+
+///|
+/// The control plane's dry-run plan reply: the revision the plan was computed
+/// against, a content plan_id that `apply --remote --plan-id` can require,
+/// and the rendered plan text (same task/graph diff vocabulary as local plan).
+#derive(Debug, Eq, Show)
+pub(all) struct ClusterPlan {
+  revision : Int64
+  plan_id : String
+  text : String
+}
+
+///|
+pub fn encode_cluster_plan(plan : ClusterPlan) -> Bytes {
+  let buf = @buffer.Buffer::Buffer()
+  buf.write_leb128(plan.revision)
+  write_field(buf, plan.plan_id)
+  write_field(buf, plan.text)
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_cluster_plan(payload : Bytes) -> Result[ClusterPlan, String] {
+  let reader = @codec.Reader::new(payload)
+  let revision = match reader.read_uleb128() {
+    Ok(revision) => revision.reinterpret_as_int64()
+    Err(_) => return Err("truncated plan revision")
+  }
+  let plan_id = match read_field(reader) {
+    Ok(value) => value
+    Err(e) => return Err(e)
+  }
+  let text = match read_field(reader) {
+    Ok(value) => value
+    Err(e) => return Err(e)
+  }
+  Ok(ClusterPlan::{ revision, plan_id, text, })
+}
+
+///|
 /// The cluster pipeline as it travels: a monotonic revision and, when
 /// asked for, the document itself.
 #derive(Debug, Eq, Show)

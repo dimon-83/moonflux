@@ -1571,6 +1571,7 @@ fn dispatch_control_frame(
     @client.CMD_CLUSTER_PIPELINE_APPLY => Some("apply")
     @client.CMD_CLUSTER_PIPELINE_DELETE => Some("delete")
     @client.CMD_CLUSTER_PIPELINE_FETCH => Some("fetch")
+    @client.CMD_CLUSTER_PIPELINE_PLAN => Some("plan")
     _ => None
   }
   match global_task_set_action {
@@ -1878,34 +1879,74 @@ fn dispatch_control_frame(
       let text = @utf8.decode_lossy(frame.payload[0:frame.payload.length()])
       match parse_publish_payload(text) {
         Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
-        Ok((document, mode)) =>
-          match asset.publish(document, mode, store) {
-            Ok((revision, names)) => {
-              note(
-                "cluster task set now revision \{revision} (\{names.length()} task(s): \{names.join(", ")}); data nodes pull it on their next heartbeat",
+        Ok((document, mode, expected_plan_id)) => {
+          let stale = match expected_plan_id {
+            Some(expected) => {
+              let actual = cluster_plan_id(
+                mode,
+                asset.revision,
+                asset.document,
+                document,
               )
-              // The client ships the document verbatim, so this is the only
-              // place a REMOTE apply can see the deployment traps: they go to
-              // the control plane's log, not to the operator's terminal.
-              match
-                task_docs_from_set_text(asset.document, "<cluster task set>") {
-                Ok(docs) =>
-                  for task in docs {
-                    for warning in @spec.replay_warnings(task.spec) {
-                      note("warning: task \{task.name}: \{warning}")
+              actual != expected
+            }
+            None => false
+          }
+          if stale {
+            Err(
+              (
+                @client.ERR_BAD_PAYLOAD,
+                "stale_plan: the cluster task set or the incoming document changed since the plan was issued; re-run pipeline plan --remote",
+              ),
+            )
+          } else {
+            match asset.publish(document, mode, store) {
+              Ok((revision, names)) => {
+                note(
+                  "cluster task set now revision \{revision} (\{names.length()} task(s): \{names.join(", ")}); data nodes pull it on their next heartbeat",
+                )
+                // The client ships the document verbatim, so this is the only
+                // place a REMOTE apply can see the deployment traps: they go to
+                // the control plane's log, not to the operator's terminal.
+                match
+                  task_docs_from_set_text(asset.document, "<cluster task set>") {
+                  Ok(docs) =>
+                    for task in docs {
+                      for warning in @spec.replay_warnings(task.spec) {
+                        note("warning: task \{task.name}: \{warning}")
+                      }
                     }
-                  }
-                // publish already validated the document; a parse failure here
-                // would be a second opinion nobody asked for
-                Err(_) => ()
+                  // publish already validated the document; a parse failure here
+                  // would be a second opinion nobody asked for
+                  Err(_) => ()
+                }
+                Ok(
+                  @client.encode_cluster_pipeline(@client.ClusterPipeline::{
+                    revision,
+                    document: "",
+                  }),
+                )
               }
+              Err(e) => Err((@client.ERR_TRANSFORM, e))
+            }
+          }
+        }
+      }
+    }
+    @client.CMD_CLUSTER_PIPELINE_PLAN => {
+      let text = @utf8.decode_lossy(frame.payload[0:frame.payload.length()])
+      match parse_publish_payload(text) {
+        Err(e) => Err((@client.ERR_BAD_PAYLOAD, e))
+        Ok((document, mode, _)) =>
+          match asset.plan(document, mode, store) {
+            Ok((plan, plan_id)) =>
               Ok(
-                @client.encode_cluster_pipeline(@client.ClusterPipeline::{
-                  revision,
-                  document: "",
+                @client.encode_cluster_plan(@client.ClusterPlan::{
+                  revision: plan.base_revision,
+                  plan_id,
+                  text: render_task_set_plan(plan),
                 }),
               )
-            }
             Err(e) => Err((@client.ERR_TRANSFORM, e))
           }
       }
@@ -8469,22 +8510,27 @@ fn format_addresses(addresses : Array[String]) -> String {
 /// an older client working and keeps the meaning it had.
 fn parse_publish_payload(
   text : String,
-) -> Result[(String, PublishMode), String] {
+) -> Result[(String, PublishMode, String?), String] {
   let doc = @json.parse(text[0:text.length()]) catch {
-    _ => return Ok((text, PublishMode::Upsert))
+    _ => return Ok((text, PublishMode::Upsert, None))
   }
   let mode = match doc.value("mode") {
     Some(String(mode)) => mode
-    _ => return Ok((text, PublishMode::Upsert))
+    _ => return Ok((text, PublishMode::Upsert, None))
   }
   let document = match doc.value("document") {
     Some(String(document)) => document
     _ => return Err("a publish envelope needs a \"document\" string")
   }
+  let plan_id = match doc.value("plan_id") {
+    None => None
+    Some(String(id)) => Some(id)
+    Some(_) => return Err("a publish envelope's \"plan_id\" must be a string")
+  }
   match mode {
-    "upsert" => Ok((document, PublishMode::Upsert))
-    "replace" => Ok((document, PublishMode::Replace))
-    "set" => Ok((document, PublishMode::Set))
+    "upsert" => Ok((document, PublishMode::Upsert, plan_id))
+    "replace" => Ok((document, PublishMode::Replace, plan_id))
+    "set" => Ok((document, PublishMode::Set, plan_id))
     _ => Err("unknown publish mode \{mode} (upsert, replace or set)")
   }
 }

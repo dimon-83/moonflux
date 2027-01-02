@@ -664,109 +664,66 @@ fn graph_diff_lines(
 fn pipeline_plan(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
   let spec_path = flags.require("file")
+  if flags.get("remote") is Some(sc_addr) {
+    // Cluster-side plan: the SC computes the same task/graph plan as a local
+    // plan against its stored task set, but never writes or bumps the
+    // revision. It returns a plan_id that apply --remote --plan-id can pin.
+    let text = match @fs.read_file(spec_path) {
+      Ok(bytes) => @utf8.decode_lossy(bytes[0:bytes.length()])
+      Err(e) => fail("read \{spec_path}: \{e}")
+    }
+    let mode = if flags.get("set") is Some(_) {
+      "set"
+    } else if flags.get("replace") is Some(_) {
+      "replace"
+    } else {
+      "upsert"
+    }
+    let envelope : Map[String, Json] = {}
+    envelope["mode"] = Json::string(mode)
+    envelope["document"] = Json::string(text)
+    let payload = match
+      control_call_secure(
+        sc_addr,
+        @client.CMD_CLUSTER_PIPELINE_PLAN,
+        @utf8.encode(Json::object(envelope).stringify()),
+        peer_link(flags),
+      ) {
+      Ok(payload) => payload
+      Err(e) => fail("pipeline plan: \{e}")
+    }
+    let plan = match @client.decode_cluster_plan(payload) {
+      Ok(plan) => plan
+      Err(e) => fail("pipeline plan: \{e}")
+    }
+    if plan.text.length() > 0 {
+      println(plan.text)
+    }
+    println("cluster_revision=\{plan.revision}")
+    println("plan_id=\{plan.plan_id}")
+    cli_exit(0)
+  }
   let data_dir = flags.get("data-dir") |> unwrap_or(".moonflux-data")
   let (spec, graph, _) = load_run_spec_doc(spec_path)
+  let name = spec.metadata_name
   match graph {
-    Some(graph) => {
-      let name = spec.metadata_name
-      // plan is a publish-time gate too: an invalid edge condition must be
-      // refused here, not only at apply or when the runtime starts.
+    Some(graph) =>
       match validate_graph_edges_host(graph) {
         Ok(_) => ()
         Err(e) => fail("task \{name}: graph edge rejected: \{e}")
       }
-      let applied = load_task_set(data_dir).find(name)
-      let old_graph : @pipeline.Graph? = match applied {
-        Some(task) => task.graph
-        None => None
-      }
-      let replaces_linear = match applied {
-        Some(task) =>
-          match task.graph {
-            None => true
-            Some(_) => false
-          }
-        None => false
-      }
-      println("pipeline \{name} (spec \{spec_path})")
-      println(pipeline_semantics_text_graph(spec, graph))
-      println(
-        "graph: routing=\{graph_routing_text(graph)}; nodes=\{graph.nodes.length()}; edges=\{graph.edges.length()}",
-      )
-      if graph.on_no_match is DeadLetter {
-        println("graph policy: on_no_match=dead_letter")
-      }
-      println("nodes:")
-      for node in graph.nodes {
-        println(graph_node_text(node))
-      }
-      println("edges:")
-      for edge in graph.edges {
-        println(graph_edge_text(edge))
-      }
-      match applied {
-        None => println("applied state: none (full create)")
-        Some(_) => println("applied state: \{name}")
-      }
-      if replaces_linear {
-        // The applied task of this name is a linear chain, so there is no
-        // graph IR to diff against; apply replaces the task wholesale.
-        println(
-          "topology switch: linear-chain-with-fanout -> general-dag (full replace)",
-        )
-      } else {
-        let lines = graph_diff_lines(old_graph, graph)
-        if lines.length() > 0 {
-          println("graph diff:")
-          for line in lines {
-            println(line)
-          }
-        }
-      }
-      cli_exit(0)
-    }
     None => ()
   }
-  let new_topology = @pipeline.compile(spec)
-  // diff against the task of the SAME NAME in the applied set (P37):
-  // planning task B must not be diffed against task A
-  let applied = load_task_set(data_dir).find(new_topology.pipeline)
-  let replaces_graph = match applied {
-    Some(a) =>
-      match a.graph {
-        Some(_) => true
-        None => false
-      }
-    None => false
-  }
-  let old : @pipeline.Topology? = match applied {
-    Some(a) =>
-      match a.graph {
-        Some(_) => None
-        None => Some(@pipeline.compile(a.spec))
-      }
-    None => None
-  }
-  let ops = @pipeline.diff(old, new_topology)
-  println("pipeline \{new_topology.pipeline} (spec \{spec_path})")
-  println(pipeline_semantics_text(spec))
-  println("processes:")
-  for p in new_topology.processes {
-    println("  \{p.name} [\{p.capability}] (\{p.role}): \{p.detail}")
-  }
-  match applied {
-    None => println("applied state: none (full create)")
-    Some(_) => println("applied state: \{new_topology.pipeline}")
-  }
-  if replaces_graph {
-    // The applied task of this name is a graph; a linear spec replaces it
-    // wholesale, so a process-level diff against the graph's base spec would
-    // be meaningless.
-    println(
-      "topology switch: general-dag -> linear-chain-with-fanout (full replace)",
-    )
-  } else {
-    println(@pipeline.render_diff(ops))
+  let applied = load_task_set(data_dir).find(name)
+  let (_, lines) = task_plan_body(
+    name,
+    spec,
+    graph,
+    applied,
+    "pipeline \{name} (spec \{spec_path})",
+  )
+  for line in lines {
+    println(line)
   }
   cli_exit(0)
 }
@@ -792,6 +749,9 @@ fn pipeline_view(argv : Array[String]) -> Unit {
 ///|
 fn pipeline_apply(argv : Array[String]) -> Unit {
   let flags = parse_flags(argv)
+  if flags.get("plan-id") is Some(_) && flags.get("remote") is None {
+    fail("pipeline apply: --plan-id requires --remote <sc>")
+  }
   // --points FILE: one template plus a fleet, expanded into a task SET before
   // anything else looks at it (P1-1). Both口径 then treat it as a set apply,
   // because that is what it is. The expansion is pure (`@spec.expand_points`), so
@@ -840,6 +800,10 @@ fn pipeline_apply(argv : Array[String]) -> Unit {
     let envelope : Map[String, Json] = {}
     envelope["mode"] = Json::string(mode)
     envelope["document"] = Json::string(text)
+    match flags.get("plan-id") {
+      Some(plan_id) => envelope["plan_id"] = Json::string(plan_id)
+      None => ()
+    }
     let body = Json::object(envelope).stringify()
     let payload = match
       control_call_secure(
